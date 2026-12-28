@@ -93,6 +93,7 @@ static SLOW_REPLY: AtomicBool = AtomicBool::new(false);
 static REPORTS_PATIENCE: AtomicBool = AtomicBool::new(false);
 static SHORT_POWER_OFF: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_VM: AtomicBool = AtomicBool::new(false);
+static STOP_BEFORE_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);
 static IS_RESTRICTED: AtomicBool = AtomicBool::new(false);
 
 fn print_mark() {
@@ -227,6 +228,13 @@ pub(super) fn is_patient() -> bool {
     IS_PATIENT.load(Ordering::SeqCst)
 }
 
+/// The process is about to find out whether it can stop a vCPU.
+pub(super) fn before_signal_check() {
+    if STOP_BEFORE_SIGNAL_CHECK.load(Ordering::SeqCst) {
+        stop();
+    }
+}
+
 /// Everything in the process is restricted now. Ends the process with SIGSYS as soon as it opens a
 /// file, or stops, if its test wants that.
 pub(super) fn before_vm() {
@@ -335,6 +343,13 @@ fn patient_process_with_defects() {
 fn process_with_slow_names() {
     SLOW_NAMES.store(true, Ordering::SeqCst);
     STOP_BEFORE_VM.store(true, Ordering::SeqCst);
+    process_with_defects();
+}
+
+#[test]
+#[ignore = "another test runs this"]
+fn process_that_stops_before_the_signal_check() {
+    STOP_BEFORE_SIGNAL_CHECK.store(true, Ordering::SeqCst);
     process_with_defects();
 }
 
@@ -548,6 +563,18 @@ fn all_threads_are_restricted_before_the_vm() {
     // One for all threads of the process, and one for this thread.
     assert_eq!(of("signals"), own + 2);
     assert_eq!(of("backtraces"), own + 2);
+}
+
+/// The restrictions could refuse the signal, and a check before them would not notice that.
+#[test]
+fn the_signal_is_checked_with_all_restrictions() {
+    let kernel = Kernel::new("signal-check", only_wait());
+    let name = "run::defects::process_that_stops_before_the_signal_check";
+    let process = kernel.start_other_and_wait_for_mark(name, Stdio::inherit(), false);
+    let own = lists::number_of_lists(process::id(), None);
+    // The thread of the test is the main one of the product. The kernel cuts its name.
+    let main = lists::number_of_lists(process.0.id(), Some(&name[..15]));
+    assert_eq!(main, own + 1);
 }
 
 /// The VM has a result, although one of its threads never ends. This takes 30 seconds.

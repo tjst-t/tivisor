@@ -1149,7 +1149,9 @@ fn a_restored_disk_can_have_another_number_of_threads() {
             _ => Err(std::io::Error::last_os_error()),
         });
     }
-    let errors = saved.is_refused(&mut without_threads, "Resource temporarily unavailable");
+    // Not the threads that come later, for which there are not enough addresses either.
+    let message = "cannot restore the VM: cannot add a device: Resource temporarily unavailable";
+    let errors = saved.is_refused(&mut without_threads, message);
     assert!(!errors.contains("panicked"), "{errors}");
 
     let errors = Restored::start(&saved, &mut command()).turn_off();

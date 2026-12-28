@@ -628,6 +628,56 @@ fn nobody_waits_for_requests_that_wait_for_a_flush() {
     }
 }
 
+/// Any number of requests can wait for the flush, because they need no thread. None may stay, and none
+/// may be lost.
+#[test]
+fn all_requests_that_wait_for_a_flush_go_back() {
+    const COUNT: u16 = Driver::COUNT;
+    for threads in THREAD_COUNTS {
+        for what in ["reset", "bus master", "end"] {
+            let host = FakeHost::new(DIRECT);
+            let _unblock = unblock_at_the_end(&host);
+            let (machine, mut devices) = machine(&[&host.disk(options_with(threads))]);
+            // Without flushes, each write needs one.
+            let mut driver = Driver::new(machine.first(), 0);
+            give_up_a_flush(&host, &mut devices);
+            for n in 0..COUNT {
+                driver.send(n, WRITE, n.into(), &[n as u8 + 1; 512]);
+            }
+            let device = &machine.functions[0];
+            wait_until("the writes", || {
+                device.waiting_for_flush_for_test() == usize::from(COUNT)
+            });
+            let (sender, left) = mpsc::channel();
+            let (for_act, io) = (Arc::clone(&host), device.io_for_test().clone());
+            device.after_giving_up_for_test(move |backend| {
+                let left = (backend.waiting_for_flush(), io.io_count_for_test());
+                sender.send(left).unwrap();
+                // After a failure, nobody can wait forever.
+                for_act.unblock();
+            });
+            let mut work = HostWork::without_control();
+            match what {
+                "reset" => machine.first().reset(),
+                "bus master" => machine.first().config_write(COMMAND, MEMORY),
+                _ => {
+                    let io = work.wait_for_io(SLOT);
+                    device.vm_ended(&mut work.operations, io);
+                }
+            }
+            assert_eq!(left.recv_timeout(TIMEOUT), Ok((0, 0)), "{threads} {what}");
+            assert_eq!(driver.queue.used_index(), 0, "{threads} {what}");
+            if what == "bus master" {
+                machine.first().enable_pci();
+                let mut ends: Vec<_> = (0..COUNT).map(|_| driver.wait()).collect();
+                ends.sort_unstable();
+                let expected = (0..COUNT).map(|n| (n, OK, 1));
+                assert_eq!(ends, expected.collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
 /// Requests can begin to wait for the flush after somebody has begun to wait for them.
 #[test]
 fn a_request_goes_back_if_somebody_waits_already() {

@@ -74,6 +74,8 @@ SIGINT (Ctrl-C) and SIGTERM end the VM. If the guest can write to a disk, the fi
 
 ### Time until the end
 
+**Before you start another VM with the same disks or the same ownership record, wait for the end of this process.** If a second signal has ended the VM, they can stay locked until then, even if [`tivisor events`](management-api.md) has already shown the end.
+
 After the first signal, the process ends within about 74 seconds, or 44 seconds if the guest cannot write to a disk. After `tivisor terminate`, it ends within about 44 seconds, also if the guest can write to a disk. The limit consists of 30 seconds for the guest, 32 seconds for the threads of the VM, up to 10 seconds for the reader of the serial port, and 2 seconds for the reader of the messages. With [`--ownership`](save-restore.md#preventing-that-a-vm-runs-twice), add 5 seconds. Give a service manager more time than that before it kills the process, for example `TimeoutStopSec=90` for systemd. This does not include the time that the host needs to free the RAM and to end the system calls for the disks that it has begun. These transfer at most 4 MiB each, but storage that does not answer can delay the end without a limit. With `RUST_BACKTRACE`, a panic can take 10 seconds more.
 
 ## Restart

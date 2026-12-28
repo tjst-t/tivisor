@@ -170,6 +170,12 @@ impl IoTracker {
         !self.lock().in_flight.is_empty()
     }
 
+    /// On how many requests the kernel still works.
+    #[cfg(test)]
+    pub(super) fn io_count_for_test(&self) -> usize {
+        self.lock().in_flight.len()
+    }
+
     /// Whether the device still changes something on the host, for a request or for itself.
     pub(super) fn has_work(&self) -> bool {
         #[cfg(test)]

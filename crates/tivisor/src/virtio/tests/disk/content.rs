@@ -156,6 +156,41 @@ fn a_discarded_block_is_not_compared() {
     assert!(difference(&snapshot, &disk).is_some());
 }
 
+/// The error does not tell what the host has done.
+#[test]
+fn a_block_whose_discard_has_failed_is_not_compared() {
+    let block = 25;
+    let sector = block as u64 * 8;
+    for is_supported in [true, false] {
+        let host = FakeHost::new(DIRECT);
+        let (machine, devices) = machine(&[&host.disk(discarding())]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        // The first one stays, so that there is something to compare.
+        for sector in [0, sector] {
+            driver.send(0, WRITE, sector, &[1; BLOCK]);
+            assert_eq!(driver.result(), (OK, 1));
+        }
+        let status = if is_supported {
+            host.lock().errors.push_back(Some(libc::EIO));
+            IO_ERROR
+        } else {
+            host.lock().can_zero = false;
+            UNSUPPORTED
+        };
+        driver.send(0, DISCARD, 0, &ranges(&[(sector, 8, 0)]));
+        assert_eq!(driver.result(), (status, 1));
+        drop(driver);
+        let mut snapshot = save(machine, devices);
+        assert_eq!(snapshot.disk().content.recent.len(), 1);
+        let other = copy(&host);
+        other.lock().content[block * BLOCK] ^= 1;
+        let found = difference(&snapshot, &other.disk(discarding()));
+        assert_eq!(found, None, "{is_supported}");
+        other.lock().content[0] ^= 1;
+        assert!(difference(&snapshot, &other.disk(discarding())).is_some());
+    }
+}
+
 /// The rest of the write can still be discarded.
 #[test]
 fn a_write_that_fails_is_not_compared_after_a_discard() {

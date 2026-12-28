@@ -162,7 +162,26 @@ impl DiskArgument {
 
     /// Finds the file for [`Self::open`]. The error is a message for the user.
     pub fn find(&self) -> Result<ArgumentFile, String> {
-        ArgumentFile::find(&self.path).map_err(|e| self.failed(&e))
+        ArgumentFile::find(&self.path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound && self.seems_to_have_options() {
+                self.failed(&format!(
+                    "{e}\nhint: options only work with {0}, and file= has to be the last one: {0} \
+                     OPTIONS,file=FILE",
+                    Self::WITH_OPTIONS
+                ))
+            } else {
+                self.failed(&e)
+            }
+        })
+    }
+
+    /// Whether the name of the file has something that looks like an option. A file can have such a
+    /// name, so this is only for an explanation after an error.
+    fn seems_to_have_options(&self) -> bool {
+        let name = self.path.as_os_str().as_bytes();
+        [&b",io-threads="[..], b",discard", b",read-only"]
+            .iter()
+            .any(|option| name.windows(option.len()).any(|part| part == *option))
     }
 
     fn failed(&self, error: &dyn std::fmt::Display) -> String {
@@ -350,6 +369,50 @@ mod tests {
             let error = parse(value).unwrap_err();
             let expected = format!("--disk-with {value:?}: {expected}");
             assert!(error.starts_with(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_option_after_the_file_is_explained() {
+        let hint = "\nhint: options only work with --disk-with, and file= has to be the last one: \
+                    --disk-with OPTIONS,file=FILE";
+        let directory = std::env::current_exe().unwrap();
+        let directory = directory.parent().unwrap();
+        let find = |name: &str| {
+            let path = directory.join(format!("tivisor-{}-{name}", std::process::id()));
+            let mut value = OsString::from("file=");
+            value.push(&path);
+            (parse(value).unwrap().find().map(|_| ()), path)
+        };
+        for (name, has_hint) in [
+            ("d.raw,io-threads=64", true),
+            ("d.raw,discard", true),
+            ("d.raw,read-only", true),
+            ("d.raw,discard,io-threads=64", true),
+            ("d.raw", false),
+            ("discard", false),
+            ("d,io-threads", false),
+        ] {
+            let (result, path) = find(name);
+            let mut expected =
+                format!("cannot use the disk {path:?}: No such file or directory (os error 2)");
+            if has_hint {
+                expected.push_str(hint);
+            }
+            assert_eq!(result, Err(expected.clone()));
+            // The same for the arguments that have no options at all.
+            for argument in ["--disk", "--read-only-disk"] {
+                let disk = DiskArgument::parse(argument, path.clone().into()).unwrap();
+                assert_eq!(disk.find().map(|_| ()), Err(expected.clone()));
+            }
+            // A file can have any name, and another problem has nothing to do with it.
+            fs::write(&path, b"").unwrap();
+            let results = [name, &format!("{name}/d,discard")].map(|name| find(name).0);
+            fs::remove_file(&path).unwrap();
+            let [found, no_directory] = results;
+            assert_eq!(found, Ok(()));
+            let error = no_directory.unwrap_err();
+            assert!(error.ends_with("Not a directory (os error 20)"), "{error}");
         }
     }
 

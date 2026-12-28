@@ -1668,6 +1668,98 @@ fn another_attempt_lasts_until_all_failed_writes_have_a_result() {
     assert_eq!(pausing.slots(), []);
 }
 
+/// As many writes as there are threads can fail at the same time. Here, the one that has failed last is
+/// also the last one without a result.
+#[test]
+fn every_failed_write_counts_until_its_result() {
+    // More than a request can do without a look whether somebody waits.
+    const LEN: usize = 8 << 20;
+    const FIRST: u64 = SECTORS / 2;
+    let is_last = |call| match call {
+        Call::Write(position, _) | Call::Zero(position, ..) => position >= FIRST * 512,
+        _ => false,
+    };
+    for (threads, is_reset) in THREAD_COUNTS
+        .into_iter()
+        .flat_map(|n| [(n, false), (n, true)])
+    {
+        let host = FakeHost::new(DIRECT);
+        host.lock().content = vec![1; LEN];
+        host.lock().can_zero = false;
+        let options = DiskOptions {
+            write_errors: WriteErrors::Pause,
+            ..options_with(threads)
+        };
+        let file = File::open("/dev/null").unwrap().into();
+        let storage = Arc::clone(&host) as _;
+        let disk = Disk::with_storage(file, storage, LEN as u64, DIRECT, options).unwrap();
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        let device = machine.first();
+        let io = machine.functions[0].io_for_test();
+        let mut driver = Driver::new(device, FLUSH_FEATURE);
+
+        // All have to begin before the first one fails.
+        host.block();
+        let last = threads as u16 - 1;
+        for n in 0..last {
+            driver.send(n, WRITE, n.into(), &[2; 512]);
+        }
+        let long = ranges(&[(FIRST, (LEN as u64 / 512 - FIRST) as u32, 0)]);
+        driver.send(last, WRITE_ZEROES, 0, &long);
+        wait_until("all writes", || host.lock().blocked == threads);
+        host.lock().full = true;
+        host.block_only(is_last);
+        wait_until("the other failures", || io.io_count_for_test() == 1);
+        host.unblock();
+        wait_until("the last failure", || !io.has_io());
+
+        let retry = || {
+            host.lock().full = false;
+            host.block_only(is_last);
+            machine.functions[0].retry_failed_io();
+            wait_until("the last one", || host.lock().blocked == 1);
+        };
+        retry();
+        for _ in 0..last {
+            assert_eq!(driver.wait().1, OK);
+        }
+        let only_last = || vec![SLOT];
+        let expected = FailedWrites {
+            unknown: only_last(),
+            ..FailedWrites::default()
+        };
+        assert_eq!(machine.pausing.failed_writes(), expected, "{threads}");
+        if is_reset {
+            std::thread::scope(|scope| {
+                let reset = scope.spawn(|| machine.first().reset());
+                device.wait_for_reset_during_io();
+                host.unblock();
+                reset.join().unwrap();
+            });
+            assert!(host.content().ends_with(&[1]), "it was written");
+            let expected = FailedWrites {
+                dropped: only_last(),
+                ..FailedWrites::default()
+            };
+            assert_eq!(machine.pausing.failed_writes(), expected, "{threads}");
+        } else {
+            host.lock().full = true;
+            host.unblock();
+            wait_until("another failure", || !io.has_io());
+            let expected = FailedWrites {
+                waiting: only_last(),
+                ..FailedWrites::default()
+            };
+            assert_eq!(machine.pausing.failed_writes(), expected, "{threads}");
+            retry();
+            host.unblock();
+            assert_eq!(driver.wait(), (last, OK, 1));
+            assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
+        }
+    }
+}
+
 /// A result is also an error for the guest, and a write that still needs a flush. A reset loses none of
 /// them.
 #[test]

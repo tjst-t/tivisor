@@ -62,8 +62,10 @@ pub(super) enum LastState {
 }
 
 impl LastState {
-    /// What the user can do if the record does not tell that.
-    fn advice(self) -> String {
+    /// What the user can do if the record does not tell that. `has_others` means that
+    /// [`Others::advice`] follows. That tells which data may fit if the disks are from another moment,
+    /// so this must not say that none do.
+    fn advice(self, has_others: bool) -> String {
         let data = match self {
             Self::Given => "the saved data that this tivisor restore was given".into(),
             Self::Saved(id) => format!("the saved data with the ID {id}"),
@@ -90,9 +92,15 @@ impl LastState {
             }
             Self::Saved(_) => "if nothing else has used the disks since",
         };
+        let only = if has_others {
+            ""
+        } else {
+            " and not to those of another moment,"
+        };
         format!(
-            "{DISKS_FIT} {data}, and not to those of another moment, {condition}. If you need these data, copy the disks before anything changes them. To restore these data \
-             with the copies, --ownership-claim rolled-back is right{how_to_find}"
+            "{DISKS_FIT} {data},{only} {condition}. If you need these data, copy the disks before \
+             anything changes them. To restore these data with the copies, --ownership-claim \
+             rolled-back is right{how_to_find}"
         )
     }
 }
@@ -610,7 +618,7 @@ fn not_ended(
 
 fn advise(last_state: Option<LastState>, others: Option<Others>, messages: &Output) {
     if let Some(last_state) = last_state {
-        messages.message(&last_state.advice());
+        messages.message(&last_state.advice(others.is_some()));
     }
     if let Some(others) = others {
         others.warn(messages);
@@ -687,6 +695,8 @@ impl Ownership {
     fn set(&self, stage: Stage) -> Stage {
         let last = std::mem::replace(&mut *self.lock(), stage);
         self.0.changed.notify_all();
+        #[cfg(test)]
+        tests::after_change(self);
         last
     }
 
@@ -701,7 +711,16 @@ impl Ownership {
     }
 
     /// See [`Ready::begin`]. [`Self::announce`] comes first.
-    pub(super) fn begin(&self, ready: Ready, messages: &Output) -> Result<(), String> {
+    ///
+    /// After an error, the record can be as before or not, and only the error tells what the user has to
+    /// know. So `forget` has to take back what a signal would tell about a VM without a use of the
+    /// record. This calls it before [`Self::is_unused`] is true again.
+    pub(super) fn begin(
+        &self,
+        ready: Ready,
+        forget: impl FnOnce(),
+        messages: &Output,
+    ) -> Result<(), String> {
         assert!(self.is_in_use(), "it was not announced");
         match ready.begin(messages) {
             Ok(in_use) => {
@@ -709,6 +728,7 @@ impl Ownership {
                 Ok(())
             }
             Err(e) => {
+                forget();
                 self.set(Stage::Unused);
                 Err(e)
             }
@@ -853,6 +873,7 @@ pub(super) fn needs_landlock(directory: &Path, error: &io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
     use std::io::Read;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -865,6 +886,22 @@ mod tests {
     use super::super::end::{self, Cause, Interruption, Outcome};
     use super::*;
     use crate::output::{Format, Line};
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        /// What another thread does as soon as the record is unused again.
+        static ONCE_UNUSED: Cell<Option<Hook>> = const { Cell::new(None) };
+    }
+
+    /// Another thread can see the new stage.
+    pub(super) fn after_change(ownership: &Ownership) {
+        if ownership.is_unused()
+            && let Some(hook) = ONCE_UNUSED.take()
+        {
+            hook();
+        }
+    }
 
     /// All messages. There has to be one.
     fn read(messages: &Output, mut reader: io::PipeReader) -> String {
@@ -888,7 +925,7 @@ mod tests {
             assert!(!self.1.is_in_use());
             self.1.announce(&ready);
             assert!(self.1.is_in_use());
-            self.1.begin(ready, &self.2).unwrap();
+            self.1.begin(ready, || (), &self.2).unwrap();
             self.is(Usage::InUse, true);
         }
 
@@ -1058,8 +1095,13 @@ mod tests {
     #[test]
     fn a_signal_does_not_tell_that_saved_data_are_still_usable_too_late() {
         let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
-        for is_changed in [false, true] {
-            let name = format!("late-{is_changed}");
+        for (is_changed, cause) in [
+            (false, Cause::Signal(libc::SIGTERM)),
+            (false, Cause::Terminate),
+            (true, Cause::Signal(libc::SIGTERM)),
+            (true, Cause::Terminate),
+        ] {
+            let name = format!("late-{is_changed}-{cause:?}");
             let (vm, ready, reader) = Vm::prepared_after(&name, Usage::InUse);
             if is_changed {
                 vm.change(|contents| contents.generation_id = [8; 16]);
@@ -1073,11 +1115,49 @@ mod tests {
             let result = end::begin_record(&interruption, &ready, &vm.2);
             assert_eq!(result.is_err(), is_changed);
             let mut interruption = interruption.into_inner().unwrap();
-            interruption.cause = Some(Cause::Signal(libc::SIGTERM));
+            interruption.cause = Some(cause);
             assert!(interruption.signal(libc::SIGINT, &vm.2));
             vm.2.message("the end");
             let messages = vm.messages(reader);
             assert!(!messages.contains(STILL_USABLE), "{messages}");
+        }
+    }
+
+    /// The process ends before the main thread can report the error. Somebody else has changed the
+    /// record, so nobody knows whether they have used the saved data.
+    #[test]
+    fn a_signal_right_after_the_record_was_refused_does_not_call_saved_data_usable() {
+        let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        let id = SavedId::random().unwrap();
+        for text in [
+            IfNotRun::StillUsable,
+            IfNotRun::OthersAreLast(Others::of_restore(id)),
+        ] {
+            for cause in [Cause::Signal(libc::SIGTERM), Cause::Terminate] {
+                let name = format!("refused-{text:?}-{cause:?}").replace(' ', "");
+                let (vm, ready, reader) = Vm::prepared_after(&name, Usage::InUse);
+                vm.change(|contents| contents.generation_id = [8; 16]);
+                let mut interruption = Interruption::default();
+                interruption.ownership = vm.1.clone();
+                interruption.machine = Some(machine.handle());
+                interruption.if_not_run = Some(text);
+                let interruption = Arc::new(Mutex::new(interruption));
+                let (shared, messages) = (Arc::clone(&interruption), vm.2.clone());
+                ONCE_UNUSED.set(Some(Box::new(move || {
+                    let mut shared = shared.lock().unwrap();
+                    shared.cause = Some(cause);
+                    assert!(shared.signal(libc::SIGINT, &messages));
+                    messages.message("ends now");
+                })));
+                let ready = Mutex::new(Some(ready));
+                end::begin_record(&interruption, &ready, &vm.2).unwrap_err();
+                let messages = vm.messages(reader);
+                assert!(messages.contains("ends now"), "{messages}");
+                assert!(
+                    !messages.contains("this attempt has not run the guest"),
+                    "{messages}"
+                );
+            }
         }
     }
 
@@ -1094,7 +1174,7 @@ mod tests {
                 _ => vm.block(),
             }
             vm.1.announce(&ready);
-            let error = vm.1.begin(ready, &vm.2).unwrap_err();
+            let error = vm.1.begin(ready, || (), &vm.2).unwrap_err();
             assert_eq!(error.contains(STILL_USABLE), !is_changed, "{error}");
         }
     }
@@ -1202,24 +1282,28 @@ mod tests {
     fn disks_that_somebody_else_can_have_used_do_not_fit_to_saved_data() {
         for (error, is_change) in errors() {
             let saved = LastState::Saved(SavedId::random().unwrap());
-            for last_state in [None, Some(LastState::Given), Some(saved)] {
+            let last_states = [None, Some(LastState::Given), Some(saved)];
+            for (last_state, has_others) in last_states
+                .into_iter()
+                .flat_map(|s| [(s, false), (s, true)])
+            {
                 let (reader, writer) = io::pipe().unwrap();
                 let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
                 let id = SavedId::random().unwrap();
-                let others = Others {
+                let others = has_others.then_some(Others {
                     id,
                     is_restore: true,
-                };
-                not_ended(Path::new("d"), &error, last_state, Some(others), &messages);
+                });
+                not_ended(Path::new("d"), &error, last_state, others, &messages);
                 let text = read(&messages, reader);
-                let has_others = text.contains(&format!("warning: {}", if_set_back(id, true)));
-                assert_eq!(has_others, !is_change, "{text}");
+                let is_told = text.contains(&format!("warning: {}", if_set_back(id, true)));
+                assert_eq!(is_told, has_others && !is_change, "{text}");
                 let is_removed = error.is_removed();
                 assert_eq!(text.contains(REMOVED), is_removed, "{text}");
                 assert_eq!(text.contains(IN_USE), !is_removed, "{text}");
                 assert!(is_change || !is_removed);
                 let expected = last_state.filter(|_| !is_change);
-                assert!(is_advised(&text, expected), "{text}");
+                assert!(is_advised(&text, expected, has_others), "{text}");
             }
         }
     }
@@ -1231,11 +1315,33 @@ mod tests {
     const REMOVED: &str = "somebody has removed the record, and may have started the VM without it. \
                            Before you create a new one, make sure that the VM does not run anywhere. \
                            The new record knows nothing about saved data";
-    const ONLY_GIVEN: &str = "if they were from that moment when this command began, and nothing else \
-                              has used them since. If you need these data, copy the disks before anything \
-                              changes them. To restore these data with the copies, --ownership-claim \
-                              rolled-back is right. If all of this is so, do not use others with these \
-                              disks, even if --ownership-claim continues accepts them";
+
+    /// Everything that the user learns about the disks and these saved data. If others follow, the message
+    /// about them tells for which disks these data do not fit.
+    fn disks_fit(last_state: LastState, has_others: bool) -> String {
+        let only = match has_others {
+            true => "",
+            false => " and not to those of another moment,",
+        };
+        match last_state {
+            LastState::Given => format!(
+                "The disks still fit to the saved data that this tivisor restore was given,{only} if they \
+                 were from that moment when this command began, and nothing else has used them since. If \
+                 you need these data, copy the disks before anything changes them. To restore these data \
+                 with the copies, --ownership-claim rolled-back is right. If all of this is so, do not \
+                 use others with these disks, even if --ownership-claim continues accepts them\n"
+            ),
+            LastState::Saved(id) => format!(
+                "The disks still fit to the saved data with the ID {id},{only} if nothing else has used \
+                 the disks since. If you need these data, copy the disks before anything changes them. \
+                 To restore these data with the copies, --ownership-claim rolled-back is right. They can \
+                 also be from a tivisor save that has ended with exit code 4 or was stopped. tivisor \
+                 restore prints the ID of the saved data in its directory, and with --ownership-claim \
+                 continues, it does not use the wrong ones. Files that end with .partial need their \
+                 right names first, as docs/save-restore.md describes\n"
+            ),
+        }
+    }
 
     /// The disks can be from the right moment or not, and the user learns what to do in both cases.
     fn if_set_back(id: SavedId, is_restore: bool) -> String {
@@ -1288,7 +1394,7 @@ mod tests {
                     "not begun" => {
                         vm.block();
                         vm.1.announce(&ready);
-                        vm.2.message(&vm.1.begin(ready, &vm.2).unwrap_err());
+                        vm.2.message(&vm.1.begin(ready, || (), &vm.2).unwrap_err());
                     }
                     _ => {
                         vm.begin(ready);
@@ -1318,27 +1424,11 @@ mod tests {
     }
 
     /// Whether the messages name exactly these saved data.
-    fn is_advised(text: &str, last_state: Option<LastState>) -> bool {
+    fn is_advised(text: &str, last_state: Option<LastState>, has_others: bool) -> bool {
         let count = text.matches(DISKS_FIT).count();
         match last_state {
             None => count == 0,
-            Some(one) => {
-                let is_named = match one {
-                    LastState::Given => text.contains("that this tivisor restore was given,"),
-                    LastState::Saved(id) => text.contains(&format!("with the ID {id},")),
-                };
-                // Without these, users could destroy the file systems.
-                let conditions = [
-                    "and not to those of another moment, if ",
-                    "copy the disks before anything changes them",
-                    "To restore these data with the copies, --ownership-claim rolled-back is right",
-                ];
-                let is_safe = conditions.iter().all(|&text_| text.contains(text_))
-                    && text.contains(ONLY_GIVEN) == (one == LastState::Given)
-                    && text.contains("if nothing else has used the disks since")
-                        != (one == LastState::Given);
-                count == 1 && is_named && is_safe
-            }
+            Some(one) => count == 1 && text.contains(&disks_fit(one, has_others)),
         }
     }
 
@@ -1375,7 +1465,7 @@ mod tests {
                 assert_eq!(text.contains(REMOVED), change == "removed", "{text}");
                 assert_eq!(text.contains(IN_USE), change != "removed", "{text}");
                 let expected = last_state.filter(|_| change == "none");
-                assert!(is_advised(&text, expected), "{text}");
+                assert!(is_advised(&text, expected, false), "{text}");
             }
         }
     }
@@ -1410,7 +1500,7 @@ mod tests {
                 let is_given = given.is_some() && !has_run;
                 let given = is_given.then_some(LastState::Given);
                 let expected = saved.map(LastState::Saved).or(given);
-                assert!(is_advised(&text, expected), "{text}");
+                assert!(is_advised(&text, expected, !has_run), "{text}");
             }
         }
     }

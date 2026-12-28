@@ -851,12 +851,9 @@ pub(super) fn begin_record(
     };
     #[cfg(test)]
     super::defects::before_record(interruption);
-    let result = ownership.begin(ready, messages);
-    if result.is_err() {
-        // The error has what the user has to know, which depends on what has failed.
-        lock(interruption).if_not_run = None;
-    }
-    result
+    // An error has what the user has to know, which depends on what has failed.
+    let forget = || lock(interruption).if_not_run = None;
+    ownership.begin(ready, forget, messages)
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients

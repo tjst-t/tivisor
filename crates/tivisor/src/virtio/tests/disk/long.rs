@@ -324,6 +324,32 @@ fn one_call_transfers_a_limited_length() {
     }
 }
 
+/// The disk is much larger than the limit, so nothing else is wrong with these.
+#[test]
+fn a_range_that_is_longer_than_the_limit_is_an_error() {
+    const LIMIT: u32 = 64 << 11;
+    let (host, disk) = endless();
+    host.open.store(true, Ordering::SeqCst);
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    for kind in [DISCARD, WRITE_ZEROES] {
+        for count in [LIMIT + 1, LIMIT + 8, 2 * LIMIT] {
+            driver.send(0, kind, 0, &ranges(&[(0, count, 0)]));
+            assert_eq!(driver.result(), (IO_ERROR, 1), "{kind} {count}");
+        }
+    }
+    // The others of the request are not used either.
+    driver.send(0, DISCARD, 0, &ranges(&[(0, 8, 0), (8, LIMIT + 8, 0)]));
+    assert_eq!(driver.result(), (IO_ERROR, 1));
+    assert_eq!(host.calls(), 0);
+    for kind in [DISCARD, WRITE_ZEROES] {
+        driver.send(0, kind, 0, &ranges(&[(0, LIMIT, 0)]));
+        assert_eq!(driver.result(), (OK, 1), "{kind}");
+        assert_eq!(host.sum(), 64 << 20);
+        host.calls.lock().unwrap().clear();
+    }
+}
+
 /// Otherwise the guest could wait forever, because each stop makes the request begin again.
 #[test]
 fn a_request_up_to_4_mib_ends_in_every_stop() {

@@ -30,7 +30,7 @@ use tivisor::on_panic;
 use tivisor::ownership::RestoredFrom;
 use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
-use tivisor::stop;
+use tivisor::stop::{self, SignalCheckError};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
@@ -959,6 +959,25 @@ impl Write for GuestOutput {
     }
 }
 
+/// Whether vCPUs can be stopped. The error is a message for the user.
+fn check_signal() -> Result<(), String> {
+    #[cfg(test)]
+    defects::before_signal_check();
+    stop::check_signal().map_err(|e| match e {
+        SignalCheckError::Thread(e) => {
+            let hint = match e.raw_os_error() {
+                Some(libc::EAGAIN) => "; the limit for the number of threads can be too small",
+                _ => "",
+            };
+            format!("cannot start the thread that checks whether signals reach the vCPUs: {e}{hint}")
+        }
+        SignalCheckError::Signal(e) => format!(
+            "cannot send signals to the vCPUs, so the VM could not be paused and might not end in time: \
+             {e}; in a container, check its security settings"
+        ),
+    })
+}
+
 /// Creates the VM, and decides with its record whether it may start. The error is a message for the
 /// user.
 fn create(
@@ -1030,12 +1049,7 @@ fn create(
     lock(interruption).isolation = isolation.status();
     // With the restrictions, because they can change the answer. Before anything is changed that a saved
     // VM needs: its disks, its taps and the record.
-    stop::check_signal().map_err(|e| {
-        format!(
-            "cannot send signals to the vCPUs, so the VM could not be paused and might not end in time: \
-             {e}; in a container, check its security settings"
-        )
-    })?;
+    check_signal()?;
     #[cfg(test)]
     defects::before_vm();
     // Without one, whoever has started this command learns at once that the VM has failed.

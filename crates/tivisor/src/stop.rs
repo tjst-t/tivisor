@@ -9,6 +9,7 @@
 //! pending, but that loses nothing: the thread receives the first one after the second
 //! sender has recorded its request, so it finds that request too.
 
+use std::fmt;
 use std::io;
 use std::mem::{MaybeUninit, offset_of};
 use std::os::fd::RawFd;
@@ -198,11 +199,31 @@ impl Drop for Running<'_> {
     }
 }
 
-/// Sends the signal to a new thread, in the same way as to a vCPU. An error means that the host refuses
-/// it, or the thread. A VM could then not be paused, and not end in time.
+/// Why [`check_signal`] has failed.
+#[derive(Debug)]
+pub enum SignalCheckError {
+    /// The thread for the check could not be created or restricted, or has ended too early. This
+    /// says nothing about the signal.
+    Thread(io::Error),
+    /// The host refuses the signal. A VM could then not be paused, and not end in time.
+    Signal(io::Error),
+}
+
+impl fmt::Display for SignalCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Thread(e) => write!(f, "cannot start a thread: {e}"),
+            Self::Signal(e) => write!(f, "cannot send signals to the vCPUs: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SignalCheckError {}
+
+/// Sends the signal to a new thread, in the same way as to a vCPU.
 ///
 /// The host can decide this for each process, so call it after the process has restricted itself.
-pub fn check_signal() -> io::Result<()> {
+pub fn check_signal() -> Result<(), SignalCheckError> {
     let (tell, thread) = mpsc::channel();
     let (done, wait) = mpsc::channel::<()>();
     let receiver = seccomp::spawn("signal check", Allowed::common(), move || {
@@ -211,19 +232,24 @@ pub fn check_signal() -> io::Result<()> {
         let _ = tell.send(unsafe { libc::pthread_self() });
         // Until the signal is sent.
         let _ = wait.recv();
-    })?;
-    let error = match thread.recv() {
+    });
+    let receiver = receiver.map_err(SignalCheckError::Thread)?;
+    let result = match thread.recv() {
         // SAFETY: the thread is alive, because it waits.
-        Ok(thread) => unsafe { libc::pthread_kill(thread, SIGNAL) },
-        Err(_) => libc::ESRCH,
+        Ok(thread) => match unsafe { libc::pthread_kill(thread, SIGNAL) } {
+            0 => Ok(()),
+            error => Err(SignalCheckError::Signal(io::Error::from_raw_os_error(
+                error,
+            ))),
+        },
+        // It has panicked, with a message of its own.
+        Err(_) => Err(SignalCheckError::Thread(io::Error::other(
+            "the thread has ended too early",
+        ))),
     };
     drop(done);
-    // Its only possible panic has a message of its own.
     let _ = receiver.join();
-    match error {
-        0 => Ok(()),
-        error => Err(io::Error::from_raw_os_error(error)),
-    }
+    result
 }
 
 /// The signal that interrupts `KVM_RUN`. The process must not use it for anything else.
@@ -270,6 +296,70 @@ mod tests {
     use crate::host::Host;
     use crate::topology::Topology;
     use crate::vm::VmBuilder;
+
+    /// Lets the host refuse some system calls of this thread with an error.
+    fn refuse(calls: &[libc::c_long], error: libc::c_int) {
+        let instruction = |code: u32, jt, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+        let ret = libc::BPF_RET | libc::BPF_K;
+        // The number of the call is at the start of `seccomp_data`.
+        let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+        let mut program = vec![instruction(load, 0, 0, 0)];
+        for &call in calls {
+            program.push(instruction(equal, 0, 1, call as u32));
+            program.push(instruction(
+                ret,
+                0,
+                0,
+                libc::SECCOMP_RET_ERRNO | error as u32,
+            ));
+        }
+        program.push(instruction(ret, 0, 0, libc::SECCOMP_RET_ALLOW));
+        let program = libc::sock_fprog {
+            len: program.len() as u16,
+            filter: program.as_ptr().cast_mut(),
+        };
+        // SAFETY: `program` is valid, and the kernel copies it. It only applies to this thread and its
+        // children.
+        unsafe {
+            let one: libc::c_ulong = 1;
+            let zero: libc::c_ulong = 0;
+            let result = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, zero, zero, zero);
+            assert_eq!(result, 0);
+            let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
+            let result = libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program);
+            assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        }
+    }
+
+    /// Whoever reads the error looks for the reason in another place.
+    #[test]
+    fn a_thread_that_cannot_be_created_is_no_signal_that_is_refused() {
+        let check = |calls: &'static [libc::c_long], error| {
+            let thread = thread::spawn(move || {
+                refuse(calls, error);
+                check_signal()
+            });
+            thread.join().unwrap()
+        };
+        let result = check(&[libc::SYS_clone, libc::SYS_clone3], libc::EAGAIN);
+        assert!(
+            matches!(&result, Err(SignalCheckError::Thread(e)) if e.raw_os_error() == Some(libc::EAGAIN)),
+            "{result:?}"
+        );
+        let result = check(&[libc::SYS_tgkill], libc::EPERM);
+        assert!(
+            matches!(&result, Err(SignalCheckError::Signal(e)) if e.raw_os_error() == Some(libc::EPERM)),
+            "{result:?}"
+        );
+        let result = check(&[], 0);
+        assert!(result.is_ok(), "{result:?}");
+    }
 
     /// If the vCPU does not see a request that arrives while it prepares `KVM_RUN`,
     /// `KVM_RUN` has to find `immediate_exit`. The signal may have come too early.

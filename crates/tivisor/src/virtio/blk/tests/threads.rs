@@ -16,6 +16,9 @@ use crate::virtio::tests::wait_until;
 use crate::virtqueue::{Queue, QueueOptions, Ring, RingAddresses};
 
 const THREADS: usize = *DiskOptions::IO_THREADS.start();
+const MOST_THREADS: usize = *DiskOptions::IO_THREADS.end();
+/// More requests than the fewest threads.
+const MANY: usize = 40;
 
 /// A device without its thread, and its driver.
 struct Direct {
@@ -58,7 +61,7 @@ impl Direct {
         let mut blk = Blk::new(disk, signal, tracker.clone(), threads).unwrap();
         if threads == 0 {
             // It accepts requests, but nothing happens to them.
-            blk.pool = Pool::idle_for_test(THREADS);
+            blk.pool = Pool::idle_for_test(MOST_THREADS);
         }
         blk.start(features, &mut SlowOperations::default()).unwrap();
         Self {
@@ -166,15 +169,15 @@ fn a_thread_is_free_before_its_request_ends() {
 fn requests_that_have_not_begun_go_back_at_the_end() {
     let host = FakeHost::new(DIRECT);
     let mut device = Direct::with_host(&host, 0);
-    device.send(&[WRITE, FLUSH, WRITE]);
+    device.send(&[WRITE, FLUSH].repeat(MANY / 2));
     let Direct { blk, tracker, .. } = &device;
     assert!(tracker.has_io());
-    assert_eq!(blk.pool.busy(), 3);
+    assert_eq!(blk.pool.busy(), MANY);
     let (tracker, memory) = (tracker.clone(), Arc::clone(&device.memory));
     drop(device);
     assert!(!tracker.has_io());
-    assert_eq!(count(&tracker), (0, 3));
-    for n in 0..3 {
+    assert_eq!(count(&tracker), (0, MANY));
+    for n in 0..MANY as u16 {
         let mut status = [0];
         memory.read(Direct::status_at(n), &mut status).unwrap();
         assert_eq!(status, [Direct::NO_STATUS]);
@@ -183,16 +186,16 @@ fn requests_that_have_not_begun_go_back_at_the_end() {
 
     // The same for those that wait for a flush.
     let _unblock = unblock_at_the_end(&host);
-    let mut device = Direct::with_host(&host, THREADS);
+    let mut device = Direct::with_host(&host, MOST_THREADS);
     host.block();
-    device.send(&[FLUSH; 3]);
+    device.send(&[FLUSH; MANY + 1]);
     let pool = &device.blk.pool;
-    wait_until("the flushes", || pool.waiting_for_flush() == 2);
+    wait_until("the flushes", || pool.waiting_for_flush() == MANY);
     wait_until("the call", || host.lock().blocked == 1);
     let tracker = device.tracker.clone();
     drop(device);
     assert!(tracker.has_io());
-    assert_eq!(count(&tracker), (0, 2));
+    assert_eq!(count(&tracker), (0, MANY));
     host.unblock();
     wait_until("the last flush", || !tracker.has_io());
     assert_eq!(count(&tracker), (1, 0));
@@ -335,15 +338,17 @@ fn a_flush_for_a_save_begins_after_that_of_the_guest() {
 fn a_save_keeps_its_flush_when_the_requests_go_back() {
     let host = FakeHost::new(DIRECT);
     let _unblock = unblock_at_the_end(&host);
-    let mut device = Direct::with_host(&host, THREADS);
+    let mut device = Direct::with_host(&host, MOST_THREADS);
     host.block();
     device.send(&[FLUSH]);
     wait_until("the first flush", || host.lock().blocked == 1);
-    device.send(&[FLUSH; 2]);
+    device.send(&[FLUSH; MANY]);
     let results = flush_for_save(&mut device);
-    wait_until("the flushes", || device.blk.pool.waiting_for_flush() == 3);
+    wait_until("the flushes", || {
+        device.blk.pool.waiting_for_flush() == MANY + 1
+    });
     device.blk.give_up_waiting();
-    assert_eq!(count(&device.tracker), (0, 2));
+    assert_eq!(count(&device.tracker), (0, MANY));
     assert_eq!(device.blk.pool.waiting_for_flush(), 1);
     assert!(device.tracker.has_work());
     host.unblock();
@@ -357,13 +362,15 @@ fn a_save_keeps_its_flush_when_the_requests_go_back() {
 fn a_save_does_not_hold_requests_that_somebody_waits_for() {
     let host = FakeHost::new(DIRECT);
     let _unblock = unblock_at_the_end(&host);
-    let mut device = Direct::with_host(&host, THREADS);
+    let mut device = Direct::with_host(&host, MOST_THREADS);
     host.block();
     device.send(&[FLUSH]);
     wait_until("the first flush", || host.lock().blocked == 1);
-    device.send(&[FLUSH; 2]);
+    device.send(&[FLUSH; MANY]);
     let results = flush_for_save(&mut device);
-    wait_until("the flushes", || device.blk.pool.waiting_for_flush() == 3);
+    wait_until("the flushes", || {
+        device.blk.pool.waiting_for_flush() == MANY + 1
+    });
     // As if `give_up_waiting` had come after the thread and found nothing.
     let mut work = HostWork::without_control();
     device.tracker.wait(work.wait_for_io(1));
@@ -371,7 +378,7 @@ fn a_save_does_not_hold_requests_that_somebody_waits_for() {
     wait_until("the second flush", || {
         host.lock().calls.len() == 1 && host.lock().blocked == 1
     });
-    assert_eq!(count(&device.tracker), (1, 2));
+    assert_eq!(count(&device.tracker), (1, MANY));
     assert!(!device.tracker.has_io() && device.tracker.has_work());
     host.unblock();
     let result = results.recv_timeout(Duration::from_secs(60));

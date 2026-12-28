@@ -7,9 +7,13 @@
 //! ignored, and each request has a thread. Each thread with a sequential load has a part of the
 //! disk, so there are several sequential streams.
 //!
+//! **`disk PATH write` overwrites the file or the device without a question, and what was in it is
+//! lost.** So does `check PATH`. Only use a path whose content nobody needs.
+//!
 //! ```text
 //! io_load disk PATH read|write random|sequential BLOCK DEPTH JOBS SECONDS aio|sync
-//! io_load check PATH          tests the program itself, and overwrites the file
+//!                             `write` overwrites PATH
+//! io_load check PATH          tests the program itself, and overwrites PATH
 //! io_load serve ADDRESS:PORT  the other side of the next one
 //! io_load net ADDRESS:PORT tcp-up|tcp-down|udp-up|udp-down|rtt SIZE STREAMS SECONDS
 //! io_load                     as the first process of a guest: runs the lines of /plan

@@ -2535,11 +2535,10 @@ fn a_disk_without_its_threads_is_an_ordinary_error() {
     let (code, output, errors) = Process::start(&mut command).finish();
     assert_eq!((code, &*output), (Some(1), ""), "{errors}");
     assert!(
-        errors.starts_with("error: cannot start the VM: "),
-        "{errors}"
-    );
-    assert!(
-        errors.contains("Resource temporarily unavailable"),
+        // Not the threads that come later, for which there are not enough addresses either.
+        errors.starts_with(
+            "error: cannot start the VM: cannot add a device: Resource temporarily unavailable"
+        ),
         "{errors}"
     );
     assert!(!errors.contains("panicked"), "{errors}");

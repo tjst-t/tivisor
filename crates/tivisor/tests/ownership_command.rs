@@ -772,6 +772,37 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
     assert_eq!(vm.record().saved_state, Some(ids[1]));
 }
 
+/// It has run nothing, but its saved data are the only ones with its state. If the record did not have
+/// them, it would refuse them.
+#[test]
+fn a_vm_that_was_saved_before_it_ran_continues_from_that() {
+    let vm = Vm::new();
+    let mut command = vm.run("continues");
+    command.arg("--paused").arg("--disk").arg(vm.disk());
+    let waiting = Process::start(command);
+    wait_for_status(&waiting, r#""state":"paused""#);
+    vm.save(&waiting, "saved", true);
+    let (code, output, errors) = waiting.wait();
+    assert_eq!((code, &*output), (Some(0), ""), "{errors}");
+    let state = File::open(vm.path("saved").join("state")).unwrap();
+    let id = SavedState::read_from_file(&state).unwrap().id;
+    let record = vm.record();
+    let expected = (Usage::Stopped, Some(id));
+    assert_eq!((record.usage, record.saved_state), expected, "{errors}");
+
+    let mut command = vm.restore("saved", "continues");
+    command.arg("--disk").arg(vm.disk());
+    let mut restored = Process::start(command);
+    // The guest begins only now.
+    restored.wait_for("+");
+    restored.send(b"x");
+    restored.wait_for("+A");
+    restored.turn_off();
+    let record = vm.record();
+    let expected = (Usage::Stopped, None);
+    assert_eq!((record.usage, record.saved_state), expected);
+}
+
 /// With `--failure-timeout`, the operator decides what happens after a failure.
 #[test]
 fn a_vm_that_has_failed_waits_for_the_operator() {
