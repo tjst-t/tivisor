@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 
-use super::check;
+use crate::check;
 
 /// The oldest version that knows everything below. The oldest supported kernel has a newer one.
 const ABI: libc::c_long = 5;
@@ -28,7 +28,7 @@ const FILES: u64 = (1 << 16) - 1;
 const NETWORK: u64 = 0b11;
 
 /// The version that the host supports. An error if that is not enough.
-pub(super) fn version() -> io::Result<libc::c_long> {
+pub fn version() -> io::Result<libc::c_long> {
     /// `LANDLOCK_CREATE_RULESET_VERSION`.
     const GET_VERSION: libc::c_uint = 1;
     let nothing = ptr::null::<libc::c_void>();
@@ -46,11 +46,11 @@ pub(super) fn version() -> io::Result<libc::c_long> {
 
 /// Allows nothing that opens, creates or removes a file, nor TCP, except for what was added.
 #[derive(Debug)]
-pub(super) struct Ruleset(OwnedFd);
+pub struct Ruleset(OwnedFd);
 
 impl Ruleset {
     /// For a host with a sufficient [`version`].
-    pub(super) fn new() -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         /// `struct landlock_ruleset_attr`.
         #[repr(C)]
         struct Attributes {
@@ -80,14 +80,14 @@ impl Ruleset {
 
     /// Allows to remove files in this directory and below, but not directories. There is no rule
     /// for a single file.
-    pub(super) fn allow_remove(&mut self, directory: &File) -> io::Result<()> {
+    pub fn allow_remove(&mut self, directory: &File) -> io::Result<()> {
         self.allow(directory, REMOVE_FILE)
     }
 
     /// Allows to read, write, create, replace and remove regular files in this directory and below.
     /// Anything else, for example a directory or a link, cannot be created, and nothing can be moved
     /// into another directory.
-    pub(super) fn allow_replace(&mut self, directory: &File) -> io::Result<()> {
+    pub fn allow_replace(&mut self, directory: &File) -> io::Result<()> {
         self.allow(
             directory,
             READ_FILE | WRITE_FILE | CREATE_FILE | REMOVE_FILE,
@@ -120,7 +120,7 @@ impl Ruleset {
     }
 
     /// Restricts this thread and those that it creates. This cannot be undone.
-    pub(super) fn apply(&self) -> io::Result<()> {
+    pub fn apply(&self) -> io::Result<()> {
         // SAFETY: the call has no memory operand.
         check(unsafe { libc::syscall(libc::SYS_landlock_restrict_self, self.0.as_raw_fd(), 0) })
     }

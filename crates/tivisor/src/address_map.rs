@@ -469,7 +469,7 @@ impl AddressMap {
 }
 
 /// A list of all regions, also of those that every VM has.
-impl Item for AddressMap {
+impl Item<ItemError> for AddressMap {
     const MIN_LEN: usize = LIST_MIN_LEN;
 
     fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {

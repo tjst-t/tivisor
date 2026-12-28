@@ -9,9 +9,18 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 use super::host::{HostFile, allowed, check_alignment, examine, find_alignment};
 use super::*;
+use crate::filter::Evaluate;
+use crate::lists;
 use crate::seccomp;
 
 const SIZE: u64 = 1 << 20;
+
+#[test]
+fn the_list_is_known() {
+    let file = open(READ_WRITE, SIZE);
+    let list = allowed(file.as_fd());
+    lists::check("disk", &list, &[(file.as_raw_fd(), "DISK")]);
+}
 
 /// Opens a new file without a name.
 fn open(access: libc::c_int, size: u64) -> File {

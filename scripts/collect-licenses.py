@@ -43,7 +43,8 @@ lines = [
     "library of Rust, see rust-standard-library.html, and these crates:",
     "",
 ]
-crates = [packages[id] for id in found if packages[id]["name"] != "tivisor"]
+# The others in this workspace are parts of TiVisor.
+crates = [packages[id] for id in found if id not in metadata["workspace_members"]]
 for package in sorted(crates, key=lambda package: (package["name"], package["version"])):
     name = f"{package['name']}-{package['version']}"
     if package["license"] not in KNOWN:

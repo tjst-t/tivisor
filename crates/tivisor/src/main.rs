@@ -13,6 +13,9 @@ use tivisor::host::{Host, HostError};
 mod client;
 mod console;
 mod disk_file;
+#[cfg(test)]
+#[path = "../tests/common/lists.rs"]
+mod lists;
 mod nic;
 mod output;
 mod ownership_command;

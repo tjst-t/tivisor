@@ -55,7 +55,7 @@ pub struct Timer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LapicState([u8; 1024]);
 
-impl Item for LapicState {
+impl Item<ItemError> for LapicState {
     const MIN_LEN: usize = 1024;
 
     fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {

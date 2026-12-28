@@ -899,6 +899,18 @@ pub(super) fn finish(
     })
 }
 
+/// The system calls of the thread `signals`.
+pub(super) fn allowed(removes_socket: bool) -> Allowed {
+    let mut allowed = Allowed::common();
+    EndSignals::allow_wait(&mut allowed);
+    allowed.add_machine_handle();
+    allowed.add(libc::SYS_exit_group, []);
+    if removes_socket {
+        SocketFile::allow_remove(&mut allowed);
+    }
+    allowed
+}
+
 /// Starts the thread that receives the signals and ends the process if necessary. It then removes
 /// `socket`.
 pub(super) fn handle_signals(
@@ -908,13 +920,7 @@ pub(super) fn handle_signals(
 ) -> io::Result<Arc<Mutex<Interruption>>> {
     let interruption = Arc::<Mutex<Interruption>>::default();
     let shared = Arc::clone(&interruption);
-    let mut allowed = Allowed::common();
-    EndSignals::allow_wait(&mut allowed);
-    allowed.add_machine_handle();
-    allowed.add(libc::SYS_exit_group, []);
-    if socket.is_some() {
-        SocketFile::allow_remove(&mut allowed);
-    }
+    let allowed = allowed(socket.is_some());
     let thread = seccomp::spawn("signals", allowed, move || {
         let mut is_waiting = false;
         loop {

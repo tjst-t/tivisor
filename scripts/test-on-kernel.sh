@@ -121,7 +121,7 @@ if [ $# -eq 0 ]; then
     profile=debug
     test_arguments=--show-output
     list_arguments=
-    cargo test --no-run -p tivisor 2>"$logs/build.log" || {
+    cargo test --no-run -p tivisor -p tivisor-common 2>"$logs/build.log" || {
         cat "$logs/build.log" >&2
         fail "the build failed"
     }
@@ -184,6 +184,10 @@ while read -r source program; do
     *) program=$root/$program ;;
     esac
     name=$(basename "$source" .rs)
+    # Both crates have a file src/lib.rs.
+    case $(basename "$program") in
+    tivisor_common-*) name=common-$name ;;
+    esac
     # shellcheck disable=SC2086 # several arguments
     (cd crates/tivisor && "$program" --list $list_arguments) >"$work/list" ||
         fail "cannot list the tests of $source"

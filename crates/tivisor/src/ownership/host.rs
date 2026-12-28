@@ -5,8 +5,9 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+use tivisor_common::sha256::sha256;
+
 use super::HostId;
-use crate::sha256::sha256;
 
 /// What systemd and D-Bus use too (`machine-id(5)`).
 const MACHINE_ID: &str = "/etc/machine-id";

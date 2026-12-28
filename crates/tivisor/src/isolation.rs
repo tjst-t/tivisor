@@ -12,10 +12,7 @@
 //! needs files until all of them are open, but some threads must exist before that. So each of
 //! those restricts itself at its start, for which [`Isolation::begin`] is enough. Then the main
 //! thread calls [`Isolation::restrict`].
-//!
-//! - `landlock`: which files can be opened or removed
 
-mod landlock;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -24,11 +21,15 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
+use tivisor_common::landlock::{self, Ruleset};
+use tivisor_common::process::drop_capabilities;
+pub use tivisor_common::process::protect_memory;
+use tivisor_common::seccomp::{check as check_seccomp, no_new_privileges};
+
 use crate::api::SocketFile;
 use crate::host::{CheckItem, Host};
 use crate::ownership::FileStore;
 use crate::seccomp::{self, Allowed, Argument};
-use landlock::Ruleset;
 
 /// What a VM uses, and what the process therefore has to be able to do.
 #[derive(Debug, Default)]
@@ -88,8 +89,7 @@ impl Restrictions {
 
     /// As [`Self::apply`], if the capabilities are already gone.
     fn apply_without_capabilities(&self) -> io::Result<()> {
-        seccomp::no_new_privileges()
-            .map_err(failed("give up the possibility of new privileges"))?;
+        no_new_privileges().map_err(failed("give up the possibility of new privileges"))?;
         if let Ok(files) = &self.files {
             files
                 .apply()
@@ -102,37 +102,6 @@ impl Restrictions {
 
 fn failed(what: &'static str) -> impl FnOnce(io::Error) -> io::Error {
     move |e| io::Error::new(e.kind(), format!("cannot {what}: {e}"))
-}
-
-fn check(result: libc::c_long) -> io::Result<()> {
-    match result {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
-/// Gives up the privileges of root, for this thread and those that it creates. What root owns
-/// stays accessible.
-fn drop_capabilities() -> io::Result<()> {
-    /// `_LINUX_CAPABILITY_VERSION_3` in `linux/capability.h`, and the calling thread.
-    const HEADER: [u32; 2] = [0x2008_0522, 0];
-    /// Two times the effective, the permitted and the inheritable ones.
-    const NONE: [u32; 6] = [0; 6];
-    // SAFETY: the kernel only reads the two structures, which have these sizes.
-    check(unsafe { libc::syscall(libc::SYS_capset, &HEADER, &NONE) })
-        .map_err(failed("give up the capabilities"))
-}
-
-/// Keeps other processes of the same user from reading the memory of this one, and from using its files
-/// through `/proc`. The kernel does not write the memory to a file either.
-///
-/// Only root, or a process with `CAP_SYS_PTRACE`, can still do that. It counts from this call until the
-/// next `exec`. What another process has opened before stays open.
-pub fn protect_memory() -> io::Result<()> {
-    let [off, unused]: [libc::c_ulong; 2] = [0; 2];
-    // SAFETY: the call has no memory operand.
-    let result = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, off, unused, unused, unused) };
-    check(result.into()).map_err(failed("protect the memory of the process"))
 }
 
 /// What a new thread does before anything else, besides its own list.
@@ -340,7 +309,7 @@ fn allowed_files(uses: &Uses<'_>) -> io::Result<Ruleset> {
 
 /// Which of the restrictions the host supports.
 pub(crate) fn check_host() -> [CheckItem; 2] {
-    let seccomp = seccomp::check();
+    let seccomp = check_seccomp();
     let landlock = landlock::version();
     [
         CheckItem {

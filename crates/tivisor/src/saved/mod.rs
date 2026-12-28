@@ -54,7 +54,7 @@ impl SavedId {
     }
 }
 
-impl Item for SavedId {
+impl Item<ItemError> for SavedId {
     const MIN_LEN: usize = 16;
 
     fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {

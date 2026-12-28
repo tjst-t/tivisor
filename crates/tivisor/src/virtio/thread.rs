@@ -276,6 +276,13 @@ impl Drop for DeviceThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::Evaluate;
+    use crate::lists;
+
+    #[test]
+    fn the_list_is_known() {
+        lists::check("virtio", &allowed([7]), &[(7, "TAP")]);
+    }
 
     #[test]
     fn the_thread_reads_only_signals() {

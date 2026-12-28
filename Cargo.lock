@@ -48,6 +48,14 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "tivisor-common",
+]
+
+[[package]]
+name = "tivisor-common"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

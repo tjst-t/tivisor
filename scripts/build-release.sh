@@ -79,7 +79,7 @@ done
 sum=$(sha256sum <"$program")
 
 if [ -n "$test" ]; then
-    cargo test --release --locked --target "$target" -p tivisor
+    cargo test --release --locked --target "$target" -p tivisor -p tivisor-common
     # The tests must have used the program that is in the archive.
     [ "$(sha256sum <"$program")" = "$sum" ] || fail "the tests have built another program"
 fi

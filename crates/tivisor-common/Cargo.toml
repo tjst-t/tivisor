@@ -1,0 +1,15 @@
+[package]
+name = "tivisor-common"
+description = "Internal parts of TiVisor that several of its programs use. There is no stable interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2.192"
+
+[lints.clippy]
+# Only for the tests. `lib.rs` changes it for the product.
+disallowed_methods = "allow"

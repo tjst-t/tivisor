@@ -9,6 +9,9 @@
 use std::cell::Cell;
 use std::fmt;
 
+use tivisor_common::codec;
+pub(crate) use tivisor_common::codec::{Item, LIST_MIN_LEN, Reader, read_list, write_list};
+
 use super::{MachineVersion, SavedId};
 use crate::device_state::InvalidState;
 use crate::interrupts::IoapicStateError;
@@ -120,6 +123,18 @@ pub enum ItemError {
     Ioapic(IoapicStateError),
 }
 
+impl From<codec::Error> for ItemError {
+    fn from(e: codec::Error) -> Self {
+        match e {
+            codec::Error::Truncated => Self::Truncated,
+            codec::Error::ExtraData => Self::ExtraData,
+            codec::Error::TooMany { count, max } => Self::TooMany { count, max },
+            codec::Error::Memory => Self::Memory,
+            codec::Error::Value(item) => Self::Value(item),
+        }
+    }
+}
+
 impl From<&'static str> for ItemError {
     fn from(item: &'static str) -> Self {
         Self::Value(item)
@@ -211,285 +226,20 @@ impl fmt::Display for ItemError {
 impl std::error::Error for FormatError {}
 impl std::error::Error for ItemError {}
 
-/// The bytes of a section that were not read yet.
-pub(crate) struct Reader<'a> {
-    data: &'a [u8],
-    /// How many bytes can still be allocated.
-    memory: usize,
-}
-
-impl Reader<'_> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ItemError> {
-        let (taken, rest) = self.data.split_first_chunk().ok_or(ItemError::Truncated)?;
-        self.data = rest;
-        Ok(*taken)
-    }
-
-    /// The next bytes, for a value that keeps a copy of them.
-    pub(crate) fn bytes(&mut self, len: usize) -> Result<&[u8], ItemError> {
-        let (taken, rest) = self
-            .data
-            .split_at_checked(len)
-            .ok_or(ItemError::Truncated)?;
-        self.memory = self.memory.checked_sub(len).ok_or(ItemError::Memory)?;
-        self.data = rest;
-        Ok(taken)
-    }
-}
-
 /// Reads a value from data that must have nothing else. Lists can allocate `memory` bytes.
-pub(crate) fn read_all<T: Item>(data: &[u8], memory: usize) -> Result<T, ItemError> {
-    let mut input = Reader { data, memory };
-    let item = T::read(&mut input)?;
-    match input.data {
-        [] => Ok(item),
-        _ => Err(ItemError::ExtraData),
-    }
+pub(crate) fn read_all<T: Item<ItemError>>(data: &[u8], memory: usize) -> Result<T, ItemError> {
+    codec::read_all(data, memory)
 }
 
-/// A value with a fixed place in a section.
-pub(crate) trait Item: Sized {
-    /// The least number of bytes that any value needs. Never zero, because it limits how many
-    /// items a list can have.
-    const MIN_LEN: usize;
-
-    /// Fails if [`Self::read`] would not accept the value.
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError>;
-    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError>;
-}
-
-macro_rules! integers {
-    ($($type:ty),+) => {$(
-        impl Item for $type {
-            const MIN_LEN: usize = size_of::<$type>();
-
-            fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
-                out.extend(self.to_le_bytes());
-                Ok(())
-            }
-
-            fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
-                Ok(<$type>::from_le_bytes(input.array()?))
-            }
-        }
-    )+};
-}
-integers!(u8, u16, u32, u64, i64, i128);
-
-impl Item for bool {
-    const MIN_LEN: usize = 1;
-
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
-        u8::from(*self).write(out)
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
-        match u8::read(input)? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(ItemError::Value("a flag that is neither 0 nor 1")),
-        }
-    }
-}
-
-/// A flag, and the value only if the flag is 1.
-impl<T: Item> Item for Option<T> {
-    const MIN_LEN: usize = 1;
-
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
-        self.is_some().write(out)?;
-        self.iter().try_for_each(|value| value.write(out))
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
-        bool::read(input)?.then(|| T::read(input)).transpose()
-    }
-}
-
-/// Only the value.
-impl<T: Item> Item for Box<T> {
-    const MIN_LEN: usize = T::MIN_LEN;
-
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
-        T::write(self, out)
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
-        let left = input.memory.checked_sub(size_of::<T>());
-        input.memory = left.ok_or(ItemError::Memory)?;
-        T::read(input).map(Self::new)
-    }
-}
-
-/// One value after the other.
-impl<A: Item, B: Item> Item for (A, B) {
-    const MIN_LEN: usize = A::MIN_LEN + B::MIN_LEN;
-
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
-        self.0.write(out)?;
-        self.1.write(out)
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
-        Ok((A::read(input)?, B::read(input)?))
-    }
-}
-
-/// Only the values. Their number is a part of the format.
-impl<T: Item, const N: usize> Item for [T; N] {
-    const MIN_LEN: usize = N * T::MIN_LEN;
-
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
-        self.iter().try_for_each(|value| value.write(out))
-    }
-
-    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
-        let values: Vec<T> = read_items(input, N)?;
-        // The vector does not stay.
-        input.memory += N * size_of::<T>();
-        values.try_into().map_err(|_| ItemError::Truncated)
-    }
-}
-
-fn read_items<T: Item>(input: &mut Reader<'_>, count: usize) -> Result<Vec<T>, ItemError> {
-    const { assert!(T::MIN_LEN > 0) };
-    if count > input.data.len() / T::MIN_LEN {
-        return Err(ItemError::Truncated);
-    }
-    // A value can need far more memory than bytes, for example an option that is not there.
-    let memory = count.checked_mul(size_of::<T>());
-    let left = memory.and_then(|memory| input.memory.checked_sub(memory));
-    input.memory = left.ok_or(ItemError::Memory)?;
-    let mut items = Vec::with_capacity(count);
-    for _ in 0..count {
-        items.push(T::read(input)?);
-    }
-    Ok(items)
-}
-
-/// The least number of bytes of a list, for its count.
-pub(crate) const LIST_MIN_LEN: usize = 4;
-
-/// Writes how many items there are, and then the items.
-pub(crate) fn write_list<T: Item>(
-    items: &[T],
-    max: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), ItemError> {
-    let count = items.len() as u64;
-    match u32::try_from(count) {
-        Ok(count) if items.len() <= max => count.write(out)?,
-        _ => return Err(ItemError::TooMany { count, max }),
-    }
-    items.iter().try_for_each(|item| item.write(out))
-}
-
-/// Reads at most `max` items.
-pub(crate) fn read_list<T: Item>(input: &mut Reader<'_>, max: usize) -> Result<Vec<T>, ItemError> {
-    let count = u32::read(input)?;
-    match usize::try_from(count) {
-        Ok(count) if count <= max => read_items(input, count),
-        _ => Err(ItemError::TooMany {
-            count: count.into(),
-            max,
-        }),
-    }
-}
-
-/// Makes a struct an [`Item`] that consists of its fields, in the order of the list.
-///
-/// ```text
-/// record!(Type {
-///     number: u32,
-///     list: Vec<u64> [100], // at most 100 items
-/// } check Type::check);
-/// ```
-///
-/// `check` is optional. It is a function from `&Type` to `Result<(), E>`. `E` can be a text that
-/// names what is wrong, or anything else that becomes an [`ItemError`]. It runs in both
-/// directions, after the checks of the fields.
-///
-/// If the list has all fields of a struct of the KVM API, in their order and with the padding,
-/// the bytes are the same as in the memory of the kernel.
+/// [`tivisor_common::record`] with the errors of a saved state.
 macro_rules! record {
-    (@min_len $type:ty) => { <$type as $crate::saved::format::Item>::MIN_LEN };
-    (@min_len $type:ty, $max:expr) => { $crate::saved::format::LIST_MIN_LEN };
-    (@write $out:ident, $value:ident) => { $crate::saved::format::Item::write($value, $out)? };
-    (@write $out:ident, $value:ident, $max:expr) => {
-        $crate::saved::format::write_list($value, $max, $out)?
-    };
-    (@read $input:ident, $type:ty) => {
-        <$type as $crate::saved::format::Item>::read($input)?
-    };
-    (@read $input:ident, $type:ty, $max:expr) => {
-        $crate::saved::format::read_list($input, $max)?
-    };
-    ($record:ty { $($field:ident: $type:ty $([$max:expr])?),+ $(,)? } $(check $check:expr)?) => {
-        impl $crate::saved::format::Item for $record {
-            const MIN_LEN: usize =
-                0 $(+ $crate::saved::format::record!(@min_len $type $(, $max)?))+;
-
-            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::saved::ItemError> {
-                let Self { $($field),+ } = self;
-                $($crate::saved::format::record!(@write out, $field $(, $max)?);)+
-                $($check(self).map_err($crate::saved::ItemError::from)?;)?
-                Ok(())
-            }
-
-            fn read(
-                input: &mut $crate::saved::format::Reader<'_>,
-            ) -> Result<Self, $crate::saved::ItemError> {
-                let record = Self {
-                    $($field: $crate::saved::format::record!(@read input, $type $(, $max)?)),+
-                };
-                $($check(&record).map_err($crate::saved::ItemError::from)?;)?
-                Ok(record)
-            }
-        }
-    };
+    ($($list:tt)*) => { ::tivisor_common::record! { $crate::saved::ItemError; $($list)* } };
 }
 pub(crate) use record;
 
-/// Makes an enum an [`Item`]: a number, and then the data of the variant, if it has any. The text
-/// describes the number in errors.
-///
-/// ```text
-/// codes!(Type: u8 as "kind of something" {
-///     First = 1,
-///     Second(name: DataType) = 2,
-/// });
-/// ```
+/// [`tivisor_common::codes`] with the errors of a saved state.
 macro_rules! codes {
-    ($type:ty: $int:ty as $name:literal {
-        $($variant:ident $(($value:ident: $item:ty))? = $code:literal),+ $(,)?
-    }) => {
-        impl $crate::saved::format::Item for $type {
-            const MIN_LEN: usize = size_of::<$int>();
-
-            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::saved::ItemError> {
-                match self {
-                    $(Self::$variant $(($value))? => {
-                        let code: $int = $code;
-                        $crate::saved::format::Item::write(&code, out)?;
-                        $(<$item as $crate::saved::format::Item>::write($value, out)?;)?
-                    })+
-                }
-                Ok(())
-            }
-
-            #[deny(unreachable_patterns)]
-            fn read(
-                input: &mut $crate::saved::format::Reader<'_>,
-            ) -> Result<Self, $crate::saved::ItemError> {
-                match <$int as $crate::saved::format::Item>::read(input)? {
-                    $($code => Ok(Self::$variant $((
-                        <$item as $crate::saved::format::Item>::read(input)?
-                    ))?),)+
-                    _ => Err($crate::saved::ItemError::Value($name)),
-                }
-            }
-        }
-    };
+    ($($list:tt)*) => { ::tivisor_common::codes! { $crate::saved::ItemError; $($list)* } };
 }
 pub(crate) use codes;
 
@@ -636,15 +386,12 @@ impl<'a> FoundSections<'a> {
         let section = section.expect("there is a type for each field");
         let found = self.list.iter().find(|(known, _)| known == section);
         let (_, content) = found.ok_or(FormatError::MissingSection(section.name))?;
-        let mut input = Reader {
-            data: content,
-            memory: self.memory.get(),
-        };
-        let item = read(&mut input).and_then(|item| match input.data {
-            [] => Ok(item),
-            _ => Err(ItemError::ExtraData),
+        let mut input = Reader::new(content, self.memory.get());
+        let item = read(&mut input).and_then(|item| {
+            input.finish()?;
+            Ok(item)
         });
-        self.memory.set(input.memory);
+        self.memory.set(input.memory());
         item.map_err(|error| FormatError::Section {
             section: section.name,
             error,
@@ -677,14 +424,14 @@ impl Header {
     /// The checksum is not known here. An unknown version has to be reported although nobody
     /// knows where that version has a checksum.
     pub(super) fn read(data: &[u8; HEADER_LEN]) -> Result<(Self, usize), FormatError> {
-        let mut input = Reader { data, memory: 0 };
-        let mut read = || -> Result<_, ItemError> {
+        let mut input = Reader::new(data, 0);
+        let mut read = || -> Result<_, codec::Error> {
             Ok((
                 input.array()?,
-                u32::read(&mut input)?,
-                [u16::read(&mut input)?, u16::read(&mut input)?],
+                u32::from_le_bytes(input.array()?),
+                [input.array()?, input.array()?].map(u16::from_le_bytes),
                 SavedId(input.array()?),
-                u64::read(&mut input)?,
+                u64::from_le_bytes(input.array()?),
             ))
         };
         let (magic, version, [kind, machine], id, len): ([u8; 8], _, _, _, _) =

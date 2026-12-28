@@ -1,7 +1,7 @@
 //! Output of the process that never makes the VM wait.
 
 use std::io::{self, ErrorKind, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -98,6 +98,18 @@ impl Shared {
 #[derive(Clone)]
 pub struct Output(Arc<Shared>);
 
+/// The system calls of the thread `output`.
+fn allowed(receiver: RawFd) -> Allowed {
+    let mut allowed = Allowed::common();
+    allowed.add_for_file(libc::SYS_write, receiver);
+    // One descriptor, without a time limit.
+    allowed.add(
+        libc::SYS_poll,
+        [Argument::Is(1, 1), Argument::Is(2, -1_i32 as u32)],
+    );
+    allowed
+}
+
 impl Output {
     /// Starts the thread. It ends with the process, because nothing can end a write to a
     /// pipe that nobody reads.
@@ -122,13 +134,7 @@ impl Output {
             warnings,
         });
         let output = Self(Arc::clone(&shared));
-        let mut allowed = Allowed::common();
-        allowed.add_for_file(libc::SYS_write, receiver.as_fd().as_raw_fd());
-        // One descriptor, without a time limit.
-        allowed.add(
-            libc::SYS_poll,
-            [Argument::Is(1, 1), Argument::Is(2, -1_i32 as u32)],
-        );
+        let allowed = allowed(receiver.as_fd().as_raw_fd());
         seccomp::spawn("output", allowed, move || {
             let mut escaper = Escaper::default();
             loop {
@@ -391,6 +397,11 @@ mod tests {
 
     const SOON: Duration = Duration::from_millis(50);
     const TIMEOUT: Duration = Duration::from_secs(120);
+
+    #[test]
+    fn the_list_is_known() {
+        crate::lists::check("output", &allowed(7), &[(7, "RECEIVER")]);
+    }
 
     #[test]
     fn a_terminal_gets_no_control_characters() {

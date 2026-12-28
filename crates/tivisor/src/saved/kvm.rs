@@ -9,7 +9,7 @@ use kvm_bindings::{
     kvm_vcpu_events__bindgen_ty_4, kvm_vcpu_events__bindgen_ty_5,
 };
 
-use super::format::{Item, record};
+use super::format::{Item, ItemError, record};
 
 record!(kvm_regs {
     rax: u64,
@@ -134,7 +134,7 @@ record!(kvm_vcpu_events__bindgen_ty_4 {
 record!(kvm_vcpu_events__bindgen_ty_5 { pending: u8 });
 
 /// Whether the struct has no padding without a name. Its bytes would be missing here.
-const fn is_complete<T: Item>() -> bool {
+const fn is_complete<T: Item<ItemError>>() -> bool {
     T::MIN_LEN == size_of::<T>()
 }
 const _: () = assert!(
@@ -149,7 +149,7 @@ mod tests {
     use super::*;
 
     /// Each byte of the struct has another value than those next to it.
-    fn same_as_in_memory<T: Item + Copy + PartialEq + std::fmt::Debug>() {
+    fn same_as_in_memory<T: Item<ItemError> + Copy + PartialEq + std::fmt::Debug>() {
         let bytes: Vec<u8> = (0..size_of::<T>()).map(|i| (i % 251) as u8 + 1).collect();
         // SAFETY: `T` consists of integers, so any bytes are valid, and there are as many as it has.
         let value: T = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };

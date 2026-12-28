@@ -846,6 +846,13 @@ impl Paused<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::Evaluate;
+    use crate::lists;
+
+    #[test]
+    fn the_list_is_known() {
+        lists::check("vcpu-N", &allowed(), &[]);
+    }
 
     /// The numbers are those that `strace` shows. The tests of a paused VM need all of them.
     #[test]

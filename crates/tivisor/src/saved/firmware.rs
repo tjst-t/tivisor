@@ -55,7 +55,7 @@ impl fmt::Debug for FirmwareImage {
     }
 }
 
-impl Item for FirmwareImage {
+impl Item<ItemError> for FirmwareImage {
     const MIN_LEN: usize = Firmware::IMAGE_SIZE as usize;
 
     fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {

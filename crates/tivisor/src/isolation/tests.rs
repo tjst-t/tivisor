@@ -11,6 +11,8 @@ use std::thread;
 
 use super::*;
 use crate::directory::Directory;
+use crate::filter::Evaluate;
+use crate::lists;
 
 const NOTHING: Parts = Parts {
     disks: false,
@@ -29,6 +31,13 @@ const EVERYTHING: Parts = Parts {
     ownership: None,
 };
 
+fn check(result: libc::c_int) -> io::Result<()> {
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// The kernel uses the strictest list. So one of a thread that has more than the one of the
 /// process does not work.
 ///
@@ -46,6 +55,18 @@ pub(crate) fn check_list_of_nics(allowed: &Allowed, only_for_restore: bool) {
     assert!(has_all(true, true));
     assert_eq!(has_all(true, false), !only_for_restore);
     assert!(!has_all(false, true));
+}
+
+/// These are the border for a guest that has taken over the process.
+#[test]
+fn the_lists_of_the_process_are_known() {
+    lists::check("process", &calls_of_the_process(NOTHING), &[]);
+    let everything = Parts {
+        ownership: Some(7),
+        ..EVERYTHING
+    };
+    let list = calls_of_the_process(everything);
+    lists::check("process with everything", &list, &[(7, "RECORD")]);
 }
 
 /// No thread can get to another file, process or program, or to the network.
@@ -512,7 +533,7 @@ fn landlock_only_leaves_the_removal_of_files_in_one_directory() {
     let mut rules = Ruleset::new().unwrap();
     rules.allow_remove(&File::open(&inside).unwrap()).unwrap();
     let thread = thread::spawn(move || {
-        seccomp::no_new_privileges().unwrap();
+        no_new_privileges().unwrap();
         rules.apply().unwrap();
         let refused = |what: &str, path: &Path, result: io::Result<()>| {
             let kind = result.map_err(|e| e.kind());
@@ -535,11 +556,11 @@ fn landlock_only_leaves_the_removal_of_files_in_one_directory() {
             refused("create a socket", &new, UnixListener::bind(&new).map(drop));
             let name = CString::new(new.as_os_str().as_bytes()).unwrap();
             // SAFETY: the name is a valid string.
-            let result = check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }.into());
+            let result = check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) });
             refused("create a pipe", &new, result);
             let name = CString::new(file.as_os_str().as_bytes()).unwrap();
             // SAFETY: the name is a valid string.
-            let result = check(unsafe { libc::truncate(name.as_ptr(), 0) }.into());
+            let result = check(unsafe { libc::truncate(name.as_ptr(), 0) });
             refused("truncate", &file, result);
             let empty = directory.join("no-files");
             refused("remove a directory", &empty, fs::remove_dir(&empty));
@@ -584,7 +605,7 @@ fn landlock_only_leaves_regular_files_in_the_directory_of_the_record() {
     });
     let rules = rules.unwrap();
     let thread = thread::spawn(move || {
-        seccomp::no_new_privileges().unwrap();
+        no_new_privileges().unwrap();
         rules.apply().unwrap();
         let (file, new) = (inside.join("file"), inside.join("new"));
         fs::write(&new, "more").unwrap();

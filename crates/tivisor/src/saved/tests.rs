@@ -295,7 +295,7 @@ fn a_list_needs_enough_bytes_before_it_gets_memory() {
 
     #[derive(Debug, PartialEq)]
     struct Word(u16);
-    impl Item for Word {
+    impl Item<ItemError> for Word {
         const MIN_LEN: usize = 2;
         fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
             self.0.write(out)

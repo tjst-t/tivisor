@@ -17,7 +17,9 @@ use super::request::{Answer, answer};
 use super::server::{MAX_CONNECTIONS, Server, Users, allowed, milliseconds, peer};
 use super::{Operator, socket};
 use crate::directory::Directory;
+use crate::filter::Evaluate;
 use crate::json::{self, MESSAGE_SIZE, Value, read_message};
+use crate::lists;
 use crate::seccomp::Allowed;
 
 mod client;
@@ -40,6 +42,16 @@ const UNKNOWN: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.Unknown"}"#;
 const DESCRIBE: &str = r#"{"method":"org.varlink.service.GetInterfaceDescription","parameters":{"interface":"io.github.tjst-t.tivisor.vm0"}}"#;
 const DEFINITION: &str =
     include_str!("../../../../docs/spec/02-management-api/io.github.tjst-t.tivisor.vm0.varlink");
+
+#[test]
+fn the_lists_of_the_threads_are_known() {
+    let files = [(7, "LISTENER"), (8, "EPOLL"), (9, "WAKE")];
+    lists::check("api", &allowed(&7, &8, &9), &files);
+    lists::check("api-control", &super::control::allowed(), &[]);
+    let operations = super::control::allowed_for_operations();
+    lists::check("api-operation", &operations, &[]);
+    lists::check("console", &super::console::allowed(), &[]);
+}
 
 fn terminated(message: &str) -> Vec<u8> {
     [message.as_bytes(), b"\0"].concat()

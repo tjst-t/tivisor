@@ -19,6 +19,12 @@ mod machine_code;
 #[path = "../tests/common/directory.rs"]
 mod directory;
 #[cfg(test)]
+#[path = "../../tivisor-common/tests/common/filter.rs"]
+mod filter;
+#[cfg(test)]
+#[path = "../tests/common/lists.rs"]
+mod lists;
+#[cfg(test)]
 #[path = "../tests/common/mock_vfio.rs"]
 mod mock_vfio;
 #[cfg(test)]
@@ -89,7 +95,6 @@ pub mod saved;
 #[doc(hidden)]
 pub mod seccomp;
 pub mod serial;
-mod sha256;
 pub mod smbios;
 pub mod stop;
 mod stop_time;

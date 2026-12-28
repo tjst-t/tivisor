@@ -573,12 +573,22 @@ mod tests {
 
     use super::*;
     use crate::address_map::AddressMap;
+    use crate::filter::Evaluate;
     use crate::host_work::{ReportedFailures, Wake};
+    use crate::lists;
     use crate::memory::GuestMemory;
     use crate::virtio::DataBudget;
     use crate::virtio::net::{NicError, NicOptions, Tap};
     use crate::virtio::tests::wait_until;
     use crate::virtqueue::{QueueOptions, Ring, RingAddresses};
+
+    #[test]
+    fn the_list_is_known() {
+        for (needs_header_len, title) in [(false, "nic"), (true, "nic after a restore")] {
+            let nic = nic_with(NoTap { needs_header_len });
+            lists::check(title, &allowed(&nic), &[(nic.0.file.as_raw_fd(), "TAP")]);
+        }
+    }
 
     #[test]
     fn the_limit_allows_ten_changes_and_then_ten_per_second() {
