@@ -46,6 +46,13 @@ impl AddressRange {
         start >= self.start && start.checked_add(len).is_some_and(|end| end <= self.end())
     }
 
+    /// The addresses that are in both ranges.
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
+        let start = self.start.max(other.start);
+        let end = self.end().min(other.end());
+        Self::new(start, end.checked_sub(start)?).ok()
+    }
+
     pub(crate) fn overlaps(self, other: Self) -> bool {
         self.start < other.end() && other.start < self.end()
     }

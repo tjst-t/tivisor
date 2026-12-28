@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::format::{Item, ItemError, Reader, record};
 use crate::firmware::Firmware;
 use crate::fw_cfg::{FwCfgState, ItemChecksum};
-use crate::pci::{PciSlot, SLOTS};
+use crate::pci::{MAX_FUNCTIONS, PciSlot};
 
 /// The most items that the configuration device of a saved VM can have. There are 12 now.
 const MAX_ITEMS: usize = 64;
@@ -28,7 +28,7 @@ pub struct FirmwareState {
 
 record!(FirmwareState {
     image: FirmwareImage,
-    boot_order: Vec<PciSlot> [SLOTS],
+    boot_order: Vec<PciSlot> [MAX_FUNCTIONS],
     items: Vec<ItemChecksum> [MAX_ITEMS],
     device: FwCfgState,
 } check FirmwareState::check);

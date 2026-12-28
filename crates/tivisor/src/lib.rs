@@ -89,6 +89,7 @@ pub mod range_map;
 #[doc(hidden)]
 pub mod received;
 pub mod restore;
+mod root_port;
 pub mod rtc;
 pub mod save;
 pub mod saved;

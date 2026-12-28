@@ -505,6 +505,28 @@ fn impossible_boot_orders_are_refused() {
     }
 }
 
+/// The firmware finds a disk behind a root port only with these paths.
+#[test]
+fn disks_behind_root_ports_can_be_in_the_order() {
+    let behind = PciSlot::behind_port;
+    let slots = [behind(10, 0), 3.into(), behind(4, 1), behind(30, 7)];
+    assert!(Firmware::is_possible_order(&slots));
+    let expected = "/pci@i0cf8/pci-bridge@a/scsi@0/disk@0,0\n\
+        /pci@i0cf8/scsi@3/disk@0,0\n\
+        /pci@i0cf8/pci-bridge@4/scsi@0,1/disk@0,0\n\
+        /pci@i0cf8/pci-bridge@1e/scsi@0,7/disk@0,0\n\
+        HALT\0";
+    assert_eq!(boot_order(&slots), expected);
+    for slots in [
+        &[behind(4, 8)][..],
+        &[behind(0, 0)],
+        &[behind(31, 0)],
+        &[behind(4, 1), behind(5, 1), behind(4, 1)],
+    ] {
+        assert!(!Firmware::is_possible_order(slots), "{slots:?}");
+    }
+}
+
 /// Only a restore has it.
 #[test]
 fn a_new_vm_has_no_saved_firmware() {

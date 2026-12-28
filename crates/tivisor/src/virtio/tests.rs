@@ -125,6 +125,7 @@ impl Log {
             }),
             set_ioeventfd,
             keep_vm: Arc::clone(self) as _,
+            behind_port: false,
         }
     }
 }
@@ -144,6 +145,8 @@ struct Machine {
     partly_compared: Vec<PartlyRecorded>,
     /// The same devices as `with_devices` returns, for another thread that stops them.
     others: Mutex<Devices>,
+    /// Whether the devices are the functions of one device behind a root port in [`SLOT`].
+    behind_port: bool,
 }
 
 /// What is left of a machine whose devices are stopped.
@@ -204,10 +207,43 @@ impl Machine {
         Self::build_on(&DeviceThread::new().unwrap(), devices, saved)
     }
 
+    /// The devices are functions behind a root port, whose memory and bus master are on.
+    fn behind_port(devices: impl IntoIterator<Item = (Description, Create)>) -> Self {
+        let devices = devices.into_iter().map(|(description, create)| -> Build {
+            Box::new(move |host, thread| {
+                let behind_port = true;
+                let host = Host {
+                    behind_port,
+                    ..host
+                };
+                VirtioPci::new(host, thread, &description, create)
+            })
+        });
+        let thread = DeviceThread::new().unwrap();
+        let (machine, ..) = Self::build_at(&thread, devices, None, true).unwrap();
+        machine.set_port(MEMORY | BUS_MASTER);
+        machine
+    }
+
+    /// Writes the command register of the root port.
+    fn set_port(&self, command: u32) {
+        let address = 0xe000_0000 | u64::from(SLOT) << 15 | u64::from(COMMAND);
+        self.finish(self.bus().mmio_write(address, &command.to_le_bytes()));
+    }
+
     fn build_on(
         thread: &Arc<DeviceThread>,
         devices: impl IntoIterator<Item = Build>,
         saved: Option<&Saved>,
+    ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
+        Self::build_at(thread, devices, saved, false)
+    }
+
+    fn build_at(
+        thread: &Arc<DeviceThread>,
+        devices: impl IntoIterator<Item = Build>,
+        saved: Option<&Saved>,
+        behind_port: bool,
     ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
         // Only what a test uses needs memory of the host.
         let map = AddressMap::direct_boot(64 << 20, 46).unwrap();
@@ -223,9 +259,15 @@ impl Machine {
             });
             log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
             let device = build(log.host(&memory), thread).unwrap();
-            root.add(slot, Arc::<VirtioPci>::clone(&device)).unwrap();
+            if !behind_port {
+                root.add(slot, Arc::<VirtioPci>::clone(&device)).unwrap();
+            }
             functions.push(device);
             logs.push(log);
+        }
+        if behind_port {
+            let functions = functions.iter().map(|f| Arc::clone(f) as _);
+            root.add_behind_port(SLOT, functions.collect()).unwrap();
         }
         let mut partly_compared = Vec::new();
         let (bus, mut editor) = DeviceBus::new(map.clone());
@@ -260,6 +302,7 @@ impl Machine {
             logs,
             pausing,
             partly_compared,
+            behind_port,
         };
         Ok((machine, devices, restored))
     }
@@ -337,7 +380,13 @@ struct Device<'a> {
 
 impl Device<'_> {
     fn config_address(&self, register: u16) -> u64 {
-        0xe000_0000 | u64::from(self.slot) << 15 | u64::from(register)
+        let place = if self.machine.behind_port {
+            // Bus 1, and the slots are the functions.
+            1 << 20 | u64::from(self.slot - SLOT) << 12
+        } else {
+            u64::from(self.slot) << 15
+        };
+        0xe000_0000 | place | u64::from(register)
     }
 
     fn config_read_bytes<const N: usize>(&self, register: u16) -> [u8; N] {

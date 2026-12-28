@@ -12,7 +12,7 @@ use super::rng::Rng;
 use super::thread::{self, DeviceThread, Signal};
 use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Nic, Queues, Turn, VirtioState};
 use crate::bus::ConfigChange;
-use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
+use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use crate::device_state::InvalidState;
 use crate::devices::Health;
 use crate::ioapic::Msi;
@@ -73,6 +73,8 @@ pub(super) struct Host {
     pub(super) send_message: Box<dyn Fn(Msi) -> bool + Send + Sync>,
     pub(super) set_ioeventfd: SetIoeventfd,
     pub(super) keep_vm: KeepVm,
+    /// Whether the device is behind a root port, where it must say that it uses PCI Express.
+    pub(super) behind_port: bool,
 }
 
 impl Host {
@@ -87,6 +89,14 @@ impl Host {
                 vm_fd.set_ioeventfd(address, event, add)
             }),
             keep_vm,
+            behind_port: false,
+        }
+    }
+
+    fn behind_port(vm: &Vm) -> Self {
+        Self {
+            behind_port: true,
+            ..Self::of(vm)
         }
     }
 }
@@ -829,6 +839,18 @@ impl VirtioPci {
         disk.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
     }
 
+    /// The same as a function of a device behind a root port
+    /// ([`PciRoot::add_behind_port`](crate::pci::PciRoot::add_behind_port)).
+    pub fn disk_behind_port(
+        vm: &Vm,
+        thread: &Arc<DeviceThread>,
+        disk: &Disk,
+    ) -> io::Result<Arc<Self>> {
+        disk.connect(|description, create| {
+            Self::new(Host::behind_port(vm), thread, description, create)
+        })
+    }
+
     /// A network interface. As with a disk, only one VM may use it at a time. The thread must
     /// have been created for it ([`DeviceThread::with_nics`]).
     pub fn nic(vm: &Vm, thread: &Arc<DeviceThread>, nic: &Nic) -> io::Result<Arc<Self>> {
@@ -890,6 +912,10 @@ impl VirtioPci {
             pending_bits: PENDING_BITS as u32,
         };
         let msix = Msix::with_sender(host.send_message, &mut space, vectors, place);
+        if host.behind_port {
+            // The last one, so that the others are where they are on bus 0.
+            space.make_express(ExpressKind::Endpoint);
+        }
 
         let core = thread.add(|signal| {
             let io = IoTracker::new(signal.clone(), host.keep_vm);

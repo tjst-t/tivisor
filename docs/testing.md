@@ -11,7 +11,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | Format, warnings, and the links in the documentation of the code | 1 minute | |
 | `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 10 minutes | |
 | `cargo test` | The same tests with the checks of a debug build, for example for forbidden system calls | 10 minutes | |
-| `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 1 hour | 16 GiB of memory |
+| `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 2 hours | 16 GiB of memory |
 | `scripts/tap-tests.sh` | Network interfaces of the host | some minutes | User namespaces, or `sudo` |
 | `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
 | `scripts/uapi-tests.sh` | The definitions for device assignment, which no VM uses yet | 1 minute | A C compiler, and the headers of Linux (package `linux-libc-dev`) |
@@ -39,7 +39,7 @@ The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` 
 
 Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.
 
-Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about an hour (hours on a very busy host), and shows the exit code and the time of each part at the end:
+Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about two hours (more on a very busy host), and shows the exit code and the time of each part at the end:
 
 ```sh
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp

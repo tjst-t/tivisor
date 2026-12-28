@@ -17,6 +17,7 @@ use crate::host::Host;
 use crate::lpc;
 use crate::machine::MachineError;
 use crate::pci::{PciRoot, PciSlot};
+use crate::pci_slot::FUNCTIONS;
 use crate::restore::VmNotRestored;
 use crate::saved::{FirmwareImage, FirmwareState, MAX_VCPUS};
 use crate::smbios::{self, Hardware, SystemIdentity};
@@ -64,10 +65,11 @@ impl Firmware {
     /// Whether disks can be in all of these slots, and none of them is here twice.
     pub(crate) fn is_possible_order(slots: &[PciSlot]) -> bool {
         let is_new = |(i, slot): (usize, &PciSlot)| !slots[..i].contains(slot);
-        slots
-            .iter()
-            .all(|slot| (1..lpc::SLOT).contains(&slot.device()))
-            && slots.iter().enumerate().all(is_new)
+        let can_exist = |slot: &PciSlot| {
+            (1..lpc::SLOT).contains(&slot.device())
+                && slot.function().is_none_or(|f| usize::from(f) < FUNCTIONS)
+        };
+        slots.iter().all(can_exist) && slots.iter().enumerate().all(is_new)
     }
 
     /// The layout of a VM with `ram` bytes of RAM that starts from firmware on this host. It
@@ -177,7 +179,14 @@ fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[PciSlot]) -> Items
 fn boot_order(slots: &[PciSlot]) -> String {
     let disks = slots
         .iter()
-        .map(|slot| format!("/pci@i0cf8/scsi@{:x}/disk@0,0\n", slot.device()));
+        .map(|slot| match (slot.device(), slot.function()) {
+            (device, None) => format!("/pci@i0cf8/scsi@{device:x}/disk@0,0\n"),
+            // The disk is device 0 on its bus, and the number 0 of a function is not written.
+            (port, Some(0)) => format!("/pci@i0cf8/pci-bridge@{port:x}/scsi@0/disk@0,0\n"),
+            (port, Some(function)) => {
+                format!("/pci@i0cf8/pci-bridge@{port:x}/scsi@0,{function:x}/disk@0,0\n")
+            }
+        });
     disks.chain(["HALT\0".into()]).collect()
 }
 

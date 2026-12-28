@@ -8,12 +8,13 @@ use std::io::{self, Read, Seek};
 use std::os::fd::FromRawFd;
 
 use tivisor::address_map::{AddressMap, Region, RegionKind};
-use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState};
+use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState, PciSlot};
 use tivisor::range_map::AddressRange;
 use tivisor::rtc::Time;
 use tivisor::saved::{
-    Configuration, Contents, CpuidEntry, FirmwareImage, FirmwareState, FormatError, FwCfgState,
-    ItemChecksum, ItemError, MachineVersion, SavedId, SavedState, SavedStateError,
+    Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareImage, FirmwareState,
+    FormatError, FwCfgState, ItemChecksum, ItemError, MachineVersion, SavedId, SavedState,
+    SavedStateError,
 };
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr};
@@ -324,6 +325,81 @@ fn the_configuration_has_the_documented_bytes() {
     assert_eq!(written[40..data.len()], data[40..]);
 }
 
+/// A VM without root ports has the same data as before there were any, byte for byte, so that both
+/// versions of TiVisor can read the data of the other. The checksums are from the version before.
+#[test]
+fn without_root_ports_nothing_has_changed() {
+    let mut uefi = state(3, 4, 8 << 30);
+    uefi.machine = MachineVersion::Uefi1;
+    uefi.contents = uefi_contents(3, 4, 8 << 30);
+    for (state, expected) in [(state(3, 4, 8 << 30), 0x1187_5a72), (uefi, 0x8f4d_4c5d)] {
+        let mut data = state.to_bytes().unwrap();
+        // The random ID, and the checksum that depends on it.
+        data[16..32].fill(0);
+        data.truncate(data.len() - 4);
+        let actual = checksum(&data);
+        assert_eq!(actual, expected, "{:?}: {actual:#x}", state.machine);
+    }
+}
+
+/// The example, with a root port in slot 5 and two functions behind it.
+fn with_root_port() -> SavedState {
+    let mut state = state(1, 1, 2 << 20);
+    let contents = &mut state.contents;
+    let port = PciFunctionState {
+        slot: 5.into(),
+        registers: vec![0xb1; 4096],
+        bars: [None; 6],
+        device: DeviceState::Empty,
+    };
+    let mut functions = vec![port];
+    let mut devices = vec![DeviceSlot {
+        slot: 5.into(),
+        kind: DeviceKind::RootPort,
+    }];
+    // Slot 1 stays, and the other two get behind the port.
+    let behind = contents.pci.functions.drain(2..);
+    for (number, mut function) in (0..).zip(behind) {
+        function.slot = PciSlot::behind_port(5, number);
+        functions.push(function);
+    }
+    for (number, mut device) in (0..).zip(contents.configuration.devices.drain(1..)) {
+        device.slot = PciSlot::behind_port(5, number);
+        devices.push(device);
+    }
+    contents.pci.functions.extend(functions);
+    contents.configuration.devices.extend(devices);
+    state
+}
+
+/// A version of TiVisor that does not know root ports refuses such data, because every root port is
+/// in the list with a kind that this version does not know.
+#[test]
+fn root_ports_have_the_documented_bytes() {
+    let state = with_root_port();
+    let data = state.to_bytes().unwrap();
+    assert_eq!(read(&data).unwrap(), state);
+    let configuration = &data[section(&data, 1)];
+    // The number of devices, then the place and the kind of each.
+    let devices = [
+        &[4, 0, 0, 0][..],
+        &[1, 1, 0],
+        &[5, 4, 0],
+        &[0x85, 0, 3, 0],
+        &[0x85, 1, 2, 0],
+    ];
+    let end = configuration.len() - (1 + 16 + 1 + 4 + 5);
+    let devices = devices.concat();
+    assert_eq!(configuration[end - devices.len()..end], devices);
+    // The states of the functions have the same places.
+    let pci = &data[section(&data, 8)];
+    let port = [&[5, 0, 0x10, 0, 0][..], &[0xb1; 4096]].concat();
+    let at = pci.windows(port.len()).position(|part| part == port);
+    let after = &pci[at.unwrap() + port.len()..];
+    // It has no BARs, and nothing besides its registers.
+    assert_eq!(after[..10], [0, 0, 0, 0, 0, 0, 1, 0, 0x85, 0]);
+}
+
 /// Collects bytes. The names are those of the document.
 #[derive(Default)]
 struct Bytes(Vec<u8>);
@@ -537,7 +613,7 @@ fn an_impossible_firmware_is_neither_written_nor_read() {
             order,
         );
     }
-    firmware(&|f| f.boot_order = vec![1.into(); 33], "32 are the limit");
+    firmware(&|f| f.boot_order = vec![1.into(); 281], "280 are the limit");
     let items = "the order of the items";
     firmware(&|f| f.items.reverse(), items);
     firmware(&|f| f.items[1].key = 5, items);
@@ -1031,6 +1107,30 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     wrong(&|c| c.devices[1].slot = 32.into(), device);
     wrong(&|c| c.devices[1].slot = 1.into(), device);
     wrong(&|c| c.devices.reverse(), device);
+    // Only a root port can have something behind it. That has the numbers from 0, without gaps.
+    let behind = PciSlot::behind_port;
+    let is = |c: &mut Configuration, list: &[(PciSlot, DeviceKind)]| {
+        let list = list.iter().map(|&(slot, kind)| DeviceSlot { slot, kind });
+        c.devices = list.collect();
+    };
+    let port = (PciSlot::from(5), DeviceKind::RootPort);
+    let disk = |slot| (slot, DeviceKind::VirtioDisk);
+    for list in [
+        &[disk(behind(5, 0))][..],
+        &[disk(5.into()), disk(behind(5, 0))],
+        &[port, disk(behind(5, 1))],
+        &[port, disk(behind(5, 0)), disk(behind(5, 2))],
+        &[port, disk(behind(5, 0)), disk(behind(5, 0))],
+        &[port, disk(behind(5, 1)), disk(behind(5, 0))],
+        &[port, disk(behind(6, 0))],
+        &[port, disk(6.into()), disk(behind(5, 0))],
+        &[port, (behind(5, 0), DeviceKind::RootPort)],
+        &[port, disk(5.into())],
+        &[(0.into(), DeviceKind::RootPort)],
+        &[port, disk(behind(5, 8))],
+    ] {
+        wrong(&|c| is(c, list), device);
+    }
 
     // Where the values are in the section, which begins at 48.
     let data = state(1, 1, 2 << 20).to_bytes().unwrap();
@@ -1103,8 +1203,22 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         value("the use of an address range")
     );
     assert_eq!(read_with(&|d| d[devices + 3] = 1), value(device));
+    // A place behind a port, for each kind of device, but there is no port. The second byte is 0,
+    // so that the function has a possible number.
+    for kind in [1, 2, 3, 4] {
+        let error = read_with(&|d| {
+            d.splice(devices..devices + 3, [0x81, 0, kind, 0]);
+            repair_section(d, content.start..content.end + 1);
+        });
+        assert_eq!(error, value(device), "{kind}");
+    }
+    // Without the second byte, everything after it is moved. This is refused, too.
     assert_eq!(
-        read_with(&|d| d[devices + 1] = 4),
+        read_with(&|d| d[devices] |= 0x80),
+        value("the kind of a device")
+    );
+    assert_eq!(
+        read_with(&|d| d[devices + 1] = 5),
         value("the kind of a device")
     );
     // Values that mean that there is no UUID.
@@ -1323,6 +1437,7 @@ fn read_damaged(valid: &[u8], total: usize) {
 #[test]
 fn damaged_states_are_harmless() {
     read_damaged(&state(1, 1, 8 << 30).to_bytes().unwrap(), 20_000);
+    read_damaged(&with_root_port().to_bytes().unwrap(), 20_000);
 }
 
 #[test]

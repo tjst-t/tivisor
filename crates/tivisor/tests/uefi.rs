@@ -12,6 +12,7 @@ use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::machine::{BootSource, Config, Machine, VmState};
+use tivisor::pci::{PciFunction, PciSlot};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, Disk, VirtioPci};
 use tivisor::vmgenid::GenerationId;
@@ -655,6 +656,81 @@ fn bars_that_do_not_fit_are_reported_once() {
         assert_eq!(bars[1].0.slot, DISK.into());
         assert_eq!(guest.handle.state(), VmState::Running);
         guest.end_with_bar_events();
+    }
+}
+
+/// The same behind a root port. The firmware only gives up the BAR that is too large.
+#[test]
+fn bars_behind_a_root_port_that_do_not_fit_are_reported() {
+    let _alone = alone();
+    let kind = BarKind::Memory32;
+    let large = Bar {
+        kind,
+        size: 1 << 31,
+    };
+    let small = Bar { kind, size: 0x1000 };
+    let mut config = config(firmware(), 2, 256 * MIB);
+    config.add_devices = Box::new(move |_, root, _| {
+        let functions = [large, small].map(|bar| Arc::new(TestDevice::behind_port(&[(0, bar)])));
+        root.add_behind_port(5, functions.map(|f| f as _).into())?;
+        Ok(())
+    });
+    let guest = Running::new(config, create_restricted);
+    guest.wait_until("event about BARs", |_| !guest.bar_events().is_empty());
+    thread::sleep(Duration::from_secs(2));
+    let slot = PciSlot::behind_port(5, 0);
+    assert_eq!(bars_not_assigned(&guest), [(BarId { slot, bar: 0 }, large)]);
+    assert_eq!(guest.handle.state(), VmState::Running);
+    guest.end_with_bar_events();
+}
+
+/// The boot order names disks behind root ports, also those that are not function 0.
+#[test]
+fn the_firmware_boots_from_the_chosen_function() {
+    let _alone = alone();
+    for (chosen, path) in [
+        (PciSlot::behind_port(4, 0), "Pci(0x4,0x0)/Pci(0x0,0x0)"),
+        (PciSlot::behind_port(4, 1), "Pci(0x4,0x0)/Pci(0x0,0x1)"),
+        (PciSlot::behind_port(9, 0), "Pci(0x9,0x0)/Pci(0x0,0x0)"),
+        (DISK.into(), "Pci(0x2,0x0)"),
+    ] {
+        let mut config = config(firmware(), 2, 256 * MIB);
+        let BootSource::Firmware(firmware) = &mut config.boot else {
+            unreachable!("it has firmware");
+        };
+        // An empty disk comes first, and the firmware goes on to the next.
+        let empty = PciSlot::on_bus_0(3);
+        firmware.boot_order = vec![empty, chosen];
+        // Every disk but that one can start a program.
+        let disks: [_; 4] = std::array::from_fn(|_| {
+            disk(|path| efi::create_disk(path, &efi::variable_keeper(), &[]))
+        });
+        let empty_disk = empty_disk();
+        config.add_devices = Box::new(move |vm, root, _| {
+            let thread = DeviceThread::new()?;
+            let [bus_0, first, second, other] = &disks;
+            let behind_port = |disk| -> Result<Arc<dyn PciFunction>, std::io::Error> {
+                Ok(VirtioPci::disk_behind_port(vm, &thread, disk)?)
+            };
+            root.add(DISK, VirtioPci::disk(vm, &thread, bus_0)?)?;
+            root.add(empty.device(), VirtioPci::disk(vm, &thread, &empty_disk)?)?;
+            root.add_behind_port(4, vec![behind_port(first)?, behind_port(second)?])?;
+            root.add_behind_port(9, vec![behind_port(other)?])?;
+            Ok(())
+        });
+        let guest = Running::new(config, create_restricted);
+        guest.wait_for(efi::WRITTEN, 1);
+        let output = guest.output.text();
+        let started: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("BdsDxe: starting"))
+            .collect();
+        let [line] = &started[..] else {
+            panic!("{output}");
+        };
+        let path = format!("from PciRoot(0x0)/{path}");
+        assert!(line.trim_end().ends_with(&path), "{output}");
+        guest.end();
     }
 }
 

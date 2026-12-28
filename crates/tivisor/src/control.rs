@@ -865,11 +865,17 @@ struct Waiting {
     /// began that. Registers are read when any request arrives, so it can have been the
     /// request of another vCPU.
     slot: Option<PciSlot>,
+    /// It waits only for I/O with a lower number. Later I/O has nothing to do with the request, and
+    /// behind a root port there could always be more of it: a function begins no new I/O while a
+    /// vCPU waits for it, but another function does.
+    end: u64,
     reply: Reply,
 }
 
 /// I/O that has to finish before a vCPU can continue.
 struct Io {
+    /// In the order in which the waits for it began.
+    number: u64,
     unfinished: UnfinishedIo,
     since: Instant,
     reported: bool,
@@ -888,6 +894,8 @@ pub struct Control {
     /// At most one for each vCPU.
     waiting: Vec<Waiting>,
     io: Vec<Io>,
+    /// The number of the next [`Io`].
+    next_io: u64,
     /// [`IO_TIMEOUT`], except in tests.
     io_timeout: Duration,
     /// Since when each hidden BAR is hidden. `None` after it was reported.
@@ -968,6 +976,7 @@ impl Control {
             delays_allowed: true,
             waiting: Vec::new(),
             io: Vec::new(),
+            next_io: 0,
             io_timeout: IO_TIMEOUT,
             hidden: BTreeMap::new(),
             clock_check: None,
@@ -1125,6 +1134,7 @@ impl Control {
                         since,
                         until: until.filter(|_| self.delays_allowed),
                         slot,
+                        end: self.next_io,
                         reply,
                     });
                 }
@@ -1188,11 +1198,15 @@ impl Control {
         self.editor.pci = Some(pci);
         self.report_pci();
         let now = Instant::now();
-        self.io.extend(work.io.into_iter().map(|unfinished| Io {
-            unfinished,
-            since: now,
-            reported: false,
-        }));
+        for unfinished in work.io {
+            self.io.push(Io {
+                number: self.next_io,
+                unfinished,
+                since: now,
+                reported: false,
+            });
+            self.next_io += 1;
+        }
         let until = self
             .limits
             .slow_operations
@@ -1292,9 +1306,10 @@ impl Control {
             }
         }
         let io = &self.io;
-        let blocks =
-            |io: &Io, slot: Option<PciSlot>| slot.is_none_or(|slot| slot == io.unfinished.slot);
-        let ready = |w: &mut Waiting| w.until.is_none() && !io.iter().any(|io| blocks(io, w.slot));
+        let blocks = |io: &Io, w: &Waiting| {
+            io.number < w.end && w.slot.is_none_or(|slot| slot.includes(io.unfinished.slot))
+        };
+        let ready = |w: &mut Waiting| w.until.is_none() && !io.iter().any(|io| blocks(io, w));
         for waiting in self.waiting.extract_if(.., ready) {
             // Nobody waits for the answer if the VM is ending.
             let _ = waiting.reply.send(());
@@ -1375,7 +1390,7 @@ mod tests {
     use super::*;
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, Device, DeviceBus};
-    use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
+    use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
     use crate::pci::{
         FailureReporter, IoCompletion, PciFunction, PciRoot, Saveable, SlowOperations,
         StopCompletion,
@@ -2188,6 +2203,7 @@ mod tests {
                 let mut work = HostWork::without_control();
                 let io = work.wait_for_io(slot);
                 control.io.push(Io {
+                    number: 0,
                     unfinished: work.io.remove(0),
                     since: reset,
                     reported: false,
@@ -2603,6 +2619,53 @@ mod tests {
         assert_eq!(events.try_recv(), Ok(Event::Reset(ResetReason::Operator)));
         control.check_bars();
         assert!(events.try_recv().is_err());
+    }
+
+    /// Behind a root port, the addresses must be in its windows. Here only the registers count, not
+    /// whether the memory of the port or of the function is on, unlike for what responds.
+    #[test]
+    fn a_check_reads_the_windows_of_the_root_ports() {
+        const MIB: u32 = 1 << 20;
+        const WINDOW: usize = 0x20;
+        let low = |first: u32, last: u32| (last & 0xfff0_0000) | first >> 16;
+        for (window, port_enabled, missing) in [
+            (low(A, A + MIB - 1), false, 0),
+            (low(A, A + MIB - 1), true, 0),
+            // It is closed, elsewhere, or only at the BAR of one function.
+            (low(A + MIB, A), true, 2),
+            (low(A + 4 * MIB, A + 5 * MIB), true, 2),
+            (low(A + 4 * MIB, A + 5 * MIB), false, 2),
+        ] {
+            let functions = [1, 2].map(|n| Function::new(Constant(n)));
+            for (n, function) in (0..).zip(&functions) {
+                function.set_address(A + n * SIZE);
+                let mut space = function.space.lock().unwrap();
+                space.make_express(ExpressKind::Endpoint);
+            }
+            let mut root = PciRoot::new();
+            let behind = functions.each_ref().map(|f| Arc::clone(f) as _);
+            root.add_behind_port(3, behind.into()).unwrap();
+            let (_, port) = root
+                .functions()
+                .find(|(slot, _)| *slot == 3.into())
+                .unwrap();
+            let _ = port.config_write(WINDOW, &window.to_le_bytes());
+            if port_enabled {
+                let _ = port.config_write(COMMAND, &ENABLED);
+            }
+            let (_bus, mut editor) = DeviceBus::new(AddressMap::direct_boot(2 << 20, 46).unwrap());
+            root.attach(&mut editor).unwrap();
+            let (_handle, mut control) = Control::new(editor);
+            let (sender, events) = mpsc::channel();
+            control.on_event(move |event| sender.send(event).unwrap());
+            control.check_bars();
+            let found: Vec<_> = events.try_iter().flat_map(bars_of).collect();
+            let all = [0, 1].map(|function| {
+                let slot = PciSlot::behind_port(3, function);
+                (BarId { slot, bar: 0 }, SIZE.into())
+            });
+            assert_eq!(found, all[..missing], "{window:#x} {port_enabled}");
+        }
     }
 
     /// The same BAR is not reported twice, whichever event comes first.

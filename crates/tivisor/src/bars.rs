@@ -4,20 +4,21 @@
 //! which BARs respond, and `assign` chooses first addresses for guests without
 //! firmware. `pci_layout` applies the result.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::address_map::PciWindows;
 use crate::bus::Space;
-use crate::config_space::{Bar, BarKind};
-use crate::pci::PciSlot;
+use crate::config_space::{Bar, BarKind, BridgeWindows};
+use crate::pci_slot::PciSlot;
 use crate::range_map::AddressRange;
 
 /// Names a BAR. The order decides which of several hidden BARs appears first, so it
 /// must depend only on the configuration of the VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BarId {
-    /// Device number on bus 0.
+    /// The place of its function.
     pub slot: PciSlot,
     /// Index of its first register, from 0 to 5.
     pub bar: u8,
@@ -30,7 +31,7 @@ impl fmt::Display for BarId {
 }
 
 /// An enabled BAR, as the registers describe it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Wanted<'a> {
     pub(crate) id: BarId,
     pub(crate) space: Space,
@@ -39,7 +40,7 @@ pub(crate) struct Wanted<'a> {
     /// The ranges that reach the bus of the function. The BAR must be completely inside
     /// one of them. On bus 0 these are the windows of the address map. Behind a bridge
     /// they are the parts of them that the bridge passes on.
-    pub(crate) windows: &'a [AddressRange],
+    pub(crate) windows: Cow<'a, [AddressRange]>,
 }
 
 /// What became of an enabled BAR.
@@ -191,57 +192,163 @@ impl fmt::Display for BarsDoNotFit {
 
 impl std::error::Error for BarsDoNotFit {}
 
-/// Chooses an address for every BAR on bus 0, or tells why that is not possible (S-F4).
+/// The first addresses of a guest without firmware.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Assignment {
+    /// The address of each BAR.
+    pub(crate) bars: Vec<(BarId, u64)>,
+    /// The windows of the root ports that have any, by their device numbers.
+    pub(crate) ports: BTreeMap<u8, BridgeWindows>,
+}
+
+/// Something that needs a part of a window of the VM: a BAR on bus 0, or a window of a root port.
+#[derive(Debug, Default)]
+struct Block {
+    /// The BARs, from the largest to the smallest.
+    bars: Vec<(BarId, Bar)>,
+    /// The device number of the root port.
+    port: Option<u8>,
+    size: u128,
+    alignment: u64,
+}
+
+impl Block {
+    /// `bars` is not empty, and has one BAR unless this is for a port.
+    fn new(port: Option<u8>, mut bars: Vec<(BarId, Bar)>) -> Self {
+        bars.sort_by_key(|(id, bar)| (std::cmp::Reverse(bar.size), *id));
+        // 128 bits are enough for the sum of any number of BARs that can exist.
+        let mut size = bars.iter().map(|(_, bar)| u128::from(bar.size)).sum();
+        let mut alignment = bars[0].1.size;
+        if port.is_some() {
+            size = u128::next_multiple_of(size, BridgeWindows::UNIT.into());
+            alignment = alignment.max(BridgeWindows::UNIT);
+        }
+        Self {
+            bars,
+            port,
+            size,
+            alignment,
+        }
+    }
+
+    /// How much is free behind it if the next one has the same alignment.
+    fn gap(&self) -> u128 {
+        self.size.next_multiple_of(self.alignment.into()) - self.size
+    }
+}
+
+/// The windows of the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Memory32,
+    Memory64,
+    Ports,
+}
+
+impl Window {
+    /// Where a BAR has to be, for the rules of the firmware (S-F4): behind a root port, only a
+    /// prefetchable one can be above 4 GiB.
+    fn of(id: BarId, bar: Bar) -> Self {
+        let is_on_bus_0 = id.slot.function().is_none();
+        match bar.kind {
+            BarKind::Ports => Self::Ports,
+            BarKind::Memory64 { prefetchable } if prefetchable || is_on_bus_0 => Self::Memory64,
+            BarKind::Memory32 | BarKind::Memory64 { .. } => Self::Memory32,
+        }
+    }
+}
+
+/// Chooses an address for every BAR, and the windows of all root ports, or tells why that is not
+/// possible (S-F4). There are no I/O ports behind a root port.
 ///
-/// Each kind of BAR has its own window. The largest BARs come first, so that there are
-/// no gaps between them.
+/// Each kind of BAR has its own window. What has the largest alignment comes first, and of those with
+/// the same one, what leaves the smallest gap. Without root ports there are no gaps.
 pub(crate) fn assign(
     bars: &[(BarId, Bar)],
     windows: &PciWindows,
-) -> Result<Vec<(BarId, u64)>, BarsDoNotFit> {
-    let is_64 = |kind| matches!(kind, BarKind::Memory64 { .. });
-    let mut addresses = Vec::new();
-    for (window, belongs) in [
-        (
-            windows.memory_32,
-            &(|kind| kind == BarKind::Memory32) as &dyn Fn(BarKind) -> bool,
-        ),
-        (windows.memory_64, &is_64),
-        (Some(windows.ports), &|kind| kind == BarKind::Ports),
+) -> Result<Assignment, BarsDoNotFit> {
+    let mut result = Assignment::default();
+    for (window, which) in [
+        (windows.memory_32, Window::Memory32),
+        (windows.memory_64, Window::Memory64),
+        (Some(windows.ports), Window::Ports),
     ] {
-        let mut bars: Vec<_> = bars.iter().filter(|(_, bar)| belongs(bar.kind)).collect();
-        bars.sort_by_key(|(id, bar)| (std::cmp::Reverse(bar.size), *id));
-        let Some((_, largest)) = bars.first() else {
+        let mut blocks = Vec::new();
+        let mut behind_ports = BTreeMap::<u8, Vec<_>>::new();
+        for &(id, bar) in bars
+            .iter()
+            .filter(|&&(id, bar)| Window::of(id, bar) == which)
+        {
+            match id.slot.function() {
+                None => blocks.push(Block::new(None, vec![(id, bar)])),
+                Some(_) => behind_ports
+                    .entry(id.slot.device())
+                    .or_default()
+                    .push((id, bar)),
+            }
+        }
+        let behind_ports = behind_ports.into_iter();
+        blocks.extend(behind_ports.map(|(port, bars)| Block::new(Some(port), bars)));
+        blocks.sort_by_key(|block| {
+            let first = block.bars[0].0;
+            (std::cmp::Reverse(block.alignment), block.gap(), first)
+        });
+
+        let (start, end) = window.map_or((0, 0), |w| (w.start(), w.end()));
+        let mut next = u128::from(start);
+        let mut ports = Vec::new();
+        for block in &blocks {
+            next = next.next_multiple_of(block.alignment.into());
+            if let Some(port) = block.port {
+                ports.push((port, next, block.size));
+            }
+            let mut address = next;
+            for (id, bar) in &block.bars {
+                // Only used if everything is below the end of the window.
+                result.bars.push((*id, address as u64));
+                address += u128::from(bar.size);
+            }
+            next += block.size;
+        }
+        let Some(first) = blocks.first() else {
             continue;
         };
-        // 128 bits are enough for the sum of any number of BARs that can exist.
-        let (start, end) = window.map_or((0, 0), |w| (w.start(), w.end()));
-        let mut next = u128::from(start).next_multiple_of(largest.size.into());
-        for (id, bar) in &bars {
-            // Only used if everything is below the end of the window.
-            addresses.push((*id, next as u64));
-            next += u128::from(bar.size);
-        }
         if next > u128::from(end) {
             let mut needs = BTreeMap::<PciSlot, u128>::new();
-            for (id, bar) in &bars {
+            for (id, bar) in blocks.iter().flat_map(|block| &block.bars) {
                 *needs.entry(id.slot).or_default() += u128::from(bar.size);
             }
             let most = needs
                 .iter()
                 .max_by_key(|&(&slot, &size)| (size, std::cmp::Reverse(slot)));
+            let kind = match first.bars[0].1.kind {
+                // Behind a root port, it needs an address below 4 GiB.
+                BarKind::Memory64 { .. } if which == Window::Memory32 => BarKind::Memory32,
+                kind => kind,
+            };
             return Err(BarsDoNotFit {
-                kind: largest.kind,
+                kind,
                 missing: next - u128::from(end),
                 slot: *most.expect("there is a BAR").0,
             });
         }
+        for (port, start, size) in ports {
+            let range = AddressRange::new(start as u64, size as u64).ok();
+            let of_port = result.ports.entry(port).or_default();
+            match which {
+                Window::Memory32 => of_port.memory_32 = range,
+                Window::Memory64 => of_port.memory_64 = range,
+                Window::Ports => {}
+            }
+        }
     }
-    Ok(addresses)
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
 
     const MIB: u64 = 1 << 20;
@@ -270,14 +377,14 @@ mod tests {
             space: Space::Memory,
             address,
             size,
-            windows: &WINDOWS,
+            windows: Cow::Borrowed(&WINDOWS),
         }
     }
 
     fn ports(slot: u8, address: u64, size: u64) -> Wanted<'static> {
         Wanted {
             space: Space::Ports,
-            windows: &PORTS,
+            windows: Cow::Borrowed(&PORTS),
             ..memory(slot, address, size)
         }
     }
@@ -324,11 +431,12 @@ mod tests {
         for (address, size) in [(u64::MAX - 0xfff, 0x1000), (1 << 63, 1 << 63)] {
             let everything = [range(0, u64::MAX)];
             let bar = Wanted {
-                windows: &everything,
+                windows: Cow::Borrowed(&everything),
                 ..memory(1, address, size)
             };
+            let id = bar.id;
             let placement = place(&[bar], &Placement::default());
-            assert_eq!(placement.state(bar.id), Some(BarState::Hidden));
+            assert_eq!(placement.state(id), Some(BarState::Hidden));
         }
     }
 
@@ -376,9 +484,15 @@ mod tests {
         let small = memory(1, LOW + 5 * MIB, MIB);
         let large = memory(2, LOW, 16 * MIB);
         let mut placement = Placement::default();
-        assert_eq!(step(&mut placement, &[large]), [(2, LOW)]);
-        assert_eq!(step(&mut placement, &[small, large]), [(2, LOW)]);
-        assert_eq!(step(&mut placement, &[small]), [(1, LOW + 5 * MIB)]);
+        assert_eq!(step(&mut placement, slice::from_ref(&large)), [(2, LOW)]);
+        assert_eq!(
+            step(&mut placement, &[small.clone(), large.clone()]),
+            [(2, LOW)]
+        );
+        assert_eq!(
+            step(&mut placement, slice::from_ref(&small)),
+            [(1, LOW + 5 * MIB)]
+        );
         assert_eq!(
             step(&mut placement, &[small, large]),
             [(1, LOW + 5 * MIB)],
@@ -390,7 +504,7 @@ mod tests {
     fn memory_and_ports_do_not_conflict() {
         let everything = [range(0, 1 << 32)];
         let bar = Wanted {
-            windows: &everything,
+            windows: Cow::Borrowed(&everything),
             ..memory(1, 0x1000, 0x100)
         };
         let placed = place_new(&[bar, ports(2, 0x1000, 0x100)]);
@@ -401,11 +515,17 @@ mod tests {
     fn a_bar_that_the_host_refused_stays_away_until_it_moves() {
         let mut placement = Placement::default();
         let (one, two) = (memory(1, LOW, MIB), memory(2, LOW, MIB));
-        assert_eq!(step(&mut placement, &[one, two]), [(1, LOW)]);
+        assert_eq!(
+            step(&mut placement, &[one.clone(), two.clone()]),
+            [(1, LOW)]
+        );
         placement.set_failed(one.id);
         // It does not keep others away either.
-        assert_eq!(step(&mut placement, &[one, two]), [(2, LOW)]);
-        assert_eq!(step(&mut placement, &[one]), []);
+        assert_eq!(
+            step(&mut placement, &[one.clone(), two.clone()]),
+            [(2, LOW)]
+        );
+        assert_eq!(step(&mut placement, slice::from_ref(&one)), []);
         assert_eq!(placement.state(one.id), Some(BarState::Failed(LOW)));
         assert_eq!(
             placement.hidden().count(),
@@ -415,10 +535,10 @@ mod tests {
         let moved = memory(1, HIGH, MIB);
         assert_eq!(step(&mut placement, &[moved]), [(1, HIGH)]);
         // Neither does the refusal come back.
-        assert_eq!(step(&mut placement, &[one]), [(1, LOW)]);
+        assert_eq!(step(&mut placement, slice::from_ref(&one)), [(1, LOW)]);
         placement.set_failed(one.id);
         assert_eq!(step(&mut placement, &[]), []);
-        assert_eq!(step(&mut placement, &[one]), [(1, LOW)]);
+        assert_eq!(step(&mut placement, slice::from_ref(&one)), [(1, LOW)]);
     }
 
     #[test]
@@ -426,12 +546,12 @@ mod tests {
         // A bridge that passes on 2 MiB, and one that passes on nothing.
         let passed = [range(LOW + 2 * MIB, 2 * MIB)];
         let behind = |windows, address| Wanted {
-            windows,
+            windows: Cow::Borrowed(windows),
             ..memory(1, address, MIB)
         };
-        assert_eq!(place_new(&[behind(&passed, LOW)]), []);
+        assert_eq!(place_new(&[behind(&passed[..], LOW)]), []);
         let inside = LOW + 3 * MIB;
-        assert_eq!(place_new(&[behind(&passed, inside)]), [(1, inside)]);
+        assert_eq!(place_new(&[behind(&passed[..], inside)]), [(1, inside)]);
         assert_eq!(place_new(&[behind(&[], inside)]), []);
     }
 
@@ -530,7 +650,7 @@ mod tests {
         let start = 32 * GIB;
         let windows = windows(Some(range(start, 32 * GIB - 0x1_0000)));
         assert_eq!(
-            assign(&bars, &windows).unwrap(),
+            assign(&bars, &windows).unwrap().bars,
             [
                 (id(2, 0), LOW),
                 (id(1, 0), LOW + 0x2000),
@@ -541,6 +661,124 @@ mod tests {
                 (id(1, 1), 0x1100),
             ]
         );
+    }
+
+    fn behind(port: u8, function: u8, bar: u8) -> BarId {
+        let slot = PciSlot::behind_port(port, function);
+        BarId { slot, bar }
+    }
+
+    /// The windows of a port are around the BARs of all its functions, and nothing else is in them.
+    #[test]
+    fn root_ports_get_windows_of_whole_mebibytes() {
+        let not_prefetchable = BarKind::Memory64 {
+            prefetchable: false,
+        };
+        let bars = [
+            (id(1, 0), bar(BarKind::Memory32, 0x1000)),
+            (id(1, 1), bar(MEMORY_64, MIB)),
+            (behind(4, 0, 0), bar(BarKind::Memory32, 0x1000)),
+            (behind(4, 0, 2), bar(MEMORY_64, 4 * MIB)),
+            (behind(4, 1, 0), bar(not_prefetchable, MIB)),
+            (behind(4, 1, 2), bar(MEMORY_64, 0x4000)),
+            (behind(9, 0, 0), bar(BarKind::Memory32, 0x2000)),
+            (behind(10, 0, 0), bar(BarKind::Memory32, 0x2000)),
+        ];
+        let result = assign(&bars, &windows(Some(range(32 * GIB, GIB)))).unwrap();
+        let start = 32 * GIB;
+        assert_eq!(
+            result.bars,
+            [
+                // Two windows with the same alignment and gap, and then one with 2 MiB.
+                (behind(4, 1, 0), LOW),
+                (behind(4, 0, 0), LOW + MIB),
+                (behind(9, 0, 0), LOW + 2 * MIB),
+                (behind(10, 0, 0), LOW + 3 * MIB),
+                (id(1, 0), LOW + 4 * MIB),
+                (behind(4, 0, 2), start),
+                (behind(4, 1, 2), start + 4 * MIB),
+                (id(1, 1), start + 5 * MIB),
+            ]
+        );
+        let low = |start, len| Some(range(LOW + start, len));
+        let expected = [
+            (
+                4,
+                BridgeWindows {
+                    memory_32: low(0, 2 * MIB),
+                    memory_64: Some(range(start, 5 * MIB)),
+                },
+            ),
+            (
+                9,
+                BridgeWindows {
+                    memory_32: low(2 * MIB, MIB),
+                    memory_64: None,
+                },
+            ),
+            (
+                10,
+                BridgeWindows {
+                    memory_32: low(3 * MIB, MIB),
+                    memory_64: None,
+                },
+            ),
+        ];
+        assert_eq!(result.ports, BTreeMap::from(expected));
+        // The order in which the BARs are given makes no difference.
+        let mut other = bars;
+        other.reverse();
+        assert_eq!(
+            assign(&other, &windows(Some(range(start, GIB)))).unwrap(),
+            result
+        );
+    }
+
+    /// Also if a BAR on bus 0 is larger than those behind the port.
+    #[test]
+    fn a_window_begins_at_a_whole_mebibyte() {
+        let on_bus_0 = (id(1, 0), bar(BarKind::Memory32, 0x2000));
+        let port = (behind(4, 0, 0), bar(BarKind::Memory32, 0x1000));
+        let result = assign(&[on_bus_0, port], &windows(None)).unwrap();
+        assert_eq!(result.bars, [(port.0, LOW), (on_bus_0.0, LOW + MIB)]);
+        assert_eq!(result.ports[&4].memory_32, Some(range(LOW, MIB)));
+    }
+
+    /// What a port rounds up needs addresses, too.
+    #[test]
+    fn windows_of_root_ports_must_fit() {
+        let bars = |size| {
+            [
+                (behind(4, 0, 0), bar(BarKind::Memory32, 0x1000)),
+                (behind(9, 1, 2), bar(BarKind::Memory32, size)),
+            ]
+        };
+        assert!(assign(&bars(256 * MIB), &windows(None)).is_ok());
+        let error = assign(&bars(512 * MIB), &windows(None)).unwrap_err();
+        let expected = BarsDoNotFit {
+            kind: BarKind::Memory32,
+            missing: MIB.into(),
+            slot: PciSlot::behind_port(9, 1),
+        };
+        assert_eq!(error, expected);
+        // A 64-bit BAR that is not prefetchable needs a low address behind a port, but not on bus 0.
+        let kind = BarKind::Memory64 {
+            prefetchable: false,
+        };
+        let high = windows(Some(range(32 * GIB, 32 * GIB)));
+        assert!(assign(&[(id(1, 0), bar(kind, GIB))], &high).is_ok());
+        let error = assign(&[(behind(1, 0, 0), bar(kind, GIB))], &high).unwrap_err();
+        assert_eq!(error.kind, BarKind::Memory32);
+        // The sum of everything that can exist does not overflow.
+        let all = (1..32).flat_map(|port| (0..8).map(move |function| (port, function)));
+        let all: Vec<_> = all
+            .flat_map(|(port, function)| [0, 2, 4].map(|bar| behind(port, function, bar)))
+            .map(|id| (id, bar(MEMORY_64, 1 << 63)))
+            .collect();
+        let error = assign(&all, &high).unwrap_err();
+        // The first one cannot begin at the start of the window.
+        let end = (1 + 31 * 24_u128) << 63;
+        assert_eq!(error.missing, end - u128::from(64 * GIB));
     }
 
     #[test]
@@ -554,7 +792,7 @@ mod tests {
             BarsDoNotFit {
                 kind: BarKind::Memory32,
                 missing: 0x1000,
-                slot: 2.into()
+                slot: 2.into(),
             }
         );
         // The window does not begin at a multiple of 2 GiB, so it has no use for this.

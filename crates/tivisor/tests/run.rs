@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,8 @@ mod pass;
 mod received;
 #[path = "common/refuse.rs"]
 mod refuse;
+#[path = "common/root_disk.rs"]
+mod root_disk;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/unlocked.rs"]
@@ -2060,30 +2062,8 @@ fn disk_directory() -> Directory {
 /// Creates a disk with a file system that contains only this program and `/dev`.
 fn root_disk(files: &Directory, init: &[u8]) -> PathBuf {
     let disk = files.0.join("root");
-    create_root_disk(files, init, &disk, &[], "32M");
+    root_disk::create(files, init, &disk, &[], "32M");
     disk
-}
-
-fn create_root_disk(files: &Directory, init: &[u8], disk: &Path, options: &[&str], size: &str) {
-    let content = files.0.join("content");
-    fs::create_dir_all(content.join("dev")).unwrap();
-    let program = files.file("content/init", &elf(init));
-    fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
-    // Not every user has the second directory in the path.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut path = path.into_vec();
-    path.extend(b":/usr/sbin:/sbin");
-    let result = Command::new("mke2fs")
-        .env("PATH", OsString::from_vec(path))
-        .args(["-q", "-t", "ext4"])
-        .args(options)
-        .arg("-d")
-        .args([&content, disk])
-        .arg(size)
-        .output()
-        .unwrap_or_else(|e| panic!("cannot run mke2fs, of the package e2fsprogs: {e}"));
-    let errors = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "{errors}");
 }
 
 fn boot_disk(files: &Directory, disk: &Path) -> Command {
@@ -2308,7 +2288,7 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
     let files = &disk_directory();
     let disk = directory.0.join("root");
     // A small journal, so that the disk itself fits.
-    create_root_disk(
+    root_disk::create(
         files,
         record_init(),
         &disk,

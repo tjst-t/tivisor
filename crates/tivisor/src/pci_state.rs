@@ -1,4 +1,4 @@
-//! The state of PCI bus 0, for saving and restoring a VM (S-E6, S-L1, S-L2).
+//! The state of all PCI functions, for saving and restoring a VM (S-E6, S-L1, S-L2).
 //!
 //! [`ControlHandle::pci_state`](crate::control::ControlHandle::pci_state) takes the state
 //! while all vCPUs are paused. In the new VM, four steps follow each other, and the types leave
@@ -32,7 +32,7 @@ use crate::bus::{BusEditor, BusError};
 use crate::config_space::{BAR_COUNT, ConfigSpace};
 use crate::device_state::InvalidState;
 use crate::msix::WrongVectorCount;
-use crate::pci::{PciRoot, PciSlot, SLOTS};
+use crate::pci::{MAX_FUNCTIONS, PciRoot, PciSlot};
 use crate::pci_layout::placement_after_restore;
 use crate::range_map::AddressRange;
 use crate::saved::DeviceKind;
@@ -336,7 +336,7 @@ const MAX_CONFIG_SPACE: usize = 4096;
 record!(PciState {
     config_address: u32,
     reset_control: u8,
-    functions: Vec<PciFunctionState> [SLOTS],
+    functions: Vec<PciFunctionState> [MAX_FUNCTIONS],
 });
 
 /// The state of a function.

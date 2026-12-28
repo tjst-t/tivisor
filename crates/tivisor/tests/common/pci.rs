@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use std::time::Instant;
 use tivisor::bus::{ConfigChange, Device};
-use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
+use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use tivisor::interrupts::Interrupts;
 use tivisor::msix::{Msix, MsixPlace};
 use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion};
@@ -69,6 +69,16 @@ impl TestDevice {
             space: Mutex::new(space),
             content,
         }
+    }
+
+    /// The same for a place behind a root port.
+    #[allow(dead_code, reason = "not every test needs it")]
+    pub fn behind_port(bars: &[(u8, Bar)]) -> Self {
+        let device = Self::with_bars(bars);
+        let mut space = device.space.lock().unwrap();
+        space.make_express(ExpressKind::Endpoint);
+        drop(space);
+        device
     }
 
     /// Adds devices in the slots 5 and 6, whose IDs are the same numbers.

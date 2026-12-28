@@ -2,32 +2,58 @@
 //! S-E3).
 
 use crate::bus::{ConfigChange, Space};
+use crate::range_map::AddressRange;
 
-/// Size of the space of a conventional PCI function. Functions on bus 0 look like
-/// those (S-E1).
+/// Size of the space of a conventional PCI function. The devices on bus 0 look like those, but not the
+/// root ports (S-E1).
 const CONVENTIONAL_SIZE: usize = 256;
+
+/// Size of the space of a PCI Express function. The part after the first 256 bytes has capabilities
+/// of its own. Zeros mean that there are none.
+const EXPRESS_SIZE: usize = 4096;
 
 const VENDOR_ID: usize = 0x00;
 const DEVICE_ID: usize = 0x02;
-const COMMAND: usize = 0x04;
-const STATUS: usize = 0x06;
+pub(crate) const COMMAND: usize = 0x04;
+pub(crate) const STATUS: usize = 0x06;
 const REVISION: usize = 0x08;
 const CLASS: usize = 0x09;
+pub(crate) const HEADER_TYPE: usize = 0x0e;
 /// The first register of the BARs.
 pub(crate) const BARS: usize = 0x10;
 const SUBSYSTEM_VENDOR_ID: usize = 0x2c;
 const SUBSYSTEM_ID: usize = 0x2e;
-const CAPABILITIES: usize = 0x34;
+pub(crate) const CAPABILITIES: usize = 0x34;
 const INTERRUPT_LINE: usize = 0x3c;
 const HEADER_SIZE: usize = 0x40;
+
+// Registers that only a bridge has.
+const PRIMARY_BUS: usize = 0x18;
+const SECONDARY_BUS: usize = 0x19;
+const SUBORDINATE_BUS: usize = 0x1a;
+/// The first of the registers for the windows of memory.
+pub(crate) const BRIDGE_WINDOWS: usize = 0x20;
+const BRIDGE_CONTROL: usize = 0x3e;
 
 // Bits of the command register.
 const PORTS_ENABLE: u16 = 1 << 0;
 const MEMORY_ENABLE: u16 = 1 << 1;
 const BUS_MASTER: u16 = 1 << 2;
+/// What to do after parity errors and other errors. There are none, but a bridge keeps the bits.
+const ERROR_BITS: u16 = 1 << 6 | 1 << 8;
+/// The bits that every function has.
+const COMMAND_BITS: u16 = PORTS_ENABLE | MEMORY_ENABLE | BUS_MASTER;
 
 /// Bit of the status register: the function has a list of capabilities.
-const HAS_CAPABILITIES: u8 = 1 << 4;
+pub(crate) const HAS_CAPABILITIES: u8 = 1 << 4;
+
+/// Value of the header type: a bridge.
+const BRIDGE: u8 = 1;
+/// Bit of the header type: the device has more functions.
+pub(crate) const MULTIFUNCTION: u8 = 1 << 7;
+
+/// ID of the capability that every PCI Express function has.
+pub(crate) const EXPRESS_CAPABILITY: u8 = 0x10;
 
 /// Number of registers for BARs. A 64-bit BAR needs two of them.
 pub(crate) const BAR_COUNT: usize = 6;
@@ -74,6 +100,80 @@ impl Bar {
     }
 }
 
+/// The addresses that a bridge passes on to the functions behind it. A BAR of any kind of memory can
+/// be in each of the windows (S-E3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BridgeWindows {
+    /// The window below 4 GiB, for BARs that are not prefetchable.
+    pub memory_32: Option<AddressRange>,
+    /// The window for prefetchable BARs.
+    pub memory_64: Option<AddressRange>,
+}
+
+impl BridgeWindows {
+    /// Each window is a multiple of this.
+    pub(crate) const UNIT: u64 = 1 << 20;
+
+    /// What the registers from [`BRIDGE_WINDOWS`] say. A window whose limit is below its base does
+    /// not exist.
+    pub(crate) fn of_registers([memory, prefetchable, base, limit]: [u32; 4]) -> Self {
+        let window = |register: u32, base_high: u32, limit_high: u32| {
+            let address =
+                |low: u32, high: u32| u64::from(high) << 32 | u64::from(low & 0xfff0) << 16;
+            let start = address(register, base_high);
+            // Without the last address of all, so that the end does not overflow.
+            let end = (address(register >> 16, limit_high) | 0xf_ffff).saturating_add(1);
+            AddressRange::new(start, end.checked_sub(start)?).ok()
+        };
+        Self {
+            memory_32: window(memory, 0, 0),
+            memory_64: window(prefetchable, base, limit),
+        }
+    }
+
+    /// The other direction. The windows must be multiples of [`Self::UNIT`], and the first must be
+    /// below 4 GiB.
+    fn registers(self) -> [u32; 4] {
+        // The base of a closed window is above its limit.
+        let ends = |window: Option<AddressRange>| {
+            window.map_or((Self::UNIT, 0), |w| (w.start(), w.end() - 1))
+        };
+        let low = |(start, last): (u64, u64)| {
+            let bits = |address: u64| (address >> 16) as u32 & 0xfff0;
+            bits(last) << 16 | bits(start)
+        };
+        let (memory, prefetchable) = (ends(self.memory_32), ends(self.memory_64));
+        let high = |address: u64| (address >> 32) as u32;
+        [
+            low(memory),
+            low(prefetchable) | Self::HAS_64_BITS,
+            high(prefetchable.0),
+            high(prefetchable.1),
+        ]
+    }
+
+    /// Bit of the base and of the limit of the prefetchable window: it has the upper registers.
+    const HAS_64_BITS: u32 = 0x0001_0001;
+
+    /// The windows, in no particular order.
+    pub(crate) fn iter(self) -> impl Iterator<Item = AddressRange> {
+        self.memory_32.into_iter().chain(self.memory_64)
+    }
+}
+
+/// What a PCI Express function is. This must agree with its place, or some guests do not use it
+/// (S-E1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpressKind {
+    /// A device behind a root port.
+    Endpoint,
+    /// A port on bus 0.
+    RootPort {
+        /// The number of the port. No other port may have it.
+        number: u8,
+    },
+}
+
 /// What the registers of a function say about its place in the VM.
 ///
 /// The control thread has to know about every change of these values.
@@ -87,6 +187,8 @@ pub struct Decoding {
     /// How often the guest has turned `bus_master` off. It can be on again before the
     /// control thread looks, but the vCPU that turned it off still has to wait for I/O.
     pub bus_master_stops: u64,
+    /// For a bridge, what it passes on now. The guest can close both windows with one bit.
+    pub windows: Option<BridgeWindows>,
 }
 
 /// Whether a write to the configuration space of any function sets the bus master bit to 0,
@@ -134,6 +236,7 @@ pub struct ConfigSpace {
     free: usize,
     /// As in [`Decoding`].
     bus_master_stops: u64,
+    is_bridge: bool,
 }
 
 impl ConfigSpace {
@@ -142,6 +245,53 @@ impl ConfigSpace {
     /// register are writable. The guest can always read those bits back, because
     /// firmware gives up a feature whose bit does not stay (S-W1).
     pub fn new(identity: &Identity) -> Self {
+        let mut space = Self::without_type(identity);
+        space.set(SUBSYSTEM_VENDOR_ID, identity.subsystem_vendor.to_le_bytes());
+        space.set(SUBSYSTEM_ID, identity.subsystem.to_le_bytes());
+        space
+    }
+
+    /// A bridge, which has a header of type 1. The guest chooses the numbers of its buses and the
+    /// windows of memory. There is no window for I/O ports, no BAR and no interrupt pin.
+    ///
+    /// The bit for a reset of the secondary bus stays 0, because there is no such reset (S-E8). The
+    /// subsystem would need a capability, so it is ignored.
+    pub(crate) fn bridge(identity: &Identity) -> Self {
+        let mut space = Self::without_type(identity);
+        space.is_bridge = true;
+        space.set(HEADER_TYPE, [BRIDGE]);
+        let command = COMMAND_BITS | ERROR_BITS;
+        space.make_writable(COMMAND, command.to_le_bytes());
+        // The two bits for errors on the other side.
+        space.make_writable(BRIDGE_CONTROL, [0b11, 0]);
+        for bus in [PRIMARY_BUS, SECONDARY_BUS, SUBORDINATE_BUS] {
+            space.make_writable(bus, [0xff]);
+        }
+        const WRITABLE: [u32; 4] = [0xfff0_fff0, 0xfff0_fff0, u32::MAX, u32::MAX];
+        for (register, writable) in (BRIDGE_WINDOWS..).step_by(4).zip(WRITABLE) {
+            space.make_writable(register, writable.to_le_bytes());
+        }
+        space.set_bridge(0, BridgeWindows::default());
+        space
+    }
+
+    /// Puts one bus behind a bridge on bus 0, and sets its windows. Bus 0 means none.
+    pub(crate) fn set_bridge(&mut self, bus: u8, windows: BridgeWindows) {
+        self.set(PRIMARY_BUS, [0, bus, bus]);
+        for (register, value) in (BRIDGE_WINDOWS..).step_by(4).zip(windows.registers()) {
+            self.set(register, value.to_le_bytes());
+        }
+    }
+
+    /// For a bridge on bus 0: whether accesses to the configuration space of this bus go to the bus
+    /// right behind it. The guest can write any numbers.
+    pub(crate) fn leads_to_bus(&self, bus: u8) -> bool {
+        let [secondary, subordinate] = self.get(SECONDARY_BUS);
+        // Before the guest has given it a number, the bridge would hide bus 0.
+        self.is_bridge && bus != 0 && bus == secondary && bus <= subordinate
+    }
+
+    fn without_type(identity: &Identity) -> Self {
         let zeros = || vec![0; CONVENTIONAL_SIZE].into_boxed_slice();
         let mut space = Self {
             values: zeros(),
@@ -151,17 +301,15 @@ impl ConfigSpace {
             last_pointer: CAPABILITIES,
             free: HEADER_SIZE,
             bus_master_stops: 0,
+            is_bridge: false,
         };
         let [base, sub, interface] = identity.class;
         space.set(VENDOR_ID, identity.vendor.to_le_bytes());
         space.set(DEVICE_ID, identity.device.to_le_bytes());
         space.set(REVISION, [identity.revision]);
         space.set(CLASS, [interface, sub, base]);
-        space.set(SUBSYSTEM_VENDOR_ID, identity.subsystem_vendor.to_le_bytes());
-        space.set(SUBSYSTEM_ID, identity.subsystem.to_le_bytes());
         space.make_writable(INTERRUPT_LINE, [0xff]);
-        let command = PORTS_ENABLE | MEMORY_ENABLE | BUS_MASTER;
-        space.make_writable(COMMAND, command.to_le_bytes());
+        space.make_writable(COMMAND, COMMAND_BITS.to_le_bytes());
         space
     }
 
@@ -207,7 +355,8 @@ impl ConfigSpace {
     pub fn add_capability(&mut self, id: u8, body: &[u8]) -> usize {
         let start = self.free;
         let end = start + 2 + body.len();
-        assert!(end <= self.values.len(), "no room for capability {id:#x}");
+        // The rest of the space of a PCI Express function has another list.
+        assert!(end <= CONVENTIONAL_SIZE, "no room for capability {id:#x}");
         self.set(self.last_pointer, [start as u8]);
         self.set(start, [id, 0]);
         self.values[start + 2..end].copy_from_slice(body);
@@ -215,6 +364,56 @@ impl ConfigSpace {
         self.last_pointer = start + 1;
         self.free = end.next_multiple_of(4);
         start
+    }
+
+    /// Makes this a PCI Express function: gives it the capability for that, at the end of the list,
+    /// and a space of 4096 bytes.
+    ///
+    /// The link has the lowest speed and one lane, because there is no real one. There is no slot, so
+    /// nothing can be added or removed behind a port. The function cannot be reset alone (S-E8). The
+    /// bits that would turn the link off, train it again or reset the function stay 0.
+    pub fn make_express(&mut self, kind: ExpressKind) {
+        const VERSION: u16 = 2;
+        const LEN: usize = 0x3c;
+        // Offsets from the start of the capability.
+        const DEVICE_CONTROL: usize = 0x08;
+        const LINK_CONTROL: usize = 0x10;
+        const ROOT_CONTROL: usize = 0x1c;
+        /// 2.5 GT/s and 1 lane, as in the capabilities and the status of the link.
+        const LINK: u16 = 1 << 0 | 1 << 4;
+
+        let (kind, number) = match kind {
+            ExpressKind::Endpoint => (0, 0),
+            ExpressKind::RootPort { number } => (4, number),
+        };
+        for bytes in [
+            &mut self.values,
+            &mut self.writable,
+            &mut self.cleared_by_ones,
+        ] {
+            let mut larger = std::mem::take(bytes).into_vec();
+            larger.resize(EXPRESS_SIZE, 0);
+            *bytes = larger.into_boxed_slice();
+        }
+        let start = self.add_capability(EXPRESS_CAPABILITY, &[0; LEN - 2]);
+        self.set(start + 0x02, (VERSION | kind << 4).to_le_bytes());
+        // Errors are reported by the role of the function, as version 1.1 and later want.
+        self.set(start + 0x04, (1_u32 << 15).to_le_bytes());
+        // Relaxed ordering and no snoop are allowed, and a read has at most 512 bytes. A payload has
+        // at most 128, which is the only size here, so those bits are read-only.
+        self.set(start + DEVICE_CONTROL, 0x2810_u16.to_le_bytes());
+        self.make_writable(start + DEVICE_CONTROL, 0x781f_u16.to_le_bytes());
+        // Bit 22 allows that there is no power management of the link.
+        let link = u32::from(LINK) | 1 << 22 | u32::from(number) << 24;
+        self.set(start + 0x0c, link.to_le_bytes());
+        self.make_writable(start + LINK_CONTROL, 0x00c3_u16.to_le_bytes());
+        self.set(start + 0x12, LINK.to_le_bytes());
+        // The supported speeds.
+        self.set(start + 0x2c, (1_u32 << 1).to_le_bytes());
+        if self.is_bridge {
+            // Which errors and events the port reports. There are none.
+            self.make_writable(start + ROOT_CONTROL, [0xf]);
+        }
     }
 
     /// Where the registers put the function now.
@@ -238,6 +437,14 @@ impl ConfigSpace {
             bars: std::array::from_fn(decode),
             bus_master: command & BUS_MASTER != 0,
             bus_master_stops: self.bus_master_stops,
+            windows: self.is_bridge.then(|| {
+                if command & MEMORY_ENABLE == 0 {
+                    return BridgeWindows::default();
+                }
+                BridgeWindows::of_registers(std::array::from_fn(|i| {
+                    u32::from_le_bytes(self.get(BRIDGE_WINDOWS + i * 4))
+                }))
+            }),
         }
     }
 

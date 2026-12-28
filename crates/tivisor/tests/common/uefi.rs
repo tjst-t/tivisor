@@ -79,6 +79,15 @@ impl Output {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
+
+    /// Forgets everything before the last `text`, so that a long test does not read it each time.
+    #[track_caller]
+    pub fn forget_before_last(&self, text: &str) {
+        let mut all = self.0.lock().unwrap();
+        let mut parts = all.windows(text.len());
+        let start = parts.rposition(|part| part == text.as_bytes()).unwrap();
+        all.drain(..start);
+    }
 }
 
 impl Write for Output {

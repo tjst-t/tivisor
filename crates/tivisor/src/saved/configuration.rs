@@ -4,7 +4,7 @@ use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_cpuid_entry2};
 
 use super::format::{codes, record};
 use crate::address_map::AddressMap;
-use crate::pci::{PciSlot, SLOTS};
+use crate::pci::{MAX_FUNCTIONS, PciSlot};
 use crate::smbios::SystemIdentity;
 use crate::topology::Topology;
 
@@ -35,7 +35,7 @@ record!(Configuration {
     topology: Topology,
     vcpus: Vec<VcpuConfiguration> [MAX_VCPUS],
     addresses: AddressMap,
-    devices: Vec<DeviceSlot> [SLOTS],
+    devices: Vec<DeviceSlot> [MAX_FUNCTIONS],
     identity: SystemIdentity,
 } check Configuration::check);
 
@@ -53,15 +53,25 @@ impl Configuration {
         if self.addresses.ram_ranges().is_empty() {
             return Err("there is no RAM");
         }
-        let slots: Vec<_> = self
-            .devices
-            .iter()
-            .map(|d| usize::from(d.slot.device()))
-            .collect();
-        // Slot 0 has the host bridge.
-        if !slots.iter().all(|slot| (1..SLOTS).contains(slot)) || !slots.is_sorted_by(|a, b| a < b)
-        {
-            return Err("the slot of a device");
+        // The place where a function can be behind the last port. A port with nothing behind it is not
+        // an error here, but no VM with one can be built, so the restore refuses it.
+        let mut behind_port = None;
+        for (index, device) in self.devices.iter().enumerate() {
+            let slot = device.slot;
+            let is_port = device.kind == DeviceKind::RootPort;
+            let is_possible = match slot.function() {
+                // Slot 0 has the host bridge.
+                None => slot.device() > 0,
+                Some(_) => behind_port == Some(slot) && !is_port,
+            };
+            let is_after_last = index == 0 || self.devices[index - 1].slot < slot;
+            if !is_possible || !is_after_last {
+                return Err("the slot of a device");
+            }
+            behind_port = match slot.function() {
+                None => is_port.then(|| PciSlot::behind_port(slot.device(), 0)),
+                Some(function) => Some(PciSlot::behind_port(slot.device(), function + 1)),
+            };
         }
         Ok(())
     }
@@ -200,10 +210,13 @@ pub enum DeviceKind {
     VirtioDisk,
     /// A network interface over virtio.
     VirtioNic,
+    /// A root port. The functions behind it follow in the list.
+    RootPort,
 }
 
 codes!(DeviceKind: u16 as "the kind of a device" {
     VirtioRng = 1,
     VirtioDisk = 2,
     VirtioNic = 3,
+    RootPort = 4,
 });

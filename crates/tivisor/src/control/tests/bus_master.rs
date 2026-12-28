@@ -166,7 +166,7 @@ fn a_second_stop_waits_for_the_first() {
 
 /// Stop, start and stop again, so that two groups of I/O are in flight.
 #[test]
-fn a_vcpu_waits_for_all_io_of_its_device() {
+fn a_vcpu_waits_for_all_earlier_io_of_its_device() {
     for first in [0, 1] {
         let machine = Machine::new();
         let mut requests = Vec::new();
@@ -181,7 +181,14 @@ fn a_vcpu_waits_for_all_io_of_its_device() {
         }
         all_wait(&requests);
         machine.finish(1, first);
-        all_wait(&requests);
+        if first == 0 {
+            // The first request has nothing to do with the I/O that began after it. The second may
+            // have come after the third, because each has its own thread.
+            all_continue(vec![requests.remove(0)]);
+            all_wait(&requests[1..]);
+        } else {
+            all_wait(&requests);
+        }
         machine.finish(1, 0);
         all_continue(requests);
     }
@@ -305,6 +312,16 @@ impl PciFunction for Streaming {
 /// When a write of 0 returns, everything that had begun before it has ended.
 #[test]
 fn no_stop_of_four_vcpus_returns_too_early() {
+    stop_from_four_vcpus(false);
+}
+
+/// The same for a function and its root port, which are written in any order.
+#[test]
+fn no_stop_of_a_root_port_returns_too_early() {
+    stop_from_four_vcpus(true);
+}
+
+fn stop_from_four_vcpus(behind_port: bool) {
     const VCPUS: u64 = 4;
     /// The vCPUs continue until this number of stops had I/O to wait for,
     const STOPS: u64 = 1000;
@@ -312,13 +329,26 @@ fn no_stop_of_four_vcpus_returns_too_early() {
     /// need minutes.
     const TIME: Duration = Duration::from_secs(10);
     const ENOUGH_STOPS: u64 = 50;
+    const FUNCTION: u64 = 1 << 20;
+    const SLOT_1: u64 = 1 << 15;
+    let mut space = ConfigSpace::new(&Identity::default());
+    if behind_port {
+        space.make_express(ExpressKind::Endpoint);
+    }
     let device = Arc::new(Streaming {
-        space: Mutex::new(ConfigSpace::new(&Identity::default())),
+        space: Mutex::new(space),
         io: Mutex::default(),
     });
     let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
     let mut root = PciRoot::new();
-    root.add(1, Arc::clone(&device) as _).unwrap();
+    let places = if behind_port {
+        root.add_behind_port(1, vec![Arc::clone(&device) as _])
+            .unwrap();
+        [SLOT_1, FUNCTION]
+    } else {
+        root.add(1, Arc::clone(&device) as _).unwrap();
+        [SLOT_1; 2]
+    };
     root.configure(&map).unwrap();
     let (bus, mut editor) = DeviceBus::new(map);
     root.attach(&mut editor).unwrap();
@@ -350,11 +380,12 @@ fn no_stop_of_four_vcpus_returns_too_early() {
                         break;
                     }
                     let command = [[0], BUS_MASTER][random.within(0..2) as usize];
+                    let place = places[random.within(0..2) as usize];
                     let (begun, busy) = {
                         let io = device.io.lock().unwrap();
                         (io.begun, io.ended < io.begun)
                     };
-                    let address = PCI_CONFIG.start() + (1 << 15) + COMMAND as u64;
+                    let address = PCI_CONFIG.start() + place + COMMAND as u64;
                     if let Some(change) = bus.mmio_write(address, &command) {
                         assert_eq!(handle.request(change), Outcome::Done);
                     }

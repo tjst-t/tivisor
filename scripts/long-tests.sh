@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs the long tests, which `cargo test` skips. Takes about an hour, but
-# hours on a very busy host.
+# Runs the long tests, which `cargo test` skips. Takes about two hours, and
+# more on a very busy host.
 #
 # Without arguments, all of them. Otherwise only these steps, for example
 # `scripts/long-tests.sh lib clock`: "lib" (the tests in src/) and the names of the files in

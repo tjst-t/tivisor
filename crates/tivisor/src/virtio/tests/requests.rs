@@ -226,6 +226,61 @@ fn a_pending_interrupt_waits_for_the_bus_master_bit() {
     }
 }
 
+/// The bit of a root port has the same effect on everything behind it: no access to RAM and no
+/// interrupt, not even one that was pending. One pending interrupt comes once when the bit is back.
+#[test]
+fn the_bus_master_bit_of_a_root_port_stops_interrupts_too() {
+    let machine = Machine::behind_port([rng(), rng()]);
+    let devices = [SLOT, SLOT + 1].map(|slot| machine.device(slot));
+    let mut queues = devices.map(|device| device.start());
+    let [device, other] = &devices;
+    let [queue, other_queue] = &mut queues;
+    device.read_random(queue);
+    assert_eq!((device.messages(), other.messages()), (vec![], vec![]));
+    let mask = pci::VECTOR_TABLE + 16 + 12;
+    for round in 0..3 {
+        device.write32(mask, 1);
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        let is_pending = || device.read32(pci::PENDING_BITS) == 0b10;
+        wait_until("a pending interrupt", is_pending);
+        queue.wait_for_used();
+        machine.set_port(MEMORY);
+        // The device itself still has the bit.
+        assert_ne!(device.config_read(COMMAND) & BUS_MASTER, 0);
+        device.write32(mask, 0);
+        assert_eq!(device.messages(), [0; 0]);
+        assert!(is_pending());
+        // A new request waits, too, for both functions.
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        other_queue.offer_buffer(0, 64);
+        other.notify(0);
+        let indices = (queue.used_index(), other_queue.used_index());
+        std::thread::sleep(WATCH);
+        assert_eq!((queue.used_index(), other_queue.used_index()), indices);
+        assert_eq!((device.messages(), other.messages()), (vec![], vec![]));
+        if round == 1 {
+            // The bit of the function alone changes nothing now.
+            device.config_write(COMMAND, MEMORY);
+            device.enable_pci();
+            assert_eq!(device.messages(), [0; 0]);
+        }
+        machine.set_port(MEMORY | BUS_MASTER);
+        queue.wait_for_used();
+        other_queue.wait_for_used();
+        let mut messages = Vec::new();
+        wait_until("both interrupts", || {
+            messages.extend(device.messages());
+            messages.len() >= 2
+        });
+        // One for the request from before, and one for the new one.
+        assert_eq!(messages, [0x41, 0x41]);
+        wait_until("the other interrupt", || other.messages() == [0x41]);
+        assert!(!is_pending());
+    }
+}
+
 #[test]
 fn bus_master_stops_everything() {
     let (machine, state) = two_devices();

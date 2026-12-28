@@ -1,5 +1,6 @@
 //! Makes the BARs of the PCI functions and MMCONFIG appear and disappear (S-E5, D-28).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Weak};
@@ -7,9 +8,9 @@ use std::sync::{Arc, Weak};
 use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{BarId, BarState, Placement, Wanted, place};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device, Space, StillInUse};
-use crate::config_space::{BARS, Bar, BarKind, Decoding};
+use crate::config_space::{BARS, BRIDGE_WINDOWS, Bar, BarKind, BridgeWindows};
 use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
-use crate::pci::{Mmconfig, PciFunction, PciRoot, PciSlot, SLOTS};
+use crate::pci::{Decoded, Mmconfig, PciFunction, PciRoot, PciSlot};
 use crate::pci_state::{self, PciNotRestored, PciNotSaved, PciState};
 use crate::range_map::AddressRange;
 
@@ -35,13 +36,19 @@ pub(crate) struct PciLayout {
     root: Arc<PciRoot>,
     placement: Placement,
     mmconfig: bool,
-    /// What each function was told last.
-    bus_masters: [bool; SLOTS],
-    /// [`Decoding::bus_master_stops`] of each function at the last update.
-    bus_master_stops: [u64; SLOTS],
+    /// What each function was told last, in the order of [`PciRoot::functions`].
+    told: Vec<Told>,
     /// BARs that the host refused since the last call of `take_failures`.
     failures: Vec<(BarId, io::Error)>,
     device_failures: ReportedFailures,
+}
+
+/// What a function was told about whether it is a bus master.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Told {
+    bus_master: bool,
+    /// [`Decoding::bus_master_stops`] at the last update.
+    stops: u64,
 }
 
 /// What [`PciLayout::replace`] has done.
@@ -56,11 +63,10 @@ impl PciLayout {
     /// Nothing is visible until the first update.
     pub(crate) fn new(root: Arc<PciRoot>) -> Self {
         Self {
+            told: vec![Told::default(); root.functions().count()],
             root,
             placement: Placement::default(),
             mmconfig: false,
-            bus_masters: [false; SLOTS],
-            bus_master_stops: [0; SLOTS],
             failures: Vec::new(),
             device_failures: ReportedFailures::default(),
         }
@@ -112,9 +118,9 @@ impl PciLayout {
     }
 
     /// The last part of an update, after the BARs have moved.
-    fn start_functions(&mut self, functions: &[Function], work: &mut HostWork) {
+    fn start_functions(&mut self, functions: &[Decoded], work: &mut HostWork) {
         self.start_bus_masters(functions, work);
-        for (slot, function, _) in functions {
+        for Decoded { slot, function, .. } in functions {
             let (operations, mut wait_for_io) = work.for_function(*slot);
             function.apply_registers(operations, &mut wait_for_io);
         }
@@ -124,10 +130,8 @@ impl PciLayout {
     pub(crate) fn state(&self, map: &AddressMap) -> Result<PciState, PciNotSaved> {
         let functions = functions(&self.root);
         // Otherwise the state could not be restored.
-        let is_complete = functions.iter().all(|(slot, _, decoding)| {
-            let index = usize::from(slot.device());
-            self.bus_masters[index] == decoding.bus_master
-                && self.bus_master_stops[index] == decoding.bus_master_stops
+        let is_complete = functions.iter().zip(&self.told).all(|(f, told)| {
+            told.bus_master == f.decoding.bus_master && told.stops == f.decoding.bus_master_stops
         });
         if !is_complete
             || self.mmconfig != self.root.mmconfig_enabled()
@@ -180,17 +184,25 @@ impl PciLayout {
     /// among them. This only reads registers, and changes nothing.
     pub(crate) fn unusable(&self, map: &AddressMap) -> Vec<(BarId, Bar)> {
         let mut functions = functions(&self.root);
-        for (_, function, decoding) in &mut functions {
-            for (index, bar) in decoding.bars.iter_mut().enumerate() {
+        let mut port = None;
+        for f in &mut functions {
+            for (index, bar) in f.decoding.bars.iter_mut().enumerate() {
                 if let Some((bar, address @ None)) = bar {
-                    *address = Some(address_in_registers(&***function, index, *bar));
+                    *address = Some(address_in_registers(&**f.function, index, *bar));
                 }
+            }
+            // The port of the functions that follow.
+            if f.decoding.windows.is_some() {
+                port = Some(windows_in_registers(&**f.function));
+            }
+            if f.behind.is_some() {
+                f.behind = port;
             }
         }
         let placement = placement_now(&functions, map, &self.placement);
         let bar = |id: BarId| {
-            let (.., decoding) = functions.iter().find(|(slot, ..)| *slot == id.slot)?;
-            Some((id, decoding.bars[usize::from(id.bar)]?.0))
+            let f = functions.iter().find(|f| f.slot == id.slot)?;
+            Some((id, f.decoding.bars[usize::from(id.bar)]?.0))
         };
         placement.hidden().filter_map(bar).collect()
     }
@@ -206,40 +218,37 @@ impl PciLayout {
 
     /// Notes which functions have no I/O left that a vCPU has to wait for.
     pub(crate) fn finish_stops(&self, is_waited_for: impl Fn(PciSlot) -> bool) {
-        for (slot, stops) in (0..).map(PciSlot::on_bus_0).zip(self.bus_master_stops) {
+        for ((slot, _), told) in self.root.functions().zip(&self.told) {
             if !is_waited_for(slot) {
-                self.root.finish_stops(slot, stops);
+                self.root.finish_stops(slot, told.stops);
             }
         }
     }
 
     /// Tells the functions whose bus master bit was turned off, also if it is on again.
-    fn stop_bus_masters(&mut self, functions: &[Function], work: &mut HostWork) {
-        for (slot, function, decoding) in functions {
-            let index = usize::from(slot.device());
-            let known =
-                std::mem::replace(&mut self.bus_master_stops[index], decoding.bus_master_stops);
-            let stopped = !decoding.bus_master || decoding.bus_master_stops != known;
-            if stopped && std::mem::take(&mut self.bus_masters[index]) {
-                let io = work.wait_for_io(*slot);
-                function.bus_master_disabled(&mut work.operations, io);
+    fn stop_bus_masters(&mut self, functions: &[Decoded], work: &mut HostWork) {
+        for (f, told) in functions.iter().zip(&mut self.told) {
+            let known = std::mem::replace(&mut told.stops, f.decoding.bus_master_stops);
+            let stopped = !f.decoding.bus_master || f.decoding.bus_master_stops != known;
+            if stopped && std::mem::take(&mut told.bus_master) {
+                let io = work.wait_for_io(f.slot);
+                f.function.bus_master_disabled(&mut work.operations, io);
             }
         }
     }
 
     /// Tells the functions whose bus master bit was turned on.
-    fn start_bus_masters(&mut self, functions: &[Function], work: &mut HostWork) {
-        for (slot, function, decoding) in functions {
-            let told = &mut self.bus_masters[usize::from(slot.device())];
-            if decoding.bus_master && !std::mem::replace(told, true) {
-                function.bus_master_enabled(&mut work.operations);
+    fn start_bus_masters(&mut self, functions: &[Decoded], work: &mut HostWork) {
+        for (f, told) in functions.iter().zip(&mut self.told) {
+            if f.decoding.bus_master && !std::mem::replace(&mut told.bus_master, true) {
+                f.function.bus_master_enabled(&mut work.operations);
             }
         }
     }
 
     fn move_bars(
         &mut self,
-        functions: &[Function],
+        functions: &[Decoded],
         editor: &mut BusEditor,
         operations: &mut SlowOperations,
     ) -> Result<(), UpdateError> {
@@ -257,7 +266,7 @@ impl PciLayout {
     /// Removes the BARs that are not visible in `next`, and adds the new ones.
     fn replace(
         &mut self,
-        functions: &[Function],
+        functions: &[Decoded],
         mut next: Placement,
         editor: &mut BusEditor,
         operations: &mut SlowOperations,
@@ -318,35 +327,38 @@ impl PciLayout {
     }
 }
 
-type Function<'a> = (PciSlot, &'a Arc<dyn PciFunction>, Decoding);
-
-fn find<'a>(functions: &[Function<'a>], slot: PciSlot) -> &'a Arc<dyn PciFunction> {
-    let found = functions.iter().find(|(s, ..)| *s == slot);
-    found.expect("a function is never removed").1
+fn find<'a>(functions: &[Decoded<'a>], slot: PciSlot) -> &'a Arc<dyn PciFunction> {
+    let found = functions.iter().find(|f| f.slot == slot);
+    found.expect("a function is never removed").function
 }
 
 /// Tells the functions that their BARs respond at new addresses.
-fn bars_attached(functions: &[Function], replaced: &Replaced) {
+fn bars_attached(functions: &[Decoded], replaced: &Replaced) {
     for &slot in &replaced.moved {
         find(functions, slot).bars_attached();
     }
 }
 
 /// All functions with what their registers say now.
-fn functions(root: &PciRoot) -> Vec<Function<'_>> {
-    let functions = root.functions();
-    functions
-        .map(|(slot, function)| (slot, function, function.decoding()))
-        .collect()
+fn functions(root: &PciRoot) -> Vec<Decoded<'_>> {
+    root.decoded().collect()
+}
+
+fn register(function: &dyn PciFunction, offset: usize) -> u32 {
+    let mut data = [0; 4];
+    function.config_read(offset, &mut data);
+    u32::from_le_bytes(data)
+}
+
+/// The windows of a bridge, also while they are disabled.
+fn windows_in_registers(bridge: &dyn PciFunction) -> BridgeWindows {
+    let registers = std::array::from_fn(|i| register(bridge, BRIDGE_WINDOWS + i * 4));
+    BridgeWindows::of_registers(registers)
 }
 
 /// The address of a BAR, also while it is disabled.
 fn address_in_registers(function: &dyn PciFunction, index: usize, bar: Bar) -> u64 {
-    let register = |index: usize| {
-        let mut data = [0; 4];
-        function.config_read(BARS + index * 4, &mut data);
-        u64::from(u32::from_le_bytes(data))
-    };
+    let register = |index: usize| u64::from(register(function, BARS + index * 4));
     let high = match bar.kind {
         BarKind::Memory64 { .. } => register(index + 1),
         BarKind::Memory32 | BarKind::Ports => 0,
@@ -355,7 +367,7 @@ fn address_in_registers(function: &dyn PciFunction, index: usize, bar: Bar) -> u
 }
 
 /// Where the BARs belong after `previous`.
-fn placement_now(functions: &[Function], map: &AddressMap, previous: &Placement) -> Placement {
+fn placement_now(functions: &[Decoded], map: &AddressMap, previous: &Placement) -> Placement {
     let windows = map.pci_windows();
     let memory: Vec<_> = windows
         .memory_32
@@ -376,15 +388,31 @@ pub(crate) fn placement_after_restore(
     placement_now(&functions(root), map, saved)
 }
 
-/// The enabled BARs of all functions. This is the only place that knows how a function
-/// is connected, so the windows of bridges belong here too.
+/// The enabled BARs of all functions. Behind a root port, a BAR of any kind can be in each window
+/// of the port, as far as that is in a window of the VM (S-E4).
 fn wanted<'a>(
-    functions: &[Function],
+    functions: &[Decoded],
     memory: &'a [AddressRange],
     ports: &'a [AddressRange],
 ) -> Vec<Wanted<'a>> {
     let mut wanted = Vec::new();
-    for (slot, _, decoding) in functions {
+    for Decoded {
+        slot,
+        decoding,
+        behind,
+        ..
+    } in functions
+    {
+        let memory = match behind {
+            None => Cow::Borrowed(memory),
+            Some(port) => {
+                let parts = port.iter().flat_map(|window| {
+                    let part = move |range: &AddressRange| range.intersection(window);
+                    memory.iter().filter_map(part)
+                });
+                parts.collect()
+            }
+        };
         for (index, bar) in (0..).zip(decoding.bars) {
             if let Some((bar, Some(address))) = bar {
                 wanted.push(Wanted {
@@ -396,8 +424,10 @@ fn wanted<'a>(
                     address,
                     size: bar.size,
                     windows: match bar.space() {
-                        Space::Memory => memory,
-                        Space::Ports => ports,
+                        Space::Memory => memory.clone(),
+                        // No port passes them on, and no function behind one has such a BAR.
+                        Space::Ports if behind.is_some() => Cow::default(),
+                        Space::Ports => Cow::Borrowed(ports),
                     },
                 });
             }
@@ -508,7 +538,7 @@ mod tests {
         fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
             self.space.lock().unwrap().write(offset, data)
         }
-        fn decoding(&self) -> Decoding {
+        fn decoding(&self) -> crate::config_space::Decoding {
             self.space.lock().unwrap().decoding()
         }
         fn bar_read(&self, bar: u8, _: u64, data: &mut [u8]) -> Option<ConfigChange> {

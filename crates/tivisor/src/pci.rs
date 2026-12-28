@@ -13,11 +13,16 @@ use std::time::Instant;
 use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{self, BarId, BarsDoNotFit, Placement};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
-use crate::config_space::{BARS, ConfigSpace, Decoding, Identity, clears_bus_master};
+use crate::config_space::{
+    BARS, BarKind, BridgeWindows, CAPABILITIES, ConfigSpace, Decoding, EXPRESS_CAPABILITY,
+    HAS_CAPABILITIES, HEADER_TYPE, Identity, MULTIFUNCTION, STATUS, clears_bus_master,
+};
 use crate::devices::Health;
 use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
+use crate::pci_slot::FUNCTIONS;
 use crate::range_map::AddressRange;
+use crate::root_port::RootPort;
 
 pub use crate::host_work::{
     FailureReporter, FlushCompletion, IoCompletion, SlowOperations, StopCompletion,
@@ -41,6 +46,9 @@ pub(crate) const RESET_VALUE: u8 = 0x0f;
 /// Number of device numbers on a bus.
 pub(crate) const SLOTS: usize = 32;
 const _: () = assert!(SLOTS == u32::BITS as usize);
+
+/// The most functions that a VM can have: the host bridge, and root ports in all other slots.
+pub(crate) const MAX_FUNCTIONS: usize = SLOTS + (SLOTS - 1) * FUNCTIONS;
 
 /// A PCI function as its bus sees it.
 ///
@@ -281,17 +289,132 @@ impl fmt::Display for SlotUnavailable {
 
 impl std::error::Error for SlotUnavailable {}
 
-/// PCI bus 0 with the host bridge. There are no other buses.
+/// Why a device cannot be behind a root port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotBehindPort {
+    /// There is no place for the port.
+    Port(SlotUnavailable),
+    /// A device has from 1 to 8 functions.
+    FunctionCount(usize),
+    /// The function with this number does not look like an endpoint of PCI Express
+    /// ([`ConfigSpace::make_express`]). Some guests would not use it.
+    NotExpress(u8),
+    /// The function with this number has a BAR for I/O ports, which the port does not pass on.
+    Ports(u8),
+}
+
+impl fmt::Display for NotBehindPort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Port(e) => write!(f, "there is no place for the root port: {e}"),
+            Self::FunctionCount(count) => write!(
+                f,
+                "a device behind a root port cannot have {count} functions, but from 1 to {FUNCTIONS}"
+            ),
+            Self::NotExpress(function) => write!(
+                f,
+                "function {function} cannot be behind a root port, because it is not an endpoint of \
+                 PCI Express"
+            ),
+            Self::Ports(function) => write!(
+                f,
+                "function {function} cannot be behind a root port, because it needs I/O ports"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NotBehindPort {}
+
+/// A function, and what the bus knows about it.
+struct Function {
+    function: Arc<dyn PciFunction>,
+    /// How many of its stops as a bus master ([`Decoding::bus_master_stops`], with those of the
+    /// port) are complete: their I/O has finished.
+    finished_stops: AtomicU64,
+}
+
+impl Function {
+    fn new(function: Arc<dyn PciFunction>) -> Self {
+        Self {
+            function,
+            finished_stops: AtomicU64::new(0),
+        }
+    }
+}
+
+/// What is in a slot of bus 0.
+struct Slot {
+    /// Function 0. No device on bus 0 has more functions.
+    first: Function,
+    /// If that is a root port, what is behind it.
+    port: Option<Behind>,
+}
+
+struct Behind {
+    port: Arc<RootPort>,
+    /// The functions of the only device on the bus. They are numbered without gaps.
+    functions: Vec<Function>,
+}
+
+/// A function with what its registers say, and those of the port before it.
+pub(crate) struct Decoded<'a> {
+    pub(crate) slot: PciSlot,
+    pub(crate) function: &'a Arc<dyn PciFunction>,
+    /// The function is a bus master only if its port is one too (S-E7), so the stops of both count.
+    pub(crate) decoding: Decoding,
+    /// What the port before the function passes on. `None` on bus 0.
+    pub(crate) behind: Option<BridgeWindows>,
+    finished_stops: &'a AtomicU64,
+}
+
+impl Slot {
+    fn functions(&self) -> impl Iterator<Item = (Option<u8>, &Function)> {
+        let behind = self.port.iter().flat_map(|port| &port.functions);
+        let behind = (0..).zip(behind).map(|(number, f)| (Some(number), f));
+        std::iter::once((None, &self.first)).chain(behind)
+    }
+
+    /// All functions, with what their registers say now.
+    fn decoded(&self, device: u8) -> impl Iterator<Item = Decoded<'_>> {
+        let port = self.first.function.decoding();
+        self.functions().map(move |(number, function)| {
+            let (slot, decoding, behind) = match number {
+                None => (PciSlot::on_bus_0(device), port, None),
+                Some(number) => {
+                    let own = function.function.decoding();
+                    let decoding = Decoding {
+                        bus_master: own.bus_master && port.bus_master,
+                        // Whenever `bus_master` becomes false, this grows. If it grows more often,
+                        // `bus_master` was false already.
+                        bus_master_stops: own.bus_master_stops + port.bus_master_stops,
+                        ..own
+                    };
+                    let slot = PciSlot::behind_port(device, number);
+                    (slot, decoding, port.windows)
+                }
+            };
+            Decoded {
+                slot,
+                function: &function.function,
+                decoding,
+                behind,
+                finished_stops: &function.finished_stops,
+            }
+        })
+    }
+}
+
+/// PCI bus 0 with the host bridge. Behind each root port on it is one more bus with one device.
 pub struct PciRoot {
     host_bridge: Arc<HostBridge>,
-    /// Function 0 of each device. No device has more functions.
-    slots: [Option<Arc<dyn PciFunction>>; SLOTS],
+    slots: [Option<Slot>; SLOTS],
+    /// The functions in all slots, in the order of these. Each save and each change of a register
+    /// needs this list several times.
+    functions: Vec<(PciSlot, Arc<dyn PciFunction>)>,
     /// The slots of the devices that belong to the type of machine, one bit for each. The others are
     /// in the configuration of the VM.
     fixed: u32,
-    /// How many of [`Decoding::bus_master_stops`] are complete for each slot: their I/O has
-    /// finished.
-    finished_stops: [AtomicU64; SLOTS],
     /// Whether somebody has stopped the devices. They would continue too early if several could.
     stopped: AtomicBool,
     port_registers: Mutex<PortRegisters>,
@@ -308,28 +431,74 @@ impl PciRoot {
     /// respond until firmware enables it.
     pub fn new() -> Self {
         let host_bridge = Arc::new(HostBridge::new());
-        let mut slots = [const { None }; SLOTS];
-        slots[0] = Some(Arc::<HostBridge>::clone(&host_bridge) as _);
-        Self {
-            host_bridge,
-            slots,
-            fixed: 1 << 0,
-            finished_stops: [const { AtomicU64::new(0) }; SLOTS],
+        let mut root = Self {
+            host_bridge: Arc::clone(&host_bridge),
+            slots: [const { None }; SLOTS],
+            functions: Vec::new(),
+            fixed: 0,
             stopped: AtomicBool::new(false),
             port_registers: Mutex::default(),
-        }
+        };
+        root.add_fixed(0, host_bridge)
+            .expect("the slots are still empty");
+        root
     }
 
     /// Adds a device with one function. Its slot must stay the same as long as the VM
     /// is configured with this device (S-E1).
     pub fn add(&mut self, slot: u8, function: Arc<dyn PciFunction>) -> Result<(), SlotUnavailable> {
+        let first = Function::new(function);
+        self.fill(slot, Slot { first, port: None })
+    }
+
+    fn fill(&mut self, slot: u8, content: Slot) -> Result<(), SlotUnavailable> {
         match self.slots.get_mut(usize::from(slot)) {
             Some(free @ None) => {
-                *free = Some(function);
+                let functions = content.functions().map(|(number, function)| {
+                    let slot = match number {
+                        None => PciSlot::on_bus_0(slot),
+                        Some(number) => PciSlot::behind_port(slot, number),
+                    };
+                    (slot, Arc::clone(&function.function))
+                });
+                self.functions.extend(functions);
+                self.functions.sort_by_key(|&(slot, _)| slot);
+                *free = Some(content);
                 Ok(())
             }
             _ => Err(SlotUnavailable(slot)),
         }
+    }
+
+    /// Adds a root port with a device behind it. The functions get their numbers in this order.
+    /// Everything stays there as long as the VM is configured with it (S-E1). Only the numbers of the
+    /// buses depend on the guest.
+    pub fn add_behind_port(
+        &mut self,
+        slot: u8,
+        functions: Vec<Arc<dyn PciFunction>>,
+    ) -> Result<(), NotBehindPort> {
+        if !(1..=FUNCTIONS).contains(&functions.len()) {
+            return Err(NotBehindPort::FunctionCount(functions.len()));
+        }
+        for (number, function) in (0..).zip(&functions) {
+            if !is_express_endpoint(&**function) {
+                return Err(NotBehindPort::NotExpress(number));
+            }
+            let mut bars = function.decoding().bars.into_iter().flatten();
+            if bars.any(|(bar, _)| bar.kind == BarKind::Ports) {
+                return Err(NotBehindPort::Ports(number));
+            }
+        }
+        let port = Arc::new(RootPort::new(slot));
+        let content = Slot {
+            first: Function::new(Arc::<RootPort>::clone(&port) as _),
+            port: Some(Behind {
+                port,
+                functions: functions.into_iter().map(Function::new).collect(),
+            }),
+        };
+        self.fill(slot, content).map_err(NotBehindPort::Port)
     }
 
     /// Adds a device that every VM of this type of machine has, like the host bridge. A saved VM
@@ -346,12 +515,13 @@ impl PciRoot {
 
     /// Whether [`Self::add_fixed`] has added this device, or it is the host bridge.
     pub(crate) fn is_fixed(&self, slot: PciSlot) -> bool {
-        self.fixed & 1 << slot.device() != 0
+        slot.function().is_none() && self.fixed & 1 << slot.device() != 0
     }
 
-    /// Does what firmware would do, for guests without it (S-K3): enables MMCONFIG and
-    /// chooses an address for every BAR. The BARs stay disabled until a driver needs
-    /// them. `map` must be the layout of the VM.
+    /// Does what firmware would do, for guests without it (S-K3): enables MMCONFIG, gives a number
+    /// to every bus, and chooses the windows of all root ports and an address for every BAR. The
+    /// BARs and the windows stay disabled until a driver needs them. `map` must be the layout of the
+    /// VM.
     ///
     /// Call this after all devices were added.
     pub fn configure(&self, map: &AddressMap) -> Result<(), BarsDoNotFit> {
@@ -361,8 +531,18 @@ impl PciRoot {
                 bars.extend(bar.map(|(bar, _)| (BarId { slot, bar: index }, bar)));
             }
         }
-        for (id, address) in bars::assign(&bars, &map.pci_windows())? {
-            let function = self.slots[usize::from(id.slot.device())].as_ref();
+        let assignment = bars::assign(&bars, &map.pci_windows())?;
+        let mut bus = 0;
+        for (slot, content) in (0..).zip(&self.slots) {
+            if let Some(Behind { port, .. }) = content.as_ref().and_then(|c| c.port.as_ref()) {
+                bus += 1;
+                let windows = assignment.ports.get(&slot).copied();
+                port.configure(bus, windows.unwrap_or_default());
+            }
+        }
+        for (id, address) in assignment.bars {
+            let mut functions = self.functions();
+            let function = functions.find_map(|(slot, f)| (slot == id.slot).then_some(f));
             let function = function.expect("this function has the BAR");
             let register = BARS + usize::from(id.bar) * 4;
             let [low, high] = [address as u32, (address >> 32) as u32];
@@ -425,10 +605,21 @@ impl PciRoot {
         possible
     }
 
-    /// All functions with their slots.
+    /// All functions with their slots, in the order of these. It never changes.
     pub(crate) fn functions(&self) -> impl Iterator<Item = (PciSlot, &Arc<dyn PciFunction>)> {
+        let functions = self.functions.iter();
+        functions.map(|(slot, function)| (*slot, function))
+    }
+
+    /// As [`Self::functions`], with what the registers say now.
+    pub(crate) fn decoded(&self) -> impl Iterator<Item = Decoded<'_>> {
+        self.occupied()
+            .flat_map(|(device, slot)| slot.decoded(device))
+    }
+
+    fn occupied(&self) -> impl Iterator<Item = (u8, &Slot)> {
         let slots = (0..).zip(&self.slots);
-        slots.filter_map(|(slot, function)| Some((PciSlot::on_bus_0(slot), function.as_ref()?)))
+        slots.filter_map(|(device, slot)| Some((device, slot.as_ref()?)))
     }
 
     /// Notes that the caller stops all devices. Returns false if somebody else has done that and
@@ -450,44 +641,123 @@ impl PciRoot {
     /// Notes that the I/O from before this stop of the bus master, and from before all earlier
     /// ones, has finished.
     pub(crate) fn finish_stops(&self, slot: PciSlot, count: u64) {
-        self.finished_stops[usize::from(slot.device())].store(count, Ordering::Release);
+        let content = self.slots[usize::from(slot.device())].as_ref();
+        let mut functions = content.into_iter().flat_map(Slot::functions);
+        if let Some((_, function)) = functions.find(|(number, _)| *number == slot.function()) {
+            function.finished_stops.store(count, Ordering::Release);
+        }
     }
 
     /// Finds the slot, the function and the register for an offset in MMCONFIG. Nothing
     /// is found where no function exists and for accesses that are not allowed.
-    fn find(&self, offset: u64, len: usize) -> Option<(PciSlot, &dyn PciFunction, usize)> {
+    ///
+    /// The number of a bus behind a root port is what the guest has written to the port. If it has
+    /// given the same number to several, the first port gets the access.
+    fn find(&self, offset: u64, len: usize) -> Option<Found<'_>> {
         let register = (offset & 0xfff) as usize;
         if !matches!(len, 1 | 2 | 4) || register % 4 + len > 4 {
             return None;
         }
-        let function = offset >> 12 & 0b111;
-        // This includes the bus number, so devices on other buses are not found.
-        let slot = u8::try_from(offset >> 15).ok()?;
-        if function != 0 {
+        let number = (offset >> 12 & 0b111) as u8;
+        let device = (offset >> 15 & 0b1_1111) as u8;
+        let bus = u8::try_from(offset >> 20).ok()?;
+        if bus == 0 {
+            let content = self.slots[usize::from(device)].as_ref()?;
+            return (number == 0).then_some(Found {
+                slot: PciSlot::on_bus_0(device),
+                function: &*content.first.function,
+                register,
+                has_more_functions: false,
+            });
+        }
+        let mut ports = self.occupied().filter_map(|(slot, content)| {
+            let behind = content.port.as_ref()?;
+            behind.port.leads_to_bus(bus).then_some((slot, behind))
+        });
+        let (port, Behind { functions, .. }) = ports.next()?;
+        // The link has only one device at its other end.
+        if device != 0 {
             return None;
         }
-        let found = self.slots.get(usize::from(slot))?.as_ref()?;
-        Some((slot.into(), &**found, register))
+        Some(Found {
+            slot: PciSlot::behind_port(port, number),
+            function: &*functions.get(usize::from(number))?.function,
+            register,
+            has_more_functions: functions.len() > 1,
+        })
     }
 
     fn read(&self, offset: u64, data: &mut [u8]) {
-        if let Some((_, function, register)) = self.find(offset, data.len()) {
-            function.config_read(register, data);
+        let Some(found) = self.find(offset, data.len()) else {
+            return;
+        };
+        found.function.config_read(found.register, data);
+        // Without this bit, the guest does not look for the others. The function cannot know about
+        // them.
+        if found.has_more_functions
+            && let Some(header_type) = HEADER_TYPE.checked_sub(found.register)
+            && let Some(byte) = data.get_mut(header_type)
+        {
+            *byte |= MULTIFUNCTION;
         }
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
-        let (slot, function, register) = self.find(offset, data.len())?;
+        let Found {
+            slot,
+            function,
+            register,
+            ..
+        } = self.find(offset, data.len())?;
         let mut change = function.config_write(register, data);
         // The bit can be 0 already, while the I/O from before that is still in flight. This
         // vCPU may not continue earlier than the one that turned the bit off (S-E7).
+        // The bit of a root port stops all functions behind it.
         if change.is_none() && clears_bus_master(register, data) {
-            let stops = function.decoding().bus_master_stops;
-            let finished = self.finished_stops[usize::from(slot.device())].load(Ordering::Acquire);
-            change = (finished < stops).then_some(ConfigChange::UpdatePci(None));
+            let content = self.slots[usize::from(slot.device())].as_ref();
+            let mut stopped = content.into_iter().flat_map(|c| c.decoded(slot.device()));
+            let is_unfinished = stopped.any(|f| {
+                let finished = f.finished_stops.load(Ordering::Acquire);
+                slot.includes(f.slot) && finished < f.decoding.bus_master_stops
+            });
+            change = is_unfinished.then_some(ConfigChange::UpdatePci(None));
         }
         Some(change?.asked_by(slot))
     }
+}
+
+/// The function that an access to the configuration space reaches.
+struct Found<'a> {
+    slot: PciSlot,
+    function: &'a dyn PciFunction,
+    register: usize,
+    /// Its device has more functions than this one.
+    has_more_functions: bool,
+}
+
+/// Whether the capabilities of the function say that it is an endpoint of PCI Express.
+fn is_express_endpoint(function: &dyn PciFunction) -> bool {
+    let byte = |offset: usize| {
+        let mut data = [0];
+        function.config_read(offset, &mut data);
+        data[0]
+    };
+    /// More do not fit into the space.
+    const MOST: usize = 48;
+    if byte(STATUS) & HAS_CAPABILITIES == 0 {
+        return false;
+    }
+    let mut next = byte(CAPABILITIES);
+    for _ in 0..MOST {
+        let start = usize::from(next & !0b11);
+        match (start, byte(start)) {
+            (0, _) => return false,
+            // The upper half of the byte is the kind, and 0 is an endpoint.
+            (_, EXPRESS_CAPABILITY) => return byte(start + 2) >> 4 == 0,
+            _ => next = byte(start + 1),
+        }
+    }
+    false
 }
 
 /// The host bridge of the Q35 family, which firmware looks for (S-F2).
