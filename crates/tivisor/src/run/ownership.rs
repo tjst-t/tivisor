@@ -440,13 +440,6 @@ impl Ready {
         as_before(self.if_not_run, error)
     }
 
-    /// The VM has to end before it runs, so nothing is written.
-    pub(super) fn give_up(&self, messages: &Output) {
-        if let Some(text) = self.if_not_run {
-            text.tell(messages);
-        }
-    }
-
     /// Writes that the VM is in use. The error is a message for the user.
     fn begin(self, messages: &Output) -> Result<InUse, String> {
         let Self {
@@ -753,6 +746,11 @@ impl Ownership {
         matches!(*self.lock(), Stage::Ending(_))
     }
 
+    /// Whether no VM has come to the record, if there is one.
+    pub(super) fn is_unused(&self) -> bool {
+        matches!(*self.lock(), Stage::Unused)
+    }
+
     /// Whether [`Self::wait`] would wait.
     pub(super) fn is_in_use(&self) -> bool {
         is_in_use(&self.lock())
@@ -822,8 +820,11 @@ mod tests {
     use std::io::Read;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
+    use tivisor::host::Host;
+    use tivisor::machine::Machine;
     use tivisor::ownership::{Contents, Owner, Record, RecordStore, Usage};
 
+    use super::super::defects::prepared::config;
     use super::super::end::{self, Cause, Interruption, Outcome};
     use super::*;
     use crate::output::{Format, Line};
@@ -985,16 +986,62 @@ mod tests {
     /// The user was warned about saved data, but the VM has not run.
     #[test]
     fn an_early_end_tells_that_saved_data_are_still_usable() {
-        let (vm, ready, reader) = Vm::prepared_after("early", Usage::InUse);
-        let mut interruption = Interruption::default();
-        interruption.cause = Some(Cause::Terminate);
-        let ready = Mutex::new(Some(ready));
-        end::begin_record(&Mutex::new(interruption), &ready, &vm.2).unwrap();
-        // The main thread does this after the VM.
-        ready.into_inner().unwrap().unwrap().give_up(&vm.2);
-        let messages = vm.messages(reader);
-        assert!(messages.contains("as soon as the guest runs"), "{messages}");
-        assert!(messages.contains(STILL_USABLE), "{messages}");
+        let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        for cause in [Cause::Terminate, Cause::Signal(libc::SIGTERM)] {
+            for is_hurried in [false, true] {
+                let name = format!("early-{cause:?}-{is_hurried}");
+                let (vm, ready, reader) = Vm::prepared_after(&name, Usage::InUse);
+                let mut interruption = Interruption::default();
+                interruption.ownership = vm.1.clone();
+                interruption.machine = Some(machine.handle());
+                interruption.if_not_run = Some(IfNotRun::StillUsable);
+                interruption.cause = Some(cause);
+                let ready = Mutex::new(Some(ready));
+                let interruption = Mutex::new(interruption);
+                end::begin_record(&interruption, &ready, &vm.2).unwrap();
+                let mut interruption = interruption.into_inner().unwrap();
+                if is_hurried {
+                    // The process can end before the main thread says anything.
+                    assert!(interruption.signal(libc::SIGINT, &vm.2));
+                    vm.2.message("ends now");
+                }
+                // The main thread does this after the VM.
+                interruption.tell_if_not_run(&vm.2);
+                vm.2.message("the end");
+                let messages = vm.messages(reader);
+                let count = messages.matches(STILL_USABLE).count();
+                assert_eq!(count, 1, "{messages}");
+                let (before, _) = messages.split_once("ends now").unwrap_or((&messages, ""));
+                assert!(before.contains(STILL_USABLE), "{messages}");
+            }
+        }
+    }
+
+    /// With the record in use, or after an error, the message would perhaps not be true.
+    #[test]
+    fn a_signal_does_not_tell_that_saved_data_are_still_usable_too_late() {
+        let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        for is_changed in [false, true] {
+            let name = format!("late-{is_changed}");
+            let (vm, ready, reader) = Vm::prepared_after(&name, Usage::InUse);
+            if is_changed {
+                vm.change(|contents| contents.generation_id = [8; 16]);
+            }
+            let mut interruption = Interruption::default();
+            interruption.ownership = vm.1.clone();
+            interruption.machine = Some(machine.handle());
+            interruption.if_not_run = Some(IfNotRun::StillUsable);
+            let ready = Mutex::new(Some(ready));
+            let interruption = Mutex::new(interruption);
+            let result = end::begin_record(&interruption, &ready, &vm.2);
+            assert_eq!(result.is_err(), is_changed);
+            let mut interruption = interruption.into_inner().unwrap();
+            interruption.cause = Some(Cause::Signal(libc::SIGTERM));
+            assert!(interruption.signal(libc::SIGINT, &vm.2));
+            vm.2.message("the end");
+            let messages = vm.messages(reader);
+            assert!(!messages.contains(STILL_USABLE), "{messages}");
+        }
     }
 
     /// Somebody else has changed the record, and can have run the VM with its disks.
@@ -1189,21 +1236,13 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            for how in [
-                "failed",
-                "ended",
-                "ended early",
-                "not begun",
-                "undone",
-                "ran",
-            ] {
+            for how in ["failed", "ended early", "not begun", "undone", "ran"] {
                 let claim = Claim::RolledBack(Rollback::ALL);
                 let name = format!("set-back-{n}-{how}");
                 let (vm, ready, reader) = Vm::prepared_with(&name, usage, claim, last, given);
                 let before = vm.contents();
                 match how {
                     "failed" => vm.2.message(&ready.not_begun("a reason".into())),
-                    "ended" => ready.give_up(&vm.2),
                     "ended early" => {
                         let mut interruption = Interruption::default();
                         interruption.if_not_run = ready.warn(&vm.2);

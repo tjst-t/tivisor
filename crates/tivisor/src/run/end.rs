@@ -314,6 +314,8 @@ impl Interruption {
         if let Some(end) = &self.end_event {
             let message = end.message.clone();
             self.events.add_end(end.boot, end.reason, message);
+            #[cfg(test)]
+            super::defects::after_last_event();
         }
     }
 
@@ -514,13 +516,15 @@ impl Interruption {
         let end_by = |shared: &mut Self, signal| {
             messages.message(&ended_by(signal));
             shared.warn_about_failed_writes(messages);
+            // The main thread may not get the time for it.
+            if shared.ownership.is_unused() {
+                shared.tell_if_not_run(messages);
+            }
             shared.decide(Outcome::by_signal(signal));
             true
         };
         let Some(machine) = self.machine.clone() else {
-            let ends_now = end_by(self, signal);
-            self.tell_if_not_run(messages);
-            return ends_now;
+            return end_by(self, signal);
         };
         if let Some(result) = machine.result()
             && result != Ok(End::Requested)
@@ -542,6 +546,9 @@ impl Interruption {
             (Some(Cause::Terminate), _) => {
                 let (outcome, text) = self.terminated();
                 messages.message(&text);
+                if self.ownership.is_unused() {
+                    self.tell_if_not_run(messages);
+                }
                 self.decide(outcome);
                 return true;
             }
@@ -584,10 +591,13 @@ impl Interruption {
         false
     }
 
-    /// The process ends, and there has never been a VM. For example, this takes back the warning about
+    /// The process ends, and there has never been a VM, so the user learns what that means. For example, this takes back the warning about
     /// saved data, so that nobody deletes them for nothing.
-    fn tell_if_not_run(&self, messages: &Output) {
-        if let Some(text) = self.if_not_run {
+    ///
+    /// Also if there is a VM that has never come to the record. Either the main thread or the one for
+    /// signals does this, whoever is first.
+    pub(super) fn tell_if_not_run(&mut self, messages: &Output) {
+        if let Some(text) = self.if_not_run.take() {
             text.tell(messages);
         }
     }
@@ -844,7 +854,12 @@ pub(super) fn begin_record(
     };
     #[cfg(test)]
     super::defects::before_record(interruption);
-    ownership.begin(ready, messages)
+    let result = ownership.begin(ready, messages);
+    if result.is_err() {
+        // The error has what the user has to know, which depends on what has failed.
+        lock(interruption).if_not_run = None;
+    }
+    result
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients

@@ -389,6 +389,10 @@ fn process_that_ends() {
             BEGINS_PAUSED.store(true, Ordering::SeqCst);
             Some(&STOP_AFTER_ENDED)
         }
+        "RestoredAndTold" => {
+            BEGINS_PAUSED.store(true, Ordering::SeqCst);
+            Some(&STOP_AFTER_LAST_EVENT)
+        }
         "Decided" => Some(&STOP_BEFORE_FINISH),
         "RestoredAndDecided" => {
             BEGINS_PAUSED.store(true, Ordering::SeqCst);
@@ -2122,6 +2126,34 @@ fn after_the_last_event_nothing_has_the_lock_of_a_vm_that_has_waited() {
     send(&process, TERM);
     wait_for(&lines, MARK.trim_end());
     let result = store.lock();
+    process.0.kill().unwrap();
+    process.wait();
+    let errors = errors.join().unwrap();
+    assert!(result.is_ok(), "{result:?}: {errors}");
+}
+
+/// The same for somebody who waits for the event, also if the VM needs some time to end. The process
+/// stops right after the event, so a lock that goes later stays.
+#[test]
+fn the_last_event_comes_after_the_lock_of_a_vm_that_has_waited() {
+    let files = Files::new("lock-before-event", &boot::bzimage(Waits.code()));
+    files.add(MOMENT, b"RestoredAndTold");
+    files.add(SLOW_DEVICE_FILE, b"");
+    let saved = save_vm(&files.0, Waits);
+    create_record(&files.0.join(RECORD), Some(saved));
+    let (_directory, socket) = add_socket(&files);
+    let (mut process, _lines, errors) = files.start_test(PROCESS, false);
+    let mut events = open_subscription(&socket);
+    wait_for_status(&socket, r#""state":"prepared""#);
+    let store = FileStore::open(&files.0.join(RECORD)).unwrap();
+    assert!(matches!(store.lock(), Err(LockError::Running)));
+    send(&process, TERM);
+    let mut event = Vec::new();
+    while !String::from_utf8_lossy(&event).contains(r#""kind":"ended""#) {
+        event.clear();
+        assert!(events.read_until(0, &mut event).unwrap() > 0);
+    }
+    let result = store.lock().map(drop);
     process.0.kill().unwrap();
     process.wait();
     let errors = errors.join().unwrap();

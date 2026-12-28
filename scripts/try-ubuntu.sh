@@ -366,7 +366,11 @@ To give up what was in its memory, and start from its disk: rm -r $(quoted saved
     [ "$1" != direct ] || fetch_kernel
     [ -f disk.raw ] || create
     # `restore` needs the same.
-    echo "$1" >boot
+    if [ "$1" = direct ]; then
+        echo "direct $kernel_sum" >boot
+    else
+        echo uefi >boot
+    fi
     echo "Starting the VM. To log in, run this in another terminal: scripts/try-ubuntu.sh ssh"
     echo "To use its serial port, also for the boot menu, run: scripts/try-ubuntu.sh console"
     launch start "$@"
@@ -377,7 +381,9 @@ restore() {
     [ -e saved ] || refuse_saving
     [ -e saved ] || fail "there is no saved VM. Run: scripts/try-ubuntu.sh start"
     # Before anything changes, so that the saved data stay as they are if this fails.
-    boot=$(cat boot 2>/dev/null) || :
+    boot=
+    old_kernel=
+    { read -r boot old_kernel <boot; } 2>/dev/null || :
     case $boot in
     uefi) ;;
     # The files can be deleted, because they are only downloads. If they are there, they stay as they
@@ -385,6 +391,10 @@ restore() {
     direct)
         { [ -f "$downloads/$name-vmlinuz-generic" ] && [ -f "$downloads/$name-initrd-generic" ]; } ||
             fetch_kernel
+        # An earlier version of this script did not write which kernel the VM was started with.
+        new_kernel=$(sha256sum <"$downloads/$name-vmlinuz-generic")
+        [ -z "$old_kernel" ] || [ "$old_kernel" = "${new_kernel%% *}" ] ||
+            echo "The downloaded kernel is another one now. The guest gets it at its next restart."
         ;;
     *)
         fail "the file $directory/boot is missing or damaged. It says how the saved VM was started.

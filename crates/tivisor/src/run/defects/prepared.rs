@@ -33,7 +33,7 @@ fn memory_file() -> File {
     }
 }
 
-fn config() -> Config {
+pub(in crate::run) fn config() -> Config {
     let boot = BootSource::Kernel(Kernel::new(boot::bzimage(only_wait())));
     Config::new(Topology::one_package(1), 32 << 20, boot, Duration::ZERO)
 }

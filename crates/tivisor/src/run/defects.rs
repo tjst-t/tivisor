@@ -32,7 +32,7 @@ pub(super) mod end;
 mod lists;
 mod no_files;
 mod power_off;
-mod prepared;
+pub(super) mod prepared;
 mod state;
 
 /// The guest reads these ports.
@@ -80,6 +80,7 @@ static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_REPORT: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_ENDED: AtomicBool = AtomicBool::new(false);
+static STOP_AFTER_LAST_EVENT: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_BACKTRACE: AtomicBool = AtomicBool::new(false);
 static STOP_IN_HOOK: AtomicBool = AtomicBool::new(false);
 static IS_PATIENT: AtomicBool = AtomicBool::new(false);
@@ -173,6 +174,13 @@ pub(super) fn waits_for_output(patience: Duration, messages: &Output) {
 /// The clients know that the VM has ended, and the main thread has not left its function.
 pub(super) fn after_ended() {
     if STOP_AFTER_ENDED.load(Ordering::SeqCst) {
+        stop();
+    }
+}
+
+/// Whoever has subscribed learns now that the VM has ended.
+pub(super) fn after_last_event() {
+    if STOP_AFTER_LAST_EVENT.load(Ordering::SeqCst) {
         stop();
     }
 }

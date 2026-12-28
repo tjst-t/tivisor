@@ -1486,8 +1486,9 @@ fn run_vm(
         Ok(end) => Ok(end),
     };
     // It has never come to the record, and keeps the lock as long as the VM is there.
-    if let Some(ready) = &*lock(&waiting) {
-        ready.give_up(messages);
+    let has_waited = lock(&waiting).is_some();
+    if has_waited {
+        lock(interruption).tell_if_not_run(messages);
     }
     #[cfg(test)]
     defects::before_report();
