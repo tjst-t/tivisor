@@ -274,6 +274,23 @@ fn pci_window_64(
     Ok(AddressRange::new(window.start(), end - window.start())?)
 }
 
+/// The sizes of RAM below `size` after which the windows for BARs can change, from the largest to the
+/// smallest. Each is the largest one with its windows, for UEFI and for direct boot.
+pub(crate) fn ram_before_changes(size: u64) -> impl Iterator<Item = u64> {
+    const SPACE: u64 = 1 << MAX_ADDRESS_BITS;
+    let below_hole = AMD_IOMMU_HOLE.start() - (HIGH_RAM_START - LOW_RAM_END);
+    let multiples = (1..=SPACE / SMALL_PCI_WINDOW)
+        .rev()
+        .map(|n| n * SMALL_PCI_WINDOW);
+    let sizes = multiples.map(move |end| match end.checked_sub(AMD_IOMMU_HOLE.end()) {
+        Some(above) => below_hole + above,
+        None => end - (HIGH_RAM_START - LOW_RAM_END),
+    });
+    sizes
+        .chain([LOW_PCI_WINDOW_START])
+        .filter(move |&s| s < size)
+}
+
 /// The regions of a VM, sorted by address and free of overlaps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressMap(RangeMap<RegionKind>);
@@ -401,7 +418,8 @@ impl AddressMap {
         Self::uefi(self.ram_size(), address_bits).is_ok_and(|map| map == *self)
     }
 
-    fn ram_size(&self) -> u64 {
+    /// Bytes of RAM.
+    pub(crate) fn ram_size(&self) -> u64 {
         self.ram_ranges().iter().map(|range| range.len()).sum()
     }
 
@@ -772,6 +790,30 @@ mod tests {
             assert_eq!(error, LayoutError::NoPciWindow { bits });
         }
         assert!(pci_window_64(u64::MAX, 46, AMD_IOMMU_HOLE).is_err());
+    }
+
+    /// Between two of the sizes, the windows stay the same.
+    #[test]
+    fn all_changes_of_the_windows_are_known() {
+        const SPACE: u64 = 1 << MAX_ADDRESS_BITS;
+        for bits in [36, 37, 39, 40, 41, 42, 44, 46] {
+            for layout in [AddressMap::uefi, AddressMap::direct_boot] {
+                let windows = |ram| layout(ram, bits).map(|map| map.pci_windows());
+                let mut smaller = ram_before_changes(SPACE).skip(1).chain([MIN_UEFI_RAM]);
+                let mut count = 0;
+                for ram in ram_before_changes(SPACE) {
+                    let after = smaller.next().unwrap() + PAGE_SIZE;
+                    assert!(after < ram);
+                    let middle = (after + (ram - after) / 2) / PAGE_SIZE * PAGE_SIZE;
+                    assert_eq!(windows(after), windows(ram), "{bits} {ram:#x}");
+                    assert_eq!(windows(middle), windows(ram), "{bits} {ram:#x}");
+                    count += 1;
+                }
+                assert_eq!(count, SPACE / SMALL_PCI_WINDOW + 1);
+            }
+        }
+        assert_eq!(ram_before_changes(2 * GIB).next(), None);
+        assert_eq!(ram_before_changes(2 * GIB + 1).next(), Some(2 * GIB));
     }
 
     #[test]

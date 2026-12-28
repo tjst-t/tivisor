@@ -11,7 +11,7 @@ use tivisor::control::Event;
 use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
-use tivisor::machine::{BootSource, Config, Machine, VmState};
+use tivisor::machine::{BootSource, Config, Machine, MachineError, VmState};
 use tivisor::pci::{PciFunction, PciSlot};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, Disk, VirtioPci};
@@ -601,13 +601,39 @@ fn linux_finds_every_new_generation_id() {
 
 /// A device with one BAR in slot 5, in a machine with a disk.
 fn config_with_bar(image: Vec<u8>, bar: Bar) -> Config {
+    config_with_device(image, &Arc::new(TestDevice::with_bars(&[(0, bar)])))
+}
+
+fn config_with_device(image: Vec<u8>, device: &Arc<TestDevice>) -> Config {
     let mut config = config(image, 2, 256 * MIB);
     let mut add_disk = config.add_devices;
+    let device = Arc::clone(device);
     config.add_devices = Box::new(move |vm, root, interrupts| {
-        root.add(5, Arc::new(TestDevice::with_bars(&[(0, bar)])))?;
+        root.add(5, Arc::<TestDevice>::clone(&device))?;
         add_disk(vm, root, interrupts)
     });
     config
+}
+
+/// Starts a machine that would be refused because of the BARs of these devices: the VMM hears of them
+/// only later. Checks that it is refused otherwise.
+#[track_caller]
+fn start_although_bars_do_not_fit(
+    config: impl Fn() -> Config,
+    devices: Vec<Arc<TestDevice>>,
+) -> Running {
+    let error = Machine::new(Host::open().unwrap(), config()).unwrap_err();
+    assert!(matches!(error, MachineError::Bars(_)), "{error}");
+    for device in &devices {
+        device.hide_bars(true);
+    }
+    Running::new(config(), move |config| {
+        let machine = create_restricted(config);
+        for device in devices {
+            device.hide_bars(false);
+        }
+        machine
+    })
 }
 
 /// The BARs of the only event about BARs.
@@ -620,8 +646,8 @@ fn bars_not_assigned(guest: &Running) -> Vec<(BarId, Bar)> {
     bars.clone()
 }
 
-/// The firmware then gives up all BARs, finds no disk and prints nothing, so only the event tells
-/// what is wrong.
+/// If such a VM started, the firmware would give up all BARs, find no disk and print nothing, so
+/// only the event would tell what is wrong.
 #[test]
 fn bars_that_do_not_fit_are_reported_once() {
     let _alone = alone();
@@ -636,7 +662,9 @@ fn bars_that_do_not_fit_are_reported_once() {
         ),
     ] {
         let bar = Bar { kind, size };
-        let guest = Running::new(config_with_bar(firmware(), bar), create_restricted);
+        let device = Arc::new(TestDevice::with_bars(&[(0, bar)]));
+        let config = || config_with_device(firmware(), &device);
+        let guest = start_although_bars_do_not_fit(config, vec![Arc::clone(&device)]);
         guest.wait_until("event about BARs", |_| !guest.bar_events().is_empty());
         // Longer than a hidden BAR needs for its own event.
         thread::sleep(Duration::from_secs(2));
@@ -669,13 +697,17 @@ fn bars_behind_a_root_port_that_do_not_fit_are_reported() {
         size: 1 << 31,
     };
     let small = Bar { kind, size: 0x1000 };
-    let mut config = config(firmware(), 2, 256 * MIB);
-    config.add_devices = Box::new(move |_, root, _| {
-        let functions = [large, small].map(|bar| Arc::new(TestDevice::behind_port(&[(0, bar)])));
-        root.add_behind_port(5, functions.map(|f| f as _).into())?;
-        Ok(())
-    });
-    let guest = Running::new(config, create_restricted);
+    let functions = [large, small].map(|bar| Arc::new(TestDevice::behind_port(&[(0, bar)])));
+    let config = || {
+        let functions = functions.clone();
+        let mut config = config(firmware(), 2, 256 * MIB);
+        config.add_devices = Box::new(move |_, root, _| {
+            root.add_behind_port(5, functions.clone().map(|f| f as _).into())?;
+            Ok(())
+        });
+        config
+    };
+    let guest = start_although_bars_do_not_fit(config, functions.to_vec());
     guest.wait_until("event about BARs", |_| !guest.bar_events().is_empty());
     thread::sleep(Duration::from_secs(2));
     let slot = PciSlot::behind_port(5, 0);

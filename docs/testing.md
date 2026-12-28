@@ -40,6 +40,12 @@ The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` 
 
 Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.
 
+The tests that compare large PCI BARs with the firmware need a CPU with at least 46 physical address bits, and support for 1 GiB pages. With less, they test only what is possible, and say `NOT TESTED`, which `cargo test` hides. After changes to `bars.rs` or to the firmware, run them on such a host, also with many more random VMs than usual. This takes about 25 minutes:
+
+```sh
+TIVISOR_BAR_CASES=400 cargo test --lib firmware::tests::bars -- --nocapture
+```
+
 Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about two hours (more on a very busy host), and shows the exit code and the time of each part at the end:
 
 ```sh

@@ -14,7 +14,7 @@ use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{self, BarId, BarsDoNotFit, Placement};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::config_space::{
-    BARS, BarKind, BridgeWindows, CAPABILITIES, ConfigSpace, Decoding, EXPRESS_CAPABILITY,
+    BARS, Bar, BarKind, BridgeWindows, CAPABILITIES, ConfigSpace, Decoding, EXPRESS_CAPABILITY,
     HAS_CAPABILITIES, HEADER_TYPE, Identity, MULTIFUNCTION, STATUS, clears_bus_master,
 };
 use crate::devices::Health;
@@ -518,6 +518,17 @@ impl PciRoot {
         slot.function().is_none() && self.fixed & 1 << slot.device() != 0
     }
 
+    /// The BARs of all functions.
+    pub(crate) fn bars(&self) -> Vec<(BarId, Bar)> {
+        let mut bars = Vec::new();
+        for (slot, function) in self.functions() {
+            for (index, bar) in (0..).zip(function.decoding().bars) {
+                bars.extend(bar.map(|(bar, _)| (BarId { slot, bar: index }, bar)));
+            }
+        }
+        bars
+    }
+
     /// Does what firmware would do, for guests without it (S-K3): enables MMCONFIG, gives a number
     /// to every bus, and chooses the windows of all root ports and an address for every BAR. The
     /// BARs and the windows stay disabled until a driver needs them. `map` must be the layout of the
@@ -525,13 +536,7 @@ impl PciRoot {
     ///
     /// Call this after all devices were added.
     pub fn configure(&self, map: &AddressMap) -> Result<(), BarsDoNotFit> {
-        let mut bars = Vec::new();
-        for (slot, function) in self.functions() {
-            for (index, bar) in (0..).zip(function.decoding().bars) {
-                bars.extend(bar.map(|(bar, _)| (BarId { slot, bar: index }, bar)));
-            }
-        }
-        let assignment = bars::assign(&bars, &map.pci_windows())?;
+        let assignment = bars::assign(&self.bars(), &map.pci_windows())?;
         let mut bus = 0;
         for (slot, content) in (0..).zip(&self.slots) {
             if let Some(Behind { port, .. }) = content.as_ref().and_then(|c| c.port.as_ref()) {

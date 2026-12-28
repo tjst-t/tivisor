@@ -24,6 +24,8 @@ use crate::vmgenid::{self, GenerationId, OnRestore};
 
 use crate::uefi::{NO_BOOT_OPTION, Running, empty_disk, firmware};
 
+mod bars;
+
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const IMAGE: usize = 4 << 20;
@@ -114,7 +116,7 @@ fn each_vcpu_knows_the_address_bits_of_the_layout() {
     for (change, bits) in [
         (None, own),
         (Some(without_1_gib_pages as fn(&mut CpuId)), own.min(40)),
-        (Some(with_39_bits), 39),
+        (Some(with_bits::<39>), 39),
     ] {
         let mut host = host();
         if let Some(change) = change {
@@ -155,10 +157,11 @@ fn each_vcpu_knows_the_address_bits_of_the_layout() {
     }
 }
 
-fn with_39_bits(cpuid: &mut CpuId) {
+/// The host must have at least as many.
+fn with_bits<const BITS: u32>(cpuid: &mut CpuId) {
     for leaf in cpuid.as_mut_slice() {
         if leaf.function == 0x8000_0008 {
-            leaf.eax = leaf.eax & !0xff_00ff | 39;
+            leaf.eax = leaf.eax & !0xff_00ff | BITS;
         }
     }
 }
@@ -263,7 +266,7 @@ fn firmware_puts_bars_into_the_window_of_the_layout() {
         ),
         // Here the reserved addresses that the firmware hears of are beyond the last possible one.
         (
-            Some(with_39_bits),
+            Some(with_bits::<39>),
             Some(window(384 * GIB, 512 * GIB - UNUSED)),
         ),
     ] {

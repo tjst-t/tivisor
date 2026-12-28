@@ -1,9 +1,10 @@
 //! PCI devices for tests.
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
 use std::time::Instant;
+
 use tivisor::bus::{ConfigChange, Device};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use tivisor::interrupts::Interrupts;
@@ -15,6 +16,8 @@ use tivisor::serial::Serial;
 pub struct TestDevice {
     space: Mutex<ConfigSpace>,
     content: [Mutex<Vec<u8>>; 6],
+    /// See [`Self::hide_bars`].
+    are_bars_hidden: AtomicBool,
 }
 
 impl TestDevice {
@@ -68,7 +71,15 @@ impl TestDevice {
         Self {
             space: Mutex::new(space),
             content,
+            are_bars_hidden: AtomicBool::new(false),
         }
+    }
+
+    /// Does not tell the VMM about the BARs while this is true. The guest finds them in any case. So a
+    /// VM can be created whose BARs do not fit, which shows what the guest does then.
+    #[allow(dead_code, reason = "not every test needs it")]
+    pub fn hide_bars(&self, are_hidden: bool) {
+        self.are_bars_hidden.store(are_hidden, Ordering::SeqCst);
     }
 
     /// The same for a place behind a root port.
@@ -106,7 +117,11 @@ impl PciFunction for TestDevice {
     }
 
     fn decoding(&self) -> Decoding {
-        self.space.lock().unwrap().decoding()
+        let mut decoding = self.space.lock().unwrap().decoding();
+        if self.are_bars_hidden.load(Ordering::SeqCst) {
+            decoding.bars = Default::default();
+        }
+        decoding
     }
 
     fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {

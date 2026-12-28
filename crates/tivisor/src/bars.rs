@@ -1,14 +1,14 @@
 //! Where the BARs of all PCI functions are (S-E4, S-F4, D-27).
 //!
 //! Nothing here changes the VM. `place` decides from the registers of all functions
-//! which BARs respond, and `assign` chooses first addresses for guests without
-//! firmware. `pci_layout` applies the result.
+//! which BARs respond, and `pci_layout` applies the result. `assign` chooses first addresses for
+//! guests without firmware, and tells before the start of the others whether firmware can.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::address_map::PciWindows;
+use crate::address_map::{PAGE_SIZE, PciWindows};
 use crate::bus::Space;
 use crate::config_space::{Bar, BarKind, BridgeWindows};
 use crate::pci_slot::PciSlot;
@@ -167,6 +167,8 @@ pub struct BarsDoNotFit {
     pub missing: u128,
     /// The device that needs the most of them.
     pub slot: PciSlot,
+    /// The most bytes of RAM with which all BARs would fit, if less RAM than now helps.
+    pub most_ram: Option<u64>,
 }
 
 impl fmt::Display for BarsDoNotFit {
@@ -182,17 +184,16 @@ impl fmt::Display for BarsDoNotFit {
              slot {} needs the most; remove devices",
             self.missing, self.slot
         )?;
-        if matches!(self.kind, BarKind::Memory64 { .. }) {
-            // The window can grow when RAM leaves more of the address space (S-F4).
-            write!(f, " or give the VM less RAM")?;
+        match self.most_ram {
+            Some(bytes) => write!(f, " or give the VM at most {} MiB of RAM", bytes >> 20),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
 impl std::error::Error for BarsDoNotFit {}
 
-/// The first addresses of a guest without firmware.
+/// An address for every BAR.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Assignment {
     /// The address of each BAR.
@@ -217,8 +218,8 @@ impl Block {
     fn new(port: Option<u8>, mut bars: Vec<(BarId, Bar)>) -> Self {
         bars.sort_by_key(|(id, bar)| (std::cmp::Reverse(bar.size), *id));
         // 128 bits are enough for the sum of any number of BARs that can exist.
-        let mut size = bars.iter().map(|(_, bar)| u128::from(bar.size)).sum();
-        let mut alignment = bars[0].1.size;
+        let mut size = bars.iter().map(|&(_, bar)| u128::from(space_of(bar))).sum();
+        let mut alignment = space_of(bars[0].1);
         if port.is_some() {
             size = u128::next_multiple_of(size, BridgeWindows::UNIT.into());
             alignment = alignment.max(BridgeWindows::UNIT);
@@ -234,6 +235,15 @@ impl Block {
     /// How much is free behind it if the next one has the same alignment.
     fn gap(&self) -> u128 {
         self.size.next_multiple_of(self.alignment.into()) - self.size
+    }
+}
+
+/// How many addresses a BAR takes. No other BAR shares a page of memory with it, as firmware does it
+/// (S-F4).
+fn space_of(bar: Bar) -> u64 {
+    match bar.kind {
+        BarKind::Ports => bar.size,
+        BarKind::Memory32 | BarKind::Memory64 { .. } => bar.size.max(PAGE_SIZE),
     }
 }
 
@@ -260,6 +270,10 @@ impl Window {
 
 /// Chooses an address for every BAR, and the windows of all root ports, or tells why that is not
 /// possible (S-F4). There are no I/O ports behind a root port.
+///
+/// UEFI firmware chooses the addresses itself. For such a VM, only the question whether there is a
+/// result counts, and the firmware must find one too then. An error never has
+/// [`BarsDoNotFit::most_ram`].
 ///
 /// Each kind of BAR has its own window. What has the largest alignment comes first, and of those with
 /// the same one, what leaves the smallest gap. Without root ports there are no gaps.
@@ -306,7 +320,7 @@ pub(crate) fn assign(
             for (id, bar) in &block.bars {
                 // Only used if everything is below the end of the window.
                 result.bars.push((*id, address as u64));
-                address += u128::from(bar.size);
+                address += u128::from(space_of(*bar));
             }
             next += block.size;
         }
@@ -315,8 +329,8 @@ pub(crate) fn assign(
         };
         if next > u128::from(end) {
             let mut needs = BTreeMap::<PciSlot, u128>::new();
-            for (id, bar) in blocks.iter().flat_map(|block| &block.bars) {
-                *needs.entry(id.slot).or_default() += u128::from(bar.size);
+            for &(id, bar) in blocks.iter().flat_map(|block| &block.bars) {
+                *needs.entry(id.slot).or_default() += u128::from(space_of(bar));
             }
             let most = needs
                 .iter()
@@ -330,6 +344,7 @@ pub(crate) fn assign(
                 kind,
                 missing: next - u128::from(end),
                 slot: *most.expect("there is a BAR").0,
+                most_ram: None,
             });
         }
         for (port, start, size) in ports {
@@ -744,6 +759,51 @@ mod tests {
         assert_eq!(result.ports[&4].memory_32, Some(range(LOW, MIB)));
     }
 
+    /// Another BAR in the same page could not be given to the guest without this one.
+    #[test]
+    fn each_bar_of_memory_has_its_own_pages() {
+        let small = [(id(1, 0), 0x10), (id(2, 0), 0x800), (id(3, 0), 0x2000)];
+        let bars = small.map(|(id, size)| (id, bar(BarKind::Memory32, size)));
+        let start = |id: BarId| match id.slot.device() {
+            3 => LOW,
+            1 => LOW + 0x2000,
+            _ => LOW + 0x3000,
+        };
+        let expected = [id(3, 0), id(1, 0), id(2, 0)].map(|id| (id, start(id)));
+        assert_eq!(assign(&bars, &windows(None)).unwrap().bars, expected);
+        // Behind a port too, and all of them count.
+        let functions = (0..8).flat_map(|f| (0..6).map(move |b| behind(4, f, b)));
+        let bars: Vec<_> = functions
+            .map(|id| (id, bar(BarKind::Memory32, 0x100)))
+            .collect();
+        let result = assign(&bars, &windows(None)).unwrap().bars;
+        let addresses: Vec<_> = result.into_iter().map(|(_, address)| address).collect();
+        let pages: Vec<_> = (0..48).map(|page| LOW + page * 0x1000).collect();
+        assert_eq!(addresses, pages);
+        let large = (id(1, 0), bar(BarKind::Memory32, 512 * MIB));
+        let error = assign(&[bars[0], large], &windows(None)).unwrap_err();
+        assert_eq!(error.missing, MIB.into());
+        // Ports have no pages.
+        let bars = [(1, 8), (2, 8)].map(|(slot, size)| (id(slot, 1), bar(BarKind::Ports, size)));
+        let result = assign(&bars, &windows(None)).unwrap().bars;
+        assert_eq!(result, [(id(1, 1), 0x1000), (id(2, 1), 0x1008)]);
+    }
+
+    #[test]
+    fn the_advice_about_ram_comes_only_if_it_helps() {
+        let error = BarsDoNotFit {
+            kind: MEMORY_64,
+            missing: 1,
+            slot: 5.into(),
+            most_ram: None,
+        };
+        assert!(error.to_string().ends_with("; remove devices"), "{error}");
+        let most_ram = Some(2 * GIB);
+        let error = BarsDoNotFit { most_ram, ..error }.to_string();
+        let advice = "; remove devices or give the VM at most 2048 MiB of RAM";
+        assert!(error.ends_with(advice), "{error}");
+    }
+
     /// What a port rounds up needs addresses, too.
     #[test]
     fn windows_of_root_ports_must_fit() {
@@ -759,6 +819,7 @@ mod tests {
             kind: BarKind::Memory32,
             missing: MIB.into(),
             slot: PciSlot::behind_port(9, 1),
+            most_ram: None,
         };
         assert_eq!(error, expected);
         // A 64-bit BAR that is not prefetchable needs a low address behind a port, but not on bus 0.
@@ -793,6 +854,7 @@ mod tests {
                 kind: BarKind::Memory32,
                 missing: 0x1000,
                 slot: 2.into(),
+                most_ram: None,
             }
         );
         // The window does not begin at a multiple of 2 GiB, so it has no use for this.

@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 
 use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 
-use crate::address_map::{AddressMap, LayoutError};
-use crate::bars::BarsDoNotFit;
+use crate::address_map::{AddressMap, LayoutError, ram_before_changes};
+use crate::bars::{self, BarId, BarsDoNotFit};
 use crate::blockers::{Blocker, Facts};
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::{ClockError, ClockStatus};
+use crate::config_space::Bar;
 use crate::control::{
     Control, ControlEnd, DelayStatistics, Event, Limits, ResetReason, VcpuThread,
 };
@@ -146,9 +147,22 @@ impl Start {
 
     /// The layout of a VM with `ram` bytes of RAM.
     fn address_map(&self, host: &Host, ram: u64) -> Result<AddressMap, MachineError> {
+        Ok(self.address_map_with(ram, self.address_bits(host)?)?)
+    }
+
+    /// The number of physical address bits that the guest gets on this host.
+    fn address_bits(&self, host: &Host) -> Result<u32, VmError> {
         match self {
-            Self::Kernel(_) => Ok(AddressMap::direct_boot(ram, host.guest_address_bits()?)?),
-            Self::Firmware(_) => Firmware::address_map(host, ram),
+            Self::Kernel(_) => host.guest_address_bits(),
+            Self::Firmware(_) => host.uefi_address_bits(),
+        }
+    }
+
+    /// As [`Self::address_map`], for a guest with these bits.
+    fn address_map_with(&self, ram: u64, bits: u32) -> Result<AddressMap, LayoutError> {
+        match self {
+            Self::Kernel(_) => AddressMap::direct_boot(ram, bits),
+            Self::Firmware(_) => AddressMap::uefi(ram, bits),
         }
     }
 
@@ -189,13 +203,30 @@ impl Start {
         }
     }
 
-    /// Gives the BARs their addresses, unless the guest starts with that. All devices must be there.
+    /// Gives the BARs their addresses, unless the guest starts with that. Fails if they do not fit.
+    /// All devices must be there.
     fn configure(&self, root: &PciRoot, map: &AddressMap) -> Result<(), BarsDoNotFit> {
         match self {
             Self::Kernel(_) => root.configure(map),
-            // It chooses all addresses itself and expects the bus as after a reset (S-K3).
-            Self::Firmware(_) => Ok(()),
+            // It chooses all addresses itself and expects the bus as after a reset (S-K3). Here is
+            // only the check that it can (S-F4).
+            Self::Firmware(_) => bars::assign(&root.bars(), &map.pci_windows()).map(drop),
         }
+    }
+
+    /// The most RAM, but less than in `map`, with which these BARs fit on this host.
+    fn most_ram(&self, host: &Host, map: &AddressMap, bars: &[(BarId, Bar)]) -> Option<u64> {
+        let bits = self.address_bits(host).ok()?;
+        let mut last = map.pci_windows();
+        ram_before_changes(map.ram_size()).find(|&ram| {
+            let Ok(map) = self.address_map_with(ram, bits) else {
+                return false;
+            };
+            let windows = map.pci_windows();
+            // Many sizes have the same ones.
+            let is_new = windows != std::mem::replace(&mut last, windows);
+            is_new && bars::assign(bars, &windows).is_ok()
+        })
     }
 
     /// Prepares the RAM and all vCPUs of a new VM for the start. The devices must be complete.
@@ -2304,7 +2335,15 @@ impl Plan {
             .boot
             .attach(&self.identity, vm, &vcpus, &mut root, &mut editor)?;
         (self.add_devices)(vm, &mut root, &mut editor)?;
-        self.boot.configure(&root, &self.map)?;
+        self.boot.configure(&root, &self.map).map_err(|error| {
+            // A restored VM keeps its RAM.
+            let is_new = self.origin.is_none();
+            let most_ram = is_new.then(|| self.boot.most_ram(&self.host, &self.map, &root.bars()));
+            BarsDoNotFit {
+                most_ram: most_ram.flatten(),
+                ..error
+            }
+        })?;
         root.attach(&mut editor)?;
         self.boot.load(&self.identity, id, vm, &mut vcpus)?;
         // It never changes, so nobody has to ask for it while the VM runs.
