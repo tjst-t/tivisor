@@ -31,7 +31,7 @@ use tivisor::virtio::{Disk, DiskOptions};
 use super::descriptors::send_descriptors;
 use super::power_off::{Files, send, try_wait_for, wait_for};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED};
-use super::state::{add_socket, make_pipe, write_to_reader};
+use super::state::{add_socket, connect_before_the_kernel, make_pipe, write_to_reader};
 use super::*;
 
 /// The test below that is the process.
@@ -3008,20 +3008,15 @@ fn a_request_after_the_power_is_off_does_not_shorten_the_wait_for_the_output() {
 /// Nobody reads the messages, so the process waits at its end, and the API can still tell why.
 #[test]
 fn the_status_tells_that_the_main_thread_has_panicked() {
-    let files = Files::new("main-panics", &boot::bzimage(panic_main()));
+    let files = Files::new("main-panics", b"");
     files.add(MOMENT, b"Running");
     let (_directory, socket) = add_socket(&files);
-    let (_errors, full) = full_pipe();
-    let _process = Process::start(PROCESS, files.0.as_os_str(), Stdio::null(), full.into());
+    // The socket is removed before the process waits, so this needs a connection from before. The
+    // process gets the kernel only then.
+    let (_process, _errors, client) = connect_before_the_kernel(&files, &socket);
+    write_to_reader(&files.0.join("kernel"), &boot::bzimage(panic_main()));
+    let mut client = BufReader::new(client);
     let start = Instant::now();
-    let mut client = loop {
-        match connect(&socket) {
-            Ok(client) => break client,
-            Err(e) => assert!(start.elapsed() < TIMEOUT, "{e}"),
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
-    // The socket is removed before that wait, so this needs a connection from before.
     let mut status = String::new();
     while !status.contains(ENDED) {
         assert!(start.elapsed() < TIMEOUT, "{status}");

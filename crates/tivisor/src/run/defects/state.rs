@@ -42,6 +42,42 @@ pub(super) fn write_to_reader(pipe: &Path, data: &[u8]) {
     writer.unwrap().write_all(data).unwrap();
 }
 
+/// Starts the process, which has a named pipe as its kernel, and connects to its API. It cannot get
+/// further before [`write_to_reader`] gives it the kernel.
+///
+/// Nobody reads the messages from then on, and the pipe for them is full. So the process waits at
+/// its end, as long as the test keeps the reader.
+#[track_caller]
+pub(super) fn connect_before_the_kernel(
+    files: &Files,
+    socket: &Path,
+) -> (Process, io::PipeReader, UnixStream) {
+    files.replace("kernel", make_pipe);
+    let (mut errors, writer) = io::pipe().unwrap();
+    let stderr = writer.try_clone().unwrap().into();
+    let mut process = Process::start(PROCESS, files.0.as_os_str(), Stdio::null(), stderr);
+    let start = Instant::now();
+    let client = loop {
+        // Before the attempt to connect, because an ended process has no socket.
+        let end = process.0.try_wait().unwrap();
+        let error = match UnixStream::connect(socket) {
+            Ok(client) => break client,
+            Err(error) => error,
+        };
+        if let Some(status) = end {
+            drop(writer);
+            let mut messages = String::new();
+            errors.read_to_string(&mut messages).unwrap();
+            panic!("the process has ended before the test had a connection: {status}\n{messages}");
+        }
+        assert!(start.elapsed() < TIMEOUT, "the socket: {error}");
+        thread::sleep(Duration::from_millis(1));
+    };
+    fill(&writer);
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    (process, errors, client)
+}
+
 /// Asks again if the host is too busy to answer the client in its time, until `timeout` is over.
 fn status(socket: &Path, timeout: Duration) -> Result<String, client::ClientError> {
     let start = Instant::now();
@@ -94,19 +130,7 @@ fn the_status_tells_that_the_guest_was_asked_to_turn_its_power_off() {
 fn the_status_tells_why_there_is_no_vm() {
     let files = Files::new("no-vm", b"");
     let (_directory, socket) = add_socket(&files);
-    // The process reads the kernel when the test has its connection.
-    files.replace("kernel", make_pipe);
-    let kernel = files.0.join("kernel");
-    let (_errors, full) = full_pipe();
-    let _process = Process::start(PROCESS, files.0.as_os_str(), Stdio::null(), full.into());
-
-    let mut client = None;
-    wait_until("the socket", || {
-        client = UnixStream::connect(&socket).ok();
-        client.is_some()
-    });
-    let client = client.unwrap();
-    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let (_process, _errors, client) = connect_before_the_kernel(&files, &socket);
     let mut client = BufReader::new(client);
     let mut status = move || {
         let request = b"{\"method\":\"io.github.tjst-t.tivisor.vm0.GetStatus\"}\0";
@@ -118,7 +142,7 @@ fn the_status_tells_why_there_is_no_vm() {
     let first = status();
     assert!(first.contains(r#""state":"creating""#), "{first}");
     // The message has an advice, which is on a line of its own.
-    write_to_reader(&kernel, &[b'x'; 4096]);
+    write_to_reader(&files.0.join("kernel"), &[b'x'; 4096]);
     let mut last = String::new();
     wait_until("the VM has ended", || {
         last = status();

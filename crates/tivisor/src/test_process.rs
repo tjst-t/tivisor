@@ -1,8 +1,10 @@
 //! Runs a test in a process of its own, because it changes the whole process or ends it.
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
@@ -99,15 +101,23 @@ impl Drop for Process {
 /// A pipe that has no room. Whoever writes to it has to wait.
 pub fn full_pipe() -> (io::PipeReader, io::PipeWriter) {
     let (reader, writer) = io::pipe().unwrap();
-    let set_flags = |flags: libc::c_int| {
-        // SAFETY: the call has no memory operand.
-        let result = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
-        assert_eq!(result, 0);
-    };
-    set_flags(libc::O_NONBLOCK);
-    while (&writer).write(b"x").is_ok() {}
-    set_flags(0);
+    fill(&writer);
     (reader, writer)
+}
+
+/// Writes to the pipe until it has no room. Another process can have it already, because this does
+/// not change the flags that all copies of a descriptor share.
+pub fn fill(pipe: &io::PipeWriter) {
+    let mut again = File::options();
+    again.write(true).custom_flags(libc::O_NONBLOCK);
+    let again = again.open(format!("/proc/self/fd/{}", pipe.as_raw_fd()));
+    let mut again = again.unwrap();
+    let error = loop {
+        if let Err(error) = again.write(b"x") {
+            break error;
+        }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
 }
 
 /// Reads until all writers are gone.

@@ -16,7 +16,7 @@ use tivisor::vm::RamAllocation;
 
 use super::*;
 use crate::disk_file::DiskKind;
-use crate::test_process::{Process, TIMEOUT, VARIABLE, full_pipe, read};
+use crate::test_process::{Process, TIMEOUT, VARIABLE, fill, full_pipe, read};
 
 #[macro_use]
 #[path = "../../tests/common/mod.rs"]
