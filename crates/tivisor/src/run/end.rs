@@ -30,7 +30,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::{self, IfNotRun, LastState, Others, Ownership, Ready};
+use super::ownership::{self, IfNotRun, LastState, Left, Others, Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -600,6 +600,23 @@ impl Interruption {
         }
     }
 
+    /// The main thread could not write that the VM is in use. If the record is as before, whoever decides
+    /// how the process ends from now on tells what that means: the error of the main thread has it, and a
+    /// signal does. If that is decided already, nobody reports the error, so this tells it.
+    pub(super) fn not_begun(&mut self, record: Left, messages: &Output) {
+        match record {
+            Left::AsBefore if self.is_over() => self.tell_if_not_run(messages),
+            Left::AsBefore => {}
+            Left::Unknown => {
+                // The record can also be as before, and then accept the others.
+                if let Some(others) = self.if_not_run.take().and_then(IfNotRun::others) {
+                    others.warn(messages);
+                }
+            }
+            Left::ByOthers => self.if_not_run = None,
+        }
+    }
+
     /// Continues with the request to the guest.
     fn ask_guest(&mut self, messages: &Output) {
         let has_ended = self.has_panicked() || self.is_over();
@@ -852,9 +869,12 @@ pub(super) fn begin_record(
     };
     #[cfg(test)]
     super::defects::before_record(interruption);
-    // An error has what the user has to know, which depends on what has failed.
-    let forget = || lock(interruption).if_not_run = None;
-    ownership.begin(ready, forget, messages)
+    let fails = |record| {
+        let mut interruption = lock(interruption);
+        interruption.not_begun(record, messages);
+        interruption
+    };
+    ownership.begin(ready, fails, messages)
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients
@@ -898,6 +918,23 @@ pub(super) fn finish(
         Some(outcome) if !shared.has_panicked() => outcome.code,
         _ => EXIT_FAILED,
     })
+}
+
+/// The thread for signals ends the process now, and has waited for the main thread. Warns if that has
+/// not written how the VM has ended.
+pub(super) fn warn_about_record(interruption: &Mutex<Interruption>, messages: &Output) {
+    let (ownership, (last_state, others)) = {
+        let mut interruption = lock(interruption);
+        // With the lock, because the main thread can fail to write at this moment.
+        if !interruption.ownership.is_in_use() {
+            return;
+        }
+        let data = interruption.data_for_disks();
+        // The user learns it now, and not from the main thread again.
+        interruption.if_not_run = None;
+        (interruption.ownership.clone(), data)
+    };
+    ownership.warn_in_use(last_state, others, messages);
 }
 
 /// The system calls of the thread `signals`.
@@ -964,8 +1001,7 @@ pub(super) fn handle_signals(
                 ownership.wait();
             }
             if ends_now {
-                let last_state = || lock(&shared).data_for_disks();
-                ownership.warn_if_in_use(last_state, &messages);
+                warn_about_record(&shared, &messages);
             }
             if ends_now
                 && let Some(code) = finish(&shared, socket.as_ref(), &messages, SIGNAL_TIMEOUT)

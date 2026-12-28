@@ -136,7 +136,7 @@ impl Others {
     }
 
     /// If nobody knows what the record says now.
-    fn warn(self, messages: &Output) {
+    pub(super) fn warn(self, messages: &Output) {
         messages.message(&format!("warning: {}", self.advice()));
     }
 
@@ -483,8 +483,8 @@ impl Ready {
         as_before(self.if_not_run, error)
     }
 
-    /// Writes that the VM is in use. The error is a message for the user.
-    fn begin(self, messages: &Output) -> Result<InUse, String> {
+    /// Writes that the VM is in use.
+    fn begin(self, messages: &Output) -> Result<InUse, NotBegun> {
         let Self {
             path,
             store,
@@ -505,29 +505,49 @@ impl Ready {
     }
 }
 
-/// What the user has to know if [`Ready::begin`] fails.
+/// Why [`Ready::begin`] has failed.
+struct NotBegun {
+    /// The message for the user.
+    error: String,
+    record: Left,
+}
+
+/// What is known about the record after [`Ready::begin`] has failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Left {
+    /// It is as this process has read it.
+    AsBefore,
+    /// It can also say that the VM is in use.
+    Unknown,
+    /// Somebody else has changed or removed it.
+    ByOthers,
+}
+
+/// What the user has to know if [`Ready::begin`] fails. `Interruption::not_begun` tells what follows if
+/// the record is not certain.
 fn not_begun(
     path: &Path,
     e: &OwnershipError,
     if_not_run: Option<IfNotRun>,
     messages: &Output,
-) -> String {
+) -> NotBegun {
+    let is_unknown = matches!(e, OwnershipError::Unknown(_));
+    let record = match is_change_by_others(e) {
+        true => Left::ByOthers,
+        false if is_unknown => Left::Unknown,
+        false => Left::AsBefore,
+    };
     let error = format!("--ownership {path:?}: {e}");
-    if let OwnershipError::Unknown(_) = e {
+    let error = if is_unknown {
         // At once, because nobody reports the error if a signal ends the process now.
         warn_of_error(path, e, messages);
-        // The record can also be as before, and then accept the others.
-        if let Some(others) = if_not_run.and_then(IfNotRun::others)
-            && !is_change_by_others(e)
-        {
-            others.warn(messages);
-        }
-        return error;
-    }
-    if e.is_removed() {
-        return format!("{error}\nhint: {REMOVED}");
-    }
-    as_before(if_not_run.filter(|_| !is_change_by_others(e)), error)
+        error
+    } else if e.is_removed() {
+        format!("{error}\nhint: {REMOVED}")
+    } else {
+        as_before(if_not_run.filter(|_| record == Left::AsBefore), error)
+    };
+    NotBegun { error, record }
 }
 
 /// This is no part of the error, as every other advice.
@@ -727,8 +747,6 @@ impl Ownership {
     fn set(&self, stage: Stage) -> Stage {
         let last = std::mem::replace(&mut *self.lock(), stage);
         self.0.changed.notify_all();
-        #[cfg(test)]
-        tests::after_change(self);
         last
     }
 
@@ -744,25 +762,32 @@ impl Ownership {
 
     /// See [`Ready::begin`]. [`Self::announce`] comes first.
     ///
-    /// After an error, the record can be as before or not, and only the error tells what the user has to
-    /// know. So `forget` has to take back what a signal would tell about a VM without a use of the
-    /// record. This calls it before [`Self::is_unused`] is true again.
-    pub(super) fn begin(
+    /// After an error, `fails` learns what is known about the record. What it returns is kept until
+    /// [`Self::is_in_use`] is false. With the lock of whoever ends the process, nobody can act between
+    /// the two.
+    pub(super) fn begin<T>(
         &self,
         ready: Ready,
-        forget: impl FnOnce(),
+        fails: impl FnOnce(Left) -> T,
         messages: &Output,
     ) -> Result<(), String> {
         assert!(self.is_in_use(), "it was not announced");
+        #[cfg(test)]
+        tests::reach(tests::Moment::Begins);
         match ready.begin(messages) {
             Ok(in_use) => {
                 self.set(Stage::Running(in_use));
                 Ok(())
             }
-            Err(e) => {
-                forget();
+            Err(NotBegun { error, record }) => {
+                let kept = fails(record);
+                #[cfg(test)]
+                tests::reach(tests::Moment::Fails);
                 self.set(Stage::Unused);
-                Err(e)
+                drop(kept);
+                #[cfg(test)]
+                tests::reach(tests::Moment::HasFailed);
+                Err(error)
             }
         }
     }
@@ -855,22 +880,20 @@ impl Ownership {
     }
 
     /// Tells the user what follows if the process ends although the main thread has not written how the
-    /// VM has ended. Only if that is so, which is after [`Self::wait`] has taken too long. `last_state`
-    /// tells which saved data the disks still fit to, and which others the record can still have.
-    pub(super) fn warn_if_in_use(
+    /// VM has ended. Only if [`Self::is_in_use`] is still true after [`Self::wait`], which has then taken
+    /// too long. The other arguments tell which saved data the disks still fit to, and which others the
+    /// record can still have.
+    pub(super) fn warn_in_use(
         &self,
-        last_state: impl FnOnce() -> (Option<LastState>, Option<Others>),
+        last_state: Option<LastState>,
+        others: Option<Others>,
         messages: &Output,
     ) {
-        if !self.is_in_use() {
-            return;
-        }
         let Some(path) = self.0.path.get() else {
             return;
         };
         let reason = "the process ends before the record says how the VM has ended";
         warn(path, &reason, messages);
-        let (last_state, others) = last_state();
         advise(last_state, others, messages);
     }
 }
@@ -909,6 +932,7 @@ mod tests {
     use std::fs;
     use std::io::Read;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
 
     use tivisor::host::Host;
     use tivisor::machine::Machine;
@@ -924,17 +948,25 @@ mod tests {
 
     type Hook = Box<dyn FnOnce()>;
 
-    thread_local! {
-        /// What another thread does as soon as the record is unused again.
-        static ONCE_UNUSED: Cell<Option<Hook>> = const { Cell::new(None) };
+    /// When another thread can act while the main thread writes that the VM is in use.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// Nothing is written yet.
+        Begins,
+        /// That was not possible, but the stage does not tell it yet.
+        Fails,
+        /// The stage tells it.
+        HasFailed,
     }
 
-    /// Another thread can see the new stage.
-    pub(super) fn after_change(ownership: &Ownership) {
-        if ownership.is_unused()
-            && let Some(hook) = ONCE_UNUSED.take()
-        {
-            hook();
+    thread_local! {
+        static HOOK: Cell<Option<(Moment, Hook)>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn reach(moment: Moment) {
+        match HOOK.take() {
+            Some((wanted, hook)) if wanted == moment => hook(),
+            hook => HOOK.set(hook),
         }
     }
 
@@ -1026,7 +1058,7 @@ mod tests {
             assert!(!self.1.is_in_use());
             self.1.announce(&ready);
             assert!(self.1.is_in_use());
-            self.1.begin(ready, || (), &self.2).unwrap();
+            self.1.begin(ready, |_| (), &self.2).unwrap();
             self.is(Usage::InUse, true);
         }
 
@@ -1245,12 +1277,13 @@ mod tests {
                 interruption.if_not_run = Some(text);
                 let interruption = Arc::new(Mutex::new(interruption));
                 let (shared, messages) = (Arc::clone(&interruption), vm.2.clone());
-                ONCE_UNUSED.set(Some(Box::new(move || {
+                let act = move || {
                     let mut shared = shared.lock().unwrap();
                     shared.cause = Some(cause);
                     assert!(shared.signal(libc::SIGINT, &messages));
                     messages.message("ends now");
-                })));
+                };
+                HOOK.set(Some((Moment::HasFailed, Box::new(act))));
                 let ready = Mutex::new(Some(ready));
                 end::begin_record(&interruption, &ready, &vm.2).unwrap_err();
                 let messages = vm.messages(reader);
@@ -1259,6 +1292,74 @@ mod tests {
                     !messages.contains("this attempt has not run the guest"),
                     "{messages}"
                 );
+            }
+        }
+    }
+
+    /// The record cannot be written, and at the same time, a second signal ends the process. Whichever
+    /// thread is first, the user learns once which saved data may not fit to the disks.
+    #[test]
+    fn a_signal_at_any_moment_of_a_failure_does_not_hide_which_saved_data_may_not_fit() {
+        let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        for moment in [Moment::Begins, Moment::Fails, Moment::HasFailed] {
+            for is_late in [false, true] {
+                for cause in [Cause::Signal(libc::SIGTERM), Cause::Terminate] {
+                    let other = SavedId::random().unwrap();
+                    let name = format!("both-{moment:?}-{is_late}-{cause:?}");
+                    let (vm, ready, reader) = Vm::prepared_with(
+                        &name,
+                        Usage::Stopped,
+                        Claim::RolledBack(Rollback::ALL),
+                        Some(other),
+                        Some(SavedId::random().unwrap()),
+                    );
+                    vm.block();
+                    let mut interruption = Interruption::default();
+                    interruption.ownership = vm.1.clone();
+                    interruption.machine = Some(machine.handle());
+                    interruption.if_not_run = ready.if_not_run;
+                    interruption.is_restored = true;
+                    let interruption = Arc::new(Mutex::new(interruption));
+                    // What the thread for signals does.
+                    let (shared, messages) = (Arc::clone(&interruption), vm.2.clone());
+                    let decide = move || {
+                        // The main thread can have the lock, and then this thread is later.
+                        let Ok(mut shared) = shared.try_lock() else {
+                            return false;
+                        };
+                        shared.cause = Some(cause);
+                        assert!(shared.signal(libc::SIGINT, &messages));
+                        true
+                    };
+                    let (shared, messages) = (Arc::clone(&interruption), vm.2.clone());
+                    let warn = move || end::warn_about_record(&shared, &messages);
+                    let is_decided = Rc::new(Cell::new(false));
+                    let (for_hook, decides, warns) =
+                        (Rc::clone(&is_decided), decide.clone(), warn.clone());
+                    let act = move || {
+                        for_hook.set(decides());
+                        if for_hook.get() && is_late {
+                            // The main thread has taken too long.
+                            warns();
+                        }
+                    };
+                    HOOK.set(Some((moment, Box::new(act))));
+                    let ready = Mutex::new(Some(ready));
+                    let error = end::begin_record(&interruption, &ready, &vm.2).unwrap_err();
+                    if !is_decided.get() {
+                        assert!(decide());
+                    }
+                    if !(is_decided.get() && is_late) {
+                        warn();
+                    }
+                    // The main thread only reports the error if nothing was decided.
+                    assert!(interruption.lock().unwrap().is_over());
+                    assert!(error.contains(&if_set_back(other, true)), "{error}");
+                    vm.2.message("the end");
+                    let text = vm.messages(reader);
+                    let count = text.matches(&if_set_back(other, true)).count();
+                    assert_eq!(count, 1, "{name}: {text}");
+                }
             }
         }
     }
@@ -1276,7 +1377,7 @@ mod tests {
                 _ => vm.block(),
             }
             vm.1.announce(&ready);
-            let error = vm.1.begin(ready, || (), &vm.2).unwrap_err();
+            let error = vm.1.begin(ready, |_| (), &vm.2).unwrap_err();
             assert_eq!(error.contains(STILL_USABLE), !is_changed, "{error}");
         }
     }
@@ -1341,12 +1442,8 @@ mod tests {
             let is_as_before = !is_unknown && !is_change;
             let (reader, writer) = io::pipe().unwrap();
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
-            let text = not_begun(
-                Path::new("d"),
-                &error,
-                Some(IfNotRun::StillUsable),
-                &messages,
-            );
+            let last = Some(IfNotRun::StillUsable);
+            let text = not_begun(Path::new("d"), &error, last, &messages).error;
             messages.message("the end");
             let told = read(&messages, reader);
             let is_removed = error.is_removed();
@@ -1364,17 +1461,39 @@ mod tests {
                 is_restore: true,
             };
             let last = Some(IfNotRun::OthersAreLast(others));
-            let text = not_begun(Path::new("d"), &error, last, &messages);
-            messages.message(&text);
+            let failure = not_begun(Path::new("d"), &error, last, &messages);
+            let text = |is_over: bool| {
+                let (reader, writer) = io::pipe().unwrap();
+                let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+                let mut interruption = Interruption::default();
+                interruption.if_not_run = last;
+                if is_over {
+                    interruption.decide(Outcome::not_created("a test"));
+                }
+                interruption.not_begun(failure.record, &messages);
+                if !is_over {
+                    messages.message(&failure.error);
+                }
+                if is_over || !is_as_before {
+                    // A signal that comes later has nothing to add.
+                    interruption.tell_if_not_run(&messages);
+                }
+                messages.message("the end");
+                read(&messages, reader)
+            };
             messages.message("the end");
-            let told = read(&messages, reader);
-            let count = told.matches(&if_set_back(others.id, true)).count();
-            assert_eq!(count, usize::from(!is_change), "{told}");
-            assert_eq!(
-                told.contains("When it read the ownership record"),
-                is_as_before,
-                "{told}"
-            );
+            let at_once = read(&messages, reader);
+            assert!(!at_once.contains("If the disks are from"), "{at_once}");
+            // Also if the end is decided, and nobody reports the error.
+            for told in [false, true].map(text) {
+                let count = told.matches(&if_set_back(others.id, true)).count();
+                assert_eq!(count, usize::from(!is_change), "{told}");
+                assert_eq!(
+                    told.contains("When it read the ownership record"),
+                    is_as_before,
+                    "{told}"
+                );
+            }
         }
     }
 
@@ -1496,7 +1615,7 @@ mod tests {
                     "not begun" => {
                         vm.block();
                         vm.1.announce(&ready);
-                        vm.2.message(&vm.1.begin(ready, || (), &vm.2).unwrap_err());
+                        vm.2.message(&vm.1.begin(ready, |_| (), &vm.2).unwrap_err());
                     }
                     _ => {
                         vm.begin(ready);
