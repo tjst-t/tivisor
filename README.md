@@ -84,6 +84,7 @@ tivisor check
 | [Management API](docs/management-api.md) | Status, events, pause, restart, and the socket for other programs |
 | [VMs as services of systemd](docs/systemd.md) | A user, limits and a service for each VM |
 | [Changelog](CHANGELOG.md) | What each version changes |
+| [Security](SECURITY.md) | How to report a vulnerability, and what TiVisor protects |
 | [Tests](docs/testing.md), [releases](docs/releasing.md) | For developers |
 
 ## Design

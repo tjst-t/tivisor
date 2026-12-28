@@ -126,7 +126,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 files=$work/$name
 mkdir "$files" "$files/bin"
-git archive --output "$work/source.tar" "$commit" README.md CHANGELOG.md LICENSE NOTICE \
+git archive --output "$work/source.tar" "$commit" README.md CHANGELOG.md SECURITY.md LICENSE NOTICE \
     docs/spec ':(glob)docs/*.md' examples scripts/build-firmware.sh scripts/try-ubuntu.sh
 tar -x -C "$files" -f "$work/source.tar"
 cp "$program" "$files/bin/tivisor"
