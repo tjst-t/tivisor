@@ -10,6 +10,7 @@ UEFI、Secure Boot、TPM 2.0、ACPI、SMBIOS、BIOS、カーネルの直接起�
 | [04-ownership-record.md](04-ownership-record.md) | 実行権と世代の記録の形式、API、1 台用の実装 | 実装に合わせて書いている。電源断は未確認 |
 | [05-uefi-linux.md](05-uefi-linux.md) | 最初の公開版の UEFI の範囲、いまの実装との差、実装の順番、確かめた結果 | 実装済み。ビルド済みの像の配布は決めていない |
 | [06-variable-service.md](06-variable-service.md) | UEFI 変数を守って保存するプロセスの設計と、タスクの分割案 | 提案。まだ実装していない |
+| [07-variable-interface.md](07-variable-interface.md) | 変数の装置のレジスター、要求の形、通知の順番と、TiVisor での扱い | 事実はソースを読んで調べた。像では未確認。扱いは提案 |
 
 ソースを読む担当と、仕様書と設計案を書く担当を分けた。どの文書にもソースコードは引用していない。
 
