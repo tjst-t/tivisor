@@ -671,36 +671,41 @@ fn a_vm_with_older_generations_is_not_recorded_as_stopped() {
     let number = 0x0102;
     let at_start = generation(number, 5, b"x");
     let directory = TestDirectory::new();
-    let foreign = Refusal::ForeignGeneration(generation(number - 1, 9, b"x"));
+    let foreign = |kind| Refusal::ForeignGeneration {
+        kind,
+        generation: generation(number - 1, 9, b"x"),
+        owner: number,
+    };
     let other = Generation {
         store: StoreId::from_bytes([1; 16]),
         ..generation(number, 6, b"y")
     };
-    let other_store = Refusal::OtherStore {
-        recorded: at_start.clone(),
-        found: other.clone(),
+    let found = other.clone();
+    let other_store = |kind| {
+        Refusal::OtherStore(Box::new(OtherStore {
+            kind,
+            recorded: at_start.clone(),
+            found: found.clone(),
+            prepared: Vec::new(),
+            owner: number,
+        }))
     };
-    for (recorded, last, refusal) in [
+    let at_end = |_| Refusal::RolledBackAtEnd;
+    type Expected<'a> = Option<&'a dyn Fn(StoreKind) -> Refusal>;
+    let cases: [(_, _, Expected<'_>); 7] = [
         (&at_start, Some(at_start.clone()), None),
         (&at_start, Some(generation(number, 6, b"y")), None),
-        (
-            &at_start,
-            Some(generation(number, 4, b"x")),
-            Some(Refusal::RolledBackAtEnd),
-        ),
-        (
-            &at_start,
-            Some(generation(number, 5, b"y")),
-            Some(Refusal::RolledBackAtEnd),
-        ),
-        (&at_start, None, Some(Refusal::RolledBackAtEnd)),
-        (&at_start, Some(other), Some(other_store)),
+        (&at_start, Some(generation(number, 4, b"x")), Some(&at_end)),
+        (&at_start, Some(generation(number, 5, b"y")), Some(&at_end)),
+        (&at_start, None, Some(&at_end)),
+        (&at_start, Some(other), Some(&other_store)),
         (
             &generation(number - 1, 8, b"x"),
             Some(generation(number - 1, 9, b"x")),
-            Some(foreign),
+            Some(&foreign),
         ),
-    ] {
+    ];
+    for (recorded, last, refusal) in cases {
         for is_tpm in [false, true] {
             // The other one is always correct.
             let generations = |generation: Option<Generation>| match is_tpm {
@@ -737,7 +742,11 @@ fn a_vm_with_older_generations_is_not_recorded_as_stopped() {
                 }) => Some(refusal),
                 Err(e) => panic!("{e:?}"),
             };
-            assert_eq!(found, refusal, "{last:?}");
+            let kind = match is_tpm {
+                false => StoreKind::Variables,
+                true => StoreKind::Tpm,
+            };
+            assert_eq!(found, refusal.map(|refusal| refusal(kind)), "{last:?}");
             let expected = match found {
                 None => Contents {
                     generations: last,

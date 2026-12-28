@@ -18,14 +18,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tivisor::ownership::{
-    self, Cause, Claim, FileStore, Generations, HostId, OwnershipError, Prepared, Refusal,
-    RestoredFrom, Rollback, RunLock, StartRequest, Started, StoreError, Unverified,
+    self, Cause, Claim, FileStore, Generations, HostId, OwnershipError, Prepared, RestoredFrom,
+    Rollback, RunLock, StartRequest, Started, StoreError, Unverified,
 };
 use tivisor::saved::SavedId;
 use tivisor::vmgenid::{GenerationId, OnRestore};
 
 use super::limit;
 use crate::output::Output;
+
+mod hints;
 
 /// How long the process waits at its end, for the I/O that the host has not finished, and for others
 /// that change the record. A disk that takes nothing for longer can still delay it.
@@ -339,7 +341,7 @@ impl Opened {
             new_generation_id: new.to_bytes(),
         };
         let prepared = ownership::prepare(&store, lock, &request)
-            .map_err(|e| format!("--ownership {path:?}: {}", describe(&e)))?;
+            .map_err(|e| format!("--ownership {path:?}: {}", hints::describe(&e, &request)))?;
         // Nobody knows whether there are any (5.1).
         let loses_saved_data = prepared.start().problems.unverified && restored.is_none();
         let given = restored.map(|restored| restored.id);
@@ -358,75 +360,6 @@ impl Opened {
             if_not_run,
             prepared,
         })
-    }
-}
-
-/// For the hints about UEFI variables.
-const CHOOSE: &str = "choose them with tivisor ownership set-variables, with the revision that tivisor \
-                      ownership show prints, and start the VM again";
-const NEW_NUMBERS: &str = "If the first number of the store is larger than the owner number of the \
-                           record, that is refused too: then tivisor-variables create --from makes a \
-                           new store, which needs a new ownership record";
-
-/// What the user can do about it. The names of the arguments only exist here.
-fn describe(error: &OwnershipError) -> String {
-    let OwnershipError::Refused(refusal) = error else {
-        return error.to_string();
-    };
-    match refusal {
-        // It does not help to print the names, which are no names that anybody knows.
-        Refusal::NotOwner(_) => "the VM belongs to another host, or the machine ID of this host \
-                                 has changed\nhint: never start it here if it can still run on the \
-                                 other host. If it is certain that it cannot, create a new record in \
-                                 another directory. The new record knows nothing about saved data. If \
-                                 the VM was saved when it ended last, restore it before any tivisor \
-                                 run, or what was in its memory is lost. That needs \
-                                 --ownership-claim rolled-back, which is only right if the disks are \
-                                 still as they were at the save, or were set back to it"
-            .into(),
-        Refusal::NoRecord => "the directory has no ownership record\nhint: tivisor ownership \
-                              create creates a new directory with a record"
-            .into(),
-        Refusal::HasSavedState(_) => format!(
-            "{refusal}\nhint: to continue the VM, use tivisor restore with the directory of these \
-             saved data and --ownership-claim continues, if nobody has changed its disks since \
-             then. To give them up and start the VM without \
-             them, use --ownership-claim rolled-back: what was in the memory of the guest is then \
-             lost, as after a power cut, and these saved data cannot be used with these disks any \
-             more"
-        ),
-        // Setting the disks back would lose this newer state.
-        Refusal::NotLastState { last: Some(_), .. } => format!(
-            "{refusal}\nhint: to continue the VM, use tivisor restore with the directory of those \
-             saved data; for all others, it says this again and changes nothing. Only to give that \
-             state up: {SET_BACK}"
-        ),
-        Refusal::NotLastState { .. } => format!("{refusal}\nhint: {SET_BACK}"),
-        // The next three are only for a VM that keeps its UEFI variables. Older keys and an older
-        // revocation list can be the right ones after a rollback, but nobody may use them by mistake.
-        // The usual reason is a wrong path, so this must not sound as if it was enough to choose.
-        Refusal::OtherStore { .. } => format!(
-            "{refusal}\nhint: use the store that belongs to this ownership record. The most likely \
-             reason is that this one belongs to another VM, or was replaced by a new one. Only if this \
-             VM has a new store on purpose, {CHOOSE}. If the VM was saved, tivisor restore can also \
-             create a new store from the saved data. {NEW_NUMBERS}"
-        ),
-        Refusal::ForeignGeneration(_) => format!(
-            "{refusal}\nhint: make sure that the VM does not run on another host, and that the ownership \
-             record is the current one and not an older copy. Only if this is certain, {CHOOSE}. \
-             {NEW_NUMBERS}"
-        ),
-        Refusal::ChooseVariables(unclear) if unclear.is_chosen => format!(
-            "{refusal}\nhint: use the store that has the chosen ones, for example the copy that they \
-             were chosen for. An older generation in a store that also has newer ones cannot be used: \
-             tivisor-variables change --recover makes a new one of it. If other ones are right, {CHOOSE}"
-        ),
-        Refusal::ChooseVariables(_) => format!(
-            "{refusal}\nhint: find out which of them belong to the disks. If somebody has changed the \
-             keys while the VM was stopped, only the ones that no VM has used have this change. Then \
-             {CHOOSE}. The next start removes the others that no VM has used"
-        ),
-        _ => refusal.to_string(),
     }
 }
 
@@ -962,10 +895,7 @@ mod tests {
 
     use tivisor::host::Host;
     use tivisor::machine::Machine;
-    use tivisor::ownership::{
-        Contents, Generation, GenerationNumber, Owner, Record, RecordStore, StoreId,
-        UnclearVariables, Usage,
-    };
+    use tivisor::ownership::{Contents, Owner, Record, RecordStore, Refusal, Usage};
 
     use super::super::defects::prepared::config;
     use super::super::end::{self, Cause, Interruption, Outcome};
@@ -1002,72 +932,6 @@ mod tests {
         let mut text = [0; 1 << 16];
         let length = reader.read(&mut text).unwrap();
         String::from_utf8_lossy(&text[..length]).into()
-    }
-
-    #[test]
-    fn whoever_has_to_choose_variables_sees_all_of_them() {
-        let generation = |store: u8, owner, sequence| Generation {
-            store: StoreId::from_bytes([store; 16]),
-            number: GenerationNumber { owner, sequence },
-            hash: vec![sequence as u8; 2],
-        };
-        let text = |refusal| describe(&OwnershipError::Refused(refusal));
-        let ours = "abababababababababababababababab";
-        for is_chosen in [false, true] {
-            let text = text(Refusal::ChooseVariables(Box::new(UnclearVariables {
-                is_chosen,
-                recorded: Some(generation(0xab, 5, 0x10)),
-                found: Some(generation(0xab, 4, 0x20)),
-                prepared: vec![generation(0xab, 5, 0x30), generation(0xab, 5, 0x40)],
-            })));
-            for expected in [
-                &format!("record has {ours}:0000000000000005-0000000000000010:1010,"),
-                &format!("would use {ours}:0000000000000004-0000000000000020:2020 "),
-                &format!("no VM has used {ours}:0000000000000005-0000000000000030:3030 yet"),
-                &format!("no VM has used {ours}:0000000000000005-0000000000000040:4040 yet"),
-                "tivisor ownership set-variables",
-            ] {
-                assert!(text.contains(expected), "{expected:?} is not in {text:?}");
-            }
-            assert_eq!(text.contains("somebody has chosen"), is_chosen, "{text}");
-            assert_eq!(text.contains("--recover"), is_chosen, "{text}");
-        }
-
-        let other = text(Refusal::OtherStore {
-            recorded: generation(0xab, 1, 2),
-            found: generation(0xcd, 1, 9),
-        });
-        let foreign = text(Refusal::ForeignGeneration(generation(0xcd, 6, 9)));
-        let theirs = "cd".repeat(16);
-        for (text, expected) in [
-            (
-                &other,
-                format!("record has the generation {ours}:0000000000000001-0000000000000002:0202"),
-            ),
-            (
-                &other,
-                format!("store has {theirs}:0000000000000001-0000000000000009:0909"),
-            ),
-            (
-                &foreign,
-                format!("the generation {theirs}:0000000000000006-0000000000000009:0909 does not"),
-            ),
-        ] {
-            assert!(text.contains(&expected), "{expected:?} is not in {text:?}");
-        }
-        for (text, first) in [
-            (&other, "use the store that belongs"),
-            (&foreign, "make sure"),
-        ] {
-            assert!(text.contains(&format!("\nhint: {first}")), "{text}");
-            let position = |part| text.find(part).unwrap();
-            let choose = position("tivisor ownership set-variables");
-            assert!(position("Only if") < choose, "{text}");
-            assert!(
-                choose < position("tivisor-variables create --from"),
-                "{text}"
-            );
-        }
     }
 
     /// A VM that is in use.

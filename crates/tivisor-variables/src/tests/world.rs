@@ -128,7 +128,13 @@ impl Store for Both {
         let is_unused = |g: &&Generation| opened.unused().contains(&real(g).0);
         let unused: Vec<_> = self.prepared().iter().filter(is_unused).cloned().collect();
         assert_eq!(unused.len(), opened.unused().len());
-        assert_eq!(VariableStore::new(unused).unwrap(), variables, "{self:?}");
+        let mut store = VariableStore::new(unused).unwrap();
+        if let Some(newest) = opened.newest() {
+            let mut valid = self.valid().iter();
+            let newest = valid.find(|valid| real(valid).0 == *newest).unwrap();
+            store = store.with_newest(newest.clone());
+        }
+        assert_eq!(store, variables, "{self:?}");
         Ok((candidate, variables))
     }
 
@@ -186,7 +192,7 @@ impl Store for Both {
 fn the_store_and_the_model_do_the_same() {
     let directory = TestDirectory::new();
     let check = variable_world::there_is_always_a_way_to_go_on_with_the_right_variables::<Both>;
-    assert!(check(3, &directory.0) > 500);
+    assert!(check(3, &directory.0) > 1_000);
 }
 
 #[test]
@@ -194,5 +200,5 @@ fn the_store_and_the_model_do_the_same() {
 fn the_store_and_the_model_do_the_same_long() {
     let directory = TestDirectory::new();
     let check = variable_world::there_is_always_a_way_to_go_on_with_the_right_variables::<Both>;
-    assert!(check(5, &directory.0) > 40_000);
+    assert!(check(5, &directory.0) > 100_000);
 }

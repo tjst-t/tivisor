@@ -79,15 +79,22 @@ impl Store for Model {
         }
         let recorded = record.generations.variables.as_ref();
         let newest = self.valid.iter().max_by_key(|valid| valid.number);
+        let store = |unused| {
+            let store = VariableStore::new(unused).unwrap();
+            newest
+                .cloned()
+                .into_iter()
+                .fold(store, VariableStore::with_newest)
+        };
         if recorded.is_some_and(|recorded| recorded.store != self.id) {
             // The VMM refuses this, and shows both, and what somebody may have changed.
             let unused = self.prepared.iter();
             let unused = unused.filter(|prepared| Some(prepared.number) > newest.map(|v| v.number));
-            let unused = VariableStore::new(unused.cloned().collect()).unwrap();
+            let unused = store(unused.cloned().collect());
             let newest = newest.or(self.prepared.iter().max_by_key(|prepared| prepared.number));
             return Ok((newest.cloned(), unused));
         }
-        let newest = newest.map(|valid| valid.number);
+        let number = newest.map(|valid| valid.number);
         let owners = self.valid.iter().map(|valid| valid.number.owner);
         if owners.max() > Some(record.owner.number) {
             return Err("the number of the owner is too small");
@@ -95,7 +102,7 @@ impl Store for Model {
         let (named, unused): (Vec<_>, Vec<_>) = self
             .prepared
             .iter()
-            .filter(|prepared| Some(prepared.number) > newest)
+            .filter(|prepared| Some(prepared.number) > number)
             .cloned()
             .partition(|prepared| Some(prepared) == recorded);
         let usable = self
@@ -103,10 +110,10 @@ impl Store for Model {
             .iter()
             .filter(|valid| valid.number.owner == record.owner.number || Some(*valid) == recorded);
         let candidate = usable.chain(&named).max_by_key(|usable| usable.number);
-        if candidate.is_some_and(|candidate| Some(candidate.number) < newest) {
+        if candidate.is_some_and(|candidate| Some(candidate.number) < number) {
             return Err("the variables are older than the newest ones");
         }
-        Ok((candidate.cloned(), VariableStore::new(unused).unwrap()))
+        Ok((candidate.cloned(), store(unused)))
     }
 
     fn prepare(&mut self, record: &Contents, content: Option<u8>) -> Option<Generation> {
@@ -229,15 +236,34 @@ enum End {
     Stopped,
     /// The VM is saved without a change, and stops.
     Saved,
+    /// The same, but it was only paused: nothing has run, and what was prepared stays that way.
+    SavedEarly,
 }
 
-const ENDS: [End; 5] = [
+const ENDS: [End; 6] = [
     End::Undone,
     End::KilledEarly,
     End::Killed,
     End::Stopped,
     End::Saved,
+    End::SavedEarly,
 ];
+
+/// Why a VM did not start.
+#[derive(Debug)]
+enum Refused {
+    /// The other process has refused it.
+    Store(&'static str),
+    /// The rules of the record.
+    Record(Box<(Refusal, StartRequest)>),
+}
+
+/// A start that was allowed.
+#[derive(Debug)]
+struct Allowed<S> {
+    after: World<S>,
+    start: Start,
+}
 
 impl<S: Store> World<S> {
     fn new() -> Self {
@@ -266,21 +292,21 @@ impl<S: Store> World<S> {
         self.record.generations.variables.as_ref().unwrap()
     }
 
-    /// What happens to a VM that starts. The error is what the user sees; then nothing has changed.
+    /// What happens to a VM that starts. After an error, nothing has changed.
     fn start(
         &self,
         directory: &Path,
         claim: Claim,
         from: Source,
         end: End,
-    ) -> Result<Self, String> {
+    ) -> Result<Allowed<S>, Refused> {
         let mut new = self.clone();
         let store = MemoryRecord::new(&self.record);
         if from == Source::SavedWithNewStore {
             let name = new.name();
             new.files = S::new(StoreId::from_bytes([name; 16]));
         }
-        let (found, mut variables) = new.files.open(&self.record)?;
+        let (found, mut variables) = new.files.open(&self.record).map_err(Refused::Store)?;
         let restored = match (from, &self.saved) {
             (Source::Store, _) => None,
             (_, Some((id, generation))) => {
@@ -291,7 +317,7 @@ impl<S: Store> World<S> {
                     keeps_generation_id,
                 })
             }
-            (_, None) => return Err("there are no saved data".into()),
+            (_, None) => panic!("there are no saved data"),
         };
         let request = StartRequest {
             host: this_host(),
@@ -312,7 +338,10 @@ impl<S: Store> World<S> {
         let current = read(&store, RunLock::take(directory).unwrap()).unwrap();
         let prepared = current.prepare(&request);
         assert_eq!(store.contents(), self.record);
-        let mut prepared = prepared.map_err(|e| e.to_string())?;
+        let mut prepared = prepared.map_err(|e| match e {
+            OwnershipError::Refused(refusal) => Refused::Record(Box::new((refusal, request))),
+            e => panic!("{e}"),
+        })?;
 
         let source = match (from, claim, &self.saved) {
             (Source::Store, ..) | (_, Claim::Continues, _) => found.clone().unwrap(),
@@ -328,6 +357,7 @@ impl<S: Store> World<S> {
         };
         let used = used.expect("that process accepts it too");
         prepared.set_variables(used.clone()).unwrap();
+        let start = prepared.start().clone();
         let started = prepared.begin(&store).unwrap();
         assert!(!started.record().contents().variables_chosen);
 
@@ -339,9 +369,9 @@ impl<S: Store> World<S> {
                 if from == Source::SavedWithNewStore {
                     new.files = self.files.clone();
                 }
-                return Ok(new);
+                return Ok(Allowed { after: new, start });
             }
-            End::KilledEarly => used,
+            End::KilledEarly | End::SavedEarly => used,
             End::Saved => {
                 new.files.activate(&used);
                 used
@@ -353,11 +383,12 @@ impl<S: Store> World<S> {
             }
         };
         new.content = last.hash[1];
-        let id = (end == End::Saved).then(|| saved_id(new.name()));
+        let is_saved = matches!(end, End::Saved | End::SavedEarly);
+        let id = is_saved.then(|| saved_id(new.name()));
         if let Some(id) = id {
             new.saved = Some((id, last.clone()));
         }
-        if matches!(end, End::Stopped | End::Saved) {
+        if is_saved || end == End::Stopped {
             let last = Generations {
                 variables: Some(last),
                 tpm: None,
@@ -368,7 +399,7 @@ impl<S: Store> World<S> {
         }
         new.record = store.contents();
         assert_eq!(new.recorded().store, new.files.id());
-        Ok(new)
+        Ok(Allowed { after: new, start })
     }
 
     /// What has to be true for every start that is allowed.
@@ -380,6 +411,16 @@ impl<S: Store> World<S> {
             assert_eq!(source, self.recorded(), "{self:?}");
         }
         let Some(replaced) = start.replaced else {
+            // Nobody starts with other variables than the last ones without a warning.
+            let Problems {
+                mismatch,
+                unverified,
+                ..
+            } = start.problems;
+            assert!(
+                source.hash[1] == self.content || mismatch || unverified,
+                "{self:?}"
+            );
             assert!(from == Source::Store || source.hash[1] == self.content);
             return;
         };
@@ -387,7 +428,13 @@ impl<S: Store> World<S> {
         let is_other = source.store != self.recorded().store;
         assert_eq!(replaced.is_from_other_store, is_other);
         // After a VM was not stopped, a store that was set back to the save looks like the last one.
-        let as_recorded = Ok((Some(source.clone()), VariableStore::default()));
+        let newest = self.files.valid().iter().max_by_key(|valid| valid.number);
+        let store = VariableStore::default();
+        let store = newest
+            .cloned()
+            .into_iter()
+            .fold(store, VariableStore::with_newest);
+        let as_recorded = Ok((Some(source.clone()), store));
         let looks_unchanged =
             self.record.usage == Usage::InUse && self.files.open(&self.record) == as_recorded;
         if source.hash[1] != self.content && !looks_unchanged {
@@ -397,13 +444,23 @@ impl<S: Store> World<S> {
 
     fn choose(&self, directory: &Path, to: &Generation) -> Self {
         let store = MemoryRecord::new(&self.record);
-        let choice = VariablesChoice {
-            host: this_host(),
-            revision: store.read().unwrap().unwrap().revision(),
-            to: to.clone(),
-            discards_saved: true,
+        let choose = |discards_saved| {
+            let choice = VariablesChoice {
+                host: this_host(),
+                revision: store.read().unwrap().unwrap().revision(),
+                to: to.clone(),
+                discards_saved,
+            };
+            choose_variables(&store, RunLock::take(directory).unwrap(), &choice)
         };
-        choose_variables(&store, RunLock::take(directory).unwrap(), &choice).unwrap();
+        // The memory of the VM is not given up by the way.
+        if let Some(id) = self.record.saved_state {
+            let refused = choose(false).unwrap_err();
+            let expected = Refusal::HasSavedState(id);
+            assert!(matches!(refused, OwnershipError::Refused(e) if e == expected));
+            assert_eq!(store.contents(), self.record);
+        }
+        choose(true).unwrap();
         Self {
             record: store.contents(),
             content: to.hash[1],
@@ -416,14 +473,19 @@ impl<S: Store> World<S> {
         let mut all = Vec::new();
         for end in ENDS {
             for claim in [Claim::Continues, Claim::DiscardsSaved, EVERYTHING] {
-                all.extend(self.start(directory, claim, Source::Store, end).ok());
+                let start = self.start(directory, claim, Source::Store, end);
+                all.extend(start.ok().map(|start| start.after));
+            }
+            if self.saved.is_none() {
+                continue;
             }
             for (claim, from) in [
                 (Claim::Continues, Source::Saved),
                 (EVERYTHING, Source::Saved),
                 (EVERYTHING, Source::SavedWithNewStore),
             ] {
-                all.extend(self.start(directory, claim, from, end).ok());
+                let start = self.start(directory, claim, from, end);
+                all.extend(start.ok().map(|start| start.after));
             }
         }
         for generation in self.files.valid().iter().chain(self.files.prepared()) {
@@ -436,13 +498,15 @@ impl<S: Store> World<S> {
             all.push(changed.choose(directory, &keys));
             all.push(changed);
         }
-        // The store was lost (10.3).
-        let mut created = self.clone();
-        let name = created.name();
-        created.files = S::new(StoreId::from_bytes([name; 16]));
-        let first = created.files.prepare(&self.record, Some(name)).unwrap();
+        let (created, first) = self.create_store();
         all.push(created.choose(directory, &first));
         all.push(created);
+        // The VM gets another owner, on the same host. Once is enough to have older generations.
+        if self.record.usage == Usage::Stopped && self.record.owner.number == 1 {
+            let mut moved = self.clone();
+            moved.record.owner.number = 2;
+            all.push(moved);
+        }
         let backup = self.files.clone();
         all.push(Self {
             backup,
@@ -456,33 +520,113 @@ impl<S: Store> World<S> {
         all
     }
 
+    /// The store was lost (10.3). The user has to choose what is in the new one.
+    fn create_store(&self) -> (Self, Generation) {
+        let mut created = self.clone();
+        let name = created.name();
+        created.files = S::new(StoreId::from_bytes([name; 16]));
+        let first = created.files.prepare(&self.record, Some(name)).unwrap();
+        (created, first)
+    }
+
+    /// Does whatever a refusal tells, until the VM starts. A person would only do what fits to the
+    /// disks, but each step has to lead on. `shown` is what the user has seen so far.
+    fn follow(&self, directory: &Path, claim: Claim, from: Source, steps: usize, shown: &str) {
+        // Nothing may be lost that has not run yet, so that what is prepared stays as it is.
+        let refused = match self.start(directory, claim, from, End::KilledEarly) {
+            Ok(start) => return self.check_losses(from, &start, shown),
+            Err(refused) => refused,
+        };
+        assert!(steps < 3, "after {shown}: {self:?}");
+        let (refusal, request) = match refused {
+            Refused::Record(refused) => *refused,
+            // Only whoever has chosen an older generation without a reason gets this (6.7).
+            Refused::Store(text) => {
+                assert_eq!((steps, self.record.variables_chosen), (0, true), "{text}");
+                let newest = self.files.valid().iter().max_by_key(|valid| valid.number);
+                let shown = format!("{shown}\n{}", newest.unwrap());
+                let chosen = self.choose(directory, newest.unwrap());
+                return chosen.follow(directory, claim, from, steps + 1, &shown);
+            }
+        };
+        let shown = format!("{shown}\n{refusal}");
+        let mut can_go_on = false;
+        for step in refusal.steps(&request) {
+            let (next, claim, from) = match step {
+                Step::Claim(claim) => (self.clone(), claim, from),
+                Step::Restore(id) => {
+                    assert_eq!(self.saved.as_ref().map(|(saved, _)| *saved), Some(id));
+                    (self.clone(), Claim::Continues, Source::Saved)
+                }
+                Step::Choose(to) => {
+                    assert!(shown.contains(&to.to_string()), "{to} {shown}");
+                    let chosen = self.choose(directory, &to);
+                    if from == Source::Store {
+                        // The choice always counts, whatever is claimed.
+                        for claim in [Claim::Continues, Claim::Unknown, EVERYTHING] {
+                            let start = chosen.start(directory, claim, from, End::KilledEarly);
+                            assert_eq!(start.unwrap().after.content, to.hash[1], "{self:?}");
+                        }
+                    }
+                    (chosen, claim, from)
+                }
+                Step::RestoreIntoNewStore if self.saved.is_none() => continue,
+                Step::RestoreIntoNewStore => (self.clone(), EVERYTHING, Source::SavedWithNewStore),
+                Step::CreateStore => {
+                    let (created, first) = self.create_store();
+                    (created.choose(directory, &first), claim, from)
+                }
+                Step::CreateFrom => panic!("the number of the record never decreases: {self:?}"),
+            };
+            can_go_on = true;
+            next.follow(directory, claim, from, steps + 1, &shown);
+        }
+        assert!(can_go_on, "{shown}: {self:?}");
+    }
+
+    /// Whoever has followed the refusals has seen everything that this start gives up.
+    fn check_losses(&self, from: Source, allowed: &Allowed<S>, shown: &str) {
+        let Allowed { after, start } = allowed;
+        // Then the start itself has a warning.
+        if from == Source::SavedWithNewStore || start.replaced.is_some_and(|r| r.loses_changes) {
+            return;
+        }
+        // Somebody has chosen these before, and not because a refusal told that.
+        if from == Source::Store && self.record.variables_chosen && shown.is_empty() {
+            return;
+        }
+        let newest = self.files.valid().iter().max_by_key(|valid| valid.number);
+        let is_unused = |prepared: &&Generation| {
+            Some(prepared.number) > newest.map(|newest| newest.number)
+                && *prepared != self.recorded()
+        };
+        let unused = self.files.prepared().iter().filter(is_unused);
+        // An older one was already given up when somebody has chosen others.
+        let last = newest.filter(|newest| newest.hash[1] == self.content);
+        for lost in last.into_iter().chain(unused) {
+            if lost.hash[1] == after.content || shown.contains(&lost.to_string()) {
+                continue;
+            }
+            // The other process tells which ones it has removed (6.7), and nobody has chosen them.
+            let is_told = self.files.prepared().contains(lost) && !start.problems.mismatch;
+            assert!(is_told, "{lost} is lost after {shown:?}: {self:?}");
+        }
+    }
+
     /// Whatever has happened, the user can go on, with the variables that they want.
     fn check_ways_out(&self, directory: &Path) {
-        for claim in [
+        let claims = [
             Claim::Continues,
             Claim::Unknown,
             Claim::DiscardsSaved,
             EVERYTHING,
-        ] {
-            let result = self.start(directory, claim, Source::Store, End::Stopped);
-            let Err(text) = result else {
+        ];
+        for from in [Source::Store, Source::Saved, Source::SavedWithNewStore] {
+            if from != Source::Store && self.saved.is_none() {
                 continue;
-            };
-            let (found, _) = self.files.open(&self.record).unwrap();
-            let shown = found.or(self.files.prepared().last().cloned()).unwrap();
-            let is_about_saved = text.contains("the last state of the VM is in the saved data");
-            let is_shown = text.contains(&shown.to_string());
-            // Older variables only need the right claim.
-            let is_about_claim = claim != EVERYTHING && text.contains("do not match");
-            let is_missing = claim != EVERYTHING && text.contains("has no UEFI variables");
-            assert!(
-                is_shown || is_about_saved || is_about_claim || is_missing,
-                "{text}: {self:?}"
-            );
-            let chosen = self.choose(directory, &shown);
-            for claim in [Claim::Continues, EVERYTHING] {
-                let after = chosen.start(directory, claim, Source::Store, End::KilledEarly);
-                assert_eq!(after.unwrap().content, shown.hash[1], "{self:?}");
+            }
+            for claim in claims {
+                self.follow(directory, claim, from, 0, "");
             }
         }
         let Some((_, saved)) = &self.saved else {
@@ -490,22 +634,22 @@ impl<S: Store> World<S> {
         };
         let from = Source::SavedWithNewStore;
         for end in ENDS {
-            let after = self.start(directory, EVERYTHING, from, end).unwrap();
+            let after = self.start(directory, EVERYTHING, from, end).unwrap().after;
             if end == End::Undone {
                 assert_eq!(after.record, self.record);
                 continue;
             }
             assert_ne!(after.recorded().store, self.recorded().store);
-            if matches!(end, End::KilledEarly | End::Saved) {
+            if matches!(end, End::KilledEarly | End::Saved | End::SavedEarly) {
                 assert_eq!(after.content, saved.hash[1]);
             }
             // The old store is wrong now, and the new one is right.
             let claim = match end {
-                End::Saved => Claim::DiscardsSaved,
+                End::Saved | End::SavedEarly => Claim::DiscardsSaved,
                 _ => Claim::Continues,
             };
             let next = after.start(directory, claim, Source::Store, End::KilledEarly);
-            assert_eq!(next.unwrap().content, after.content);
+            assert_eq!(next.unwrap().after.content, after.content);
             let old = Self {
                 files: self.files.clone(),
                 ..after

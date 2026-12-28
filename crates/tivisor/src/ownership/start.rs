@@ -9,7 +9,8 @@ use super::RunLock;
 use super::variables;
 use super::{
     Contents, Generation, Generations, HostId, Owner, Record, RecordStore, ReplaceError,
-    ReplacedVariables, Revision, Rollback, StoreError, Usage, VariableStore, VariablesAtStart,
+    ReplacedVariables, Revision, Rollback, StoreError, StoreId, Usage, VariableStore,
+    VariablesAtStart,
 };
 use crate::saved::SavedId;
 
@@ -159,10 +160,85 @@ pub struct UnclearVariables {
     pub is_chosen: bool,
     /// Those of the record.
     pub recorded: Option<Generation>,
-    /// Those that the VM would use.
+    /// Those that the VM would use. These and the next ones are what the other process says, and
+    /// nobody has checked them.
     pub found: Option<Generation>,
+    /// The newest complete ones, if there are none that the VM would use. For example, a former owner
+    /// has written them.
+    pub newest: Option<Generation>,
     /// Those that no VM has used.
     pub prepared: Vec<Generation>,
+    /// The number of the owner in the record. Nobody can choose a generation with a larger one.
+    pub owner: u64,
+}
+
+/// What a store keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreKind {
+    /// The UEFI variables. Somebody can choose their generation.
+    Variables,
+    /// The state of the TPM.
+    Tpm,
+}
+
+/// A store that is not the one of the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherStore {
+    /// What it keeps.
+    pub kind: StoreKind,
+    /// The generation of the record.
+    pub recorded: Generation,
+    /// The one that was found.
+    pub found: Generation,
+    /// The UEFI variables in this store that no VM has used. Whoever uses this store with others loses
+    /// what somebody has changed in them.
+    pub prepared: Vec<Generation>,
+    /// The number of the owner in the record.
+    pub owner: u64,
+}
+
+/// For a text about a generation that may not exist.
+struct OrNone<'a>(&'a Option<Generation>);
+
+impl fmt::Display for OrNone<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(generation) => generation.fmt(f),
+            None => write!(f, "none"),
+        }
+    }
+}
+
+fn write_unused(f: &mut fmt::Formatter<'_>, prepared: &[Generation]) -> fmt::Result {
+    for generation in prepared {
+        write!(f, "; no VM has used {generation} yet")?;
+    }
+    Ok(())
+}
+
+/// All of them, so that whoever has to choose sees what gets lost.
+impl fmt::Display for UnclearVariables {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let recorded = OrNone(&self.recorded);
+        let found = OrNone(&self.found);
+        write!(
+            f,
+            "The ownership record has {recorded}. The store reports {found} for this start"
+        )?;
+        if let Some(newest) = &self.newest {
+            write!(f, "; its newest complete one is {newest}")?;
+        }
+        write_unused(f, &self.prepared)
+    }
+}
+
+impl fmt::Display for StoreKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Variables => "the UEFI variables",
+            Self::Tpm => "the TPM",
+        })
+    }
 }
 
 /// Why a VM must not start, or why it must not be recorded as stopped.
@@ -178,14 +254,16 @@ pub enum Refusal {
     NotPrepared,
     /// The store is not the one of the record, but for example that of another VM. Its variables are
     /// only right if somebody chooses them ([`choose_variables`](super::choose_variables)).
-    OtherStore {
-        /// The generation of the record.
-        recorded: Generation,
-        /// The one that was found.
-        found: Generation,
-    },
+    OtherStore(Box<OtherStore>),
     /// A generation belongs to neither the record nor its owner. It must never be used.
-    ForeignGeneration(Generation),
+    ForeignGeneration {
+        /// In which store it is.
+        kind: StoreKind,
+        /// The one that was found, or that somebody wanted to choose.
+        generation: Generation,
+        /// The number of the owner in the record.
+        owner: u64,
+    },
     /// The memory of the VM is in these saved data. To start without them loses it, so somebody has
     /// to claim that the disks do not continue ([`Claim::RolledBack`]).
     HasSavedState(SavedId),
@@ -201,10 +279,16 @@ pub enum Refusal {
     UnknownDisks,
     /// [`Claim::DiscardsSaved`] is not possible for this start.
     CannotDiscard,
-    /// The store has no UEFI variables that the VM could use.
-    NoVariables,
+    /// The store has no UEFI variables that the VM could use. It can have others that somebody can
+    /// choose.
+    NoVariables(Box<UnclearVariables>),
     /// The UEFI variables in the store are not those of the saved data, or these have none.
-    OtherVariables,
+    OtherVariables {
+        /// Those of the saved data.
+        saved: Option<Generation>,
+        /// Those of the store.
+        found: Option<Generation>,
+    },
     /// Only a person can know which UEFI variables are right. The store was set back, and some were
     /// prepared and never used, or the ones that were found do not simply come before those of the
     /// record. Or the record has none, or the store does not have the ones that somebody has chosen.
@@ -216,7 +300,9 @@ pub enum Refusal {
     WrongVariables(Generation),
     /// Somebody has to accept these problems first. There are none if the ones that were accepted
     /// are gone.
-    Problems(Box<Report>),
+    ///
+    /// The variables are there if these are a part of the problem.
+    Problems(Box<Report>, Option<Box<UnclearVariables>>),
     /// The generations at the end are older than those of the record, have another content, or
     /// are missing.
     RolledBackAtEnd,
@@ -238,15 +324,27 @@ impl fmt::Display for Refusal {
                 "the VM is not new: the UEFI variables or the TPM are not those that were \
                  prepared for it"
             ),
-            Self::OtherStore { recorded, found } => write!(
+            Self::OtherStore(other) => {
+                let OtherStore {
+                    kind,
+                    recorded,
+                    found,
+                    prepared,
+                    ..
+                } = &**other;
+                write!(
+                    f,
+                    "this is not the store of the VM for {kind}: the ownership record has the \
+                     generation {recorded}, but the store reports {found}"
+                )?;
+                write_unused(f, prepared)
+            }
+            Self::ForeignGeneration {
+                kind, generation, ..
+            } => write!(
                 f,
-                "this is not the store of the VM: the ownership record has the generation {recorded}, \
-                 but the store has {found}"
-            ),
-            Self::ForeignGeneration(found) => write!(
-                f,
-                "the generation {found} does not belong to the ownership record: another owner has \
-                 written it"
+                "the generation {generation} of {kind} does not belong to the ownership record: \
+                 another owner has written it"
             ),
             Self::HasSavedState(id) => write!(
                 f,
@@ -278,40 +376,30 @@ impl fmt::Display for Refusal {
                 "a saved VM can only be given up without a rollback if the VM keeps its UEFI variables \
                  and starts without saved data"
             ),
-            Self::NoVariables => write!(
+            Self::NoVariables(unclear) => write!(
                 f,
                 "the store has no UEFI variables that the VM could use, and without them, it would \
-                 lose its keys"
+                 lose its keys. {unclear}"
             ),
-            Self::OtherVariables => write!(
+            Self::OtherVariables { saved: None, .. } => write!(
                 f,
-                "the UEFI variables in the store are not those of the saved data"
+                "the saved data have no UEFI variables, but the VM keeps its own"
+            ),
+            Self::OtherVariables {
+                saved: Some(saved),
+                found,
+            } => write!(
+                f,
+                "the UEFI variables in the store are not those of the saved data: the saved data have \
+                 {saved}, and the store reports {}",
+                OrNone(found)
             ),
             Self::ChooseVariables(unclear) => {
-                let UnclearVariables {
-                    is_chosen,
-                    recorded,
-                    found,
-                    prepared,
-                } = &**unclear;
-                let text = |generation: &Option<Generation>| match generation {
-                    Some(generation) => generation.to_string(),
-                    None => "none".into(),
-                };
-                let start = match is_chosen {
+                let start = match unclear.is_chosen {
                     true => "the store does not have the UEFI variables that somebody has chosen",
                     false => "it is not certain which UEFI variables are right",
                 };
-                write!(
-                    f,
-                    "{start}. The ownership record has {}, and the VM would use {} of the store",
-                    text(recorded),
-                    text(found)
-                )?;
-                for generation in prepared {
-                    write!(f, "; no VM has used {generation} yet")?;
-                }
-                Ok(())
+                write!(f, "{start}. {unclear}")
             }
             Self::VariablesNotPrepared => {
                 write!(f, "the UEFI variables of the VM were not prepared")
@@ -320,8 +408,14 @@ impl fmt::Display for Refusal {
                 f,
                 "the generation {prepared} is not one that the VM may use for its UEFI variables"
             ),
-            Self::Problems(report) if report.problems.any() => report.problems.fmt(f),
-            Self::Problems(_) => write!(f, "the accepted problems do not exist any more"),
+            Self::Problems(report, unclear) if report.problems.any() => {
+                report.problems.fmt(f)?;
+                match unclear {
+                    Some(unclear) => write!(f, ". {unclear}"),
+                    None => Ok(()),
+                }
+            }
+            Self::Problems(..) => write!(f, "the accepted problems do not exist any more"),
             Self::RolledBackAtEnd => write!(
                 f,
                 "the UEFI variables or the TPM are older than the ownership record, or damaged, so \
@@ -375,9 +469,17 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
     }
 
     let found = &request.found;
+    let recorded = &record.generations;
+    let unused = request.variables.as_ref().map(VariableStore::prepared);
+    let variables = compare(
+        StoreKind::Variables,
+        &recorded.variables,
+        &found.variables,
+        owner,
+    );
     let compared = [
-        compare(&record.generations.variables, &found.variables, owner)?,
-        compare(&record.generations.tpm, &found.tpm, owner)?,
+        variables.map_err(|refusal| refusal.with_unused(unused.unwrap_or_default()))?,
+        compare(StoreKind::Tpm, &recorded.tpm, &found.tpm, owner)?,
     ];
     let [variables_mismatch, tpm_mismatch] = compared.map(|state| match record.usage {
         Usage::Stopped => state != Comparison::Same,
@@ -452,7 +554,10 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         None => !must_accept.any(),
     };
     if !agreed {
-        return Err(Refusal::Problems(Box::new(report)));
+        let unclear = request.variables.as_ref();
+        let unclear = unclear.filter(|_| variables_mismatch && !accepts_variables);
+        let unclear = unclear.map(|store| variables::unclear(record, request, store).into());
+        return Err(Refusal::Problems(Box::new(report), unclear));
     }
     // Whoever accepted the mismatch has not seen what would be lost.
     if let Some(store) = &request.variables
@@ -494,28 +599,33 @@ fn create(request: &StartRequest) -> Result<Start, Refusal> {
     if request.found != *prepared {
         return Err(Refusal::NotPrepared);
     }
-    let variables = match (&request.variables, &request.found.variables) {
-        (None, _) => VariablesAtStart::NotKept,
-        (Some(_), Some(_)) => VariablesAtStart::AsFound,
-        (Some(_), None) => return Err(Refusal::NoVariables),
-    };
     let owner = Owner {
         host: request.host.clone(),
         number: request.number.unwrap_or(1),
     };
+    let contents = Contents {
+        owner: owner.clone(),
+        generations: request.found.clone(),
+        variables_chosen: false,
+        usage: Usage::InUse,
+        generation_id: request.new_generation_id,
+        rollback: None,
+        saved_state: None,
+    };
+    let variables = match (&request.variables, &request.found.variables) {
+        (None, _) => VariablesAtStart::NotKept,
+        (Some(_), Some(_)) => VariablesAtStart::AsFound,
+        (Some(store), None) => {
+            let unclear = variables::unclear(&contents, request, store);
+            return Err(Refusal::NoVariables(Box::new(unclear)));
+        }
+    };
     // Nothing can be older than what does not exist.
-    compare(&None, &request.found.variables, &owner)?;
-    compare(&None, &request.found.tpm, &owner)?;
+    let found = &request.found;
+    compare(StoreKind::Variables, &None, &found.variables, &owner)?;
+    compare(StoreKind::Tpm, &None, &found.tpm, &owner)?;
     Ok(Start {
-        contents: Contents {
-            owner,
-            generations: request.found.clone(),
-            variables_chosen: false,
-            usage: Usage::InUse,
-            generation_id: request.new_generation_id,
-            rollback: None,
-            saved_state: None,
-        },
+        contents,
         generation_id_changed: true,
         problems: Problems::default(),
         variables,
@@ -533,7 +643,18 @@ enum Comparison {
     RolledBack,
 }
 
+impl Refusal {
+    /// Only whoever starts the VM knows what else is in the store of the UEFI variables.
+    fn with_unused(mut self, prepared: &[Generation]) -> Self {
+        if let Self::OtherStore(other) = &mut self {
+            other.prepared = prepared.to_vec();
+        }
+        self
+    }
+}
+
 fn compare(
+    kind: StoreKind,
     recorded: &Option<Generation>,
     found: &Option<Generation>,
     owner: &Owner,
@@ -548,10 +669,13 @@ fn compare(
     if let Some(recorded) = recorded
         && recorded.store != found.store
     {
-        return Err(Refusal::OtherStore {
+        return Err(Refusal::OtherStore(Box::new(OtherStore {
+            kind,
             recorded: recorded.clone(),
             found: found.clone(),
-        });
+            prepared: Vec::new(),
+            owner: owner.number,
+        })));
     }
     let order = recorded
         .as_ref()
@@ -562,7 +686,13 @@ fn compare(
         Ordering::Equal => Comparison::RolledBack,
         Ordering::Greater if found.number.owner == owner.number => Comparison::Newer,
         // A former owner wrote it when it was not allowed to any more, or a later one did.
-        Ordering::Greater => return Err(Refusal::ForeignGeneration(found.clone())),
+        Ordering::Greater => {
+            return Err(Refusal::ForeignGeneration {
+                kind,
+                generation: found.clone(),
+                owner: owner.number,
+            });
+        }
     })
 }
 
@@ -803,6 +933,8 @@ pub struct Prepared {
     start: Start,
     /// Whether [`Self::set_variables`] was called.
     has_variables: bool,
+    /// The store of the saved data with which the VM continues.
+    saved_store: Option<StoreId>,
     lock: RunLock,
 }
 
@@ -824,7 +956,7 @@ impl Prepared {
     ///
     /// This does not trust whoever has prepared them: a new generation has to come after those of the
     /// record and of the store, and belong to the owner of the record. It is in the store that was found,
-    /// and a store that was empty is another one than that of the record.
+    /// and a store that was empty is another one than those of the record and of the saved data.
     pub fn set_variables(&mut self, prepared: Generation) -> Result<(), Refusal> {
         let contents = &mut self.start.contents;
         let found = &contents.generations.variables;
@@ -837,7 +969,11 @@ impl Prepared {
                 let mut earlier = found.iter().chain(recorded);
                 let is_in_store = match found {
                     Some(found) => prepared.store == found.store,
-                    None => recorded.is_none_or(|recorded| prepared.store != recorded.store),
+                    // With the same identifier, copies of the old store would look like this one.
+                    None => {
+                        recorded.is_none_or(|recorded| prepared.store != recorded.store)
+                            && self.saved_store != Some(prepared.store)
+                    }
                 };
                 is_in_store
                     && prepared.number.owner == contents.owner.number
@@ -862,6 +998,7 @@ impl Prepared {
             old,
             start,
             has_variables,
+            saved_store: _,
             lock,
         } = self;
         if start.variables != VariablesAtStart::NotKept && !has_variables {
@@ -920,10 +1057,12 @@ impl Current {
     pub fn prepare(self, request: &StartRequest) -> Result<Prepared, OwnershipError> {
         let Self { record: old, lock } = self;
         let start = decide(old.as_ref(), request).map_err(OwnershipError::Refused)?;
+        let saved = request.variables.as_ref().and_then(VariableStore::saved);
         Ok(Prepared {
             old,
             start,
             has_variables: false,
+            saved_store: saved.map(|saved| saved.store),
             lock,
         })
     }
@@ -1040,8 +1179,13 @@ fn record_stop(
         }
         let recorded = &contents.generations;
         let compared = [
-            compare(&recorded.variables, &generations.variables, owner)?,
-            compare(&recorded.tpm, &generations.tpm, owner)?,
+            compare(
+                StoreKind::Variables,
+                &recorded.variables,
+                &generations.variables,
+                owner,
+            )?,
+            compare(StoreKind::Tpm, &recorded.tpm, &generations.tpm, owner)?,
         ];
         if compared.contains(&Comparison::RolledBack) {
             return Err(Refusal::RolledBackAtEnd);

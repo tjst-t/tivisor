@@ -18,5 +18,5 @@ fn there_is_always_a_way_to_go_on_with_the_right_variables() {
     let check = variable_world::there_is_always_a_way_to_go_on_with_the_right_variables::<
         variable_world::Model,
     >;
-    assert!(check(4, &directory.0) > 5_000);
+    assert!(check(4, &directory.0) > 10_000);
 }

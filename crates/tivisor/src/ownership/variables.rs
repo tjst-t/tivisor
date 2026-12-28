@@ -20,13 +20,14 @@ use super::{
     Contents, Generation, HostId, Refusal, Revision, StartRequest, UnclearVariables, Usage,
 };
 #[cfg(not(miri))]
-use super::{OwnershipError, Record, RecordStore, RunLock};
+use super::{OwnershipError, Record, RecordStore, RunLock, StoreKind};
 
 /// What is known about the store of the UEFI variables, besides the generation that a start would
 /// use.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VariableStore {
     prepared: Vec<Generation>,
+    newest: Option<Generation>,
     is_new: bool,
     saved: Option<Generation>,
 }
@@ -41,8 +42,7 @@ impl VariableStore {
     pub fn new(prepared: Vec<Generation>) -> Option<Self> {
         (prepared.len() <= Self::MAX_PREPARED).then_some(Self {
             prepared,
-            is_new: false,
-            saved: None,
+            ..Self::default()
         })
     }
 
@@ -54,10 +54,32 @@ impl VariableStore {
         }
     }
 
+    /// The newest valid generation, whoever has written it. If [`StartRequest::found`] has none, it is
+    /// what somebody may want to choose, for example after the store was set back to a copy from before
+    /// the VM got another owner. It changes nothing in what is allowed.
+    pub fn with_newest(mut self, newest: Generation) -> Self {
+        self.newest = Some(newest);
+        self
+    }
+
     /// The generation in the saved data with which the VM continues. A restore needs it.
     pub fn with_saved(mut self, saved: Generation) -> Self {
         self.saved = Some(saved);
         self
+    }
+
+    pub(super) fn prepared(&self) -> &[Generation] {
+        &self.prepared
+    }
+
+    #[cfg(not(miri))]
+    pub(super) fn saved(&self) -> Option<&Generation> {
+        self.saved.as_ref()
+    }
+
+    /// Whether it is empty, and gets the variables of the saved data.
+    pub(super) fn is_new(&self) -> bool {
+        self.is_new
     }
 }
 
@@ -70,7 +92,7 @@ pub enum VariablesAtStart {
     AsFound,
     /// A new generation, with the content of the one that was found or of the saved data. The one that
     /// was found must not be used itself: it may not survive a loss of power, or could get the same
-    /// number as another one.
+    /// number as another one. This also applies to the ones that somebody has chosen.
     New,
 }
 
@@ -104,25 +126,31 @@ pub(super) fn check(
 ) -> Result<bool, Refusal> {
     let replaces = replaces(request, claims_rollback);
     let is_choice_open = record.variables_chosen && !replaces;
+    // No claim helps with these saved data, whatever the store has.
+    if request.restored.is_some() && store.saved.is_none() {
+        return Err(Refusal::OtherVariables {
+            saved: None,
+            found: request.found.variables.clone(),
+        });
+    }
     let Some(found) = &request.found.variables else {
         // A start without variables would have no keys, and nobody can accept that by the way (S-S4).
         return match request.restored {
-            Some(_) if replaces && store.is_new && store.saved.is_some() => Ok(true),
+            Some(_) if replaces && store.is_new => Ok(true),
             None if claims_rollback && !store.prepared.is_empty() => {
                 Err(choose(record, request, store))
             }
             _ if is_choice_open => Err(choose(record, request, store)),
-            _ => Err(Refusal::NoVariables),
+            _ => Err(Refusal::NoVariables(Box::new(unclear(
+                record, request, store,
+            )))),
         };
     };
-    if request.restored.is_some() {
-        let fits = match &store.saved {
-            Some(saved) => replaces || saved == found,
-            None => false,
-        };
-        if !fits {
-            return Err(Refusal::OtherVariables);
-        }
+    if request.restored.is_some() && !replaces && store.saved.as_ref() != Some(found) {
+        return Err(Refusal::OtherVariables {
+            saved: store.saved.clone(),
+            found: Some(found.clone()),
+        });
     }
     // Without variables in the record, nobody knows whether this is the store of the VM.
     let Some(recorded) = &record.generations.variables else {
@@ -138,11 +166,16 @@ pub(super) fn check(
     if replaces {
         return Ok(true);
     }
-    let is_earlier = found.number <= recorded.number && found.number.owner == record.owner.number;
-    if !is_earlier || has_unused(request, store) {
+    if !is_earlier(recorded, found, record.owner.number) || has_unused(request, store) {
         return Err(choose(record, request, store));
     }
     Ok(true)
+}
+
+/// Whether the variables that were found can simply be older ones of the record. If not, only a person
+/// can know what has happened.
+pub(super) fn is_earlier(recorded: &Generation, found: &Generation, owner: u64) -> bool {
+    found.number <= recorded.number && found.number.owner == owner
 }
 
 /// See [`ReplacedVariables`], for a start that is allowed.
@@ -178,12 +211,24 @@ pub(super) fn has_unused(request: &StartRequest, store: &VariableStore) -> bool 
 }
 
 pub(super) fn choose(record: &Contents, request: &StartRequest, store: &VariableStore) -> Refusal {
-    Refusal::ChooseVariables(Box::new(UnclearVariables {
+    Refusal::ChooseVariables(Box::new(unclear(record, request, store)))
+}
+
+/// Everything that whoever has to choose needs to see.
+pub(super) fn unclear(
+    record: &Contents,
+    request: &StartRequest,
+    store: &VariableStore,
+) -> UnclearVariables {
+    let found = &request.found.variables;
+    UnclearVariables {
         is_chosen: record.variables_chosen,
         recorded: record.generations.variables.clone(),
-        found: request.found.variables.clone(),
+        found: found.clone(),
+        newest: store.newest.clone().filter(|_| found.is_none()),
         prepared: store.prepared.clone(),
-    }))
+        owner: record.owner.number,
+    }
 }
 
 /// Which variables a start that is allowed uses.
@@ -199,6 +244,8 @@ pub(super) fn at_start(
     let is_of_owner = |found: &Generation| found.number.owner == record.owner.number;
     let is_kept = found.as_ref().is_some_and(is_of_owner)
         && *found == record.generations.variables
+        // Whoever has prepared it may not have been able to make it survive a loss of power.
+        && !record.variables_chosen
         && !replaces(request, claims_rollback);
     match is_kept {
         true => VariablesAtStart::AsFound,
@@ -248,7 +295,11 @@ pub fn choose_variables(
         return Err(OwnershipError::Conflict);
     }
     if choice.to.number.owner > contents.owner.number {
-        return refused(Refusal::ForeignGeneration(choice.to.clone()));
+        return refused(Refusal::ForeignGeneration {
+            kind: StoreKind::Variables,
+            generation: choice.to.clone(),
+            owner: contents.owner.number,
+        });
     }
     if let Some(id) = contents.saved_state
         && !choice.discards_saved

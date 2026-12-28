@@ -24,6 +24,7 @@ mod file;
 mod host;
 mod record;
 mod start;
+mod steps;
 #[cfg(test)]
 mod tests;
 mod variables;
@@ -35,11 +36,12 @@ pub use record::{
     Contents, Generations, HostId, Owner, Record, RecordError, Revision, Rollback, Usage,
 };
 pub use start::{
-    Cause, Claim, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start, StartRequest,
-    UnclearVariables, Unverified, decide, register_rollback,
+    Cause, Claim, OtherStore, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start,
+    StartRequest, StoreKind, UnclearVariables, Unverified, decide, register_rollback,
 };
 #[cfg(not(miri))]
 pub use start::{Current, FinishError, Prepared, Started, begin, finish, prepare, read, undo};
+pub use steps::Step;
 pub use tivisor_common::generation::{Generation, GenerationNumber, StoreId, TextError};
 #[cfg(not(miri))]
 pub use variables::choose_variables;

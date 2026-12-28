@@ -171,7 +171,7 @@ fn outcome(record: &Record, request: &StartRequest) -> Result<([u8; 16], Problem
 /// The same, but only with the problems of a refusal. What else it reports is checked here.
 fn problems(record: &Record, request: &StartRequest) -> Result<([u8; 16], Problems), Problems> {
     outcome(record, request).map_err(|refusal| match refusal {
-        Refusal::Problems(report) => {
+        Refusal::Problems(report, None) => {
             assert_eq!(report.revision, record.revision());
             assert_eq!(report.found, request.found);
             report.problems
@@ -245,7 +245,14 @@ fn a_foreign_generation_is_never_used() {
             for usage in [Usage::InUse, Usage::Stopped] {
                 let record = record(states, usage, None);
                 let mut request = request(states, Cause::Automatic);
-                let refusal = Refusal::ForeignGeneration(generation(owner, sequence, b"hash"));
+                let refusal = Refusal::ForeignGeneration {
+                    kind: match states[1] == state {
+                        false => StoreKind::Variables,
+                        true => StoreKind::Tpm,
+                    },
+                    generation: generation(owner, sequence, b"hash"),
+                    owner: OWNER,
+                };
                 assert_eq!(outcome(&record, &request), Err(refusal.clone()));
                 for problems in [MISMATCH, BOTH] {
                     request.cause = accept(&record, &request, Claim::Unknown, problems);
@@ -275,10 +282,16 @@ fn another_store_is_never_used() {
                     true => request.found.tpm.as_mut().unwrap(),
                 };
                 found.store = StoreId::from_bytes([0x78; 16]);
-                let refusal = Refusal::OtherStore {
+                let refusal = Refusal::OtherStore(Box::new(OtherStore {
+                    kind: match is_tpm {
+                        false => StoreKind::Variables,
+                        true => StoreKind::Tpm,
+                    },
                     recorded: state.generations()[0].clone().unwrap(),
                     found: found.clone(),
-                };
+                    prepared: Vec::new(),
+                    owner: OWNER,
+                }));
                 assert_eq!(outcome(&record, &request), Err(refusal.clone()));
                 for claim in [Claim::Continues, Claim::Unknown, everything] {
                     for problems in [MISMATCH, BOTH] {
@@ -390,7 +403,7 @@ fn accepted_problems_only_count_for_the_claim_that_was_shown() {
         unverified: Unverified::Refuse,
         ..request(states, requested(Claim::Unknown))
     };
-    let Err(Refusal::Problems(shown)) = decide(Some(&in_use), &request) else {
+    let Err(Refusal::Problems(shown, None)) = decide(Some(&in_use), &request) else {
         panic!("somebody has to accept this");
     };
     request.cause = Cause::Requested {
@@ -507,7 +520,7 @@ fn only_a_new_vm_starts_without_a_record() {
 
     for states in [[OfNextOwner, Absent], [Absent, OfNextOwner]] {
         let found = decide(None, &request(states, create(states)));
-        assert!(matches!(found, Err(Refusal::ForeignGeneration(_))));
+        assert!(matches!(found, Err(Refusal::ForeignGeneration { .. })));
     }
 
     let existing = record(states, Usage::Stopped, None);
@@ -693,8 +706,8 @@ fn all_combinations_follow_the_rules() {
                                 };
                             }
                             let found = outcome(&record, &request).map_err(|e| match e {
-                                Refusal::Problems(report) => Some(report.problems),
-                                Refusal::ForeignGeneration(_) => None,
+                                Refusal::Problems(report, None) => Some(report.problems),
+                                Refusal::ForeignGeneration { .. } => None,
                                 other => panic!("{other:?}"),
                             });
                             let cause = (claim, accepted);
@@ -769,7 +782,7 @@ fn problems_have_a_text() {
         found: Generations::default(),
         claim: Claim::Continues,
     };
-    let text = Refusal::Problems(Box::new(report)).to_string();
+    let text = Refusal::Problems(Box::new(report), None).to_string();
     assert_eq!(text.split("; ").count(), 3, "{text}");
     assert_eq!(MISMATCH.to_string(), text.split("; ").next().unwrap());
     assert_eq!(NONE.to_string(), "");

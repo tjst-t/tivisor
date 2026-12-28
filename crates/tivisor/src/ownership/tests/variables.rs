@@ -129,16 +129,16 @@ enum Reason {
 
 fn reason(refusal: &Refusal) -> Reason {
     match refusal {
-        Refusal::ForeignGeneration(_) => Reason::Foreign,
-        Refusal::OtherStore { .. } => Reason::OtherStore,
+        Refusal::ForeignGeneration { .. } => Reason::Foreign,
+        Refusal::OtherStore(_) => Reason::OtherStore,
         Refusal::CannotDiscard => Reason::CannotDiscard,
-        Refusal::NoVariables => Reason::NoVariables,
-        Refusal::OtherVariables => Reason::OtherVariables,
+        Refusal::NoVariables(_) => Reason::NoVariables,
+        Refusal::OtherVariables { .. } => Reason::OtherVariables,
         Refusal::ChooseVariables(_) => Reason::Choose,
         Refusal::HasSavedState(_) => Reason::HasSavedState,
         Refusal::NotLastState { .. } => Reason::NotLastState,
         Refusal::UnknownDisks => Reason::UnknownDisks,
-        Refusal::Problems(_) => Reason::Problems,
+        Refusal::Problems(..) => Reason::Problems,
         other => panic!("{other:?}"),
     }
 }
@@ -303,6 +303,47 @@ impl Case<'_> {
         }
     }
 
+    /// 4.6 in the document about the record: whoever does what a refusal tells does not get the same one
+    /// again, and there is always something to do, except if only other files help.
+    fn check_steps(&self, record: &Record, request: &StartRequest, refusal: &Refusal) {
+        let steps = refusal.steps(request);
+        let needs_files = matches!(refusal, Refusal::OtherVariables { saved: None, .. });
+        // Somebody has to accept these, and no command can do that yet.
+        let needs_consent = matches!(refusal, Refusal::Problems(report, None)
+            if !report.problems.incomplete_rollback);
+        assert_eq!(steps.is_empty(), needs_files || needs_consent, "{self:?}");
+        // A rollback would also accept a store that was set back.
+        if let Refusal::HasSavedState(id) = refusal {
+            let discard = Step::Claim(Claim::DiscardsSaved);
+            assert_eq!(steps, [Step::Restore(*id), discard], "{self:?}");
+        }
+        for step in steps {
+            match step {
+                Step::Claim(claim) => {
+                    let request = StartRequest {
+                        cause: Cause::Requested {
+                            claim,
+                            accepted: None,
+                        },
+                        ..request.clone()
+                    };
+                    let next = decide(Some(record), &request);
+                    assert_ne!(next.as_ref().err(), Some(refusal), "{claim:?} {self:?}");
+                }
+                Step::Choose(to) => assert!(to.number.owner <= OWNER, "{self:?}"),
+                Step::CreateFrom => {
+                    let found = self.row.found.as_ref().unwrap();
+                    assert!(found.number.owner > OWNER, "{self:?}");
+                }
+                Step::Restore(id) => assert_eq!(record.contents().saved_state, Some(id)),
+                Step::RestoreIntoNewStore | Step::CreateStore => {
+                    let is_missing = self.row.found.is_none();
+                    assert!(is_missing || self.row.is_other_store, "{self:?}");
+                }
+            }
+        }
+    }
+
     fn check(&self) {
         let row = self.row;
         let tpm = |sequence| generation(OWNER, sequence, b"tpm");
@@ -336,6 +377,11 @@ impl Case<'_> {
                 VariableStore::new(Vec::from_iter(self.has_unused.then(|| unused.clone()))).unwrap()
             }
         };
+        // The other process always tells it. It only counts if there is no candidate.
+        let newest = generation(3, 1, b"newest");
+        if !self.is_empty {
+            store = store.with_newest(newest.clone());
+        }
         let saved = match (self.restored, &row.found) {
             (None | Some(Saved::None), _) => None,
             (Some(Saved::LikeStore), Some(found)) => Some(found.clone()),
@@ -394,22 +440,45 @@ impl Case<'_> {
                 if claims_variables && reasons.contains(&Reason::Choose) {
                     assert_ne!(reason(&refusal), Reason::Problems, "{self:?}");
                 }
+                self.check_steps(&record, &request, &refusal);
+                let is_new = self.is_empty || row.found.is_some();
+                let unclear = UnclearVariables {
+                    is_chosen: self.is_chosen,
+                    recorded: row.recorded.clone(),
+                    found: row.found.clone(),
+                    newest: (!is_new).then_some(newest),
+                    prepared: Vec::from_iter(self.has_unused.then_some(unused)),
+                    owner: OWNER,
+                };
                 match refusal {
-                    Refusal::Problems(report) => assert_eq!(report.problems, problems, "{self:?}"),
-                    Refusal::ChooseVariables(unclear) => {
-                        let UnclearVariables {
-                            is_chosen,
-                            recorded,
-                            found,
-                            prepared,
-                        } = *unclear;
-                        assert_eq!((&recorded, &found), (&row.recorded, &row.found));
-                        assert_eq!(prepared.contains(&unused), self.has_unused);
-                        assert_eq!(is_chosen, self.is_chosen);
+                    Refusal::Problems(report, shown) => {
+                        assert_eq!(report.problems, problems, "{self:?}");
+                        let is_open = row.differs[usize::from(self.is_in_use)] && !claims_variables;
+                        assert_eq!(shown, is_open.then(|| unclear.into()), "{self:?}");
                     }
-                    Refusal::OtherStore { recorded, found } => {
-                        let shown = [Some(recorded), Some(found)];
-                        assert_eq!(shown, [row.recorded.clone(), row.found.clone()]);
+                    Refusal::ChooseVariables(shown) | Refusal::NoVariables(shown) => {
+                        assert_eq!(*shown, unclear, "{self:?}");
+                    }
+                    Refusal::OtherVariables { saved: s, found } => {
+                        assert_eq!((s, found), (saved, row.found.clone()));
+                    }
+                    Refusal::OtherStore(other) => {
+                        let expected = OtherStore {
+                            kind: StoreKind::Variables,
+                            recorded: row.recorded.clone().unwrap(),
+                            found: row.found.clone().unwrap(),
+                            prepared: unclear.prepared,
+                            owner: OWNER,
+                        };
+                        assert_eq!(*other, expected);
+                    }
+                    Refusal::ForeignGeneration {
+                        kind,
+                        generation,
+                        owner,
+                    } => {
+                        assert_eq!((kind, owner), (StoreKind::Variables, OWNER));
+                        assert_eq!(Some(generation), row.found);
                     }
                     _ => {}
                 }
@@ -437,7 +506,8 @@ impl Case<'_> {
             },
             generation_id_changed: is_new_id,
             problems,
-            variables: match row.is_usable && !replaces {
+            // 6.5: chosen ones may not survive a loss of power.
+            variables: match row.is_usable && !replaces && !self.is_chosen {
                 true => VariablesAtStart::AsFound,
                 false => VariablesAtStart::New,
             },
@@ -572,7 +642,10 @@ fn a_new_vm_needs_its_variables() {
         },
         ..request(Claim::Continues, variables, Some(VariableStore::default()))
     };
-    assert_eq!(decide(None, &new(None)), Err(Refusal::NoVariables));
+    let refused = decide(None, &new(None)).unwrap_err();
+    assert!(matches!(&refused, Refusal::NoVariables(_)));
+    // There is no record in which somebody could choose.
+    assert_eq!(refused.steps(&new(None)), []);
     let start = decide(None, &new(Some(generation(OWNER, 1, b"x")))).unwrap();
     assert_eq!(start.variables, VariablesAtStart::AsFound);
 }
@@ -870,16 +943,14 @@ mod with_files {
                 vm.files = Model::new(STORE);
                 vm.files.valid.push(old.clone());
                 let everything = Claim::RolledBack(Rollback::ALL);
-                let refusal = Refusal::OtherStore {
-                    recorded: vm
-                        .record()
-                        .contents()
-                        .generations
-                        .variables
-                        .clone()
-                        .unwrap(),
+                let record = vm.record();
+                let refusal = Refusal::OtherStore(Box::new(OtherStore {
+                    kind: StoreKind::Variables,
+                    recorded: record.contents().generations.variables.clone().unwrap(),
                     found: old.clone(),
-                };
+                    prepared: Vec::new(),
+                    owner: after,
+                }));
                 for claim in [Claim::Continues, Claim::Unknown, everything] {
                     assert_eq!(vm.start(claim).unwrap_err(), refusal.to_string());
                 }
@@ -889,15 +960,15 @@ mod with_files {
                 if before > after {
                     let refused = matches!(
                         &result,
-                        Err(OwnershipError::Refused(Refusal::ForeignGeneration(found)))
-                            if *found == old
+                        Err(OwnershipError::Refused(Refusal::ForeignGeneration { generation, .. }))
+                            if *generation == old
                     );
                     assert!(refused, "{result:?}");
                     continue;
                 }
                 result.unwrap();
                 let started = vm.start(everything).unwrap();
-                let next = if before == after { 9 } else { 1 };
+                let next = if before == after { 10 } else { 1 };
                 let expected = Some(sha256(after, next, 10));
                 assert_eq!(started.record().contents().generations.variables, expected);
                 drop(started);
@@ -971,16 +1042,22 @@ mod with_files {
         assert!(chosen.contents().variables_chosen);
 
         // Nothing has run, so everything is as before.
+        let files = vm.files.clone();
         let started = vm.start(Claim::Continues).unwrap();
+        // Not the chosen one itself, but one with the same content.
+        let used = started.record().contents().generations.variables.clone();
+        assert_eq!(used, Some(sha256(1, 3, 77)));
         assert!(!started.record().contents().variables_chosen);
         assert!(!vm.record().contents().variables_chosen);
         undo(&vm.directory.store(), started).unwrap();
         assert_eq!(vm.record().contents(), chosen.contents());
+        vm.files = files;
 
         // After it was killed, newer variables are usually its own again.
         let started = vm.start(Claim::Continues).unwrap();
         drop(started);
-        vm.files.change(&choice, 78);
+        let used = vm.record().contents().generations.variables.clone();
+        vm.files.change(&used.unwrap(), 78);
         assert_eq!(vm.run(Claim::Continues, &[], None), 78);
         assert!(!vm.record().contents().variables_chosen);
 
@@ -1125,11 +1202,16 @@ mod with_files {
         assert!(prepared.begin(&store).is_ok());
     }
 
-    /// The new store of a restore is not the one of the record, whatever the other process says.
+    /// The new store of a restore is not the one of the record or of the saved data, whatever the other
+    /// process says.
     #[test]
     fn a_new_store_has_a_new_id() {
-        let recorded = sha256(3, 7, 1);
-        let vm = Vm::new(recorded.clone(), true);
+        let vm = Vm::new(sha256(3, 7, 1), true);
+        // The store was already created again after the save.
+        let saved = Generation {
+            store: StoreId::from_bytes([0x79; 16]),
+            ..sha256(3, 5, 1)
+        };
         let store = vm.directory.store();
         let request = StartRequest {
             restored: Some(RestoredFrom {
@@ -1139,7 +1221,7 @@ mod with_files {
             ..request(
                 Claim::RolledBack(Rollback::ALL),
                 None,
-                Some(VariableStore::empty().with_saved(recorded)),
+                Some(VariableStore::empty().with_saved(saved.clone())),
             )
         };
         let mut prepared = prepare(&store, store.lock().unwrap(), &request).unwrap();
@@ -1149,8 +1231,14 @@ mod with_files {
             store: OTHER_STORE,
             ..same_store.clone()
         };
-        let result = prepared.set_variables(same_store.clone());
-        assert_eq!(result, Err(Refusal::WrongVariables(same_store)));
+        let as_saved = Generation {
+            store: saved.store,
+            ..same_store.clone()
+        };
+        for wrong in [same_store, as_saved] {
+            let result = prepared.set_variables(wrong.clone());
+            assert_eq!(result, Err(Refusal::WrongVariables(wrong)));
+        }
         prepared.set_variables(new_store.clone()).unwrap();
         let started = prepared.begin(&store).unwrap();
         let variables = &started.record().contents().generations.variables;
@@ -1248,7 +1336,11 @@ mod with_files {
             to: sha256(OWNER + 1, 1, 1),
             ..good.clone()
         };
-        let foreign = Refusal::ForeignGeneration(later.to.clone());
+        let foreign = Refusal::ForeignGeneration {
+            kind: StoreKind::Variables,
+            generation: later.to.clone(),
+            owner: OWNER,
+        };
         assert_eq!(choose(&later), Err(Some(foreign)));
         assert_eq!(vm.record(), record);
 
