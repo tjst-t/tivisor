@@ -283,7 +283,9 @@ sudo mkdir -m 700 /var/lib/tivisor/copies-vm1.part &&
 
 The copies are complete when `copies-vm1.part` has become `copies-vm1`. After an error or an interruption, make sure that `cp` has ended, delete `copies-vm1.part`, and begin again. If there was a `copies-vm1` from an earlier time, it is `copies-vm1.~1~` afterwards, or `.~2~` and so on. Do not use it. Do not copy again after the VM has run, because those copies can already be damaged.
 
-If a disk is a link, this stops and shows where the link leads. A guest that has taken over `tivisor` can make one to a secret file of the host. Only if you have made the link yourself, or it is in `/dev/disk`, begin again with the path that `realpath` shows for it. The copy then belongs to that path, also when you put it back.
+If a disk is a link, this stops and shows where the link leads. A guest that has taken over `tivisor` can make one to a secret file of the host. Only if you have made the link yourself, and it leads to a normal file, begin again with the path that `realpath` shows for it. The copy then belongs to that path, also when you put it back.
+
+**For a block device, never note or use a name like `/dev/sdb`:** after a restart of the host, it can belong to the disk of another VM or of the host. Use its path in `/dev/disk/by-id`, and do not add it to the second command, but write a line of its own after that: `sudo cp -L --sparse=always /dev/disk/by-id/NAME /var/lib/tivisor/copies-vm1.part/NAME &&`. The copy then has the name of the device. If the VM has only block devices, such lines replace the second command.
 
 Then look at what has happened since the save:
 
@@ -330,7 +332,7 @@ sudo cp -T --sparse=always --remove-destination /var/lib/tivisor/copies-vm1/disk
     sudo sync /var/lib/tivisor/vm1
 ```
 
-For a block device, use `sudo dd if=COPY of=/dev/disk/by-id/NAME bs=4M conv=nocreat,fsync` instead. After an error, correct the reason and repeat it for this disk. **But if the VM can have started before all disks were replaced, for example after a restart of the host, stop it and replace all of them again.** With old and new disks together, it damages all of them, but not the copies. When this has worked for all disks, run `sudo tivisor-vm start-from-disk vm1`.
+For a block device, use `sudo dd if=/var/lib/tivisor/copies-vm1/NAME of=/dev/disk/by-id/NAME bs=4M conv=nocreat,fsync` instead, twice with the same `NAME`. After an error, correct the reason and repeat it for this disk. **But if the VM can have started before all disks were replaced, for example after a restart of the host, stop it and replace all of them again.** With old and new disks together, it damages all of them, but not the copies. When this has worked for all disks, run `sudo tivisor-vm start-from-disk vm1`.
 
 Whether the VM has continued, or has started from its disks or from the copies: when you have made sure that it works correctly, delete `copies-vm1`, the old disks like `disk.raw.~1~` and those that you have moved, and older copies like `copies-vm1.~1~`.
 
