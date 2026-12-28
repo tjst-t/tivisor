@@ -711,15 +711,20 @@ impl DiskIo {
 
     /// The guest has reset the disk, and nothing is in flight.
     fn forget_requests(&self) {
+        // Until the end, or the operator could begin another attempt that never has a result.
+        let mut waits = self.tracker.failed_io();
         let has_lost = !std::mem::take(&mut *self.failed_writes()).is_empty();
-        if has_lost
-            && self.disk.0.options.write_errors == WriteErrors::Pause
-            && let Some(failures) = self.failures.get()
-        {
-            // Before the VM can continue: whoever ends it then has to find this.
-            failures.disk_lost_requests();
+        if let Some(failures) = self.failures.get() {
+            if has_lost && self.disk.0.options.write_errors == WriteErrors::Pause {
+                // Before the VM can continue: whoever ends it then has to find this.
+                failures.disk_lost_requests();
+            }
+            failures.disk_works();
+            if waits.is_some() {
+                failures.disk_continues();
+            }
         }
-        self.continues();
+        *waits = None;
     }
 
     fn report(&self, text: String) {
@@ -747,19 +752,12 @@ impl DiskIo {
             buffer,
         };
         let result = self.process(request, task);
-        // One that was only interrupted still has to be written.
-        if !matches!(result, Err(Problem::Interrupted)) {
-            self.failed_writes().retain(|&failed| failed != id);
-        }
-        if result.is_ok()
-            && self.disk.0.options.write_errors == WriteErrors::Pause
-            && let Some(failures) = self.failures.get()
-        {
-            failures.disk_works();
-        }
         let (status, done) = match result {
             Ok(Success::Done(done)) => (Status::Ok, done),
-            Ok(Success::NeedsFlush) => return End::NeedsFlush,
+            Ok(Success::NeedsFlush) => {
+                self.has_result(id);
+                return End::NeedsFlush;
+            }
             Err(Problem::Interrupted) => return End::PutBack,
             Err(Problem::Refused(status)) => (status, 0),
             Err(Problem::NotDurable) => {
@@ -781,7 +779,13 @@ impl DiskIo {
                     let since = failed.as_ref().map_or_else(Instant::now, |f| f.since);
                     let error = text.clone();
                     *failed = Some(FailedIo { since, error });
-                    self.failed_writes().push(id);
+                    // It can have failed before. It stays in the list meanwhile, or another request
+                    // could find that nothing has failed.
+                    let mut failed = self.failed_writes();
+                    if !failed.contains(&id) {
+                        failed.push(id);
+                    }
+                    drop(failed);
                     if let Some(failures) = self.failures.get() {
                         failures.report_waiting_disk(text, cause);
                         if self.disk.0.options.write_errors == WriteErrors::Pause {
@@ -794,7 +798,21 @@ impl DiskIo {
                 (Status::IoError, done)
             }
         };
+        self.has_result(id);
         End::Finished(reply(request, status, done))
+    }
+
+    /// The request does not have to be written any more. If all that had failed have a result now, the
+    /// disk works. Another request, for example to read, says nothing about them.
+    fn has_result(&self, id: RequestId) {
+        let mut failed = self.failed_writes();
+        failed.retain(|&failed| failed != id);
+        if failed.is_empty()
+            && self.disk.0.options.write_errors != WriteErrors::Report
+            && let Some(failures) = self.failures.get()
+        {
+            failures.disk_works();
+        }
     }
 
     /// Executes a request.

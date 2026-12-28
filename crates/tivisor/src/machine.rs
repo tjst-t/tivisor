@@ -1032,6 +1032,9 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     delays: Arc<Mutex<DelayStatistics>>,
+    /// How long the control thread needs until it looks at a disk that has failed.
+    #[cfg(test)]
+    disk_pause_delay: Mutex<Duration>,
 }
 
 /// How [`Shared::wait_until_gone`] ended.
@@ -1080,6 +1083,8 @@ impl Shared {
             }),
             changed: Condvar::new(),
             delays,
+            #[cfg(test)]
+            disk_pause_delay: Mutex::default(),
         })
     }
 
@@ -1638,7 +1643,6 @@ impl<'a> Operation<'a> {
         if reasons.operator {
             state.hold = Hold::No;
         }
-        let tried = state.progress.as_ref().map(|p| p.disks.clone());
         let mut disks = None;
         if reasons.disk_error {
             state.disk_hold = Hold::No;
@@ -1657,9 +1661,8 @@ impl<'a> Operation<'a> {
         drop(disks);
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Resumed);
-        let tried = tried.filter(|_| reasons.disk_error);
         if !runs {
-            self.wait_for_disks(tried.as_ref(), limit);
+            self.wait_for_disks(reasons.disk_error, limit);
             return Ok(());
         }
         let running = limit.wait(
@@ -1668,7 +1671,7 @@ impl<'a> Operation<'a> {
         );
         match running {
             Ok(()) => {
-                self.wait_for_disks(tried.as_ref(), limit);
+                self.wait_for_disks(reasons.disk_error, limit);
                 Ok(())
             }
             Err(ThreadsError::NoAnswer(ids)) => Err(OperationError::ResumedLate(ids)),
@@ -1689,19 +1692,27 @@ impl<'a> Operation<'a> {
 
 impl Operation<'_> {
     /// If a disk pauses the VM again, waits until that is complete, so that whoever has resumed it
-    /// finds the reason. For disks that have tried their requests again, this first waits until they
-    /// know whether that works, but not for longer than [`DISK_ANSWER`]. Nothing depends on any of
-    /// this, so there is no error.
-    fn wait_for_disks(&self, tried: Option<&PausingDisks>, limit: &Limit<'_>) {
+    /// finds the reason. For disks that try their failed requests again, this first waits for all the
+    /// results, but not for longer than [`DISK_ANSWER`]. Nothing depends on any of this, so there is no
+    /// error.
+    fn wait_for_disks(&self, tried: bool, limit: &Limit<'_>) {
         let start = Instant::now();
         loop {
             let is_over = limit.is_over();
             let state = self.shared.lock();
-            // After a failure, the control thread needs a moment until it wants the pause.
-            let may_pause = state.disk_hold == Hold::No
-                && !state.cancels_operations
+            // First, because a disk that fails again is in one of the two at any time.
+            // After a reset, these are the disks of the next VM, which have nothing to try.
+            let disks = state.progress.as_ref().map(|p| &p.disks);
+            let tries = tried
                 && start.elapsed() < DISK_ANSWER
-                && tried.is_some_and(PausingDisks::may_fail);
+                && disks.is_some_and(PausingDisks::is_trying);
+            // After a failure, the control thread needs a moment until it wants the pause, however
+            // much of the time is over. A VM that ends or is reset is not paused any more.
+            let has_failed = tried
+                && state.disk_waits()
+                && state.announced_vcpus().is_some_and(|v| !v.is_ending());
+            let may_pause =
+                state.disk_hold == Hold::No && !state.cancels_operations && (tries || has_failed);
             let waits = state.disk_hold == Hold::Wanted || may_pause;
             if !waits || is_over || self.is_last(&state) {
                 return;
@@ -1880,9 +1891,9 @@ impl MachineHandle {
     ///
     /// With [`PauseReasons::disk_error`], the disks try their failed requests again, also if the VM
     /// stays paused. If one fails again, the VM is paused again, but this is a success nevertheless:
-    /// [`Self::status`] tells it then. For that, this waits until each disk has done something, but
-    /// only for up to a second. If a request needs longer to fail, or another one fails later, only
-    /// the events tell it, and a later status.
+    /// [`Self::status`] tells it then. For that, this waits until all these requests have a
+    /// result, but only for up to a second. If one needs longer to fail, or another one fails later,
+    /// only the events tell it, and a later status.
     pub fn resume_from(
         &self,
         reasons: PauseReasons,

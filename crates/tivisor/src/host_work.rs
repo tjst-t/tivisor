@@ -255,7 +255,7 @@ pub(crate) struct PausingDisks(Arc<Mutex<Pausing>>);
 #[derive(Debug, Default)]
 struct Pausing {
     slots: BTreeSet<u8>,
-    /// Those that try their requests again, and have not told yet whether that works.
+    /// Those that try their failed requests again, and do not have the results of all of them yet.
     trying: BTreeSet<u8>,
     /// Those that the guest has reset before failed requests had a result. The VM never forgets
     /// them.
@@ -289,10 +289,9 @@ impl PausingDisks {
         (list(&pausing.slots), list(&pausing.dropped))
     }
 
-    /// Whether a disk has a failed request, or does not know yet whether another attempt works.
-    pub(crate) fn may_fail(&self) -> bool {
-        let pausing = lock(&self.0);
-        !pausing.slots.is_empty() || !pausing.trying.is_empty()
+    /// Whether a disk tries failed requests again, and does not know yet whether all of that works.
+    pub(crate) fn is_trying(&self) -> bool {
+        !lock(&self.0).trying.is_empty()
     }
 
     /// Whether another write has failed since the last call. Its disk can have been reset meanwhile.
@@ -443,7 +442,7 @@ impl FailureReporter {
         self.disk_continues();
     }
 
-    /// The disk has done something for a request without an error of the host.
+    /// All requests that had failed have a result, or the guest does not wait for them any more.
     pub(crate) fn disk_works(&self) {
         lock(&self.pausing.0).trying.remove(&self.slot);
     }

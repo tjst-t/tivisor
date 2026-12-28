@@ -647,6 +647,24 @@ fn a_guest_can_reset_a_disk_and_turn_its_power_off() {
     assert_eq!(handle.failed_writes().dropped, []);
 }
 
+/// A disk has failed again, but the control thread is late, for example on a busy host. The resume must
+/// not say that the VM runs, only because it does not wait longer than that for the disks.
+#[test]
+fn a_resume_does_not_miss_a_failure_that_is_known() {
+    let guest = Guest::start();
+    guest.are_full[0].store(true, SeqCst);
+    guest.disk(0).fail();
+    guest.wait_for(DISK);
+    *guest.handle.0.disk_pause_delay.lock().unwrap() = DISK_ANSWER + Duration::from_millis(500);
+    guest.handle.resume_from(DISK, TIMEOUT).unwrap();
+    guest.check(DISK);
+
+    guest.are_full[0].store(false, SeqCst);
+    guest.handle.resume_from(DISK, TIMEOUT).unwrap();
+    guest.check(NONE);
+    guest.end();
+}
+
 /// Somebody can want to end the VM when it has just ended by itself. That must not hide what is lost.
 #[test]
 fn an_end_that_comes_too_late_does_not_hide_lost_writes() {

@@ -39,7 +39,7 @@ pub struct FailedWrites {
 
 impl State {
     /// Whether a disk of the VM keeps failed requests that have to pause it.
-    fn disk_waits(&self) -> bool {
+    pub(super) fn disk_waits(&self) -> bool {
         !self.waiting_disks().is_empty()
     }
 
@@ -89,6 +89,8 @@ impl State {
 
 impl Shared {
     fn begin_disk_pause(&self) {
+        #[cfg(test)]
+        std::thread::sleep(*self.disk_pause_delay.lock().unwrap());
         let mut state = self.lock();
         // Another disk, or another write of this one, can have begun it already.
         if state.cancels_operations || state.disk_hold != Hold::No || !state.disk_waits() {
