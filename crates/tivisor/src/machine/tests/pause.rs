@@ -1071,6 +1071,71 @@ fn a_slow_receiver_of_events_does_not_hide_that_no_vm_can_follow() {
     }
 }
 
+/// The same if the vCPUs do not end, and the host has refused to send a signal to one of them. The
+/// event about the signal comes before the machine tells how the VM has ended.
+#[test]
+fn a_slow_receiver_of_events_does_not_hide_that_a_vcpu_has_not_ended() {
+    for failure_timeout in [Duration::ZERO, Duration::MAX] {
+        let choice = Choice::new(false);
+        let (mut config, _, _) = busy_config(&choice, |_| Arc::new(Function::new()));
+        let mut add_devices = config.add_devices;
+        config.add_devices = Box::new(move |vm, root, editor| {
+            // Longer than all other vCPUs need, so that only the blocked ones are left.
+            editor.ending.set_timeout_for_test(Duration::from_secs(1));
+            add_devices(vm, root, editor)
+        });
+        let (sender, is_reported) = channel();
+        let (go, wait) = channel::<()>();
+        config.on_event = Box::new(move |_, event| {
+            if let Event::SignalNotSent { .. } = event {
+                let _ = sender.send(());
+                let _ = wait.recv();
+            }
+        });
+        config.failure_timeout = failure_timeout;
+        let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let handle = machine.handle();
+        let result = run(machine);
+        wait_until("the machine runs", || handle.has_started());
+        handle.pause(TIMEOUT).unwrap();
+        // From now on, the device keeps every vCPU that asks it.
+        let block = choice.random.lock().unwrap();
+        let (for_hook, waits) = (handle.clone(), Arc::clone(&choice));
+        hook::set(Point::Resumed, move || {
+            wait_until("a vCPU is blocked", || waits.is_waited_for());
+            let vcpus = for_hook.0.lock().announced_vcpus().cloned().unwrap();
+            vcpus.set_signal_error_for_test(libc::EAGAIN);
+            for_hook.reset().unwrap();
+            is_reported.recv_timeout(TIMEOUT).unwrap();
+        });
+        let resumed = handle.resume(TIMEOUT);
+        assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+        assert_eq!(handle.result(), None);
+        assert_eq!(handle.state(), VmState::Running);
+        drop(go);
+        if failure_timeout.is_zero() {
+            let result = result.recv_timeout(TIMEOUT).unwrap();
+            assert!(
+                matches!(result, Err(MachineError::NotEnded(_))),
+                "{result:?}"
+            );
+            drop(block);
+            continue;
+        }
+        wait_until("the VM has failed", || handle.state() == VmState::Failed);
+        // From now on, the phase tells it.
+        assert!(!handle.0.lock().next_vm_failed);
+        drop(block);
+        // The operator can still decide that another one follows.
+        handle.reset().unwrap();
+        wait_until("the next VM runs", || {
+            handle.state() == VmState::Running && handle.has_started()
+        });
+        assert!(handle.end());
+        assert_requested(&result);
+    }
+}
+
 /// A function that keeps the control thread when the guest moves it.
 struct Keeper {
     function: Function,

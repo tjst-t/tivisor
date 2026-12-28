@@ -159,6 +159,12 @@ impl StopHandle {
         (error != 0).then(|| io::Error::from_raw_os_error(error))
     }
 
+    /// As if the host had refused to send a signal.
+    #[cfg(test)]
+    pub(crate) fn set_signal_error_for_test(&self, error: libc::c_int) {
+        self.0.error.store(error, Ordering::Relaxed);
+    }
+
     /// Lets the vCPU run again.
     pub fn withdraw(&self) {
         self.0.requested.store(false, Ordering::Release);

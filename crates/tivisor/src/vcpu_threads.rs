@@ -765,6 +765,11 @@ impl ThreadsHandle {
     pub(crate) fn signal_error(&self) -> Option<io::Error> {
         self.0.stops.iter().find_map(StopHandle::signal_error)
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_signal_error_for_test(&self, error: libc::c_int) {
+        self.0.stops[0].set_signal_error_for_test(error);
+    }
 }
 
 /// Repeats the request to end for the threads that are left after [`NotEnded`]. This keeps

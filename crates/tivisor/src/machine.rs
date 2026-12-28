@@ -2970,7 +2970,11 @@ impl Machine {
                 control: ending.control().unwrap_or(control),
                 failures: ended.failures,
             }),
-            Err(e) => Err(MachineError::NotEnded(e)),
+            Err(e) => {
+                // Before the event below, whose receiver can take long.
+                self.shared.lock().next_vm_failed = true;
+                Err(MachineError::NotEnded(e))
+            }
         };
         if let Some(error) = signals.signal_error() {
             limits.report_signal(&error);
