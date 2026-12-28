@@ -567,7 +567,10 @@ impl ClockState {
     /// Decides by how much the clocks are advanced if they are set now. The result is only right for
     /// this moment, and one restore must use the same one for everything (S-T3).
     pub(crate) fn advance(&self, time: GuestTime) -> Result<Advance, ClockError> {
-        self.advance_at(time, host_clock(libc::CLOCK_REALTIME))
+        let now = host_clock(libc::CLOCK_REALTIME);
+        #[cfg(test)]
+        let now = now + nanoseconds(tests::LATER.get());
+        self.advance_at(time, now)
     }
 
     /// `now` is the time of the host, in nanoseconds since 1970.
@@ -899,7 +902,7 @@ pub(crate) fn set(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{ERROR_OF_READINGS, fail_readings, read_clocks, read_clocks_of};
+pub(crate) use tests::{ERROR_OF_READINGS, LATER, fail_readings, read_clocks, read_clocks_of};
 
 #[cfg(test)]
 mod tests;

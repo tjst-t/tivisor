@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use super::hook::{self, Point};
 use super::pause::{assert_requested, image_with, run, wait_until};
 use super::*;
-use crate::clock::{ERROR_OF_READINGS, GuestTime};
+use crate::clock::{ClockError, ERROR_OF_READINGS, GuestTime, LATER, LONG_STOP};
 use crate::restore::Restored;
 use crate::save::SaveFiles;
 use crate::saved::SavedState;
@@ -406,19 +406,29 @@ fn the_caller_is_told_before_a_restored_vm_continues() {
 /// To note it can take long. The guest must not get a time that is too early, or more than its limit.
 #[test]
 fn the_time_of_a_restored_vm_is_known_after_the_caller() {
-    const LIMIT: Duration = Duration::from_secs(5);
+    // So long that even a busy host does not reach it before the call.
+    const LIMIT: Duration = LONG_STOP;
     let Restoring {
         mut machine, text, ..
     } = restoring_at(false, GuestTime::Real { max: LIMIT });
     let handle = machine.handle();
     machine.before_continuing(|| {
-        thread::sleep(LIMIT + Duration::from_millis(100));
+        // As if this had taken longer than the limit.
+        LATER.set(LIMIT);
         Ok(())
     });
     let result = run_with(machine, Point::Begun, |_| {});
     let (_, result) = result.recv_timeout(TIMEOUT).unwrap();
     let error = result.unwrap_err();
-    assert!(matches!(error, MachineError::NotRestored(_)), "{error}");
+    // Refused because of the time that has passed, which includes that of the call.
+    assert!(
+        matches!(
+            error,
+            MachineError::NotRestored(VmNotRestored::Clocks(ClockError::TooLong { passed, .. }))
+                if passed > LIMIT
+        ),
+        "{error}"
+    );
     assert!(handle.was_not_restored() && !handle.has_continued());
     assert_eq!(text.len(), 0);
 }

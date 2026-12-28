@@ -49,6 +49,9 @@ thread_local! {
     /// The error of the readings in this thread, instead of the real one, which is hardly ever the same
     /// twice.
     pub(crate) static ERROR_OF_READINGS: Cell<Option<u64>> = const { Cell::new(None) };
+    /// By how much the real time of the host is later when this thread decides how much a guest has
+    /// missed ([`ClockState::advance`]).
+    pub(crate) static LATER: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 /// The next `count` readings of this thread fail.
