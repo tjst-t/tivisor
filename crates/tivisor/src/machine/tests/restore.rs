@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use super::hook::{self, Point};
 use super::pause::{assert_requested, image_with, run, wait_until};
 use super::*;
-use crate::clock::GuestTime;
+use crate::clock::{ERROR_OF_READINGS, GuestTime};
 use crate::restore::Restored;
 use crate::save::SaveFiles;
 use crate::saved::SavedState;
@@ -706,10 +706,12 @@ fn a_cancellation_does_not_stop_a_restored_vm_that_continues() {
     assert_eq!(resume.join().unwrap(), late);
 }
 
-/// The event tells what a log needs.
+/// The event tells what a log needs, and how exact the clocks are. The save has another error.
 #[test]
 fn the_event_belongs_to_the_saved_data() {
-    let (state, ram) = saved_vm();
+    const ERROR: u64 = 4_321;
+    let (mut state, ram) = saved_vm();
+    state.contents.clocks.error = 1_234;
     let id = state.id;
     let (sender, events) = channel::<Restored>();
     let mut config = letters_config(&Text::default());
@@ -725,10 +727,16 @@ fn the_event_belongs_to_the_saved_data() {
         waits: false,
         time: GuestTime::Saved,
     };
-    let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
+    let mut machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
     let handle = machine.handle();
-    let result = run(machine);
-    assert_eq!(events.recv_timeout(TIMEOUT).unwrap().id, id);
+    let (sender, result) = channel();
+    thread::spawn(move || {
+        ERROR_OF_READINGS.set(Some(ERROR));
+        sender.send(machine.run())
+    });
+    let restored = events.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(restored.id, id);
+    assert_eq!(restored.clock_error, Duration::from_nanos(ERROR));
     handle.end();
     assert_requested(&result);
 }

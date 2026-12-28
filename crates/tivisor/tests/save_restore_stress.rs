@@ -168,6 +168,10 @@ struct Record {
     at_once: Cell<u32>,
     done_before_again: Cell<u64>,
     clocks: RefCell<SavedClocks>,
+    /// After how many starts of the VM and resets there was a save, and whether there was none since the
+    /// last one.
+    starts: Cell<u32>,
+    has_started: Cell<bool>,
     /// How many nanoseconds before the clocks of each save the guest has read the TSC last. If the
     /// save loses less time than this, no test here notices it.
     unseen: RefCell<Vec<u64>>,
@@ -212,11 +216,13 @@ const LATE_TIMER: i64 = 50_000;
 /// If so many timers for one shot are late one after the other, a short test fails. Without
 /// optimization and with a load average of 120 to 180 (72 CPUs), 70 % of 2711 timers were late. The
 /// longest row of them was 19, and 2 % of the groups of 12 were late as a whole. Each further one
-/// makes that rarer by about 0.7, so a correct VMM should fail 3 of 100,000 times.
+/// makes that rarer by about 0.7, so a correct VMM should fail 3 of 100,000 times. This is not true for
+/// a load average of more than 230: with 230 to 290, a row had 39.
 const LATE_TIMERS: usize = 30;
 
-/// But even the best of only [`FEW_TIMERS`] was never so late: at most 64 us in 5878 groups of
-/// timers for one shot. If each restore waits for 100 us more, the best is at 138 us or more.
+/// But even the best of only [`FEW_TIMERS`] was never so late: at most 69 us in 22194 groups of
+/// timers for one shot, and at most 52 us in 367 groups of periodic ones, with a load average of up to
+/// 230. If each restore waits for 100 us more, the best is at 138 us or more.
 const VERY_LATE_TIMER: i64 = 100_000;
 const FEW_TIMERS: usize = 5;
 
@@ -250,6 +256,7 @@ impl fmt::Debug for Record {
         let restores = spread(&self.clocks.borrow().uncertain);
         text.field("clocks_set_within", &format_args!("{restores}"))
             .field("clocks_compared", &self.clocks.borrow().compared)
+            .field("clocks_inexact", &self.clocks.borrow().inexact)
             .field("first_clocks", &self.clocks.borrow().first)
             .field("clocks_not_known", &self.clocks.borrow().unknown)
             .field("host_time_set", &self.clocks.borrow().skipped)
@@ -507,6 +514,9 @@ impl Small {
             devices.attach(vm, editor, state.take())?;
             Ok(())
         });
+        if saved.is_none() {
+            record.has_started.set(true);
+        }
         Self {
             board: board.clone(),
             record: record.clone(),
@@ -554,6 +564,9 @@ impl Small {
         let clocks = &state.contents.clocks;
         let result = self.record.clocks.borrow_mut().saved(clocks, began, now);
         result.unwrap_or_else(|e| self.fail(&e));
+        let is_first = self.record.has_started.take();
+        let starts = self.record.starts.get() + u32::from(is_first);
+        self.record.starts.set(starts);
         let read = stress_guest::newest_tsc(&files.ram);
         let saved = *clocks.tsc.iter().min().unwrap();
         let Some(later) = saved.checked_sub(read) else {
@@ -647,6 +660,7 @@ impl Small {
     /// The VM has got another one after a reset.
     fn forget_clocks(&self) {
         self.record.clocks.borrow_mut().forget();
+        self.record.has_started.set(true);
         self.record.timers.borrow_mut().clear();
     }
 
@@ -740,7 +754,7 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
     );
     if step == Step::Move {
         record.in_flight.borrow().check(&SMALL_GUEST);
-        record.clocks.borrow().check(false);
+        record.clocks.borrow().check(1);
         // A busy host can stop the test between the two, but not most of the time.
         let (again, at_once) = (record.again.get(), record.at_once.get());
         let is_enough = again < 20 || 2 * at_once >= again;
@@ -1003,7 +1017,7 @@ fn perform_randomly(xapic: bool, times: u64, limit: Duration, seed: u64) {
         start.elapsed()
     );
     record.in_flight.borrow().check(&SMALL_GUEST);
-    record.clocks.borrow().check(true);
+    record.clocks.borrow().check(record.starts.get());
 }
 
 const LINUX_RAM: u64 = 256 << 20;
@@ -1128,7 +1142,7 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
     );
     if step == Step::Move {
         linux.record.in_flight.borrow().check(&["Remote IRR"]);
-        linux.record.clocks.borrow().check(false);
+        linux.record.clocks.borrow().check(1);
     }
     linux.end();
 }
@@ -1220,7 +1234,7 @@ fn a_new_time_of_the_host_is_no_mistake() {
     assert_eq!((saved.compared, saved.skipped), (0, 2));
     saved.saved(clocks, began, now).unwrap();
     assert_eq!((saved.compared, saved.unknown), (0, 1));
-    let result = catch_unwind(AssertUnwindSafe(|| saved.check(false)));
+    let result = catch_unwind(AssertUnwindSafe(|| saved.check(1)));
     assert!(result.is_err(), "nothing was compared");
     // A wrong error would hide a mistake of the clocks.
     let wrong = ClockState {
@@ -1263,38 +1277,59 @@ fn another_rate_of_the_host_is_no_mistake() {
             real: now.real + raw.mul_f64(rate),
         };
         assert_eq!(after(PASSED).is_steady_since(&now), rate == 1.0);
-        // Each save takes 10 ms and reads the clocks in the middle. One is now, and one later.
-        let half = Duration::from_millis(5);
-        let real = now.real + half.mul_f64(rate);
-        let first = ClockState {
-            real_time: real.as_nanos() as u64,
-            ..clocks.clone()
-        };
-        for (mistake, is_right) in [(0, true), (120, false)] {
-            let mut saved = SavedClocks::default();
-            saved
-                .saved(&first, after(Duration::ZERO), after(2 * half))
-                .unwrap();
-            let passed = PASSED + Duration::from_micros(mistake);
-            let second = later(&first, passed, PASSED.mul_f64(rate));
-            let result = saved.saved(&second, after(PASSED), after(PASSED + 2 * half));
-            // At this rate, the moment of the save is less certain.
-            let is_right = is_right || rate != 1.0;
-            assert_eq!(result.is_ok(), is_right, "{rate} {mistake}: {result:?}");
-            assert_eq!(saved.compared, 1);
-            assert_eq!(saved.largest_change > 900_000, rate != 1.0);
-        }
-        // Like the clocks of the host, which would be 5 ms wrong.
-        if rate != 1.0 {
-            let mut saved = SavedClocks::default();
-            saved
-                .saved(&first, after(Duration::ZERO), after(2 * half))
-                .unwrap();
-            let second = later(&first, PASSED.mul_f64(rate), PASSED.mul_f64(rate));
-            let result = saved.saved(&second, after(PASSED), after(PASSED + 2 * half));
-            result.unwrap_err();
+        // Each save reads the clocks in the middle. One is now, and one later. The longer it takes, the
+        // less certain is its moment at another rate.
+        for half in [Duration::from_millis(5), Duration::from_micros(200)] {
+            let real = now.real + half.mul_f64(rate);
+            let first = ClockState {
+                real_time: real.as_nanos() as u64,
+                error: 0,
+                ..clocks.clone()
+            };
+            let is_exact = rate == 1.0 || half < Duration::from_millis(1);
+            for (mistake, is_right) in [(0, true), (120, false)] {
+                let mut saved = SavedClocks::default();
+                saved
+                    .saved(&first, after(Duration::ZERO), after(2 * half))
+                    .unwrap();
+                let passed = PASSED + Duration::from_micros(mistake);
+                let second = later(&first, passed, PASSED.mul_f64(rate));
+                let result = saved.saved(&second, after(PASSED), after(PASSED + 2 * half));
+                let is_right = is_right || !is_exact;
+                assert_eq!(result.is_ok(), is_right, "{rate} {mistake}: {result:?}");
+                let counts = (saved.compared, saved.inexact);
+                assert_eq!(counts, if is_exact { (1, 0) } else { (0, 1) });
+                assert_eq!(saved.largest_change > 900_000, !is_exact);
+                assert_eq!(saved.has_verdict(), is_exact);
+            }
+            // Like the clocks of the host, which would be 5 ms wrong.
+            if rate != 1.0 {
+                let mut saved = SavedClocks::default();
+                saved
+                    .saved(&first, after(Duration::ZERO), after(2 * half))
+                    .unwrap();
+                let second = later(&first, PASSED.mul_f64(rate), PASSED.mul_f64(rate));
+                let result = saved.saved(&second, after(PASSED), after(PASSED + 2 * half));
+                result.unwrap_err();
+            }
         }
     }
+}
+
+/// A save after a restore always has something to be compared with.
+#[test]
+fn lost_clocks_of_a_restore_are_found() {
+    let lost = |first, first_skipped, unknown| {
+        let mut saved = SavedClocks::default();
+        (saved.compared, saved.skipped) = (10, 1);
+        (saved.first, saved.first_skipped, saved.unknown) = (first, first_skipped, unknown);
+        catch_unwind(|| saved.check(3)).is_err()
+    };
+    assert!(!lost(3, 0, 1));
+    assert!(!lost(2, 1, 1));
+    assert!(lost(4, 0, 1));
+    assert!(lost(3, 1, 1));
+    assert!(lost(3, 0, 2));
 }
 
 #[test]

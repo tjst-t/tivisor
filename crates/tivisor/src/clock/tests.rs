@@ -46,6 +46,9 @@ thread_local! {
     pub(super) static BUSY_READINGS: Cell<usize> = const { Cell::new(0) };
     /// The same for the checks of a TSC.
     pub(super) static BUSY_CHECKS: Cell<usize> = const { Cell::new(0) };
+    /// The error of the readings in this thread, instead of the real one, which is hardly ever the same
+    /// twice.
+    pub(crate) static ERROR_OF_READINGS: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// The next `count` readings of this thread fail.
@@ -471,6 +474,8 @@ fn a_restore_waits_until_the_host_is_less_busy() {
         busy.set(SOME);
         let (status, since, error) = set().unwrap();
         assert!(error <= MAX_ERROR);
+        // Two readings of the TSC are never the same, so 0 means that nobody has measured it.
+        assert!(error > 0);
         assert_common(status);
         assert_eq!(busy.get(), 0);
         // The clocks went on during all attempts, so the timers have to go on too.

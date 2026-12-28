@@ -732,6 +732,8 @@ impl Reading {
         let since = frequency.nanoseconds(raw_tsc, host_tsc);
         let error = u128::from(width.max(raw_width)) * 1_000_000 / u128::from(frequency.host_khz);
         let error = u64::try_from(error).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let error = tests::ERROR_OF_READINGS.get().unwrap_or(error);
         check_error(error)?;
         Ok(Self {
             host_tsc,
@@ -897,7 +899,7 @@ pub(crate) fn set(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{fail_readings, read_clocks, read_clocks_of};
+pub(crate) use tests::{ERROR_OF_READINGS, fail_readings, read_clocks, read_clocks_of};
 
 #[cfg(test)]
 mod tests;

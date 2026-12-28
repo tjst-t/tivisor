@@ -9,6 +9,7 @@ use std::time::Duration;
 use tivisor::clock::ClockState;
 
 use super::stress_guest::HostTime;
+use super::stuck::print_always;
 
 /// What the clocks showed at a moment between two others of [`HostTime::raw`].
 #[derive(Debug, Clone)]
@@ -29,11 +30,17 @@ pub struct SavedClocks {
     /// Within how many nanoseconds each restore has set the clocks. This does not find a smaller
     /// mistake of a restore. For a save, the limit is [`TOLERANCE`].
     pub uncertain: Vec<u64>,
-    /// How many saves were compared.
+    /// How many saves were compared, and could have shown a mistake that is not much larger than
+    /// [`EXACT`]. On a busy host, the limits are wider, because it takes longer until the next save.
     pub compared: u32,
+    /// How many were compared, but the moment of the save was not known well enough, because the other
+    /// clocks of the host had another rate.
+    pub inexact: u32,
     /// How many had nothing to be compared with, because the VM has just started or was reset.
     pub first: u32,
-    /// The same for another reason, like that the one before is in `skipped`.
+    /// How many of the others were the first ones too, but are in `skipped`.
+    pub first_skipped: u32,
+    /// The same because the one before is in `skipped`.
     pub unknown: u32,
     /// How many were not compared, because the time of the host was set meanwhile.
     pub skipped: u32,
@@ -50,6 +57,10 @@ pub struct SavedClocks {
 const RATE: f64 = 5e-4;
 /// For the time between two instructions.
 const TOLERANCE: f64 = 1_000.0;
+/// Up to this error, in nanoseconds, a comparison counts. The time between a restore and the moment
+/// that the test knows is not included, and neither is [`RATE`], because both are only that long on a
+/// busy host. After 200 ms, the latter is as large as this.
+const EXACT: f64 = 100_000.0;
 /// The largest error that a save or a restore may report, in nanoseconds (S-L1). With a wrong and
 /// larger one, the comparison would find nothing.
 const LARGEST_ERROR: u64 = 10_000;
@@ -118,6 +129,7 @@ impl SavedClocks {
         if (real - nanoseconds(monotonic)).abs() > TOLERANCE {
             // So it is not known when the clocks were read.
             self.skipped += 1;
+            self.first_skipped += u32::from(!self.has_begun);
             self.known = None;
             self.has_begun = true;
             return Ok(());
@@ -149,9 +161,13 @@ impl SavedClocks {
             }) += 1;
             return Ok(());
         };
-        self.compared += 1;
         let since = |from: Duration| nanoseconds(read.saturating_sub(from));
         let error = error + old.error;
+        *(if error > EXACT {
+            &mut self.inexact
+        } else {
+            &mut self.compared
+        }) += 1;
         let least = since(old.not_after) * (1.0 - RATE) - error;
         let most = since(old.not_before) * (1.0 + RATE) + error;
         for ((name, now), (_, before)) in values(clocks).zip(values(&old.clocks)) {
@@ -167,12 +183,59 @@ impl SavedClocks {
         Ok(())
     }
 
-    /// Fails if a test has compared less than half of its saves. If it `has_resets`, those that come
-    /// first after one do not count.
-    pub fn check(&self, has_resets: bool) {
-        let first = if has_resets { 0 } else { self.first };
-        let saves = self.compared + self.unknown + self.skipped + first;
-        let is_enough = self.compared > 0 && 2 * self.compared >= saves;
-        assert!(is_enough, "too few clocks were compared: {self:?}");
+    /// Fails if a test has compared less than half of its saves. `starts` is after how many starts and
+    /// resets of the VM there was a save. Only these have nothing to be compared with, and more of them
+    /// mean that this has lost the clocks of a save or a restore.
+    pub fn check(&self, starts: u32) {
+        let text = self.counts();
+        assert!(
+            self.first + self.first_skipped <= starts,
+            "more than {starts} saves were the first ones: {text}"
+        );
+        assert!(
+            self.unknown <= self.skipped,
+            "the clocks of a save or a restore are lost: {text}"
+        );
+        assert!(
+            self.is_enough(self.compared + self.inexact),
+            "too few clocks were compared: {text}"
+        );
+        if !self.has_verdict() {
+            // The host does this, and not the VMM.
+            print_always(&format!(
+                "no verdict, because the clocks of the host have different rates, and the saves take \
+                 too long for that: {text}"
+            ));
+        }
+    }
+
+    /// Without the lists, which are long after many restores.
+    fn counts(&self) -> String {
+        let Self {
+            compared,
+            inexact,
+            first,
+            first_skipped,
+            unknown,
+            skipped,
+            largest_error,
+            largest_change,
+            ..
+        } = self;
+        format!(
+            "{compared} compared, {inexact} inexact, {first} first, {unknown} unknown, {skipped} \
+             skipped ({first_skipped} of them first), at most {largest_error} ns of error and \
+             {largest_change} ns of change"
+        )
+    }
+
+    /// Whether the comparisons could have shown a small mistake.
+    pub fn has_verdict(&self) -> bool {
+        self.is_enough(self.compared)
+    }
+
+    fn is_enough(&self, compared: u32) -> bool {
+        let saves = self.compared + self.inexact + self.unknown + self.skipped;
+        compared > 0 && 2 * compared >= saves
     }
 }
