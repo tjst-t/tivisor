@@ -427,3 +427,29 @@ fn a_panic_with_a_vm_does_not_tell_that_saved_data_are_still_usable() {
         assert_eq!(is_told, !has_vm, "{text}");
     }
 }
+
+/// The thread for signals tells this if the main thread needs too long for the record.
+#[test]
+fn the_record_can_still_have_other_saved_data_if_the_vm_has_not_run() {
+    use crate::run::ownership::{IfNotRun, LastState, Others};
+    let id = tivisor::saved::SavedId::random().unwrap();
+    let others = Others::of_restore(id);
+    let mut machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+    let handle = machine.handle();
+    let mut interruption = Interruption::default();
+    interruption.is_restored = true;
+    interruption.if_not_run = Some(IfNotRun::OthersAreLast(others));
+    assert_eq!(interruption.data_for_disks(), (None, None));
+    interruption.machine = Some(handle.clone());
+    let expected = (Some(LastState::Given), Some(others));
+    assert_eq!(interruption.data_for_disks(), expected);
+    let main = thread::spawn(move || machine.run().unwrap());
+    let start = Instant::now();
+    while !handle.has_started() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(1));
+    }
+    handle.end();
+    main.join().unwrap();
+    assert_eq!(interruption.data_for_disks(), (None, None));
+}

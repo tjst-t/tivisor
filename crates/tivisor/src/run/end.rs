@@ -29,7 +29,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::{IfNotRun, LastState, Ownership, Ready};
+use super::ownership::{IfNotRun, LastState, Others, Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -394,13 +394,17 @@ impl Interruption {
         machine.is_unchanged_since(moment).then_some(id)
     }
 
-    /// The saved data to which the disks of the VM still fit after its end.
-    fn data_for_disks(&self) -> Option<LastState> {
-        let machine = self.machine.as_ref()?;
-        if self.is_restored && !machine.has_continued() {
-            return Some(LastState::Given);
+    /// The saved data to which the disks of the VM still fit after its end, and others that the record
+    /// can still have.
+    pub(super) fn data_for_disks(&self) -> (Option<LastState>, Option<Others>) {
+        let Some(machine) = &self.machine else {
+            return (None, None);
+        };
+        if machine.has_continued() {
+            return (self.last_state(machine).map(LastState::Saved), None);
         }
-        self.last_state(machine).map(LastState::Saved)
+        let given = self.is_restored.then_some(LastState::Given);
+        (given, self.if_not_run.and_then(IfNotRun::others))
     }
 
     /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a
@@ -793,15 +797,20 @@ pub(super) fn wait_for_save(jobs: &Jobs) {
 }
 
 /// Writes that the VM is in use, unless it is decided already how the process ends. If somebody has
-/// asked for the end, this writes nothing either, and the VM does not run. The error is a message for
-/// the user.
+/// asked for the end, this writes nothing either, and the VM does not run. Then `waiting` keeps its
+/// lock, which must stay until nothing of the VM is left. The error is a message for the user.
 pub(super) fn begin_record(
     interruption: &Mutex<Interruption>,
-    ready: Ready,
+    waiting: &Mutex<Option<Ready>>,
     messages: &Output,
 ) -> Result<(), String> {
-    let ownership = {
+    let (ownership, ready) = {
         let interruption = lock(interruption);
+        let mut waiting = lock(waiting);
+        if waiting.is_none() {
+            // There is no record.
+            return Ok(());
+        }
         if interruption.is_over() {
             // Nobody waits for the record any more.
             return Err("the process ends".into());
@@ -811,11 +820,11 @@ pub(super) fn begin_record(
                 // Whoever has set the cause has done this too, and nothing takes it back.
                 machine.end();
             }
-            ready.give_up(messages);
             return Ok(());
         }
+        let ready = waiting.take().expect("it is still there");
         interruption.ownership.announce(&ready);
-        interruption.ownership.clone()
+        (interruption.ownership.clone(), ready)
     };
     #[cfg(test)]
     super::defects::before_record(interruption);

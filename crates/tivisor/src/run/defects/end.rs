@@ -53,9 +53,14 @@ const GIVES_UP_RECORD_FILE: &str = "gives-up-record";
 const KEEPS_IO_FILE: &str = "keeps-io";
 /// The thread that has the I/O of a device panics if this is there.
 const LOSES_IO_FILE: &str = "loses-io";
+/// A thread has a device of the VM for ever if this is there, or for a second after the VM.
+const KEEPS_DEVICE_FILE: &str = "keeps-device";
+const SLOW_DEVICE_FILE: &str = "slow-device";
 
 static KEEPS_IO: AtomicBool = AtomicBool::new(false);
 static LOSES_IO: AtomicBool = AtomicBool::new(false);
+static KEEPS_DEVICE: AtomicBool = AtomicBool::new(false);
+static SLOW_DEVICE: AtomicBool = AtomicBool::new(false);
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
 static HAS_MANY_EVENTS: AtomicBool = AtomicBool::new(false);
 static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
@@ -130,10 +135,28 @@ pub(super) fn on_event(event: &Event) {
 }
 
 /// Stops when it continues, if the test wants that. Otherwise, it is the other function.
-struct Watched(Arc<dyn PciFunction>);
+struct Watched(
+    Arc<dyn PciFunction>,
+    #[expect(dead_code, reason = "only its end matters")] mpsc::Sender<()>,
+);
 
 pub(super) fn watch(function: Arc<dyn PciFunction>) -> Arc<dyn PciFunction> {
-    Arc::new(Watched(function))
+    let (sender, receiver) = mpsc::channel::<()>();
+    if KEEPS_DEVICE.load(Ordering::SeqCst) {
+        std::mem::forget(Arc::clone(&function));
+    } else if SLOW_DEVICE.load(Ordering::SeqCst) {
+        let function = Arc::clone(&function);
+        thread::spawn(move || {
+            // The VM has dropped the sender.
+            receiver.recv().unwrap_err();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
+                thread::park_timeout(Duration::from_millis(10));
+            }
+            drop(function);
+        });
+    }
+    Arc::new(Watched(function, sender))
 }
 
 impl PciFunction for Watched {
@@ -367,6 +390,10 @@ fn process_that_ends() {
             Some(&STOP_AFTER_ENDED)
         }
         "Decided" => Some(&STOP_BEFORE_FINISH),
+        "RestoredAndDecided" => {
+            BEGINS_PAUSED.store(true, Ordering::SeqCst);
+            Some(&STOP_BEFORE_FINISH)
+        }
         "InRecord" => Some(&WAITS_FOR_RECORD),
         "AskedInRecord" => {
             IS_ASKED_IN_RECORD.store(true, Ordering::SeqCst);
@@ -409,6 +436,8 @@ fn process_that_ends() {
     GIVES_UP_RECORD.store(gives_up, Ordering::SeqCst);
     KEEPS_IO.store(directory.join(KEEPS_IO_FILE).exists(), Ordering::SeqCst);
     LOSES_IO.store(directory.join(LOSES_IO_FILE).exists(), Ordering::SeqCst);
+    KEEPS_DEVICE.store(directory.join(KEEPS_DEVICE_FILE).exists(), Ordering::SeqCst);
+    SLOW_DEVICE.store(directory.join(SLOW_DEVICE_FILE).exists(), Ordering::SeqCst);
     // Without a VM, nothing else takes time before the end.
     SLOW_REPLY.store(moment.starts_with("Creating"), Ordering::SeqCst);
     run_process(&directory);
@@ -2042,6 +2071,38 @@ fn after_the_last_event_nothing_has_the_lock_of_a_vm_that_has_waited() {
     process.wait();
     let errors = errors.join().unwrap();
     assert!(result.is_ok(), "{result:?}: {errors}");
+}
+
+/// As the disks. The process waits for the end, but not forever, and then the lock stays as long as the
+/// process is there.
+#[test]
+fn the_lock_of_a_vm_that_has_waited_stays_as_long_as_something_is_left() {
+    for (left, is_locked) in [(SLOW_DEVICE_FILE, false), (KEEPS_DEVICE_FILE, true)] {
+        let files = Files::new(&format!("lock-{left}"), &boot::bzimage(Waits.code()));
+        files.add(MOMENT, b"RestoredAndDecided");
+        files.add(left, b"");
+        if is_locked {
+            files.add(GIVES_UP_RECORD_FILE, b"");
+        }
+        let saved = save_vm(&files.0, Waits);
+        create_record(&files.0.join(RECORD), Some(saved));
+        let (_directory, socket) = add_socket(&files);
+        let (mut process, lines, errors) = files.start_test(PROCESS, false);
+        wait_for_status(&socket, r#""state":"prepared""#);
+        send(&process, TERM);
+        // The main thread has left its function then.
+        wait_for(&lines, MARK.trim_end());
+        wait_for_status(&socket, ENDED);
+        let store = FileStore::open(&files.0.join(RECORD)).unwrap();
+        let result = store.lock().map(drop);
+        process.0.kill().unwrap();
+        process.wait();
+        let errors = errors.join().unwrap();
+        let is_running = matches!(result, Err(LockError::Running));
+        assert_eq!(is_running, is_locked, "{left}: {result:?}: {errors}");
+        assert_eq!(result.is_ok(), !is_locked, "{left}: {result:?}: {errors}");
+        assert!(store.lock().is_ok(), "{left}");
+    }
 }
 
 /// Ends the process while the record gets its new content. It has to be as before then.

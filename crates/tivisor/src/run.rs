@@ -1040,6 +1040,11 @@ fn create(
         }
         Ok::<_, String>(Some(ready))
     };
+    // Every error after the check has to go through this.
+    let not_begun = |ready: &Option<ownership::Ready>, error| match ready {
+        Some(ready) => ready.not_begun(error),
+        None => error,
+    };
     let (mut config, ready, saved) = match &arguments.source {
         VmSource::New(vm) => {
             let topology = Topology::one_package(vm.cpus);
@@ -1063,7 +1068,7 @@ fn create(
             }))?;
             // Only now, because a file that does not fit can mean that the limit is too small for the
             // VM. The state tells that better, but nothing may look at it before the restrictions.
-            let boot = boot?;
+            let boot = boot.map_err(|e| not_begun(&ready, e))?;
             // Before the restore, because its errors only have the slots.
             for disk in saved::describe_disks(&disk_slots, &arguments.disks) {
                 messages.message(&disk);
@@ -1130,13 +1135,7 @@ fn create(
             Machine::restore(host, config, saved, &|| lock(interruption).is_over())
         }
     }
-    .map_err(|e| {
-        let error = describe(e);
-        match &ready {
-            Some(ready) => ready.not_begun(error),
-            None => error,
-        }
-    })?;
+    .map_err(|e| not_begun(&ready, describe(e)))?;
     if let Some(unknown) = unknown {
         messages.message(&unknown);
     }
@@ -1453,28 +1452,17 @@ fn run_vm(
         interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.read_only);
         interruption.ownership.clone()
     };
-    // A restored VM can wait for long before it continues, and ends as if it had never been there if it
-    // does not. The record must say the same then.
-    let (ready, waiting) = match arguments.saved() {
-        Some(_) => (None, ready),
-        None => (ready, None),
-    };
-    let waiting = Arc::new(Mutex::new(waiting));
-    if arguments.saved().is_some() {
-        let interruption = Arc::clone(interruption);
-        let waiting = Arc::clone(&waiting);
-        let messages = messages.clone();
-        machine.before_continuing(move || {
-            let ready = lock(&waiting).take();
-            ready.map_or(Ok(()), |ready| {
-                end::begin_record(&interruption, ready, &messages)
-            })
-        });
-    }
+    // As the machine, this keeps its lock until the process ends if anything can be left.
+    let waiting = ManuallyDrop::new(Arc::new(Mutex::new(ready)));
     // Everything else that can fail before the VM runs is done.
-    if let Some(ready) = ready
-        && let Err(e) = end::begin_record(interruption, ready, messages)
-    {
+    if arguments.saved().is_some() {
+        // It can wait for long before it continues, and ends as if it had never been there if it does
+        // not. The record must say the same then.
+        let interruption = Arc::clone(interruption);
+        let waiting = Arc::clone(&*waiting);
+        let messages = messages.clone();
+        machine.before_continuing(move || end::begin_record(&interruption, &waiting, &messages));
+    } else if let Err(e) = end::begin_record(interruption, &waiting, messages) {
         let mut interruption = lock(interruption);
         if !interruption.is_over() {
             messages.message(&not_started(interruption.is_restored, &e));
@@ -1492,7 +1480,7 @@ fn run_vm(
         Err(e) => Err(describe(&e, arguments)),
         Ok(end) => Ok(end),
     };
-    // It has never come to the record. This keeps the lock as long as the VM is there.
+    // It has never come to the record, and keeps the lock as long as the VM is there.
     if let Some(ready) = &*lock(&waiting) {
         ready.give_up(messages);
     }
@@ -1518,18 +1506,19 @@ fn run_vm(
         let result = machine.wait_until_unused(timeout);
         result.map_err(|e| format!("something of the VM is left: {e}"))
     };
+    let has_begun = ownership.is_in_use();
     ownership.end(wait, how, messages);
     // Whoever learns that the VM has ended can use its disks, unless something of it is left. With a
     // record, the process has waited for that. Without one, it does not: the end would take longer.
-    // One that has never come to the record has not waited yet, but its lock is there.
-    let timeout = match lock(&waiting).is_some() {
-        true => ownership::END_TIMEOUT,
+    // One that has never come to the record has not waited yet.
+    let timeout = match arguments.ownership.is_some() && !has_begun {
+        true => ownership::patience(),
         false => Duration::ZERO,
     };
     if machine.wait_until_unused(timeout).is_ok() {
         drop(ManuallyDrop::into_inner(machine));
         // The lock too, if the VM has never come to the record.
-        drop(waiting);
+        drop(ManuallyDrop::into_inner(waiting));
     }
     let patience = {
         let mut interruption = lock(interruption);

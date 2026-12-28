@@ -727,8 +727,8 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
     last.send(b"x");
     last.wait_for("B");
 
-    // The disks are set back for the older data. If they do not continue, the record still accepts the
-    // newer ones, so the user has to know that these do not fit.
+    // If the user has set the disks back for the older data, and these do not continue, the record still
+    // accepts the newer ones, which do not fit. If the user has forgotten that, only the newer ones do.
     vm.save(&last, "newer", true);
     let errors = last.wait().2;
     let ids = ["saved", "newer"].map(|name| {
@@ -736,6 +736,11 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
         SavedState::read_from_file(&state).unwrap().id
     });
     assert_eq!(vm.record().saved_state, Some(ids[1]), "{errors}");
+    let warning = format!(
+        "had the saved data with the ID {} as the last ones. If you have set the disks back",
+        ids[1]
+    );
+    let kernel = fs::read(vm.path("kernel")).unwrap();
     for name in ["saved", "newer"] {
         let mut command = vm.restore(name, "rolled-back");
         command.arg("--paused");
@@ -744,14 +749,24 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
         process.signal(libc::SIGTERM);
         let (code, _, errors) = process.wait();
         assert_eq!(code, Some(143), "{errors}");
-        let warning = format!(
-            "Do not use others with these disks, even if --ownership-claim continues accepts them: \
-             this attempt has not run the guest, so the record still has the saved data with the ID {}",
-            ids[1]
-        );
         assert_eq!(errors.contains(&warning), name == "saved", "{errors}");
+        // The kernel is only looked at after the record.
+        fs::write(vm.path("kernel"), b"").unwrap();
+        let errors = vm.is_refused(vm.restore(name, "rolled-back"), &["is empty"]);
+        assert_eq!(errors.contains(&warning), name == "saved", "{errors}");
+        fs::write(vm.path("kernel"), &kernel).unwrap();
         assert_eq!(vm.record().saved_state, Some(ids[1]));
     }
+    // Also if the saved data were given up.
+    let mut command = vm.run("rolled-back");
+    command.arg("--paused");
+    let process = Process::start(command);
+    wait_for_status(&process, r#""state":"paused""#);
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.wait();
+    assert_eq!(code, Some(143), "{errors}");
+    assert!(errors.contains(&warning), "{errors}");
+    assert_eq!(vm.record().saved_state, Some(ids[1]));
 }
 
 /// With `--failure-timeout`, the operator decides what happens after a failure.
