@@ -920,8 +920,7 @@ pub(super) fn handle_signals(
 ) -> io::Result<Arc<Mutex<Interruption>>> {
     let interruption = Arc::<Mutex<Interruption>>::default();
     let shared = Arc::clone(&interruption);
-    let allowed = allowed(socket.is_some());
-    let thread = seccomp::spawn("signals", allowed, move || {
+    let thread = seccomp::spawn("signals", allowed(socket.is_some()), move || {
         let mut is_waiting = false;
         loop {
             let signal = if is_waiting {

@@ -10,8 +10,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::super::in_flight::{HostWork, IoInFlight, KeepVm};
+use super::host::allowed;
 use crate::pci::FlushCompletion;
-use crate::seccomp::{self, Allowed};
+use crate::seccomp;
 use crate::virtqueue::Written;
 
 /// Work for a thread.
@@ -324,10 +325,10 @@ struct Kept {
 pub(super) struct Pool(pub(super) Arc<Shared>);
 
 impl Pool {
-    /// The threads can only make the system calls in `allowed`.
+    /// The threads can only make the system calls for the disk `file`.
     pub(super) fn new(
         threads: usize,
-        allowed: Allowed,
+        file: BorrowedFd<'_>,
         work: Arc<dyn Work>,
         vm: Option<KeepVm>,
     ) -> io::Result<Self> {
@@ -339,7 +340,7 @@ impl Pool {
                 _vm: vm.clone(),
             };
             // After an error, the drop of the pool ends the other threads.
-            seccomp::spawn("disk", allowed.clone(), move || {
+            seccomp::spawn("disk", allowed(file), move || {
                 // The whole value, not only the part that is used.
                 let kept = kept;
                 shared.run(&*kept.work);

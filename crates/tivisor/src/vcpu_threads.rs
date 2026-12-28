@@ -518,12 +518,11 @@ impl VcpuThreads {
             shared,
             threads: Vec::with_capacity(vcpus.len()),
         };
-        let allowed = allowed();
         for (index, vcpu) in vcpus.into_iter().enumerate() {
             let shared = Arc::clone(&threads.shared);
             let (bus, control) = (Arc::clone(&bus), control.clone());
             let name = format!("vcpu-{}", vcpu.id());
-            let thread = seccomp::spawn(&name, allowed.clone(), move || {
+            let thread = seccomp::spawn(&name, allowed(), move || {
                 // Dropped in the reverse order. Dropping the last reference to a
                 // device can take long. The time limit of the owner includes that,
                 // and the control thread does not wait for it.

@@ -134,8 +134,7 @@ impl Output {
             warnings,
         });
         let output = Self(Arc::clone(&shared));
-        let allowed = allowed(receiver.as_fd().as_raw_fd());
-        seccomp::spawn("output", allowed, move || {
+        seccomp::spawn("output", allowed(receiver.as_fd().as_raw_fd()), move || {
             let mut escaper = Escaper::default();
             loop {
                 let mut state = shared.lock();

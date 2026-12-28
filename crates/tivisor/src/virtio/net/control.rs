@@ -512,12 +512,11 @@ impl Worker {
     fn new(nic: &Nic, signal: Signal, vm: Option<KeepVm>) -> io::Result<Self> {
         let worker = Self(Arc::default());
         let shared = Arc::clone(&worker.0);
-        let allowed = allowed(nic);
         let kept = Kept {
             nic: nic.clone(),
             _vm: vm,
         };
-        seccomp::spawn("nic", allowed, move || {
+        seccomp::spawn("nic", allowed(nic), move || {
             // The whole value, not only the part that is used.
             let kept = kept;
             shared.run(&kept.nic, &signal);
@@ -584,10 +583,13 @@ mod tests {
 
     #[test]
     fn the_list_is_known() {
-        for (needs_header_len, title) in [(false, "nic"), (true, "nic after a restore")] {
-            let nic = nic_with(NoTap { needs_header_len });
-            lists::check(title, &allowed(&nic), &[(nic.0.file.as_raw_fd(), "TAP")]);
-        }
+        let needs_header_len = false;
+        let nic = nic_with(NoTap { needs_header_len });
+        lists::check("nic", &allowed(&nic), &[(nic.0.file.as_raw_fd(), "TAP")]);
+        let needs_header_len = true;
+        let nic = nic_with(NoTap { needs_header_len });
+        let files = [(nic.0.file.as_raw_fd(), "TAP")];
+        lists::check("nic after a restore", &allowed(&nic), &files);
     }
 
     #[test]

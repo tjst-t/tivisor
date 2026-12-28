@@ -211,8 +211,8 @@ impl Server {
             listener,
             epoll,
         };
-        let allowed = allowed(&serving.listener, &serving.epoll.0, &serving.wake.as_fd());
-        seccomp::spawn("api", allowed, move || {
+        let (listener, epoll) = (&serving.listener, &serving.epoll.0);
+        seccomp::spawn("api", allowed(listener, epoll, &wake.as_fd()), move || {
             // The panic hook tells the reason. Everything is closed when the closure ends.
             if catch_unwind(AssertUnwindSafe(move || serving.run())).is_err() {
                 on_failure();

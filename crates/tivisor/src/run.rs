@@ -1632,9 +1632,8 @@ mod tests {
 
     #[test]
     fn the_lists_of_the_thread_for_signals_are_known() {
-        let check = crate::lists::check;
-        check("signals", &end::allowed(false), &[]);
-        check("signals with a socket", &end::allowed(true), &[]);
+        crate::lists::check("signals", &end::allowed(false), &[]);
+        crate::lists::check("signals with a socket", &end::allowed(true), &[]);
     }
 
     fn parse(arguments: &[&str]) -> Result<Arguments, String> {

@@ -101,7 +101,7 @@ fn describe(record: &Record, host: Option<&HostId>) -> String {
         ];
         let parts = parts.iter().filter(|(is_set_back, _)| *is_set_back);
         let parts: Vec<_> = parts.map(|(_, name)| *name).collect();
-        add("Rolled back:", &parts.join(", "));
+        add("Rolled back:", &parts.join(","));
     }
     // The VMs of this version have neither.
     for (name, generation) in [
@@ -245,7 +245,7 @@ mod tests {
              Host:           this\n\
              Owner number:   9\n\
              Last saved VM:  {id}\n\
-             Rolled back:    disks, tpm\n\
+             Rolled back:    disks,tpm\n\
              Variables:      0000000000000009-0000000000000007:01{}\n\
              TPM:            0000000000000008-0000000000000007:1b0a\n",
             record.revision(),

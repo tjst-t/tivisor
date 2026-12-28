@@ -406,7 +406,7 @@ machine-id は、そのまま外に出さないことが求められる値なの
 | `Host` | 所有するホスト。`this`、`other`、`unknown`（このホストの machine-id を使えない） |
 | `Owner number` | 実行権の番号。10 進数 |
 | `Last saved VM` | 最後の状態を持つ保存データの ID か `none` |
-| `Rolled back` | 登録済みの巻き戻し。`disks`、`variables`、`tpm` を `, ` で区切る。なければ、行を出さない |
+| `Rolled back` | 登録済みの巻き戻し。`disks`、`variables`、`tpm` を、空白を入れずに `,` で区切る。なければ、行を出さない |
 | `Variables`、`TPM` | 世代（下の書き方）。なければ、行を出さない。いまの機種では出ない |
 
 - **知らない名前の行は無視する。** 後の版で行が増える。値の最初の語だけを使い、その後の説明は解釈しない。

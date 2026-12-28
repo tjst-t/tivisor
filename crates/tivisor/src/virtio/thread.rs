@@ -211,9 +211,9 @@ impl DeviceThread {
             taps: nics.into_iter().map(|nic| Arc::clone(nic.file())).collect(),
         });
         shared.watch(shared.wake.as_fd(), libc::EPOLLIN, Shared::WAKE)?;
-        let allowed = allowed(shared.taps.iter().map(|tap| tap.as_raw_fd()));
+        let taps = shared.taps.iter().map(|tap| tap.as_raw_fd());
         let for_thread = Arc::clone(&shared);
-        let thread = seccomp::spawn("virtio", allowed, move || for_thread.run())?;
+        let thread = seccomp::spawn("virtio", allowed(taps), move || for_thread.run())?;
         Ok(Arc::new(Self {
             shared,
             thread: Some(thread),

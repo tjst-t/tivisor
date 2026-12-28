@@ -119,7 +119,8 @@ Last saved VM:  91d3e07ab2c84f56a7e0c91b3d5f2846
 
 - `Usage` is `stopped`, or `in_use` if the VM runs or was not stopped properly. The record cannot tell which of these two it is.
 - `Last saved VM` is the ID of the saved data with the last state of the VM, or `none`. `tivisor restore` prints the ID of the saved data that it is given.
-- `Host` is `other` if the record belongs to another host, or if the machine ID of this host has changed.
+- `Host` is `other` if the record belongs to another host, or if the machine ID of this host has changed. It is `unknown` if `tivisor` cannot use the machine ID of this host (`/etc/machine-id`).
+- `Rolled back` is only there if somebody has registered in the record that parts of the VM were set back. It names them without spaces, for example `disks,tpm`.
 - If a script reads this, it should only use the first word of a value, and ignore lines with other names. Later versions can add some.
 
 `--ownership-claim` is what you know about the disks. `tivisor` cannot find this out, and there is no default:

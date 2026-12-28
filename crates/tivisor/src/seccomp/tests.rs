@@ -62,24 +62,103 @@ fn last_function(text: &str) -> &str {
     line.split_once("fn ").map_or("", |(_, function)| function)
 }
 
+/// The arguments of a call, and what comes after it. The text begins after the opening parenthesis.
+fn arguments(text: &str) -> (Vec<&str>, &str) {
+    let (mut arguments, mut depth, mut start) = (Vec::new(), 0, 0);
+    for (position, character) in text.char_indices() {
+        match character {
+            '(' | '[' | '{' => depth += 1,
+            ',' | ')' if depth == 0 => {
+                arguments.push(text[start..position].trim());
+                start = position + 1;
+                if character == ')' {
+                    break;
+                }
+            }
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    (arguments, &text[start..])
+}
+
+/// Whether this is only a call of a function that a test can compare. With anything else, the
+/// thread could get another list than the test sees.
+fn is_call_of_allowed(argument: &str) -> bool {
+    let argument = argument.trim_start_matches('&');
+    let functions = ["allowed(", "allowed_for_operations("];
+    let call = functions.iter().find_map(|f| argument.strip_prefix(f));
+    call.is_some_and(|call| arguments(call).1.is_empty())
+}
+
+/// The names of the threads in one file of the product.
+fn threads(file: &str, text: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    // The threads must be found by their calls, so nobody may use the functions with other names.
+    for statement in text.split("\nuse ").skip(1) {
+        let statement = statement.split(';').next().unwrap();
+        let mut words = statement.split(|c: char| !c.is_alphanumeric() && !"_*".contains(c));
+        let hides = |word| ["spawn", "start", "with_helpers", "*"].contains(&word);
+        if statement.contains("seccomp")
+            && (words.any(hides)
+                || statement.contains("seccomp as")
+                || statement.contains("self as"))
+        {
+            return Err(format!("{file}: do not import this: use {statement}"));
+        }
+    }
+    for part in text.split("seccomp::").skip(1) {
+        let length = part.find(|c: char| !c.is_alphanumeric() && c != '_');
+        let (function, rest) = part.split_at(length.unwrap_or(part.len()));
+        if !["spawn", "start", "with_helpers"].contains(&function) {
+            continue;
+        }
+        let call = rest.strip_prefix('(');
+        let call = call.ok_or(format!("{file}: only call {function}, directly"))?;
+        let (arguments, _) = arguments(call);
+        let [name, list, ..] = arguments[..] else {
+            return Err(format!("{file}: {function} without a list"));
+        };
+        let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(name) => name,
+            // Their name has a number.
+            None if file == "vcpu_threads.rs" => "vcpu-N",
+            None => return Err(format!("{file}: {name} is not the name of a thread")),
+        };
+        if !is_call_of_allowed(list) {
+            return Err(format!(
+                "{file}: the list of {name} has to be a call of `allowed`, not {list}"
+            ));
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+/// Whether a test calls `lists::check` for the thread.
+fn is_compared(tests: &str, name: &str) -> bool {
+    let title = format!("\"{name}\"");
+    tests.lines().enumerate().any(|(number, line)| {
+        let Some((before, after)) = line.split_once("lists::check(") else {
+            return false;
+        };
+        // The name can be on the next line.
+        let next = tests.lines().nth(number + 1).unwrap_or_default();
+        let after = if after.trim().is_empty() { next } else { after };
+        !before.contains("//") && after.trim_start().starts_with(&title)
+    })
+}
+
 /// Otherwise nobody would notice that such a thread gets more calls.
 ///
-/// This only knows how the code of TiVisor creates threads and lists. It is against mistakes.
+/// This only knows how the code of TiVisor creates threads and lists. It is against mistakes. That
+/// all threads are created with these functions is checked by Clippy (`clippy.toml`).
 #[test]
 fn the_list_of_each_thread_is_compared() {
     let (product, tests) = sources();
     let mut names = Vec::new();
     for (file, text) in &product {
-        for function in ["spawn(", "start(", "with_helpers("] {
-            for call in text.split(&format!("seccomp::{function}")).skip(1) {
-                match call.trim_start().strip_prefix('"') {
-                    Some(name) => names.push(name.split('"').next().unwrap()),
-                    // Their name has a number.
-                    None if file == "vcpu_threads.rs" => names.push("vcpu-N"),
-                    None => panic!("{file}: the name of the thread is not in the call"),
-                }
-            }
-        }
+        names.extend(threads(file, text).unwrap_or_else(|e| panic!("{e}")));
         // A test can only compare what a function returns.
         for (position, _) in text.match_indices("Allowed::common()") {
             let start = text[..position].rfind('\n').map_or(0, |end| end + 1);
@@ -98,14 +177,51 @@ fn the_list_of_each_thread_is_compared() {
             lists::has(name),
             "lists.txt has nothing for the thread {name}"
         );
-        let title = format!("\"{name}\"");
         assert!(
-            tests.contains(&title),
+            is_compared(&tests, name),
             "no test compares the list of {name}"
         );
     }
     // Fewer would mean that this no longer finds them.
     assert_eq!(names.len(), 15, "{names:?}");
+}
+
+/// The mistakes that [`the_list_of_each_thread_is_compared`] has to find.
+#[test]
+fn a_list_that_no_test_compares_is_found() {
+    let names = |text: &str| threads("file.rs", text);
+    let good =
+        "seccomp::spawn(\n    \"a\",\n    allowed(x.map(|y| y.z())),\n    move || run(),\n)?;";
+    assert_eq!(names(good), Ok(vec!["a".into()]));
+    let good = "use crate::seccomp::{self, Allowed};\nseccomp::with_helpers(\"b\", &allowed(), 1)";
+    assert_eq!(names(good), Ok(vec!["b".into()]));
+    for bad in [
+        "let mut allowed = allowed();\nallowed.add(1, []);\nseccomp::spawn(\"a\", allowed, run)",
+        "seccomp::spawn(\"a\", allowed.clone(), run)",
+        "seccomp::spawn(\"a\", allowed().always(), run)",
+        "seccomp::spawn(\"a\", { let mut a = allowed(); a.add(1, []); a }, run)",
+        "seccomp::spawn(\"a\", allowed_more(), run)",
+        "seccomp::spawn(name, allowed(), run)",
+        "seccomp::spawn::<()>(\"a\", allowed(), run)",
+        "let create = seccomp::start;\ncreate(\"a\", allowed(), early, run)",
+        "\nuse crate::seccomp::spawn;\nspawn(\"a\", allowed(), run)",
+        "\nuse crate::seccomp::{self, Allowed, spawn as create};",
+        "\nuse crate::seccomp::{\n    Allowed, with_helpers,\n};",
+        "\nuse crate::{lists, seccomp::{start}};",
+        "\nuse crate::seccomp::*;",
+        "\nuse crate::seccomp as threads;",
+        "\nuse crate::seccomp::{self as threads};",
+    ] {
+        assert!(names(bad).is_err(), "{bad}");
+    }
+
+    let compares = |text| is_compared(text, "a");
+    assert!(compares("    lists::check(\"a\", &allowed(), &[]);"));
+    assert!(compares("lists::check(\n    \"a\",\n    &allowed(),\n);"));
+    assert!(!compares("assert_eq!(name, \"a\");"));
+    assert!(!compares("// lists::check(\"a\", &allowed(), &[]);"));
+    assert!(!compares("lists::check(\"b\", &allowed(), &[(1, \"a\")]);"));
+    assert!(!compares("lists::check(\"a b\", &allowed(), &[]);"));
 }
 
 /// The threads that send interrupts, and stop vCPUs, can do nothing else with a VM.

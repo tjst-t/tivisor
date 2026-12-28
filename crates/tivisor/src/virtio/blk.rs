@@ -1231,8 +1231,8 @@ impl Blk {
             failures: OnceLock::new(),
             failed_writes: Mutex::default(),
         });
-        let allowed = host::allowed(io.disk.0.file.as_fd());
-        let pool = Pool::new(threads, allowed, Arc::clone(&io) as _, tracker.keep_vm())?;
+        let file = io.disk.0.file.as_fd();
+        let pool = Pool::new(threads, file, Arc::clone(&io) as _, tracker.keep_vm())?;
         Ok(Self {
             io,
             pool,
