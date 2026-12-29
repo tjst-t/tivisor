@@ -382,9 +382,8 @@ fn a_host_without_random_numbers_is_an_error() {
     assert_eq!(queue.used_index(), 0);
 
     let log = Arc::new(Log::default());
-    let thread = DeviceThread::new().unwrap();
     let host = log.host(&machine.memory);
-    let result = VirtioPci::new(host, &thread, &Rng::description(), |signal, _| {
+    let result = VirtioPci::new(host, &Rng::description(), |signal, _| {
         Ok(Box::new(Rng::with_source(never, signal)?))
     });
     assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
@@ -425,8 +424,7 @@ fn slow_operations_are_counted() {
     let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
     let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
     let log = Arc::new(Log::default());
-    let thread = DeviceThread::new().unwrap();
-    let device = VirtioPci::new(log.host(&memory), &thread, &description, create).unwrap();
+    let device = VirtioPci::new(log.host(&memory), &description, create).unwrap();
     let range = AddressRange::new(0x1_0000, 0x1_0000).unwrap();
     for (left, attach, detach) in [(9, 2, 2), (1, 2, 1), (0, 1, 0)] {
         log.ioeventfds_left.store(left, Ordering::SeqCst);

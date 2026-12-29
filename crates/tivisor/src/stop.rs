@@ -365,7 +365,7 @@ mod tests {
         };
         let result = check(&[libc::SYS_clone, libc::SYS_clone3], libc::EAGAIN);
         assert!(
-            matches!(&result, Err(SignalCheckError::Thread(e)) if e.raw_os_error() == Some(libc::EAGAIN)),
+            matches!(&result, Err(SignalCheckError::Thread(e)) if e.kind() == io::ErrorKind::WouldBlock),
             "{result:?}"
         );
         let result = check(&[libc::SYS_tgkill], libc::EPERM);

@@ -7,7 +7,7 @@
 //! # Threads
 //!
 //! - vCPUs access only the registers. Their lock is held for a moment, never during I/O.
-//! - The [`DeviceThread`] processes the queues of all devices in turn. It must not make
+//! - Each device has a thread that processes its queues (`DeviceThread`). It must not make
 //!   system calls that can take forever, so a backend with slow I/O needs threads of its own.
 //! - The control thread starts and resets devices (D-28).
 //! - Whoever saves the VM stops all devices with [`Devices`](crate::devices::Devices), from
@@ -54,6 +54,7 @@ mod thread;
 
 use std::fmt;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use crate::pci::{
@@ -66,11 +67,11 @@ pub use blk::{
 };
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
+pub(crate) use net::Interfaces;
 pub use net::{Nic, NicError, NicOptions, NicState, NicStatistics, OffloadLimit};
 pub use pci::VirtioPci;
 pub use registers::{QueueRegistersState, RegistersState};
 pub use state::{BackendState, VirtioState};
-pub use thread::DeviceThread;
 pub(crate) use thread::Signal;
 
 pub use crate::virtqueue::{Position, QueueState};
@@ -188,6 +189,13 @@ pub(crate) enum Turn {
 pub(crate) trait Backend: Send {
     /// The limits for a queue that is about to start.
     fn queue_limits(&self, index: usize) -> QueueLimits;
+
+    /// An open tap that the backend uses in [`Self::process`]. The device thread may read and write
+    /// frames with it, and with no other file. It calls `process` also when there are new frames or
+    /// there is room for them again. The answer must always be the same.
+    fn tap(&self) -> Option<Arc<OwnedFd>> {
+        None
+    }
 
     /// Called once, before the guest runs. The backend can use `failures` to report errors that
     /// do not stop the device. If this is called again, it has to keep the first one, as the

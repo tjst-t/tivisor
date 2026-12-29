@@ -92,9 +92,8 @@ impl Guest {
             host.open.store(false, Ordering::SeqCst);
             host.calls.lock().unwrap().clear();
             port.fails.store(false, Ordering::SeqCst);
-            let thread = DeviceThread::new()?;
             let device = disk.connect(|description, create| {
-                VirtioPci::new(pci::Host::of(vm), &thread, description, create)
+                VirtioPci::new(pci::Host::of(vm), description, create)
             })?;
             *tracker.lock().unwrap() = Some(device.io_for_test().clone());
             root.add(SLOT, device)?;

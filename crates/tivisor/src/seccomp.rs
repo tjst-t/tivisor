@@ -133,6 +133,8 @@ pub fn start<T: Send + 'static>(
     prepare: impl FnOnce() + Send + 'static,
     run: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<Starting<T>> {
+    #[cfg(test)]
+    tests::take_thread().map_err(|e| not_created(name, &e))?;
     let (sender, result) = mpsc::channel();
     let restrictions = isolation::for_new_thread(name, &allowed);
     #[expect(clippy::disallowed_methods, reason = "this is the replacement")]
@@ -147,8 +149,21 @@ pub fn start<T: Send + 'static>(
             panic::resume_unwind(Box::new(()));
         }
         run()
-    })?;
+    });
+    let thread = thread.map_err(|e| not_created(name, &e))?;
     Ok(Starting { thread, result })
+}
+
+/// Describes why the host has refused a thread. It tells only `EAGAIN`, whatever is missing.
+fn not_created(name: &str, error: &io::Error) -> io::Error {
+    let mut text = format!("cannot create the thread `{name}`: {error}");
+    if error.raw_os_error() == Some(libc::EAGAIN) {
+        text += ". There are too many threads or there is too little memory. Look at the limits of the \
+                 cgroup (`pids.max`, with systemd `TasksMax=`), of the user (`RLIMIT_NPROC`), of the \
+                 host (`kernel.threads-max`, `kernel.pid_max`), and of the address space \
+                 (`RLIMIT_AS`)";
+    }
+    io::Error::new(error.kind(), text)
 }
 
 /// Creates a thread that can only make these system calls. Returns an error if the host does not

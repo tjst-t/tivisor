@@ -32,6 +32,7 @@ use crate::saved::{Configuration, VcpuConfiguration};
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{HostMsrs, MsrList, NewVcpus, StateError};
+use crate::virtio::Interfaces;
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -521,6 +522,7 @@ impl VmBuilder {
             topology: self.topology,
             map: self.map,
             ram_status: self.ram_status,
+            nics: Interfaces::default(),
         }
     }
 }
@@ -620,6 +622,7 @@ pub struct Vm {
     topology: Topology,
     map: AddressMap,
     ram_status: RamStatus,
+    nics: Interfaces,
 }
 
 impl Vm {
@@ -630,6 +633,11 @@ impl Vm {
 
     pub(crate) fn topology(&self) -> &Topology {
         &self.topology
+    }
+
+    /// The network interfaces that have a device in this VM.
+    pub(crate) fn nics(&self) -> &Interfaces {
+        &self.nics
     }
 
     /// Which 2 MiB pages the RAM had when it was allocated, and how much of it was checked.

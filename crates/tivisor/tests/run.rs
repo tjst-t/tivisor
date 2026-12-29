@@ -2543,7 +2543,8 @@ fn a_disk_without_its_threads_is_an_ordinary_error() {
     assert!(
         // Not the threads that come later, for which there are not enough addresses either.
         errors.starts_with(
-            "error: cannot start the VM: cannot add a device: Resource temporarily unavailable"
+            "error: cannot start the VM: cannot add a device: cannot create the thread `disk`: \
+         Resource temporarily unavailable"
         ),
         "{errors}"
     );

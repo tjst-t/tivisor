@@ -183,14 +183,16 @@ fn load() -> String {
     std::fs::read_to_string("/proc/loadavg").unwrap()
 }
 
-/// Resets in all ways, with a RAM that is partly in use, and with a device that has a
+/// Resets in all ways, with a RAM that is partly in use, and with devices that each have a
 /// thread, which refers to the RAM and the VM.
 #[test]
 fn resets_do_not_use_more_and_more_resources() {
     let _alone = alone();
     const RESETS: usize = 200;
     let extra = Box::new(|vm: &Vm, root: &mut PciRoot, _: &mut _| {
-        root.add(1, VirtioPci::rng(vm)?)?;
+        for slot in 1..=4 {
+            root.add(slot, VirtioPci::rng(vm)?)?;
+        }
         vm.write_ram(0x100_0000 + 0x10_0000, &vec![1; 1 << 20])?;
         Ok(())
     });

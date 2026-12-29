@@ -44,8 +44,8 @@ impl Snapshot {
 
     pub(super) fn restore(&self, disk: &Disk) -> Result<Restored, PciNotRestored> {
         let disk = disk.clone();
-        let build: Build = Box::new(move |host, thread| {
-            disk.connect(|description, create| VirtioPci::new(host, thread, description, create))
+        let build: Build = Box::new(move |host| {
+            disk.connect(|description, create| VirtioPci::new(host, description, create))
         });
         let (machine, devices, waiting) = Machine::build_from([build], Some(&self.saved))?;
         machine.memory.write(BUFFERS, &self.buffers).unwrap();
@@ -672,8 +672,7 @@ fn impossible_states_of_a_disk_are_errors() {
     let mut saved = Snapshot::of(&machine);
     saved.device().backend = snapshot.clone().device().backend.clone();
     let (description, create) = rng();
-    let build: Build =
-        Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create));
+    let build: Build = Box::new(move |host| VirtioPci::new(host, &description, create));
     let result = Machine::build_from([build], Some(&saved.saved)).map(|_| ());
     let error = DeviceNotRestored::OtherKind;
     assert_eq!(

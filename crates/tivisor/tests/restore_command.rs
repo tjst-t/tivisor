@@ -1210,7 +1210,8 @@ fn a_restored_disk_can_have_another_number_of_threads() {
         });
     }
     // Not the threads that come later, for which there are not enough addresses either.
-    let message = "cannot restore the VM: cannot add a device: Resource temporarily unavailable";
+    let message = "cannot restore the VM: cannot add a device: cannot create the thread `disk`: \
+         Resource temporarily unavailable";
     let errors = saved.is_refused(&mut without_threads, message);
     assert!(!errors.contains("panicked"), "{errors}");
 

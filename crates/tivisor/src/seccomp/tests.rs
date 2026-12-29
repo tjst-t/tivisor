@@ -19,6 +19,20 @@ thread_local! {
     pub(crate) static MOST_HELPERS: Cell<usize> = const { Cell::new(usize::MAX) };
     /// How many it has created the last time.
     pub(crate) static HELPERS: Cell<usize> = const { Cell::new(0) };
+    /// How many threads [`start`] can still create, when this thread calls it.
+    pub(crate) static THREADS_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Fails like the host, if a test wants that.
+pub(super) fn take_thread() -> io::Result<()> {
+    match THREADS_LEFT.get() {
+        usize::MAX => Ok(()),
+        0 => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+        left => {
+            THREADS_LEFT.set(left - 1);
+            Ok(())
+        }
+    }
 }
 
 /// Every list begins with what the crate `tivisor-common` has for all programs of TiVisor. So a call
@@ -82,11 +96,12 @@ fn arguments(text: &str) -> (Vec<&str>, &str) {
     (arguments, &text[start..])
 }
 
-/// The function that returns the list of a thread. The file that has two of them needs two names, and
+/// The function that returns the list of a thread. A file that has two of them needs two names, and
 /// the wrong one would be the list of another thread.
 fn list_function(name: &str) -> &'static str {
     match name {
         "api-operation" => "allowed_for_operations",
+        "virtio-nic" => "allowed_for_nic",
         _ => "allowed",
     }
 }
@@ -205,7 +220,7 @@ fn the_list_of_each_thread_is_compared() {
         );
     }
     // Fewer would mean that this no longer finds them.
-    assert_eq!(names.len(), 16, "{names:?}");
+    assert_eq!(names.len(), 17, "{names:?}");
 }
 
 /// The mistakes that [`the_list_of_each_thread_is_compared`] has to find.

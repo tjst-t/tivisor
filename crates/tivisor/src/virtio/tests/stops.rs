@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
 
-use super::requests::{LoneDisk, lone_disk_with};
+use super::requests::{LoneDisk, lone_disk};
 use super::*;
 use crate::devices::{NotStopped, StoppedDevices, Unfinished};
 use crate::host_work::{HostWork, StopCompletion, StopResult, Wake};
@@ -943,17 +943,11 @@ fn a_stop_is_complete_only_after_the_waits_for_io() {
     }
 
     for (is_reset, ends_later) in [(false, false), (false, true), (true, false), (true, true)] {
-        // The thread is busy with another device, so it does not do what is missing.
-        let thread = DeviceThread::new().unwrap();
-        let other = LoneDisk::from(lone_disk_with(&thread));
-        let mut disk = LoneDisk::from(lone_disk_with(&thread));
+        let mut disk = LoneDisk::from(lone_disk());
         disk.begin_request();
-        let blocked = other.state.waiting.lock().unwrap();
-        let turns = other.state.turns.load(Ordering::SeqCst);
-        other.add_request(0);
-        wait_until("the other device", || {
-            other.state.turns.load(Ordering::SeqCst) > turns
-        });
+        // The thread does not do what is missing.
+        let device = Arc::clone(&disk.device);
+        let blocked = device.block_thread_for_test();
 
         let (sender, stopped) = channel();
         let vcpu = Arc::new(Vcpu {

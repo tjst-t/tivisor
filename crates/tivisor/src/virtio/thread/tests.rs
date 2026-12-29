@@ -1,0 +1,121 @@
+use std::sync::Weak;
+use std::time::Duration;
+
+use super::*;
+use crate::filter::Evaluate;
+use crate::lists;
+
+const EPOLL: RawFd = 6;
+const TAP: RawFd = 7;
+const VM: RawFd = 8;
+
+fn both() -> [Allowed; 2] {
+    [
+        allowed(EPOLL, Some(VM)),
+        allowed_for_nic(EPOLL, TAP, Some(VM)),
+    ]
+}
+
+#[test]
+fn the_lists_are_known() {
+    let names = [(EPOLL, "EPOLL"), (VM, "VM")];
+    lists::check("virtio", &allowed(EPOLL, Some(VM)), &names);
+    let names = [(EPOLL, "EPOLL"), (TAP, "TAP"), (VM, "VM")];
+    lists::check("virtio-nic", &allowed_for_nic(EPOLL, TAP, Some(VM)), &names);
+}
+
+/// Other devices of the same VM have files with other numbers.
+#[test]
+fn a_thread_uses_only_the_files_of_its_device() {
+    let [device, nic] = both();
+    // Every thread can write an error to file 2.
+    for file in 3..20 {
+        let permits = |list: &Allowed, call| list.permits(call, [file as u64, 0, 3]);
+        for call in [libc::SYS_readv, libc::SYS_writev] {
+            assert_eq!(permits(&nic, call), file == TAP);
+            assert!(!permits(&device, call));
+        }
+        for list in [&nic, &device] {
+            assert_eq!(permits(list, libc::SYS_epoll_wait), file == EPOLL);
+        }
+        for call in [
+            libc::SYS_read,
+            libc::SYS_pwritev,
+            libc::SYS_preadv,
+            libc::SYS_sendmsg,
+        ] {
+            assert!(!permits(&nic, call) && !permits(&device, call));
+        }
+    }
+}
+
+#[test]
+fn the_process_has_all_calls_for_a_nic() {
+    let [_, nic] = both();
+    crate::isolation::tests::check_list_of_nics(&nic, false);
+}
+
+/// With the same descriptor, the other operations of a VM would be possible.
+#[test]
+fn the_only_operation_of_the_vm_is_a_message() {
+    for list in both() {
+        for (operation, expected) in [
+            (0x4020_aea5, true),  // KVM_SIGNAL_MSI
+            (0x4020_aea4, false), // the next lower number
+            (0x4020_ae46, false), // KVM_SET_USER_MEMORY_REGION
+            (0xae41, false),      // KVM_CREATE_VCPU
+            (0, false),
+        ] {
+            for file in [VM, VM + 1, TAP] {
+                let is_allowed = list.permits(libc::SYS_ioctl, [file as u64, operation, 0]);
+                assert_eq!(is_allowed, expected && file == VM, "{operation:#x}");
+            }
+        }
+    }
+}
+
+/// Looks at the files of its thread while it still runs, although their owner is gone.
+struct Looks {
+    files: Vec<Weak<OwnedFd>>,
+    /// Lets the first turn begin and then continue.
+    began: std::sync::mpsc::Sender<()>,
+    all_open: Arc<AtomicBool>,
+}
+
+impl Work for Looks {
+    fn run(&self) -> bool {
+        self.began.send(()).unwrap();
+        // The owner does everything that it can without the end of this thread.
+        std::thread::sleep(Duration::from_millis(200));
+        let is_open = |file: &Weak<OwnedFd>| file.strong_count() > 0;
+        let all_open = self.files.iter().all(is_open);
+        self.all_open.store(all_open, Ordering::SeqCst);
+        false
+    }
+}
+
+/// Otherwise another file could get a number that the thread may use.
+#[test]
+fn the_files_stay_open_until_the_thread_has_ended() {
+    for has_tap in [false, true] {
+        let signal = Signal::new().unwrap();
+        // Any file that `epoll` can wait for.
+        let tap = has_tap.then(|| Signal::new().unwrap().0);
+        let mut files = vec![Arc::downgrade(&signal.0)];
+        files.extend(tap.iter().map(Arc::downgrade));
+        let (began, begins) = std::sync::mpsc::channel();
+        let all_open = Arc::new(AtomicBool::new(false));
+        let device = Looks {
+            files: files.clone(),
+            began,
+            all_open: Arc::clone(&all_open),
+        };
+        signal.send();
+        let thread = DeviceThread::start(Arc::new(device), signal, tap, None).unwrap();
+        begins.recv().unwrap();
+        // This also waits for the thread.
+        drop(thread);
+        assert!(all_open.load(Ordering::SeqCst), "{has_tap}");
+        assert!(files.iter().all(|file| file.strong_count() == 0));
+    }
+}

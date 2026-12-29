@@ -89,9 +89,7 @@ impl Snapshot {
     }
 
     pub(super) fn restore(&self, nic: &Nic) -> Result<Restored, PciNotRestored> {
-        let thread = DeviceThread::with_nics([nic]).unwrap();
-        let (machine, devices, waiting) =
-            Machine::build_on(&thread, [build(nic)], Some(&self.saved))?;
+        let (machine, devices, waiting) = Machine::build_from([build(nic)], Some(&self.saved))?;
         machine.memory.write(FRAMES, &self.frames).unwrap();
         Ok(Restored {
             machine,
@@ -583,9 +581,8 @@ const COMBINATIONS: [[bool; 3]; 8] = [
 fn with_next_device(is_up: bool) -> Snapshot {
     let (nic, _tap) = nic();
     nic.set_link(is_up);
-    let thread = DeviceThread::with_nics([&nic]).unwrap();
     let devices = [build(&nic), next_device(|| {})];
-    let (machine, devices, _) = Machine::build_on(&thread, devices, None).unwrap();
+    let (machine, devices, _) = Machine::build_from(devices, None).unwrap();
     machine.first().enable_pci();
     save(machine, devices)
 }
@@ -594,7 +591,7 @@ fn with_next_device(is_up: bool) -> Snapshot {
 fn next_device(act: impl FnOnce() + Send + 'static) -> Build {
     let ((description, create), state) = Disk::device();
     *state.on_set_state.lock().unwrap() = Some(Box::new(act));
-    Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create))
+    Box::new(move |host| VirtioPci::new(host, &description, create))
 }
 
 impl Snapshot {
@@ -606,9 +603,8 @@ impl Snapshot {
             act();
             sender.send(()).unwrap();
         };
-        let thread = DeviceThread::with_nics([nic]).unwrap();
         let devices = [build(nic), next_device(act)];
-        let result = Machine::build_on(&thread, devices, Some(&self.saved));
+        let result = Machine::build_from(devices, Some(&self.saved));
         let (machine, devices, waiting) = result.unwrap();
         has_run.try_recv().unwrap();
         Restored {
@@ -758,12 +754,10 @@ fn a_restore_that_fails_later_changes_nothing() {
     let both = |nic: &Nic| {
         let (_, create) = rng();
         let description = rng_description.clone();
-        let rng: Build =
-            Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create));
+        let rng: Build = Box::new(move |host| VirtioPci::new(host, &description, create));
         [build(nic), rng]
     };
-    let thread = DeviceThread::with_nics([&nic]).unwrap();
-    let (machine, mut devices, _) = Machine::build_on(&thread, both(&nic), None).unwrap();
+    let (machine, mut devices, _) = Machine::build_from(both(&nic), None).unwrap();
     nic.set_link(false);
     let stopped = devices.stop(TIMEOUT).unwrap();
     let mut saved = Saved::of(&machine);
@@ -774,8 +768,7 @@ fn a_restore_that_fails_later_changes_nothing() {
     };
     state.registers.isr = 0xff;
     let (nic, tap) = self::nic();
-    let thread = DeviceThread::with_nics([&nic]).unwrap();
-    let result = Machine::build_on(&thread, both(&nic), Some(&saved)).map(|_| ());
+    let result = Machine::build_from(both(&nic), Some(&saved)).map(|_| ());
     assert!(
         matches!(result, Err(PciNotRestored::Device { slot, .. }) if slot == (SLOT + 1).into()),
         "{result:?}"

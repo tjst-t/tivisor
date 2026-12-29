@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -27,7 +27,7 @@ use crate::pci::{
 use crate::range_map::AddressRange;
 use crate::saved::DeviceKind;
 use crate::virtqueue::{Batch, Queue, QueueOptions, QueueState, Ring};
-use crate::vm::Vm;
+use crate::vm::{Vm, VmKeepAlive};
 
 const VENDOR: u16 = 0x1af4;
 /// The device ID is this plus the device type.
@@ -74,6 +74,8 @@ pub(super) struct Host {
     pub(super) send_message: Box<dyn Fn(Msi) -> bool + Send + Sync>,
     pub(super) set_ioeventfd: SetIoeventfd,
     pub(super) keep_vm: KeepVm,
+    /// The VM that `send_message` uses. Missing only in tests without one.
+    pub(super) vm: Option<VmKeepAlive>,
     /// Whether the device is behind a root port, where it must say that it uses PCI Express.
     pub(super) behind_port: bool,
 }
@@ -84,6 +86,7 @@ impl Host {
         let vm_fd = vm.keep_alive();
         let keep_vm = Arc::new(vm_fd.clone());
         Self {
+            vm: Some(vm.keep_alive()),
             memory: vm.ram(),
             send_message: Box::new(move |msi| interrupts.send_message(msi)),
             set_ioeventfd: Box::new(move |address, event, add| {
@@ -814,8 +817,8 @@ pub struct VirtioPci {
     has_state: bool,
     /// The number of the kind of device in the virtio standard.
     device_type: u16,
-    /// Ends when the last device is gone.
-    thread: Arc<DeviceThread>,
+    /// The last one, because its end waits for the thread.
+    _thread: DeviceThread,
 }
 
 impl fmt::Debug for VirtioPci {
@@ -829,8 +832,7 @@ impl fmt::Debug for VirtioPci {
 impl VirtioPci {
     /// A device that gives the guest random numbers of the host.
     pub fn rng(vm: &Vm) -> io::Result<Arc<Self>> {
-        let thread = &DeviceThread::new()?;
-        Self::new(Host::of(vm), thread, &Rng::description(), |signal, _| {
+        Self::new(Host::of(vm), &Rng::description(), |signal, _| {
             Ok(Box::new(Rng::new(signal)?))
         })
     }
@@ -838,28 +840,22 @@ impl VirtioPci {
     /// A disk. Nobody else may use it at the same time, also not the last VM: see
     /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused).
     pub fn disk(vm: &Vm, disk: &Disk) -> io::Result<Arc<Self>> {
-        let thread = &DeviceThread::new()?;
-        disk.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
+        disk.connect(|description, create| Self::new(Host::of(vm), description, create))
     }
 
     /// The same as a function of a device behind a root port
     /// ([`PciRoot::add_behind_port`](crate::pci::PciRoot::add_behind_port)).
     pub fn disk_behind_port(vm: &Vm, disk: &Disk) -> io::Result<Arc<Self>> {
-        let thread = &DeviceThread::new()?;
-        disk.connect(|description, create| {
-            Self::new(Host::behind_port(vm), thread, description, create)
-        })
+        disk.connect(|description, create| Self::new(Host::behind_port(vm), description, create))
     }
 
     /// A network interface. As with a disk, only one VM may use it at a time.
+    ///
+    /// Fails if the VM has it already, or if it does not have the same
+    /// [`OffloadLimit`](super::OffloadLimit) as the others.
     pub fn nic(vm: &Vm, nic: &Nic) -> io::Result<Arc<Self>> {
-        let thread = &DeviceThread::with_nics([nic])?;
-        nic.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
-    }
-
-    /// Also runs the device for its tap ([`DeviceThread::watch_tap`]).
-    pub(super) fn watch_tap(&self, tap: &Arc<OwnedFd>) -> io::Result<()> {
-        self.thread.watch_tap(&self.core, tap)
+        vm.nics().add(nic)?;
+        nic.connect(|description, create| Self::new(Host::of(vm), description, create))
     }
 
     /// Changes the device configuration and tells the driver ([`Core::change_config`]).
@@ -874,7 +870,6 @@ impl VirtioPci {
     /// [`MOST_QUEUES`], because the state of all devices must fit into the file of a saved VM.
     pub(super) fn new(
         host: Host,
-        thread: &Arc<DeviceThread>,
         description: &Description,
         create: impl FnOnce(Signal, IoTracker) -> io::Result<Box<dyn Backend>>,
     ) -> io::Result<Arc<Self>> {
@@ -922,9 +917,10 @@ impl VirtioPci {
             space.make_express(ExpressKind::Endpoint);
         }
 
-        let core = thread.add(|signal| {
-            let io = IoTracker::new(signal.clone(), host.keep_vm);
-            Ok(Core {
+        let signal = Signal::new()?;
+        let io = IoTracker::new(signal.clone(), host.keep_vm);
+        let core = Arc::new({
+            Core {
                 engine: EngineLock::new(Engine {
                     backend: create(signal.clone(), io.clone())?,
                     queues: Queues::default(),
@@ -939,14 +935,18 @@ impl VirtioPci {
                 memory: host.memory,
                 msix,
                 registers: Mutex::new(Registers::new(description, vectors)),
-                signal,
+                signal: signal.clone(),
                 io,
                 failures: Failures::default(),
                 #[cfg(test)]
                 after_giving_up: Mutex::default(),
-            })
-        })?;
-        let has_state = core.engine.lock().backend.state().is_some();
+            }
+        });
+        let (has_state, tap) = {
+            let engine = core.engine.lock();
+            (engine.backend.state().is_some(), engine.backend.tap())
+        };
+        let thread = DeviceThread::start(Arc::clone(&core) as _, signal, tap, host.vm)?;
         Ok(Arc::new(Self {
             has_state,
             device_type: description.device_type,
@@ -957,7 +957,7 @@ impl VirtioPci {
             queue_count,
             set_ioeventfd: host.set_ioeventfd,
             ioeventfds: Mutex::new(0),
-            thread: Arc::clone(thread),
+            _thread: thread,
         }))
     }
 
@@ -984,6 +984,12 @@ impl VirtioPci {
     #[cfg(test)]
     pub(super) fn run_for_test(&self) {
         while thread::Work::run(&*self.core) {}
+    }
+
+    /// While the result exists, the device thread does nothing.
+    #[cfg(test)]
+    pub(super) fn block_thread_for_test(&self) -> MutexGuard<'_, ()> {
+        self._thread.block_for_test()
     }
 
     /// Calls `act` once, right after the backend has put back the requests that would end only

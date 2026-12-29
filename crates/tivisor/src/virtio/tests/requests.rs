@@ -131,6 +131,33 @@ fn two_devices() -> (Machine, Arc<DiskState>) {
     (Machine::new([disk, rng()]), state)
 }
 
+/// Each device has a thread of its own, so one whose turn takes long does not delay the others.
+#[test]
+fn a_device_whose_turn_does_not_end_delays_no_other() {
+    let ((first, state), (second, others)) = (Disk::device(), Disk::device());
+    let machine = Machine::new([first, second, rng()]);
+    let [mut queue, mut other] = [SLOT, SLOT + 1].map(|slot| machine.device(slot).start());
+    // Its turns stop at this lock.
+    let blocked = state.waiting.lock().unwrap();
+    let turns = state.turns.load(Ordering::SeqCst);
+    queue.offer_buffer(0, 64);
+    machine.first().notify(0);
+    wait_until("the turn", || state.turns.load(Ordering::SeqCst) > turns);
+    for head in 0..3 {
+        other.offer_buffer(head, 64);
+        machine.device(SLOT + 1).notify(0);
+        wait_until("the request", || others.in_flight() == 1);
+        others.finish_one();
+        assert_eq!(other.wait_for_used().0, u32::from(head));
+    }
+    let random = machine.device(SLOT + 2);
+    random.read_random(&mut random.start());
+    assert_eq!(state.in_flight(), 0);
+    drop(blocked);
+    wait_until("the first device", || state.in_flight() == 1);
+    state.finish_one();
+}
+
 /// Starts the disk with this number of requests in progress.
 fn start_busy(device: &Device, state: &DiskState, count: u16) -> DriverQueue {
     let mut queue = device.start();
@@ -408,9 +435,7 @@ fn new_requests_do_not_extend_a_stop() {
 #[test]
 fn io_after_the_end_of_the_vm_completes_every_stop() {
     for first_panics in [false, true] {
-        let thread = DeviceThread::new().unwrap();
-        let mut disks = [(); 2].map(|()| LoneDisk::from(lone_disk_with(&thread)));
-        drop(thread);
+        let mut disks = [(); 2].map(|()| LoneDisk::from(lone_disk()));
         for disk in &mut disks {
             disk.begin_request();
             disk.stop();
@@ -558,8 +583,7 @@ fn io_without_an_end_keeps_a_running_device_waiting() {
         disk.apply_registers();
     };
     for (act, lost_first) in [(stop, false), (stop, true), (reset, false), (reset, true)] {
-        let thread = DeviceThread::new().unwrap();
-        let [mut disk, other] = [(); 2].map(|()| LoneDisk::from(lone_disk_with(&thread)));
+        let mut disk = LoneDisk::from(lone_disk());
         disk.begin_request();
         let lose = |disk: &LoneDisk| disk.state.in_flight.lock().unwrap().clear();
         if lost_first {
@@ -567,14 +591,11 @@ fn io_without_an_end_keeps_a_running_device_waiting() {
         }
         act(&mut disk);
         lose(&disk);
-        // The device thread looks at this device first.
-        disk.write(pci::NOTIFY, &[0, 0]);
-        other.begin_request();
+        disk.device.run_for_test();
         assert!(!disk.work.io[0].is_done());
         let mut status = [0];
         disk.device.bar_read(pci::BAR, common::STATUS, &mut status);
         assert_eq!(status, [RUNNING]);
-        other.state.finish_one();
     }
 }
 
@@ -622,11 +643,7 @@ fn a_device_closes_its_files_before_the_vm_is_gone() {
         existed,
     };
     drop((log, memory));
-    let thread = DeviceThread::new().unwrap();
-    let device = VirtioPci::new(host, &thread, &Rng::description(), |_, _| {
-        Ok(Box::new(backend))
-    });
-    drop(thread);
+    let device = VirtioPci::new(host, &Rng::description(), |_, _| Ok(Box::new(backend)));
     drop(device.unwrap());
     assert_eq!(result.try_recv(), Ok((true, true)));
 }
@@ -879,16 +896,12 @@ fn a_change_of_the_configuration_reaches_the_driver() {
 }
 
 /// A device without a machine. The caller takes the place of the control thread.
-fn lone_disk() -> (Arc<VirtioPci>, Arc<DiskState>) {
-    lone_disk_with(&DeviceThread::new().unwrap())
-}
-
-pub(super) fn lone_disk_with(thread: &Arc<DeviceThread>) -> (Arc<VirtioPci>, Arc<DiskState>) {
+pub(super) fn lone_disk() -> (Arc<VirtioPci>, Arc<DiskState>) {
     let ((description, create), state) = Disk::device();
     let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
     let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
     let host = Arc::new(Log::default()).host(&memory);
-    let device = VirtioPci::new(host, thread, &description, create);
+    let device = VirtioPci::new(host, &description, create);
     (device.unwrap(), state)
 }
 

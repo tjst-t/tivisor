@@ -125,6 +125,7 @@ impl Log {
             }),
             set_ioeventfd,
             keep_vm: Arc::clone(self) as _,
+            vm: None,
             behind_port: false,
         }
     }
@@ -176,7 +177,7 @@ impl Saved {
 type Create = Box<dyn FnOnce(Signal, IoTracker) -> io::Result<Box<dyn Backend>>>;
 
 /// Builds one device.
-type Build = Box<dyn FnOnce(Host, &Arc<DeviceThread>) -> io::Result<Arc<VirtioPci>>>;
+type Build = Box<dyn FnOnce(Host) -> io::Result<Arc<VirtioPci>>>;
 
 fn rng() -> (Description, Create) {
     let create = |signal, _| Ok(Box::new(Rng::new(signal)?) as _);
@@ -191,7 +192,7 @@ impl Machine {
     /// Also returns what stops the devices.
     fn with_devices(devices: impl IntoIterator<Item = (Description, Create)>) -> (Self, Devices) {
         Self::build(devices.into_iter().map(|(description, create)| -> Build {
-            Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create))
+            Box::new(move |host| VirtioPci::new(host, &description, create))
         }))
     }
 
@@ -205,23 +206,22 @@ impl Machine {
         devices: impl IntoIterator<Item = Build>,
         saved: Option<&Saved>,
     ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
-        Self::build_on(&DeviceThread::new().unwrap(), devices, saved)
+        Self::build_at(devices, saved, false)
     }
 
     /// The devices are functions behind a root port, whose memory and bus master are on.
     fn behind_port(devices: impl IntoIterator<Item = (Description, Create)>) -> Self {
         let devices = devices.into_iter().map(|(description, create)| -> Build {
-            Box::new(move |host, thread| {
+            Box::new(move |host| {
                 let behind_port = true;
                 let host = Host {
                     behind_port,
                     ..host
                 };
-                VirtioPci::new(host, thread, &description, create)
+                VirtioPci::new(host, &description, create)
             })
         });
-        let thread = DeviceThread::new().unwrap();
-        let (machine, ..) = Self::build_at(&thread, devices, None, true).unwrap();
+        let (machine, ..) = Self::build_at(devices, None, true).unwrap();
         machine.set_port(MEMORY | BUS_MASTER);
         machine
     }
@@ -232,16 +232,7 @@ impl Machine {
         self.finish(self.bus().mmio_write(address, &command.to_le_bytes()));
     }
 
-    fn build_on(
-        thread: &Arc<DeviceThread>,
-        devices: impl IntoIterator<Item = Build>,
-        saved: Option<&Saved>,
-    ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
-        Self::build_at(thread, devices, saved, false)
-    }
-
     fn build_at(
-        thread: &Arc<DeviceThread>,
         devices: impl IntoIterator<Item = Build>,
         saved: Option<&Saved>,
         behind_port: bool,
@@ -259,7 +250,7 @@ impl Machine {
                 ..Log::default()
             });
             log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
-            let device = build(log.host(&memory), thread).unwrap();
+            let device = build(log.host(&memory)).unwrap();
             if !behind_port {
                 root.add(slot, Arc::<VirtioPci>::clone(&device)).unwrap();
             }

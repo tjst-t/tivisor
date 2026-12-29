@@ -63,6 +63,8 @@ machine_code!(
     "je 3f",
     "cmp al, 24",
     "je 5f",
+    "cmp al, 18",
+    "je 6f",
     "mov al, bl",
     "out dx, al",
     "inc ebx",
@@ -74,7 +76,12 @@ machine_code!(
     "jmp 4b",
     "5: mov eax, 0xd0000000", // there is no RAM
     "jmp rax",
+    "6: mov edx, 0xcf9",
+    "mov al, 6",
+    "out dx, al",
+    "jmp 4b",
 );
+const RESET: &[u8] = b"\x12";
 const POWER_OFF: &[u8] = b"\x04";
 const FAIL: &[u8] = b"\x18";
 
@@ -583,6 +590,37 @@ fn a_vm_that_fails_is_not_recorded_as_stopped() {
     assert_eq!(code, Some(3), "{errors}");
     assert!(errors.contains("was not stopped properly"), "{errors}");
     assert_eq!(vm.record().usage, Usage::InUse);
+}
+
+/// The guest has run, so this is a failure. But nothing uses the disk any more.
+#[test]
+fn a_reset_without_enough_threads_is_a_failure() {
+    let vm = Vm::new();
+    let run = || {
+        let mut command = vm.run("continues");
+        command.arg("--disk").arg(vm.disk());
+        command
+    };
+    let mut process = Process::start(run());
+    process.wait_for("+");
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let id = process.child.id() as libc::pid_t;
+    // SAFETY: the pointer is valid, and the old limit is not wanted.
+    let result = unsafe { libc::prlimit(id, libc::RLIMIT_NPROC, &none, std::ptr::null_mut()) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    process.send(RESET);
+    let (code, _, errors) = process.wait();
+    assert_eq!(code, Some(3), "{errors}");
+    assert!(errors.contains("cannot create the thread `"), "{errors}");
+    assert!(errors.contains("(`RLIMIT_NPROC`)"), "{errors}");
+    assert_eq!(vm.record().usage, Usage::InUse);
+    // The disk is not locked.
+    let mut next = Process::start(run());
+    next.wait_for("+");
+    next.turn_off();
 }
 
 /// Nothing has run, so the user can correct the mistake and use the same command again.

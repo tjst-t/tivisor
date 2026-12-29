@@ -267,6 +267,34 @@ struct Setting {
     device: u64,
 }
 
+/// The interfaces that have a device in one VM.
+#[derive(Debug, Default)]
+pub(crate) struct Interfaces(Mutex<Vec<(Weak<OwnedFd>, OffloadLimit)>>);
+
+impl Interfaces {
+    /// Adds an interface. Fails if it is there already, because two devices would take the frames
+    /// from each other, or if it does not have the same limit as the others, because then more
+    /// interfaces would allow more changes of the offloads (D-28).
+    pub(super) fn add(&self, nic: &Nic) -> io::Result<()> {
+        let mut interfaces = lock(&self.0);
+        let (file, limit) = (Arc::downgrade(&nic.0.file), &nic.0.limit);
+        if interfaces.iter().any(|(known, _)| known.ptr_eq(&file)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the VM already has a device for this network interface",
+            ));
+        }
+        if interfaces.iter().any(|(_, known)| !known.is_same(limit)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the network interfaces of a VM must have the same limit for offloads",
+            ));
+        }
+        interfaces.push((file, limit.clone()));
+        Ok(())
+    }
+}
+
 /// References that do not keep the VM.
 #[derive(Default)]
 struct Device {
@@ -449,17 +477,11 @@ impl Nic {
                 Ok(Box::new(Net::new(nic, signal, tracker)?))
             }),
         )?;
-        function.watch_tap(&self.0.file)?;
         *device = Device {
             function: Arc::downgrade(&function),
             signal: own_signal,
         };
         Ok(function)
-    }
-
-    /// Whether both have clones of the same limit.
-    pub(super) fn shares_limit(&self, other: &Self) -> bool {
-        self.0.limit.is_same(&other.0.limit)
     }
 
     /// Calls `act` once in [`Self::set_link`], after it has found that the link has to change and
@@ -470,12 +492,13 @@ impl Nic {
     }
 
     #[cfg(test)]
-    pub(super) fn file_for_test(&self) -> Weak<OwnedFd> {
-        Arc::downgrade(&self.0.file)
-    }
-
     pub(super) fn file(&self) -> &Arc<OwnedFd> {
         &self.0.file
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_for_test(&self) -> Weak<OwnedFd> {
+        Arc::downgrade(&self.0.file)
     }
 
     fn description(&self) -> Description {
@@ -575,6 +598,10 @@ impl Net {
 }
 
 impl Backend for Net {
+    fn tap(&self) -> Option<Arc<OwnedFd>> {
+        Some(Arc::clone(&self.nic.0.file))
+    }
+
     fn queue_limits(&self, index: usize) -> QueueLimits {
         QueueLimits {
             max_request: match index {

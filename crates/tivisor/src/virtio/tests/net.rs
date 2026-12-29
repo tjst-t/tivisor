@@ -203,15 +203,14 @@ fn machine(nic: &Nic) -> (Machine, Devices) {
 }
 
 fn machine_with<const N: usize>(nics: [&Nic; N]) -> (Machine, Devices) {
-    let thread = DeviceThread::with_nics(nics).unwrap();
-    let (machine, devices, _) = Machine::build_on(&thread, nics.map(build), None).unwrap();
+    let (machine, devices, _) = Machine::build_from(nics.map(build), None).unwrap();
     (machine, devices)
 }
 
 fn build(nic: &Nic) -> Build {
     let nic = nic.clone();
-    Box::new(move |host, thread| {
-        nic.connect(|description, create| VirtioPci::new(host, thread, description, create))
+    Box::new(move |host| {
+        nic.connect(|description, create| VirtioPci::new(host, description, create))
     })
 }
 

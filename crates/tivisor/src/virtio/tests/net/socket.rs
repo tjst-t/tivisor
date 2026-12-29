@@ -16,7 +16,7 @@ use crate::saved::SavedState;
 use crate::stuck;
 use crate::uefi;
 use crate::virtio::net::HostTap;
-use crate::virtio::thread::Work;
+use crate::virtio::thread::{DeviceThread, Work};
 use crate::vmgenid::OnRestore;
 
 #[path = "../../../../tests/common/boot.rs"]
@@ -193,33 +193,31 @@ fn the_thread_waits_for_frames_and_for_room() {
     assert_eq!((statistics.sent, statistics.received), (800, 80));
 }
 
-/// The thread could not read its frames.
+/// Two devices would take the frames from each other.
 #[test]
-fn a_thread_accepts_only_its_own_interfaces_and_each_only_once() {
-    let [first, second] = pair().map(|file| nic_of(file, 1));
-    let thread = DeviceThread::with_nics([&first]).unwrap();
-    let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
-    let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
-    let add = |nic| build(nic)(Arc::new(Log::default()).host(&memory), &thread);
-    let error = add(&second).unwrap_err();
-    assert!(
-        error.to_string().contains("without this network interface"),
-        "{error}"
-    );
-    let _device = add(&first).unwrap();
-    assert_eq!(
-        add(&first).unwrap_err().kind(),
-        io::ErrorKind::AlreadyExists
-    );
+fn a_vm_accepts_each_interface_only_once() {
+    let limit = OffloadLimit::new();
+    let [first, second] = [limit.clone(), limit].map(|limit| nic_with(limit).0);
+    let interfaces = Interfaces::default();
+    interfaces.add(&first).unwrap();
+    interfaces.add(&second).unwrap();
+    for nic in [first.clone(), second] {
+        let error = interfaces.add(&nic).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+    // The next VM, after a reset.
+    Interfaces::default().add(&first).unwrap();
 }
 
 /// More interfaces must not allow more changes of the offloads.
 #[test]
-fn all_interfaces_of_a_thread_have_the_same_limit() {
+fn all_interfaces_of_a_vm_have_the_same_limit() {
     let limit = OffloadLimit::new();
     let nics = [limit.clone(), limit, OffloadLimit::new()].map(|limit| nic_with(limit).0);
-    assert!(DeviceThread::with_nics(&nics[..2]).is_ok());
-    let error = DeviceThread::with_nics(&nics).unwrap_err().to_string();
+    let interfaces = Interfaces::default();
+    interfaces.add(&nics[0]).unwrap();
+    interfaces.add(&nics[1]).unwrap();
+    let error = interfaces.add(&nics[2]).unwrap_err().to_string();
     assert!(error.contains("must have the same limit"), "{error}");
 }
 
@@ -240,9 +238,9 @@ fn frames_that_stay_in_the_tap_do_not_keep_the_thread_busy() {
     let [ours, theirs] = pair();
     let nic = nic_of(ours, 1);
     let network = Network(HostTap::unchecked(theirs));
-    let thread = DeviceThread::with_nics([&nic]).unwrap();
-    let device = thread.add(|_| Ok(Counting(AtomicUsize::new(0)))).unwrap();
-    thread.watch_tap(&device, nic.file()).unwrap();
+    let device = Arc::new(Counting(AtomicUsize::new(0)));
+    let (signal, tap) = (Signal::new().unwrap(), Arc::clone(nic.file()));
+    let _thread = DeviceThread::start(Arc::clone(&device) as _, signal, Some(tap), None);
     let runs = || device.0.load(Ordering::SeqCst);
     // There is room for frames at once.
     wait_until("the first event", || runs() > 0);
@@ -275,10 +273,10 @@ fn the_thread_closes_the_taps_before_it_drops_the_devices() {
 
     let [ours, _theirs] = pair();
     let nic = nic_of(ours, 1);
-    let thread = DeviceThread::with_nics([&nic]).unwrap();
     let is_closed = Arc::new(AtomicBool::new(false));
     let last = Last(nic.file_for_test(), Arc::clone(&is_closed));
-    drop(thread.add(|_| Ok(last)).unwrap());
+    let (signal, tap) = (Signal::new().unwrap(), Arc::clone(nic.file()));
+    let thread = DeviceThread::start(Arc::new(last), signal, Some(tap), None).unwrap();
     drop(nic);
     drop(thread);
     assert!(is_closed.load(Ordering::SeqCst));

@@ -19,6 +19,7 @@ use crate::devices::Health;
 use crate::host_work::{HostWork, WaitCause};
 use crate::machine::FailedWrites;
 use crate::pci::PciFunction as _;
+use crate::virtio::thread::DeviceThread;
 use crate::virtqueue::Random;
 
 const SECTORS: u64 = 256;
@@ -354,8 +355,8 @@ pub(crate) const DIRECT: Alignment = Alignment {
 fn machine(disks: &[&Disk]) -> (Machine, Devices) {
     Machine::build(disks.iter().map(|&disk| -> Build {
         let disk = disk.clone();
-        Box::new(move |host, thread| {
-            disk.connect(|description, create| VirtioPci::new(host, thread, description, create))
+        Box::new(move |host| {
+            disk.connect(|description, create| VirtioPci::new(host, description, create))
         })
     }))
 }
@@ -2110,15 +2111,11 @@ fn the_threads_are_restricted() {
     }
     // SAFETY: the call has no memory operand.
     let own = filters(unsafe { libc::gettid() });
-    let device_thread = DeviceThread::new().unwrap();
     let number = Arc::default();
     let recorder = Recorder(Arc::clone(&number));
-    let _device = device_thread
-        .add(|signal| {
-            signal.send();
-            Ok(recorder)
-        })
-        .unwrap();
+    let signal = Signal::new().unwrap();
+    signal.send();
+    let _thread = DeviceThread::start(Arc::new(recorder), signal, None, None).unwrap();
     wait_until("the device thread", || number.load(Ordering::SeqCst) != 0);
     assert_eq!(filters(number.load(Ordering::SeqCst)), own + 1);
 

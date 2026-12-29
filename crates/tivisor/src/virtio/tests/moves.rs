@@ -33,7 +33,7 @@ fn restore_with(saved: &Saved, change: impl FnOnce(&DiskState)) -> Result<Moved,
     let (disk, state) = Disk::device();
     change(&state);
     let devices = [disk, rng()].map(|(description, create)| -> Build {
-        Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create))
+        Box::new(move |host| VirtioPci::new(host, &description, create))
     });
     let (machine, devices, restored) = Machine::build_from(devices, Some(saved))?;
     Ok(Moved {

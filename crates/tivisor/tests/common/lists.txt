@@ -231,9 +231,12 @@ ioctl(Is(1, 0x4008ae6a))
 tgkill(Is(0, THIS PROCESS), Is(2, 0xa))
 
 [virtio]
-epoll_wait()
-read(LongIs(2, 0x8))
-ioctl(Is(1, 0x4020aea5))
+epoll_wait(Is(0, EPOLL))
+ioctl(Is(0, VM), Is(1, 0x4020aea5))
+
+[virtio-nic]
+epoll_wait(Is(0, EPOLL))
+ioctl(Is(0, VM), Is(1, 0x4020aea5))
 readv(Is(0, TAP))
 writev(Is(0, TAP))
 

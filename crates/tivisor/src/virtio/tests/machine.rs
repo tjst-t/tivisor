@@ -14,6 +14,7 @@ use crate::host_work::{IoCompletion, StopCompletion};
 use crate::linux::{self, Kernel};
 use crate::machine::{AddDevices, BootSource, Config, End, Machine, MachineError, MachineHandle};
 use crate::pci::{PciFunction, SlowOperations};
+use crate::seccomp::tests::THREADS_LEFT;
 use crate::topology::Topology;
 
 /// The machine waits this long for I/O, so everything that does not wait for it must be
@@ -22,6 +23,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A machine whose guest does nothing, and its events.
 pub(super) fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
+    let (events, machine) = try_machine(add_devices);
+    (events, machine.unwrap())
+}
+
+fn try_machine(add_devices: AddDevices) -> (Receiver<Event>, Result<Machine, MachineError>) {
     // The entry point is in the kernel, after the setup sectors.
     const SETUP: usize = 3 * 512;
     const JUMP_TO_ITSELF: [u8; 2] = [0xeb, 0xfe];
@@ -35,7 +41,7 @@ pub(super) fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
         let _ = sender.send(event);
     });
     let host = crate::host::Host::open().unwrap();
-    (events, Machine::new(host, config).unwrap())
+    (events, Machine::new(host, config))
 }
 
 /// A machine whose guest does nothing. Each VM has a disk with one request in flight, whose
@@ -52,8 +58,7 @@ impl Guest {
         let (sender, disks) = mpsc::channel();
         let (events, machine) = machine(Box::new(move |vm, root, _| {
             let ((description, create), state) = Disk::device();
-            let thread = DeviceThread::new()?;
-            let device = VirtioPci::new(pci::Host::of(vm), &thread, &description, create)?;
+            let device = VirtioPci::new(pci::Host::of(vm), &description, create)?;
             // The test does what the driver would do.
             let disk = LoneDisk::from((device, state));
             disk.begin_request();
@@ -196,9 +201,8 @@ fn a_disk_does_not_wait_for_a_write_of_an_ended_vm() {
     let mut is_first = true;
     let (sender, trackers) = mpsc::channel();
     let (events, mut machine) = machine(Box::new(move |vm, root, _| {
-        let thread = DeviceThread::new()?;
         let device = for_devices.connect(|description, create| {
-            VirtioPci::new(pci::Host::of(vm), &thread, description, create)
+            VirtioPci::new(pci::Host::of(vm), description, create)
         })?;
         if is_first {
             is_first = false;
@@ -288,11 +292,9 @@ fn a_vm_that_has_not_run_can_be_in_use_too() {
         let disk = host.disk(options());
         let file = disk.file_for_test();
         let (_events, mut machine) = machine(Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
             let host = pci::Host::of(vm);
-            let device = disk.connect(|description, create| {
-                VirtioPci::new(host, &thread, description, create)
-            })?;
+            let device =
+                disk.connect(|description, create| VirtioPci::new(host, description, create))?;
             root.add(SLOT, device)?;
             Ok(())
         }));
@@ -304,6 +306,73 @@ fn a_vm_that_has_not_run_can_be_in_use_too() {
         // This has the last reference that is not one of a VM.
         drop(machine);
         assert!(file.upgrade().is_none(), "the file is still in use");
+    }
+}
+
+/// The host refuses one thread after the other, at the start and at a reset. Nothing keeps the disk
+/// and the interface, so another VM can use them.
+#[test]
+fn a_vm_that_gets_too_few_threads_leaves_its_devices() {
+    for is_reset in [false, true] {
+        let mut missing = Vec::new();
+        for left in 0.. {
+            let host = FakeHost::new(DIRECT);
+            let (disk, nic) = (host.disk(options()), super::net::unused_nic());
+            let (file, tap) = (disk.file_for_test(), nic.file_for_test());
+            let mut vms = 0;
+            let add_devices = Box::new(move |vm: &_, root: &mut PciRoot, _: &mut _| {
+                vms += 1;
+                if vms == if is_reset { 2 } else { 1 } {
+                    THREADS_LEFT.set(left);
+                }
+                let device = |host| {
+                    disk.connect(|description, create| VirtioPci::new(host, description, create))
+                };
+                let result = VirtioPci::rng(vm).and_then(|rng| {
+                    Ok((rng, device(pci::Host::of(vm))?, VirtioPci::nic(vm, &nic)?))
+                });
+                THREADS_LEFT.set(usize::MAX);
+                let (rng, disk, nic) = result?;
+                for (slot, device) in (SLOT..).zip([rng, disk, nic]) {
+                    root.add(slot, device)?;
+                }
+                Ok(())
+            });
+            let (events, machine) = try_machine(add_devices);
+            let error = match machine {
+                Err(error) => error,
+                Ok(mut machine) => {
+                    let handle = machine.handle();
+                    let thread = std::thread::spawn(move || (machine.run(), machine));
+                    let starts = |event: Result<_, ()>| matches!(event, Ok(Event::Started { .. }));
+                    while !starts(events.recv_timeout(TIMEOUT).map_err(|_| ())) {}
+                    if is_reset {
+                        wait_until("a reset", || handle.reset().is_ok());
+                        wait_until("the next VM", || {
+                            thread.is_finished() || starts(events.try_recv().map_err(|_| ()))
+                        });
+                    }
+                    // Without an effect after an error.
+                    handle.end();
+                    let (result, mut machine) = thread.join().unwrap();
+                    machine.wait_until_unused(TIMEOUT).unwrap();
+                    match result {
+                        Ok(_) => break,
+                        Err(error) => error,
+                    }
+                }
+            };
+            // The threads that the host did create need a moment to end.
+            wait_until("the disk and the interface", || {
+                file.strong_count() + tap.strong_count() == 0
+            });
+            let error = error.to_string();
+            assert!(error.contains("`pids.max`"), "{error}");
+            let (_, name) = error.split_once("the thread `").unwrap();
+            missing.push(name.split_once('`').unwrap().0.to_owned());
+        }
+        missing.dedup();
+        assert_eq!(missing, ["virtio", "disk", "virtio", "nic", "virtio-nic"]);
     }
 }
 
@@ -384,10 +453,9 @@ fn the_thread_of_the_api_can_free_the_devices() {
     let for_vm = Arc::clone(&for_handle);
     let (vms, all) = mpsc::channel();
     let (events, mut machine) = machine(Box::new(move |vm, root, _| {
-        let thread = DeviceThread::new()?;
         root.add(SLOT, VirtioPci::rng(vm)?)?;
         let device = disk.connect(|description, create| {
-            VirtioPci::new(pci::Host::of(vm), &thread, description, create)
+            VirtioPci::new(pci::Host::of(vm), description, create)
         })?;
         vms.send(Arc::downgrade(&device))?;
         root.add(SLOT + 1, device)?;
