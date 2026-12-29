@@ -33,8 +33,8 @@ use crate::directory::{Files, LoadError, Parsed, printable};
 
 /// The most generations that are shown because the record does not name them. The VMM accepts as many.
 pub const MAX_UNUSED: usize = 16;
-/// The most files with generations. Usually there are up to four. Those that were damaged and are only
-/// kept for people do not count.
+/// The most files with generations. Usually there are up to five: two valid ones, one more until it is
+/// removed, and two prepared ones. Those that were damaged and are only kept for people do not count.
 pub const MAX_GENERATIONS: usize = 64;
 /// The most names of any kind. Nobody can make a start wait for long with many files.
 pub const MAX_NAMES: usize = 1024;
@@ -112,7 +112,7 @@ impl<F: Files> Opened<F> {
 /// Why the content of a file cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Damage {
-    /// The host cannot read it, or it is no regular file.
+    /// The host cannot read it, or it is no regular file. That can be different the next time.
     Unreadable(String),
     /// The content is wrong.
     Format(FormatError),
@@ -592,8 +592,8 @@ pub enum PrepareError {
     TooFar,
     /// No file can have this content.
     Content(codec::Error),
-    /// A generation that nobody uses could not be removed. It would stay usable for whoever takes the
-    /// VMM over.
+    /// This file could not be removed. A generation would stay usable for whoever takes the VMM over, and
+    /// [`Name::Writing`] is the name for the new one.
     Remove(Name, io::Error),
     /// The new generation could not be written.
     Io(io::Error),
@@ -618,15 +618,33 @@ impl fmt::Display for PrepareError {
                 "the numbers in the ownership record are much larger than those of the UEFI variables"
             ),
             Self::Content(e) => write!(f, "cannot store these UEFI variables: {}", Problem(*e)),
-            Self::Remove(name, e) => {
-                write!(f, "cannot remove the unused UEFI variables {name}: {e}")
-            }
+            Self::Remove(name, e) => write!(f, "{}", NotRemoved(*name, e)),
             Self::Io(e) => write!(f, "cannot write the UEFI variables: {e}"),
         }
     }
 }
 
 impl std::error::Error for PrepareError {}
+
+/// The text about a file that could not be removed.
+struct NotRemoved<'a>(Name, &'a io::Error);
+
+impl fmt::Display for NotRemoved<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(name, e) = self;
+        match name {
+            // Only this program uses the name, so it is something strange, such as a directory.
+            Name::Writing => write!(
+                f,
+                "cannot remove \"{name}\" from the directory with the UEFI variables, so no new ones \
+                 can be written. Move it to another place: {e}"
+            ),
+            Name::Generation(..) => {
+                write!(f, "cannot remove the unused UEFI variables {name}: {e}")
+            }
+        }
+    }
+}
 
 impl<F: Files> Opened<F> {
     /// The identity of the store. A new one has got it just now. `None` if no file can be read.
@@ -652,9 +670,13 @@ impl<F: Files> Opened<F> {
         self.newest.as_ref()
     }
 
-    /// Prepared generations that are newer than each valid one, but are not those of the record. The
-    /// newest come first. Somebody may have changed the keys with them. If the store is not that of the
-    /// record, they are here too, also the one that is the candidate.
+    /// Prepared generations that are newer than each valid one, but are not the candidate. The newest
+    /// come first. Somebody may have changed the keys with them. If the store is not that of the record,
+    /// the candidate can be here too.
+    ///
+    /// After [`Locked::open_undamaged`], which never has a prepared candidate, the one that the record
+    /// names is here. Going back would lose it although it is not damaged, so the caller has to refuse
+    /// this.
     pub fn unused(&self) -> &[Generation] {
         &self.unused
     }
@@ -732,7 +754,10 @@ impl<F: Files> Opened<F> {
             Err(unchanged) => unchanged,
             Ok((generation, data)) => {
                 let name = Name::Generation(generation.number, Kind::Prepared);
-                write_file(&files, &data, name).map_err(|e| PrepareError::Io(e.into()))?;
+                write_file(&files, &data, name).map_err(|e| match e {
+                    WriteError::InTheWay(e) => PrepareError::Remove(Name::Writing, e),
+                    WriteError::NotWritten(e) | WriteError::Unknown(e) => PrepareError::Io(e),
+                })?;
                 listing.prepared.push(Found {
                     number: generation.number,
                     content: Ok(generation.clone()),
@@ -800,23 +825,17 @@ fn remove<F: Files>(files: &F, name: Name) -> io::Result<()> {
 
 /// Why a file is not there with its final name.
 enum WriteError {
+    /// [`Name::Writing`] is there and cannot be removed.
+    InTheWay(io::Error),
     NotWritten(io::Error),
     /// The new file can be there or not, now and after a loss of power.
     Unknown(io::Error),
 }
 
-impl From<WriteError> for io::Error {
-    fn from(e: WriteError) -> Self {
-        match e {
-            WriteError::NotWritten(e) | WriteError::Unknown(e) => e,
-        }
-    }
-}
-
 /// Writes a whole file, which is there with all of its data or not at all (6.2).
 fn write_file<F: Files>(files: &F, data: &[u8], name: Name) -> Result<(), WriteError> {
     // Always a new file. After an error, the host may have forgotten which data are not on the disk.
-    remove(files, Name::Writing).map_err(WriteError::NotWritten)?;
+    remove(files, Name::Writing).map_err(WriteError::InTheWay)?;
     let written = files.create().and_then(|file| {
         files.write(&file, data)?;
         files.sync(&file)
@@ -1024,6 +1043,10 @@ impl<F: Files> Active<F> {
         }
         match write_file(&self.files, &data, Name::Generation(number, Kind::Valid)) {
             Ok(()) => {}
+            Err(WriteError::InTheWay(e)) => {
+                let text = NotRemoved(Name::Writing, &e).to_string();
+                return Err(CommitError::NotChanged(io::Error::new(e.kind(), text)));
+            }
             Err(WriteError::NotWritten(e)) => return Err(CommitError::NotChanged(e)),
             Err(WriteError::Unknown(e)) => {
                 self.is_lost = true;
@@ -1044,13 +1067,17 @@ impl<F: Files> Active<F> {
         let files = &self.files;
         let not_renamed = &mut self.not_renamed;
         self.valid.retain(|found| {
-            if found.content.is_ok() {
-                return true;
-            }
-            let [from, to] =
-                [Kind::Valid, Kind::Broken].map(|kind| Name::Generation(found.number, kind));
-            if let Err(e) = files.rename(from, to) {
-                not_renamed.push((from, e));
+            match &found.content {
+                Ok(_) => return true,
+                // It may be good the next time, and is needed if the newest one gets damaged.
+                Err(Damage::Unreadable(_)) => {}
+                Err(Damage::Format(_) | Damage::Number(_)) => {
+                    let [from, to] = [Kind::Valid, Kind::Broken]
+                        .map(|kind| Name::Generation(found.number, kind));
+                    if let Err(e) = files.rename(from, to) {
+                        not_renamed.push((from, e));
+                    }
+                }
             }
             // It is not one of those that `remove_old` can remove.
             false

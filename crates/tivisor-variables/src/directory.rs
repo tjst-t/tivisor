@@ -26,7 +26,7 @@ pub enum Kind {
     Valid,
     /// It is only in use if the ownership record says so.
     Prepared,
-    /// It was the newest one, but damaged. It is only kept for people.
+    /// Its content was damaged. It is only kept for people.
     Broken,
 }
 
@@ -231,9 +231,47 @@ impl Directory {
         let directory = Self::open(path)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY;
         let parent = directory.open_file(c"..", flags);
-        let synced = parent.and_then(|parent| parent.sync_all());
-        synced.map_err(DirectoryError::Parent)?;
+        directory.sync_name(parent)?;
         Ok(directory)
+    }
+
+    /// Returns when the name of the directory is on the disk.
+    pub(crate) fn sync_name(&self, parent: io::Result<File>) -> Result<(), DirectoryError> {
+        let parent = match self.is_mounted() {
+            // The name `..` leads to where it is mounted, and not to the directory that has its name.
+            Ok(true) => Ok(None),
+            Ok(false) => match parent {
+                Ok(parent) => Ok(Some(parent)),
+                // The user may use names in it, but not read it.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        let synced = parent.and_then(|parent| match parent {
+            Some(parent) => parent.sync_all(),
+            // The whole file system. This takes longer, and also fails for other files.
+            // SAFETY: the call has no memory operand.
+            None => check(unsafe { libc::syncfs(self.descriptor()) }),
+        });
+        synced.map_err(DirectoryError::Parent)
+    }
+
+    /// Whether something is mounted here, for example another directory (a bind mount).
+    fn is_mounted(&self) -> io::Result<bool> {
+        // SAFETY: zeros are a valid value of this type.
+        let mut status: libc::statx = unsafe { std::mem::zeroed() };
+        // SAFETY: the name ends with a zero, and the kernel writes only to `status`.
+        check(unsafe {
+            libc::statx(
+                self.descriptor(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                0,
+                &raw mut status,
+            )
+        })?;
+        Ok(status.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0)
     }
 
     fn open_for(path: &Path, user: libc::uid_t) -> Result<Self, DirectoryError> {
@@ -411,18 +449,7 @@ impl Files for Directory {
         }
         // One byte more, so that it is known to be too long.
         let len = status.st_size.cast_unsigned().min(MAX_LEN as u64 + 1);
-        let mut data = vec![0; len as usize];
-        let mut read = 0;
-        while read < data.len() {
-            match file.read_at(&mut data[read..], read as u64) {
-                Ok(0) => break,
-                Ok(len) => read += len,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        data.truncate(read);
-        Ok(data)
+        Ok(read_up_to(len as usize, |data, at| file.read_at(data, at))?)
     }
 
     fn create(&self) -> io::Result<File> {
@@ -460,6 +487,25 @@ impl Files for Directory {
     fn sync_names(&self) -> io::Result<()> {
         self.file.sync_all()
     }
+}
+
+/// Reads until the end of the file, but at most `len` bytes. One call can return less.
+fn read_up_to(
+    len: usize,
+    mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+) -> io::Result<Vec<u8>> {
+    let mut data = vec![0; len];
+    let mut read = 0;
+    while read < data.len() {
+        match read_at(&mut data[read..], read as u64) {
+            Ok(0) => break,
+            Ok(len) => read += len,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    data.truncate(read);
+    Ok(data)
 }
 
 /// The name of the first entry of `getdents64`, and the other entries.
@@ -543,5 +589,67 @@ mod tests {
         // The kernel cannot write this device to any disk.
         directory.file = File::open("/dev/null").unwrap();
         assert!(directory.sync_names().is_err());
+    }
+
+    /// Only these say that a file is damaged. After any other error, the next attempt can work.
+    #[test]
+    fn errors_of_a_file_are_not_errors_of_the_host() {
+        let damage = [
+            libc::ELOOP,
+            libc::ENXIO,
+            libc::EIO,
+            libc::EUCLEAN,
+            libc::EBADMSG,
+            libc::ENODATA,
+        ];
+        for error in 1..134 {
+            let is_damaged = match LoadError::from(io::Error::from_raw_os_error(error)) {
+                LoadError::Damaged(_) => true,
+                LoadError::Io(e) => {
+                    assert_eq!(e.raw_os_error(), Some(error));
+                    false
+                }
+                LoadError::Access => panic!("{error}"),
+            };
+            assert_eq!(is_damaged, damage.contains(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_read_in_parts() {
+        let interrupted = || Err(io::Error::from_raw_os_error(libc::EINTR));
+        let content: Vec<u8> = (0..100).collect();
+        for (len, expected) in [(100, 100), (60, 60), (200, 100), (0, 0)] {
+            let mut calls = 0;
+            let data = read_up_to(len, |data, at| {
+                calls += 1;
+                if calls % 2 == 1 {
+                    return interrupted();
+                }
+                let rest = &content[at as usize..];
+                let len = data.len().min(rest.len()).min(7);
+                data[..len].copy_from_slice(&rest[..len]);
+                Ok(len)
+            });
+            assert_eq!(data.unwrap(), content[..expected]);
+        }
+        let failed = read_up_to(9, |_, at| match at {
+            0 => Ok(4),
+            _ => Err(io::Error::from_raw_os_error(libc::EIO)),
+        });
+        assert_eq!(failed.unwrap_err().raw_os_error(), Some(libc::EIO));
+    }
+
+    /// No other program that this process starts may keep the lock.
+    #[test]
+    fn a_program_that_is_started_gets_no_descriptor() {
+        let test = TestDirectory::new();
+        let directory = Directory::open(&test.0).unwrap();
+        let file = directory.create().unwrap();
+        for fd in [directory.descriptor(), file.as_raw_fd()] {
+            // SAFETY: the call has no memory operand.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert_eq!(flags, libc::FD_CLOEXEC);
+        }
     }
 }

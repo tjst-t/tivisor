@@ -285,7 +285,9 @@ fn a_change_that_failed_is_not_there_or_nobody_claims_to_know() {
             let Err(CommitError::NotChanged(e)) = result else {
                 panic!("{step:?}: {result:?}");
             };
-            assert_eq!(e.raw_os_error(), Some(error));
+            let expected = std::io::Error::from_raw_os_error(error);
+            assert_eq!(e.kind(), expected.kind());
+            assert!(e.to_string().ends_with(&expected.to_string()), "{e}");
             assert_eq!(files.names().len(), 1, "after {step:?}");
             assert_eq!(*active.current(), generation);
             let next = commit(&mut active, 3).unwrap();

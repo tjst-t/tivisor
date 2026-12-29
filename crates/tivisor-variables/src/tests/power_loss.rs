@@ -87,7 +87,15 @@ enum Event {
     /// The position and the data. The flag says that it was on the disk before the answer.
     Write(usize, Arc<[u8]>, bool),
     Flush,
+    State(State),
+}
+
+/// What has to be there from now on.
+#[derive(Clone)]
+enum State {
     Vm(Vm),
+    /// The directory of a new store. It has no files yet.
+    Directory,
 }
 
 /// What the next start gets and may find, and whether the guest runs now.
@@ -343,11 +351,11 @@ impl Host for Rc<Watched> {
     }
 
     fn changed(&self, record: &Record, truth: &Truth, guest_runs: bool) {
-        let event = Event::Vm(Vm {
+        let event = Event::State(State::Vm(Vm {
             record: record.clone(),
             truth: truth.clone(),
             guest_runs,
-        });
+        }));
         self.disk.lock().unwrap().events.push(event);
     }
 }
@@ -463,12 +471,15 @@ fn after_power_loss(
 }
 
 /// Starts the VM from this disk. The error says what is wrong.
-fn check(image: Image, vm: &Vm, place: &Place) -> Result<(), String> {
+fn check(image: Image, state: &State, place: &Place) -> Result<(), String> {
     let path = &place.path;
     let mounted = Mounted::new(image, place).map_err(|e| format!("mount: {e}"))?;
     let test = || {
         let directory =
             Directory::open(&path.join("store")).map_err(|e| format!("directory: {e}"))?;
+        let State::Vm(vm) = state else {
+            return Ok(());
+        };
         let Vm {
             record,
             truth,
@@ -538,10 +549,69 @@ fn record_events(image: Image, place: &Place, mistake: Mistake) -> Vec<Event> {
     mounted.unmount()
 }
 
+/// How a new directory gets its name on the disk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NameOfDirectory {
+    /// Nobody cares.
+    NoSync,
+    Usual,
+    /// The user may not read the parent.
+    UnreadableParent,
+    /// The directory is only used where it is mounted a second time.
+    MountedAgain,
+    /// The same, but only the directory with the name `..` is written.
+    MountedAgainNoSync,
+}
+
+/// Creates a store, but no files in it. `other` is a directory that is not on this disk.
+fn record_directory(image: Image, place: &Place, how: NameOfDirectory, other: &Path) -> Vec<Event> {
+    use NameOfDirectory::*;
+    let path = &place.path;
+    let mounted = Mounted::new(image, place).unwrap();
+    // The disk has other work too.
+    fs::write(path.join("other"), vec![7; 100_000]).unwrap();
+    let store = path.join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let is_mounted = matches!(how, MountedAgain | MountedAgainNoSync);
+    let [source, target] = [&store, other].map(to_c);
+    if is_mounted {
+        // SAFETY: all texts end with a zero, and there are no options.
+        let result = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    }
+    match how {
+        NoSync => {}
+        Usual => drop(Directory::open_new(&store).unwrap()),
+        UnreadableParent => {
+            let error = io::Error::from_raw_os_error(libc::EACCES);
+            let directory = Directory::open(&store).unwrap();
+            directory.sync_name(Err(error)).unwrap();
+        }
+        MountedAgain => drop(Directory::open_new(other).unwrap()),
+        MountedAgainNoSync => File::open(other.join("..")).unwrap().sync_all().unwrap(),
+    }
+    let event = Event::State(State::Directory);
+    mounted.disk.lock().unwrap().events.push(event);
+    if is_mounted {
+        // SAFETY: the text ends with a zero.
+        let result = unsafe { libc::umount(target.as_ptr()) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    }
+    mounted.unmount()
+}
+
 /// A disk after a loss of power.
 struct Case {
     image: Image,
-    vm: Vm,
+    state: State,
     text: String,
 }
 
@@ -549,7 +619,7 @@ struct Case {
 fn cases(base: &Image, events: &[Event]) -> Vec<Case> {
     let mut safe = base.clone();
     let mut writes = Writes::new();
-    let mut vm = None;
+    let mut state = None;
     let mut random = Random(1);
     let mut cases = Vec::new();
     for (position, event) in events.iter().enumerate() {
@@ -566,10 +636,10 @@ fn cases(base: &Image, events: &[Event]) -> Vec<Case> {
                     safe.write(at, &data);
                 }
             }
-            Event::Vm(new) => vm = Some(new),
+            Event::State(new) => state = Some(new),
         }
-        // Before the first record, there is no VM.
-        let Some(vm) = vm else {
+        // At first, nothing has to be there.
+        let Some(state) = state else {
             continue;
         };
         for (rest, count) in RESTS {
@@ -578,7 +648,7 @@ fn cases(base: &Image, events: &[Event]) -> Vec<Case> {
                 let places: Vec<_> = writes.iter().map(|(at, data)| (*at, data.len())).collect();
                 cases.push(Case {
                     image: after_power_loss(&safe, &writes, rest, &mut random),
-                    vm: vm.clone(),
+                    state: state.clone(),
                     text: format!("after event {position} ({rest:?} of {places:?})"),
                 });
             }
@@ -595,8 +665,8 @@ fn find_errors(cases: Vec<Case>, places: &[Place]) -> Vec<String> {
         for place in places {
             scope.spawn(|| {
                 let next = || cases.lock().unwrap().next();
-                while let Some(Case { image, vm, text }) = next() {
-                    if let Err(e) = check(image, &vm, place) {
+                while let Some(Case { image, state, text }) = next() {
+                    if let Err(e) = check(image, &state, place) {
                         errors.lock().unwrap().push(format!("{text}: {e}"));
                     }
                 }
@@ -604,6 +674,27 @@ fn find_errors(cases: Vec<Case>, places: &[Place]) -> Vec<String> {
         }
     });
     errors.into_inner().unwrap()
+}
+
+/// Prints how many disks after a loss of power there are, and in how many of them something is wrong.
+fn count(
+    what: &dyn std::fmt::Debug,
+    base: &Image,
+    events: &[Event],
+    places: &[Place],
+) -> (usize, usize) {
+    let requests = events.iter().filter(|e| !matches!(e, Event::State(..)));
+    let requests = requests.count();
+    let cases = cases(base, events);
+    let count = cases.len();
+    let errors = find_errors(cases, places);
+    println!(
+        "{what:?}: {requests} requests to the disk, {count} losses of power, {} errors, the first \
+         one: {:?}",
+        errors.len(),
+        errors.first()
+    );
+    (count, errors.len())
 }
 
 #[test]
@@ -632,21 +723,26 @@ fn stored_variables_survive_a_loss_of_power() {
         Mistake::None,
     ] {
         let events = record_events(base.clone(), &places[0], mistake);
-        let requests = events.iter().filter(|e| !matches!(e, Event::Vm(..)));
-        let requests = requests.count();
-        let cases = cases(&base, &events);
-        let count = cases.len();
-        let errors = find_errors(cases, &places);
-        println!(
-            "{mistake:?}: {requests} requests to the disk, {count} losses of power, {} errors",
-            errors.len()
-        );
-        if mistake == Mistake::None {
-            assert!(errors.is_empty(), "{errors:#?}");
-            assert!(count > 1_000, "{count}");
-        } else {
-            println!("the first one: {:?}", errors.first());
-            assert!(!errors.is_empty(), "the test does not notice this");
-        }
+        let (all, errors) = count(&mistake, &base, &events, &places);
+        // Every mistake has to be noticed.
+        assert_eq!(errors == 0, mistake == Mistake::None);
+        assert!(all > 1_000 || mistake != Mistake::None, "{all}");
+    }
+
+    // The files are not enough: ext4 writes the name of the directory together with their names, but
+    // other file systems need not do that. So this looks at the time before there are any.
+    use NameOfDirectory::*;
+    let other = directory.0.join("mounted-again");
+    fs::create_dir(&other).unwrap();
+    for how in [
+        NoSync,
+        MountedAgainNoSync,
+        Usual,
+        UnreadableParent,
+        MountedAgain,
+    ] {
+        let events = record_directory(base.clone(), &places[0], how, &other);
+        let (_, errors) = count(&how, &base, &events, &places);
+        assert_eq!(errors != 0, matches!(how, NoSync | MountedAgainNoSync));
     }
 }

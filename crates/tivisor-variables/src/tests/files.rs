@@ -1,9 +1,10 @@
 //! Real files: who has access, strange files, the lock, and the system calls.
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -67,6 +68,8 @@ impl TestDirectory {
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
+        // A test that has failed may have left it without permissions.
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -261,9 +264,115 @@ fn a_link_with_the_name_of_the_next_file_is_not_followed() {
     // This cannot be removed. The guest only gets an error, and the next start works.
     fs::create_dir(test.0.join("writing")).unwrap();
     let result = active.commit(&about(Reason::Guest), &content(3));
-    assert!(matches!(result, Err(CommitError::NotChanged(_))));
+    let error = result.unwrap_err();
+    assert!(matches!(error, CommitError::NotChanged(_)), "{error:?}");
     let last = active.finish().unwrap();
-    test.locked().open(recorded(&last)).unwrap();
+    let opened = test.locked().open(recorded(&last)).unwrap();
+    let new = new_generation(Reason::Start, content(3));
+    let result = opened.prepare(new);
+    let failed = result.unwrap_err();
+    assert!(matches!(failed, PrepareError::Remove(Name::Writing, _)));
+    for text in [error.to_string(), failed.to_string()] {
+        assert!(text.contains("cannot remove \"writing\""), "{text}");
+        assert!(text.contains("Move it to another place"), "{text}");
+    }
+    // As the text says.
+    let other = TestDirectory::new();
+    fs::rename(test.0.join("writing"), other.0.join("writing")).unwrap();
+    let opened = test.locked().open(recorded(&last)).unwrap();
+    let new = new_generation(Reason::Start, content(3));
+    opened.prepare(new).unwrap();
+}
+
+/// A VM can have a user of its own, who may use the parent but not read it.
+#[test]
+fn a_new_store_does_not_need_to_read_its_parent() {
+    let test = TestDirectory::new();
+    let store = test.0.join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    for mode in [0o300, 0o100] {
+        test.set_mode(".", mode);
+        // SAFETY: the call has no operands.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        assert!(fs::read_dir(&test.0).is_err() || is_root);
+        let directory = Directory::open_new(&store).unwrap();
+        // The host fails, whatever the reason is.
+        let failed = std::io::Error::from_raw_os_error(libc::EIO);
+        let error = directory.sync_name(Err(failed)).unwrap_err();
+        assert!(matches!(error, DirectoryError::Parent(_)));
+    }
+}
+
+/// A process that this one has started, for example, still has the descriptors.
+#[test]
+fn a_copy_of_the_descriptors_does_not_keep_the_lock() {
+    let test = TestDirectory::new();
+    let locked = test.locked();
+    // SAFETY: the child only waits, which is allowed after `fork` in a process with several threads.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        loop {
+            // SAFETY: the call has no operands.
+            unsafe { libc::pause() };
+        }
+    }
+    drop(locked);
+    let result = Locked::lock(test.directory(), Instant::now() + Duration::from_secs(5));
+    // SAFETY: the child exists until `waitpid`, and the status may be null.
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+        libc::waitpid(child, std::ptr::null_mut(), 0);
+    }
+    result.unwrap();
+}
+
+const CONTEST: &str = "TIVISOR_TEST_LOCK";
+const TURNS: usize = 100;
+
+#[test]
+#[ignore = "only a part of other tests"]
+fn contend_in_another_process() {
+    let Some(path) = std::env::var_os(CONTEST).map(PathBuf::from) else {
+        return;
+    };
+    let store = path.join("store");
+    for _ in 0..TURNS {
+        let directory = Directory::open(&store).unwrap();
+        let locked = Locked::lock(directory, Instant::now() + Duration::from_secs(120)).unwrap();
+        // Another process with the lock would find it.
+        let inside = path.join("inside");
+        drop(fs::File::create_new(&inside).unwrap());
+        thread::sleep(Duration::from_micros(200));
+        fs::remove_file(&inside).unwrap();
+        drop(locked);
+    }
+}
+
+#[test]
+fn processes_use_a_store_one_after_the_other() {
+    let test = TestDirectory::new();
+    let store = test.0.join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let start = || {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "--exact", "--test-threads=1"])
+            .arg("tests::files::contend_in_another_process")
+            .env(CONTEST, &test.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let processes = [start(), start(), start()];
+    for process in processes {
+        let output = process.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+    }
 }
 
 /// Nothing in a full directory gets lost, and names that need many calls are found.

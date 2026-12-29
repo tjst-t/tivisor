@@ -51,7 +51,7 @@ Some tests take minutes, so `cargo test` shows them as ignored. This runs all of
 ```sh
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp
 scripts/long-tests.sh clock    # only one part, here the long tests in tests/clock.rs
-scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 5 minutes
+scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 7 minutes
 ```
 
 The step `uefi` also needs the second image of the firmware, which no VM can use yet:
@@ -104,6 +104,12 @@ One test needs root to become other users. Elsewhere, it succeeds without testin
 
 ```sh
 TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12
+```
+
+The tests of the store of the UEFI variables, without the one with the loss of power, also run in that VM, in about 5 minutes:
+
+```sh
+scripts/test-on-kernel.sh 6.12 variables
 ```
 
 Another one needs root to use its own process as a disk, with the kernel module `nbd`. It keeps all requests of a real ext4, makes the disk as it can be after a loss of power at each moment, and starts from it. The size of the VM can be smaller:

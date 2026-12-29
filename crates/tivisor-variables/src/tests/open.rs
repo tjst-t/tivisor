@@ -148,10 +148,15 @@ fn a_prepared_generation_counts_only_if_the_record_names_it() {
         assert!(!found.candidate().unwrap().is_prepared);
         assert_eq!(store.finds(&recorded(1, 2)), (Some(sequence), vec![]));
     }
+    // Nor is it unused if the valid one has the same number.
+    let store = files().good(1, 2, "valid").good(1, 2, "prepared");
+    let other = recorded(1, 1);
+    assert_eq!(store.finds(&other), (Some(2), vec![]));
     // Also if both have the same number, but not the same content.
     let (_, other) = file(number(1, 2), 9);
     let store = files().data(1, 2, "valid", other).good(1, 2, "prepared");
     let found = store.open(&recorded(1, 2)).unwrap();
+    assert_eq!(found.unused(), []);
     assert_eq!(value(&found.candidate().unwrap().content), 9);
     assert!(!found.candidate().unwrap().is_prepared);
     // An older one does not even count for a new owner, who has nothing else.
@@ -297,10 +302,102 @@ fn a_damaged_generation_of_the_record_stays_until_the_record_changes() {
     prepared.activate().unwrap();
     assert!(files.names().iter().all(|name| name.ends_with(".valid")));
 
-    // Without a valid one, there is nothing to go back to.
-    let alone = Locked::of(self::files().bad(1, 2, "prepared").files());
-    let opened = alone.open_undamaged(self::recorded(1, 2)).unwrap();
-    assert_eq!((opened.candidate(), opened.newest()), (None, None));
+    // Without a valid one, there is nothing to go back to. A prepared one does not count.
+    let alone = self::files().bad(1, 2, "prepared");
+    for (store, unused) in [(alone.clone(), 0), (alone.good(1, 3, "prepared"), 1)] {
+        for sequence in [2, 3] {
+            let locked = Locked::of(store.files());
+            let opened = locked.open_undamaged(self::recorded(1, sequence)).unwrap();
+            assert_eq!((opened.candidate(), opened.newest()), (None, None));
+            assert_eq!(opened.unused().len(), unused);
+            let new = new_generation(Reason::Changed, content(5));
+            assert_matches!(opened.prepare(new), Err(PrepareError::NoCandidate));
+        }
+    }
+}
+
+/// Going back would lose a prepared generation of the record that is good. The caller sees it.
+#[test]
+fn a_good_prepared_generation_of_the_record_is_shown_when_going_back() {
+    let store = files().good(1, 1, "valid").good(1, 2, "prepared");
+    let recorded = recorded(1, 2);
+    let locked = Locked::of(store.files());
+    let opened = locked.open_undamaged(recorded.clone()).unwrap();
+    assert_eq!(opened.candidate().unwrap().generation.number, number(1, 1));
+    assert_eq!(opened.unused(), [recorded.generation.unwrap()]);
+}
+
+/// Going back does not help whoever has taken the VMM over either.
+#[test]
+fn going_back_does_not_lead_to_an_earlier_owner() {
+    let store = files().good(1, 8, "valid").bad(2, 1, "valid");
+    let back = |recorded| Locked::of(store.files()).open_undamaged(recorded);
+    assert_matches!(back(recorded(1, 8)), Err(OpenError::OwnerTooSmall(2)));
+    let opened = back(moved(2, recorded(1, 8))).unwrap();
+    assert_eq!(opened.candidate().unwrap().generation.number, number(1, 8));
+}
+
+/// An error of the disk can be over the next time. Then the file is as good as before.
+#[test]
+fn only_a_file_with_wrong_content_is_put_aside() {
+    let store = files().good(1, 1, "valid").good(1, 2, "valid");
+    let files = store.files();
+    // The names come first, and then the files in the order of their numbers.
+    files.set_plan(Plan::FailsAt(1, libc::EIO));
+    let opened = Locked::of(files.clone()).open(recorded(1, 2)).unwrap();
+    let name = Name::Generation(number(1, 1), Kind::Valid);
+    assert_matches!(&opened.notices().damaged[..], [(n, Damage::Unreadable(_))] if *n == name);
+    let mut active = opened.prepare(None).unwrap().activate().unwrap();
+    assert!(active.not_renamed().is_empty());
+    let one = "0000000000000001-0000000000000001.valid";
+    assert_eq!(files.names()[0], one);
+    active.commit(&about(Reason::Guest), &content(3)).unwrap();
+    active.commit(&about(Reason::Guest), &content(4)).unwrap();
+    assert_eq!(files.names()[0], one);
+    let last = active.finish().unwrap();
+
+    // It can be used to go back.
+    let mut contents = files.contents();
+    for name in files.names().iter().filter(|name| *name != one) {
+        contents.get_mut(name).unwrap()[60] ^= 1;
+    }
+    let recorded = Recorded {
+        owner: 1,
+        generation: Some(last),
+    };
+    let locked = Locked::of(Rc::new(Memory::of(contents)));
+    let opened = locked.open_undamaged(recorded).unwrap();
+    assert_eq!(opened.candidate().unwrap().generation.number, number(1, 1));
+
+    // Wrong content does not get better, even if it is a correct file with another number.
+    let other = file(number(1, 7), 7).1;
+    let wrong = self::files().data(1, 1, "valid", other);
+    for store in [wrong, self::files().bad(1, 1, "valid")] {
+        let files = store.good(1, 2, "valid").files();
+        let opened = Locked::of(files.clone())
+            .open(self::recorded(1, 2))
+            .unwrap();
+        opened.prepare(None).unwrap().activate().unwrap();
+        assert_eq!(files.names()[0], one.replace("valid", "broken"));
+    }
+}
+
+/// Nobody else writes here. If somebody did, the content would be that of another generation.
+#[test]
+fn a_candidate_that_changes_while_it_is_read_is_not_used() {
+    let other_number = files().good(1, 1, "valid").good(1, 2, "valid");
+    // This file is not read, but the candidate gets its content.
+    let mut other_content = files().good(1, 2, "valid");
+    let (_, data) = file(number(1, 2), 9);
+    other_content.0.push(("writing".into(), data));
+    // Before the candidate is read again: the names, and each generation.
+    for (store, before) in [(other_number, 3), (other_content, 2)] {
+        let files = store.files();
+        files.set_plan(Plan::ExchangesAt(before));
+        let result = Locked::of(files.clone()).open(recorded(1, 2));
+        assert_matches!(&result, Err(OpenError::Io(e)) if e.to_string().contains("has changed"));
+        assert_eq!(files.log().len(), before + 1);
+    }
 }
 
 /// The owner has changed since the copy, so nothing in it can be used without a choice.
@@ -805,6 +902,7 @@ fn the_texts_of_all_errors_differ() {
         PrepareError::Io(io()).to_string(),
         ActivateError::NotChanged(io()).to_string(),
         ActivateError::Unknown(io()).to_string(),
+        PrepareError::Remove(Name::Writing, io()).to_string(),
         CommitError::NotChanged(io()).to_string(),
         CommitError::Unknown(io()).to_string(),
         LockError::Busy.to_string(),

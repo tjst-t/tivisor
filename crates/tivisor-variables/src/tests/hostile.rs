@@ -79,6 +79,8 @@ impl World {
         let same = same.and_then(|same| new_generation(Reason::Guest, same));
         let prepared = opened.prepare(same).ok()?;
         if end == End::NeverRan {
+            // The VMM has got the answer to `Prepare`, whatever it does then.
+            new.see(prepared.used());
             new.files = files.contents();
             return Some(new);
         }

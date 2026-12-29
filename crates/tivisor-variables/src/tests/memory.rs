@@ -45,6 +45,8 @@ pub(crate) enum Plan {
     StopsAt(usize),
     /// Only this one fails.
     FailsAt(usize, i32),
+    /// Just before this one, somebody exchanges the contents of the first and the last file.
+    ExchangesAt(usize),
 }
 
 /// The names after changes in the memory, which are not on the disk yet.
@@ -176,6 +178,13 @@ impl Memory {
             Some(Plan::StopsAt(at)) if number >= at => Err(io::Error::other("the process ended")),
             Some(Plan::FailsAt(at, error)) if number == at => {
                 Err(io::Error::from_raw_os_error(error))
+            }
+            Some(Plan::ExchangesAt(at)) if number == at => {
+                let now = self.now.borrow();
+                let mut files = now.values();
+                let (first, last) = (files.next().unwrap(), files.next_back().unwrap());
+                first.swap(last);
+                Ok(())
             }
             _ => Ok(()),
         }

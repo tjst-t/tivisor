@@ -132,19 +132,29 @@ else
     test_arguments="--ignored --nocapture --test-threads=1 --skip uapi_headers"
     list_arguments="--ignored --skip uapi_headers"
     targets=
+    variables=
     for step in "$@"; do
         case $step in
         lib) targets="$targets --lib --bins" ;;
+        variables) variables=1 ;;
         *) targets="$targets --test $step" ;;
         esac
     done
+    build() {
+        command=$1
+        shift
+        cargo "$command" --release --config profile.release.debug-assertions=true \
+            --config profile.release.overflow-checks=true -p "$@"
+    }
     # The step `lib` alone does not build the program, which the VM needs for `tivisor check`.
     # shellcheck disable=SC2086 # several arguments
     {
-        cargo build --release --config profile.release.debug-assertions=true \
-            --config profile.release.overflow-checks=true -p tivisor &&
-            cargo test --release --config profile.release.debug-assertions=true \
-                --config profile.release.overflow-checks=true -p tivisor --no-run $targets
+        build build tivisor &&
+            { [ -z "$targets" ] || build test tivisor --no-run $targets; } &&
+            { [ -z "$variables" ] || {
+                build test tivisor-variables --no-run --lib &&
+                    build test tivisor-common --no-run --test variables
+            }; }
     } 2>"$logs/build.log" || {
         cat "$logs/build.log" >&2
         fail "the build failed"
