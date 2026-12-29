@@ -40,16 +40,18 @@ use crate::disk_file::{self, DiskArgument, MOST_IO_THREADS};
 use crate::nic::{self, NicArgument};
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
-use crate::preparation::{self, ArgumentFile};
+use crate::preparation::{self, ArgumentFile, Input};
 use crate::saved_files::{self, SavedFiles};
 use crate::signals::EndSignals;
 
 mod end;
+mod image_info;
 mod ownership;
 mod saved;
 mod socket;
 mod status;
 use end::{Interruption, Outcome, handle_signals, lock, not_started};
+use image_info::{InfoFile, InfoSource};
 use saved::SavedArguments;
 use status::{Source, device_names};
 
@@ -141,8 +143,8 @@ enum Boot {
         initramfs: Option<PathBuf>,
         command_line: OsString,
     },
-    /// The image of UEFI firmware, which boots from the disks.
-    Firmware(PathBuf),
+    /// UEFI firmware, which boots from the disks.
+    Firmware { image: PathBuf, info: InfoSource },
     /// The firmware that the saved data have.
     SavedFirmware,
 }
@@ -154,8 +156,12 @@ impl Boot {
         initramfs: Option<OsString>,
         command_line: Option<OsString>,
         firmware: Option<OsString>,
+        firmware_info: Option<OsString>,
         has_disks: bool,
     ) -> Result<Self, String> {
+        if firmware.is_none() && firmware_info.is_some() {
+            return Err("--firmware-info needs --firmware".into());
+        }
         let firmware = match (kernel, firmware) {
             (Some(kernel), None) => {
                 return Ok(Self::Kernel {
@@ -182,7 +188,9 @@ impl Boot {
                 "--firmware needs a disk to boot from; add one, for example with --disk".into(),
             );
         }
-        Ok(Self::Firmware(firmware.into()))
+        let image = PathBuf::from(firmware);
+        let info = InfoSource::new(&image, firmware_info);
+        Ok(Self::Firmware { image, info })
     }
 
     /// As [`Self::new`], for a saved VM. Without a kernel, it must have firmware, which is only known
@@ -193,7 +201,7 @@ impl Boot {
         command_line: Option<OsString>,
     ) -> Result<Self, String> {
         if kernel.is_some() {
-            return Self::new(kernel, initramfs, command_line, None, false);
+            return Self::new(kernel, initramfs, command_line, None, None, false);
         }
         Self::check_without_kernel(initramfs, command_line, "for a VM with firmware")?;
         Ok(Self::SavedFirmware)
@@ -218,7 +226,7 @@ impl Boot {
     fn slots(&self) -> RangeInclusive<u8> {
         let last = match self {
             Self::Kernel { .. } => 31,
-            Self::Firmware(_) | Self::SavedFirmware => FIRMWARE_SLOT - 1,
+            Self::Firmware { .. } | Self::SavedFirmware => FIRMWARE_SLOT - 1,
         };
         FIRST_DISK_SLOT..=last
     }
@@ -227,7 +235,7 @@ impl Boot {
     fn most_devices(&self) -> usize {
         let slots = self.slots().len();
         match self {
-            Self::Kernel { .. } | Self::Firmware(_) => slots,
+            Self::Kernel { .. } | Self::Firmware { .. } => slots,
             // If the kernel is missing by mistake, the saved VM can have one more. This is found when
             // the saved data are read, with a better message.
             Self::SavedFirmware => slots + 1,
@@ -253,14 +261,15 @@ impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 21;
-        const NIC: usize = 24;
-        const NIC_WITH: usize = 25;
-        const NAMES: [&str; 26] = [
+        const DISK: usize = 22;
+        const NIC: usize = 25;
+        const NIC_WITH: usize = 26;
+        const NAMES: [&str; 27] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
             "--firmware",
+            "--firmware-info",
             "--cpus",
             "--memory-mib",
             "--memory-allocation",
@@ -327,12 +336,11 @@ impl Arguments {
                     }
                     return Err(text);
                 }
-                (true, "--firmware") => {
-                    return Err(
-                        "restore has no --firmware, because the saved VM has its firmware; \
-                                give neither --firmware nor --kernel for such a VM"
-                            .into(),
-                    );
+                (true, "--firmware" | "--firmware-info") => {
+                    return Err(format!(
+                        "restore has no {name}, because the saved VM has its firmware; give neither \
+                         --firmware nor --kernel for such a VM"
+                    ));
                 }
                 (
                     false,
@@ -378,6 +386,7 @@ impl Arguments {
             initramfs,
             command_line,
             firmware,
+            firmware_info,
             cpus,
             memory,
             allocation,
@@ -399,9 +408,14 @@ impl Arguments {
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
         let boot = match command {
             Command::Restore => Boot::of_saved_vm(kernel, initramfs, command_line)?,
-            Command::Run => {
-                Boot::new(kernel, initramfs, command_line, firmware, !disks.is_empty())?
-            }
+            Command::Run => Boot::new(
+                kernel,
+                initramfs,
+                command_line,
+                firmware,
+                firmware_info,
+                !disks.is_empty(),
+            )?,
         };
         let most = boot.most_devices();
         if disks.len() + nics.len() > most {
@@ -551,18 +565,18 @@ impl Arguments {
     /// The files that are opened with their paths.
     fn files(&self) -> impl Iterator<Item = &Path> {
         let disks = self.disks.iter().filter_map(DiskArgument::path);
-        let (first, initramfs) = match &self.boot {
+        let (first, second) = match &self.boot {
             Boot::Kernel {
                 kernel, initramfs, ..
             } => (Some(kernel), initramfs.as_deref()),
-            Boot::Firmware(firmware) => (Some(firmware), None),
+            Boot::Firmware { image, info } => (Some(image), info.given()),
             Boot::SavedFirmware => (None, None),
         };
         let saved = self.saved().map(|saved| saved.directory.as_path());
         let ownership = self.ownership.as_ref();
         let ownership = ownership.map(|ownership| ownership.directory.as_path());
         let first = first.map(PathBuf::as_path);
-        let first = first.into_iter().chain(initramfs);
+        let first = first.into_iter().chain(second);
         first.chain(disks).chain(saved).chain(ownership)
     }
 
@@ -594,7 +608,10 @@ impl Arguments {
                         .map(|path| find("--initramfs", path))
                         .transpose()?,
                 },
-                Boot::Firmware(firmware) => BootFiles::Firmware(find("--firmware", firmware)?),
+                Boot::Firmware { image, info } => BootFiles::Firmware {
+                    image: find("--firmware", image)?,
+                    info: info.find()?,
+                },
                 Boot::SavedFirmware => BootFiles::SavedFirmware,
             },
             disks: disks.collect::<Result<_, _>>()?,
@@ -625,8 +642,8 @@ impl BootFiles {
                 },
                 command_line: command_line.clone(),
             }),
-            Self::Firmware(file) => BootSource::Firmware(Firmware {
-                image: read_firmware(file, inherited)?.into(),
+            Self::Firmware { image, .. } => BootSource::Firmware(Firmware {
+                image: read_firmware(image, inherited)?.into(),
                 boot_order: disk_slots.into_iter().map(PciSlot::from).collect(),
                 // #344 connects them.
                 variables: None,
@@ -677,14 +694,16 @@ struct Files {
 }
 
 /// [`Boot`] with the files of its paths.
-#[expect(clippy::large_enum_variant, reason = "there is only one value")]
 enum BootFiles {
     Kernel {
         kernel: ArgumentFile,
         initramfs: Option<ArgumentFile>,
         command_line: Vec<u8>,
     },
-    Firmware(ArgumentFile),
+    Firmware {
+        image: ArgumentFile,
+        info: InfoFile,
+    },
     SavedFirmware,
 }
 
@@ -771,18 +790,7 @@ fn read(
         return Err(too_large(path));
     }
     // The size says nothing about a pipe or a device, and a file can grow.
-    let mut data = Vec::new();
-    loop {
-        // Nobody may have opened an inherited named pipe for writing yet. A read takes that for the
-        // end, but this waits.
-        wait_for_data(file.file()).map_err(failed)?;
-        let rest = limit + 1 - data.len() as u64;
-        match (&mut file).take(rest).read_to_end(&mut data) {
-            // Whoever has created an inherited pipe can have chosen that it does not wait.
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            result => break result.map(drop).map_err(failed)?,
-        }
-    }
+    let data = read_up_to(&mut file, limit).map_err(failed)?;
     if data.len() as u64 > limit {
         return Err(too_large(path));
     }
@@ -790,6 +798,22 @@ fn read(
         return Err(format!("{name} {path:?} is empty"));
     }
     Ok(data)
+}
+
+/// Reads all of a file, or `limit` bytes and one more if it is longer.
+fn read_up_to(file: &mut Input, limit: u64) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    loop {
+        // Nobody may have opened an inherited named pipe for writing yet. A read takes that for the
+        // end, but this waits.
+        wait_for_data(file.file())?;
+        let rest = limit + 1 - data.len() as u64;
+        match file.take(rest).read_to_end(&mut data) {
+            // Whoever has created an inherited pipe can have chosen that it does not wait.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            result => return result.map(|_| data),
+        }
+    }
 }
 
 /// Where the image of the firmware comes from.
@@ -1049,7 +1073,7 @@ fn create(
                     let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
                     AddressMap::direct_boot(*memory, bits).map_err(MachineError::from)
                 }
-                Boot::Firmware(_) => Firmware::address_map(&host, *memory),
+                Boot::Firmware { .. } => Firmware::address_map(&host, *memory),
                 Boot::SavedFirmware => unreachable!("a new VM has no saved firmware"),
             }
             .map_err(describe)?;
@@ -1080,6 +1104,11 @@ fn create(
     if arguments.saved().is_none() {
         boot = Ok(boot?);
     }
+    // The content is only looked at later, as that of the image.
+    let image_info = match &files.boot {
+        BootFiles::Firmware { info, .. } => Some(info.read(&files.inherited)?),
+        BootFiles::Kernel { .. } | BootFiles::SavedFirmware => None,
+    };
     let disks = arguments.disks.iter().zip(&files.disks);
     let inherited = &files.inherited;
     let disks =
@@ -1130,8 +1159,14 @@ fn create(
     };
     let (mut config, ready, saved) = match &arguments.source {
         VmSource::New(vm) => {
+            let boot = boot?;
+            if let (BootSource::Firmware(firmware), Some(info)) = (&boot, &image_info)
+                && let Some(warning) = info.check_without_variables(&firmware.image)?
+            {
+                messages.message(&format!("warning: {warning}"));
+            }
             let topology = Topology::one_package(vm.cpus);
-            let mut config = Config::new(topology, vm.memory, boot?, failure_timeout);
+            let mut config = Config::new(topology, vm.memory, boot, failure_timeout);
             config.identity = vm.identity.clone();
             let ready = check(None)?;
             config.generation_id = ready.as_ref().map(ownership::Ready::generation_id);
@@ -1820,9 +1855,25 @@ mod tests {
             "--read-only-disk=d",
         ]);
         let result = result.unwrap();
-        assert_eq!(result.boot, Boot::Firmware("f".into()));
+        let boot = |info| Boot::Firmware {
+            image: "f".into(),
+            info,
+        };
+        // If it is there. So it is none of the files that have to be.
+        assert_eq!(result.boot, boot(InfoSource::NextToImage("f.info".into())));
         let files: Vec<_> = result.files().collect();
         assert_eq!(files, [Path::new("f"), Path::new("d")]);
+        let result = parse(&[
+            "--firmware=f",
+            "--firmware-info=i",
+            "--cpus=1",
+            "--memory-mib=256",
+            "--disk=d",
+        ]);
+        let result = result.unwrap();
+        assert_eq!(result.boot, boot(InfoSource::Given("i".into())));
+        let files: Vec<_> = result.files().collect();
+        assert_eq!(files, [Path::new("f"), Path::new("i"), Path::new("d")]);
     }
 
     #[test]
@@ -2052,8 +2103,8 @@ mod tests {
     /// device of its own in the last one.
     #[test]
     fn slots_depend_only_on_the_kind_of_start() {
-        let kernel = Boot::new(Some("k".into()), None, None, None, false).unwrap();
-        let firmware = Boot::new(None, None, None, Some("f".into()), true).unwrap();
+        let kernel = Boot::new(Some("k".into()), None, None, None, None, false).unwrap();
+        let firmware = Boot::new(None, None, None, Some("f".into()), None, true).unwrap();
         // The restored VM has its devices in the same slots.
         let saved_kernel = Boot::of_saved_vm(Some("k".into()), None, None).unwrap();
         let saved_firmware = Boot::of_saved_vm(None, None, None).unwrap();
@@ -2293,7 +2344,10 @@ mod tests {
         let name = format!("tivisor-slots-{}", std::process::id());
         let file = std::env::temp_dir().join(name);
         std::fs::write(&file, b"any content").unwrap();
-        let files = BootFiles::Firmware(ArgumentFile::find(file.as_ref()).unwrap());
+        let files = BootFiles::Firmware {
+            image: ArgumentFile::find(file.as_ref()).unwrap(),
+            info: InfoFile::Missing,
+        };
         let memory = Memory {
             bytes: 256 << 20,
             advice: "increase --memory-mib",
@@ -2316,6 +2370,10 @@ mod tests {
             (
                 &["--kernel=k", "--firmware=f", "--disk=d"],
                 "--kernel and --firmware cannot be used together",
+            ),
+            (
+                &["--kernel=k", "--firmware-info=i"],
+                "--firmware-info needs --firmware",
             ),
             (
                 &["--firmware=f", "--disk=d", "--cmdline=c"],

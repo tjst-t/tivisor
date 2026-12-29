@@ -8,9 +8,9 @@
 //! whoever can replace the image can replace it too. So a result without an error does not mean
 //! that nobody has changed the image.
 //!
-//! No command uses this yet. The caller reads the files, after the restrictions of
-//! [`crate::isolation`] have begun, and gives the bytes to [`check_with_variables`],
-//! [`check_without_variables`] or, for a saved VM, [`Info::check`].
+//! The caller reads the files, and gives the bytes to [`check_with_variables`],
+//! [`check_without_variables`] or, for a saved VM, [`Info::check`], after the restrictions of
+//! [`crate::isolation`] have begun. `tivisor run` only uses the second one yet.
 
 use std::fmt;
 

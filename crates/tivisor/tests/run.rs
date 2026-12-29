@@ -3026,6 +3026,69 @@ fn run_firmware(image: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// What `scripts/build-firmware.sh` writes about this image.
+fn firmware_info(kind: &str, image: &[u8]) -> String {
+    let hash = tivisor_common::sha256::sha256(image);
+    let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let source = "0".repeat(40);
+    format!("tivisor-firmware-info 1\nkind {kind}\nedk2 {source}\noptions -D A\nsha256 {hash}\n")
+}
+
+/// These images are too small, which is found later.
+#[test]
+fn the_kind_of_the_firmware_is_checked() {
+    let files = disk_directory();
+    let disk = files.file("disk", &[0; 4096]);
+    let content = b"an image";
+    let image = files.file("image", content);
+    let wrong = firmware_info("variables", content);
+    let other = firmware_info("plain", b"another image");
+    let start = |change: &dyn Fn(&mut Command)| {
+        let mut command = tivisor(&["run", "--cpus=1", "--memory-mib=256"]);
+        command.arg("--disk").arg(&disk);
+        change(&mut command);
+        let (code, _, errors) = Process::start(&mut command).finish();
+        assert_eq!(code, Some(1), "{errors}");
+        errors
+    };
+    let with_path = |command: &mut Command| {
+        command.arg("--firmware").arg(&image);
+    };
+    let is_too_small = |errors: &str| errors.contains("8 bytes");
+    let is_refused = |errors: &str| {
+        let refused = errors.starts_with("error: cannot start the VM: ")
+            && errors.contains("needs a store for UEFI variables");
+        refused && !is_too_small(errors)
+    };
+
+    let errors = start(&with_path);
+    assert!(
+        is_too_small(&errors) && !errors.contains("warning"),
+        "{errors}"
+    );
+    let info = files.file("image.info", wrong.as_bytes());
+    let errors = start(&with_path);
+    assert!(is_refused(&errors), "{errors}");
+    // Nobody knows the name of a descriptor, so the kind has to be given.
+    for is_given in [false, true] {
+        let errors = start(&|command| {
+            command.arg("--firmware=/dev/fd/950");
+            inherit(command, File::open(&image).unwrap().into(), 950);
+            if is_given {
+                command.arg("--firmware-info=/dev/fd/951");
+                inherit(command, File::open(&info).unwrap().into(), 951);
+            }
+        });
+        assert_eq!(is_refused(&errors), is_given, "{errors}");
+        assert_eq!(is_too_small(&errors), !is_given, "{errors}");
+    }
+    fs::write(&info, other).unwrap();
+    let errors = start(&with_path);
+    assert!(errors.starts_with("warning: "), "{errors}");
+    assert!(errors.contains("about another image"), "{errors}");
+    assert!(is_too_small(&errors), "{errors}");
+}
+
 /// Reads the output until it contains `text` so many times, and returns the rest at the end.
 fn wait_for_text(process: &mut Process, text: &str, count: usize) -> JoinHandle<String> {
     let mut output = process.0.stdout.take().unwrap();

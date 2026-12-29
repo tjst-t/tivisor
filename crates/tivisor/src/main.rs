@@ -64,6 +64,12 @@ Arguments of run:
                       RAM and a disk. UEFI variables that the guest writes, such as another
                       boot order, are lost when it restarts, and Secure Boot does not
                       protect the VM.
+  --firmware-info FILE
+                      What scripts/build-firmware.sh has written about the image
+                      (optional). The default is the name of the image with .info at the
+                      end, if that file is there. If it says that this kind of image cannot
+                      start in this VM, TiVisor refuses it. This finds a wrong file, but does
+                      not protect the image: whoever can change it can change both
   --cpus N            Number of vCPUs, from 1 to 255
   --memory-mib N      RAM in MiB
   --memory-allocation on-demand|prepared

@@ -80,7 +80,10 @@ fn process_without_files() {
         )],
         nics: Vec::new(),
         boot: if has("firmware") {
-            Boot::Firmware(directory.join("firmware"))
+            Boot::Firmware {
+                info: InfoSource::NextToImage(directory.join("firmware.info")),
+                image: directory.join("firmware"),
+            }
         } else {
             Boot::Kernel {
                 kernel: directory.join("kernel"),

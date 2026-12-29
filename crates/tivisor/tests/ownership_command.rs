@@ -502,7 +502,10 @@ fn a_vm_runs_only_once_at_a_time() {
     assert_eq!(running.usage, Usage::InUse);
     assert_eq!(running.generation_id, id);
     for claim in ["continues", "rolled-back", "unknown"] {
-        vm.is_refused(vm.run(claim), &["the VM is already running on this host"]);
+        vm.is_refused(
+            vm.run(claim),
+            &["the VM is already running or starting on this host"],
+        );
     }
     first.send(b"x");
     first.wait_for("+A");
@@ -721,7 +724,7 @@ fn saved_data_continue_only_once() {
     assert_eq!((running.usage, running.saved_state), (Usage::InUse, None));
     assert_ne!(running.generation_id, id);
     for claim in ["continues", "rolled-back"] {
-        let expected = ["the VM is already running on this host"];
+        let expected = ["the VM is already running or starting on this host"];
         vm.is_refused(vm.restore("saved", claim), &expected);
     }
     let errors = second.turn_off();
@@ -806,7 +809,7 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
     // The lock is there although the record does not show the VM.
     vm.is_refused(
         vm.restore("saved", "continues"),
-        &["the VM is already running on this host"],
+        &["the VM is already running or starting on this host"],
     );
     waiting.signal(libc::SIGTERM);
     let (code, output, errors) = waiting.wait();
@@ -930,7 +933,7 @@ fn a_vm_that_has_failed_waits_for_the_operator() {
     // The operator can still reset the VM, so nobody else may use what belongs to it.
     vm.is_refused(
         run(vm.run("continues")),
-        &["the VM is already running on this host"],
+        &["the VM is already running or starting on this host"],
     );
     let mut without_record = tivisor("run");
     without_record.args(["--cpus", "1", "--memory-mib", "64", "--kernel"]);
@@ -1064,7 +1067,7 @@ fn a_vm_does_not_need_its_record_while_it_runs() {
     let (code, output, errors) = Process::start(vm.run("continues")).wait();
     assert_eq!((code, &*output), (Some(1), ""), "{errors}");
     assert!(
-        errors.contains("the VM is already running on this host"),
+        errors.contains("the VM is already running or starting on this host"),
         "{errors}"
     );
     let errors = process.turn_off();
@@ -1374,7 +1377,7 @@ fn start_together(commands: Vec<Command>, delays: &mut Delays) -> Vec<Process> {
         let (code, output, errors) = process.wait();
         assert_eq!((code, &*output), (Some(1), ""), "{errors}");
         assert!(
-            errors.contains("the VM is already running on this host"),
+            errors.contains("the VM is already running or starting on this host"),
             "{errors}"
         );
     }

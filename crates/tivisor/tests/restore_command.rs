@@ -1478,7 +1478,11 @@ fn wrong_arguments_are_explained() {
             &["d", "--kernel=k", "--memory-mib=1"],
             "--max-memory-mib sets a limit",
         ),
-        (&["d", "--firmware=f"], "restore has no --firmware"),
+        (&["d", "--firmware=f"], "restore has no --firmware,"),
+        (
+            &["d", "--firmware-info=i"],
+            "restore has no --firmware-info,",
+        ),
         (
             &["-d", "--kernel=k"],
             "unknown argument \"-d\"; write \"./-d\" if this is the directory",

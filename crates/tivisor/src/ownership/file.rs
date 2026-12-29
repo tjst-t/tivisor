@@ -139,7 +139,8 @@ impl RunLock {
 /// Why the lock could not be taken.
 #[derive(Debug)]
 pub enum LockError {
-    /// Another process has it, so the VM is running.
+    /// Another process has it, so the VM is running, or somebody is starting it. That can take some
+    /// time, and the other process can still find out that the VM may not start.
     Running,
     /// It cannot be known whether the VM is running.
     Io(io::Error),
@@ -148,7 +149,7 @@ pub enum LockError {
 impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Running => write!(f, "the VM is already running on this host"),
+            Self::Running => write!(f, "the VM is already running or starting on this host"),
             Self::Io(e) => write!(f, "cannot lock the VM: {e}"),
         }
     }

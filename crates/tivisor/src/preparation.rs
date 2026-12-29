@@ -39,6 +39,11 @@ impl ArgumentFile {
         &self.path
     }
 
+    /// Whether it is no directory, pipe or device.
+    pub fn is_regular(&self) -> bool {
+        self.metadata.is_file()
+    }
+
     /// Finds the file again, to open it. If the path means another one now, that one is not even
     /// opened for access, so this has no effect on it.
     pub fn find_again(&self) -> io::Result<FoundFile> {

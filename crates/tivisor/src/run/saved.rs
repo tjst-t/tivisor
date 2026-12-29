@@ -205,7 +205,7 @@ pub(super) fn read_state(
 fn check_start(has_firmware: bool, boot: &Boot) -> Result<(), String> {
     let has_kernel = match boot {
         Boot::Kernel { .. } => true,
-        Boot::Firmware(_) | Boot::SavedFirmware => false,
+        Boot::Firmware { .. } | Boot::SavedFirmware => false,
     };
     match (has_firmware, has_kernel) {
         (true, true) => Err(
@@ -320,7 +320,8 @@ pub(super) fn without_beginning(error: &str) -> &str {
 fn is_fixed_slot(slot: PciSlot, boot: &Boot) -> bool {
     slot == HOST_BRIDGE_SLOT.into()
         || slot == RNG_SLOT.into()
-        || slot == FIRMWARE_SLOT.into() && matches!(boot, Boot::Firmware(_) | Boot::SavedFirmware)
+        || slot == FIRMWARE_SLOT.into()
+            && matches!(boot, Boot::Firmware { .. } | Boot::SavedFirmware)
 }
 
 /// The slot of the device that does not fit to the saved one.
