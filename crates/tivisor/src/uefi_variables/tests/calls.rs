@@ -106,11 +106,20 @@ fn a_call_replaces_a_request_that_was_not_sent() {
     assert_eq!(setup.device.wait(|| true), Waited::Ended);
     let next = setup.next_device(40);
     assert!(command(&next, 2));
+    let (at_call, is_added) = channel();
     thread::scope(|scope| {
-        let reset = scope.spawn(|| setup.variables.call(Request::Reset, None, || false));
-        assert_eq!(next.wait(|| true), Waited::Ended);
+        let reset = scope.spawn(|| {
+            // This is only asked when the call waits.
+            let is_canceled = || {
+                let _ = at_call.send(());
+                false
+            };
+            setup.variables.call(Request::Reset, None, is_canceled)
+        });
         // Whether or not the call has begun when that is noticed.
-        thread::sleep(Duration::from_millis(100));
+        assert_eq!(next.wait(|| true), Waited::Ended);
+        // Otherwise the thread could still send the request of the guest first.
+        is_added.recv_timeout(LONG).unwrap();
         drop(go);
         assert_eq!(reset.join().unwrap(), Ok(Reply::Reset));
     });
