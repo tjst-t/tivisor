@@ -83,7 +83,8 @@ const VERSION_1: u64 = 1 << 32;
 /// What every device offers besides its own features.
 const COMMON_FEATURES: u64 = VERSION_1 | EVENT_INDEX | INDIRECT_DESCRIPTORS;
 
-/// Most requests that a device processes before others have their turn (S-Q6).
+/// Most requests that a device processes in one turn. Then whoever stops the device can do that, and
+/// the next turn begins with another queue (S-Q6).
 const BATCH: u32 = 64;
 
 /// The fixed properties of a device. The guest sees all of them, so they must stay the same
@@ -167,7 +168,8 @@ impl fmt::Display for Fault {
 pub(crate) enum Turn {
     /// Not before the next signal.
     Finished,
-    /// After the other devices had their turn, because the limit of the batch was reached.
+    /// At once, because the limit of the batch was reached. Whoever waits for the device comes
+    /// first.
     Again,
 }
 

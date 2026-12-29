@@ -293,6 +293,12 @@ impl Interfaces {
         interfaces.push((file, limit.clone()));
         Ok(())
     }
+
+    /// Forgets an interface that [`Self::add`] has added, because it has no device.
+    pub(super) fn remove(&self, nic: &Nic) {
+        let file = Arc::downgrade(&nic.0.file);
+        lock(&self.0).retain(|(known, _)| !known.ptr_eq(&file));
+    }
 }
 
 /// References that do not keep the VM.

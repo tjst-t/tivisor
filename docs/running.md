@@ -134,7 +134,7 @@ A VM needs this number of threads:
 
 For example, a VM with 4 vCPUs, 2 disks and 1 network interface needs 12 + 4 + 2 × 9 + 2 + 1 = 37. The largest possible VM needs about 580. Most of them sleep if the guest does nothing.
 
-**If you limit the number of threads, allow more than that,** at least as many more as there are `io-threads`: after a restart of the guest, the old ones can take a moment to end. If a thread cannot be created, the VM does not start (exit code 1), or it ends when the guest restarts (exit code 3; with [`--failure-timeout`](management-api.md), it stays for a while, and `tivisor reset` can start it again). The message contains the name of the thread. These limits can be the reason:
+**If you limit the number of threads, allow more than that,** at least as many more as there are `io-threads`, and one for each network interface: after a restart of the guest, the old ones can take a moment to end. If a thread cannot be created, the VM does not start (exit code 1), or it ends when the guest restarts (exit code 3; with [`--failure-timeout`](management-api.md), it stays for a while, and `tivisor reset` can start it again). The message contains the name of the thread. These limits can be the reason:
 
 - `pids.max` of the cgroup or of one above it. This is `TasksMax=` with systemd and `--pids-limit` with Docker and Podman. Podman has a limit of 2048 by default.
 - `RLIMIT_NPROC` (`ulimit -u`), which counts all threads of the user on the host, not only those of this VM.

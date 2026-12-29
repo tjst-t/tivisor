@@ -24,7 +24,8 @@ const TCP4: u8 = 1;
 const TCP6: u8 = 4;
 
 /// The most segments of a frame from the guest. The host creates all of them at once in the call
-/// that takes the frame, on the thread of all devices. The specification has no limit.
+/// that takes the frame. Meanwhile, the other queues of the device wait, and whoever stops it. The
+/// specification has no limit.
 ///
 /// A limit for the length of a segment would drop frames of correct guests: Linux sends segments
 /// of 36 bytes to a peer that wants small ones. The longest frame with those is allowed here.

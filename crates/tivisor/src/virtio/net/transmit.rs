@@ -8,8 +8,8 @@ use super::{Counters, MAX_RANGES};
 use crate::virtio::{Batch, Fault, Queue, Turn};
 use crate::virtqueue::{Request, Taken, Written};
 
-/// The most segments of all frames in one turn. With more of them, the other devices would wait
-/// too long. A whole batch of the longest frames with segments of 1448 bytes has fewer.
+/// The most segments of all frames in one turn. With more of them, the other queues of the device
+/// and whoever stops it would wait too long. A whole batch of the longest frames with segments of 1448 bytes has fewer.
 const TURN_SEGMENTS: usize = 2 * header::MAX_SEGMENTS;
 
 /// What became of a frame.

@@ -84,6 +84,8 @@ struct Log {
     duplicates: AtomicUsize,
     /// How many more can be added before the host refuses.
     ioeventfds_left: AtomicUsize,
+    /// Whether sending a message panics.
+    panic_in_send: AtomicBool,
     /// Whether the host refuses to remove one.
     keep_ioeventfds: AtomicBool,
 }
@@ -120,6 +122,10 @@ impl Log {
         Host {
             memory: Arc::clone(memory),
             send_message: Box::new(move |msi| {
+                assert!(
+                    !messages.panic_in_send.load(Ordering::SeqCst),
+                    "asked to panic"
+                );
                 messages.messages.lock().unwrap().push(msi);
                 true
             }),

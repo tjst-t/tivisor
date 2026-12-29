@@ -3,6 +3,8 @@
 use std::fmt;
 use std::io;
 use std::os::fd::BorrowedFd;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -225,6 +227,9 @@ struct Core {
     /// See [`VirtioPci::after_giving_up_for_test`].
     #[cfg(test)]
     after_giving_up: Mutex<Option<AfterGivingUp>>,
+    /// See [`VirtioPci::panic_in_next_reset_for_test`].
+    #[cfg(test)]
+    panic_in_reset: AtomicBool,
 }
 
 #[cfg(test)]
@@ -324,6 +329,11 @@ impl Core {
             return;
         }
         if std::mem::take(&mut engine.resetting) {
+            #[cfg(test)]
+            assert!(
+                !self.panic_in_reset.swap(false, Ordering::SeqCst),
+                "asked to panic"
+            );
             let result = contain(|| engine.backend.reset());
             // Their queues are gone.
             drop(self.io.take_ended());
@@ -335,14 +345,17 @@ impl Core {
                     // Only now may the guest see the end of the reset (S-Q4).
                     self.registers().reset();
                 }
-                Err(_) => {
-                    engine.unusable = true;
-                    self.registers().refuse_reset();
-                    self.failures.report(&Fault::ResetFailed);
-                }
+                Err(_) => self.fail_reset(engine),
             }
         }
         self.io.complete_waits();
+    }
+
+    /// The device does not work again in this VM, and the guest never sees the end of the reset.
+    fn fail_reset(&self, engine: &mut Engine) {
+        engine.unusable = true;
+        self.registers().refuse_reset();
+        self.failures.report(&Fault::ResetFailed);
     }
 
     fn start_if_allowed(&self, engine: &mut Engine, operations: &mut SlowOperations) {
@@ -768,6 +781,35 @@ impl Core {
 impl thread::Work for Core {
     fn run(&self) -> bool {
         let engine = &mut *self.engine.lock();
+        let was_resetting = engine.resetting;
+        match contain(|| self.turn(engine)) {
+            Ok(has_more) => has_more,
+            Err(fault) => {
+                self.fail_turn(engine, was_resetting, &fault);
+                false
+            }
+        }
+    }
+}
+
+impl Core {
+    /// Handles a panic of [`Self::turn`] outside of the backend, for example while an interrupt was
+    /// sent. The thread has to go on, because others wait for what it does at the end of I/O.
+    fn fail_turn(&self, engine: &mut Engine, was_resetting: bool, fault: &Fault) {
+        // The same can panic again. Each step does what it can without the others.
+        if was_resetting && !engine.resetting {
+            // Nobody knows how much of the reset was done.
+            let _ = contain(|| self.fail_reset(engine));
+        } else if contain(|| self.fail(engine, fault)).is_err() {
+            // The interrupt for the driver comes before the report.
+            self.failures.report(fault);
+        }
+        let _ = contain(|| self.finish_io(engine));
+        let _ = contain(|| self.finish_stop(engine));
+    }
+
+    /// One turn of the device thread. Returns whether there is more to do.
+    fn turn(&self, engine: &mut Engine) -> bool {
         self.finish_io(engine);
         self.finish_stop(engine);
         if !matches!(engine.pause, Pause::Off) {
@@ -855,7 +897,13 @@ impl VirtioPci {
     /// [`OffloadLimit`](super::OffloadLimit) as the others.
     pub fn nic(vm: &Vm, nic: &Nic) -> io::Result<Arc<Self>> {
         vm.nics().add(nic)?;
-        nic.connect(|description, create| Self::new(Host::of(vm), description, create))
+        let device =
+            nic.connect(|description, create| Self::new(Host::of(vm), description, create));
+        if device.is_err() {
+            // The caller can try again.
+            vm.nics().remove(nic);
+        }
+        device
     }
 
     /// Changes the device configuration and tells the driver ([`Core::change_config`]).
@@ -940,6 +988,8 @@ impl VirtioPci {
                 failures: Failures::default(),
                 #[cfg(test)]
                 after_giving_up: Mutex::default(),
+                #[cfg(test)]
+                panic_in_reset: AtomicBool::new(false),
             }
         });
         let (has_state, tap) = {
@@ -997,6 +1047,12 @@ impl VirtioPci {
     #[cfg(test)]
     pub(super) fn after_giving_up_for_test(&self, act: impl FnOnce(&dyn Backend) + Send + 'static) {
         *lock(&self.core.after_giving_up) = Some(Box::new(act));
+    }
+
+    /// The next reset panics once, but not in the backend.
+    #[cfg(test)]
+    pub(super) fn panic_in_next_reset_for_test(&self) {
+        self.core.panic_in_reset.store(true, Ordering::SeqCst);
     }
 
     #[cfg(test)]

@@ -198,6 +198,62 @@ fn a_bug_in_a_backend_stops_only_this_device() {
     queue.wait_for_used();
 }
 
+/// The code between the backend and the queues has a bug: the interrupt cannot be sent, also not the
+/// one that tells the driver about the failure. The thread of the device continues.
+#[test]
+fn a_bug_outside_of_the_backend_stops_only_this_device() {
+    let machine = Machine::new([rng(), rng()]);
+    let device = machine.first();
+    for _ in 0..2 {
+        let mut queue = device.start();
+        machine.logs[0].panic_in_send.store(true, Ordering::SeqCst);
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
+        wait_until("the failure", || {
+            machine.functions[0].health() == Health::Failed("a bug in the VMM".into())
+        });
+        let other = machine.device(SLOT + 1);
+        other.read_random(&mut other.start());
+        other.reset();
+        machine.logs[0].panic_in_send.store(false, Ordering::SeqCst);
+        device.reset();
+        device.messages();
+        let mut queue = device.start();
+        device.read_random(&mut queue);
+        device.reset();
+    }
+    assert_eq!(failure(&machine), "a bug in the VMM");
+}
+
+/// The thread of the device has to complete the reset, and a vCPU waits for that.
+#[test]
+fn a_bug_during_a_reset_does_not_keep_the_vcpu() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk, rng()]);
+    let device = machine.first();
+    let mut queue = device.start();
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("the request", || state.in_flight() == 1);
+    std::thread::scope(|scope| {
+        let reset = scope.spawn(|| machine.first().set_status(0));
+        device.wait_for_reset_during_io();
+        machine.functions[0].panic_in_next_reset_for_test();
+        state.finish_one();
+        reset.join().unwrap();
+    });
+    // As after a panic of the backend in its reset.
+    assert!(failure(&machine).contains("only a reset of the VM helps"));
+    for status in [0, RUNNING, 0] {
+        assert_ne!(device.status() & NEEDS_RESET, 0);
+        device.set_status(status);
+    }
+    let other = machine.device(SLOT + 1);
+    other.read_random(&mut other.start());
+    assert_eq!(machine.end().0, ControlEnd::Unused);
+}
+
 /// A signal would otherwise end the process with the exit code of a failure, although the VM
 /// continues.
 #[test]

@@ -391,6 +391,28 @@ fn a_second_device_for_an_interface_is_refused() {
     assert_eq!(refused.get(), Some(&io::ErrorKind::AlreadyExists));
 }
 
+/// An interface whose device could not be created can be added again. But the attempt to add another
+/// device for one that has a device changes nothing.
+#[test]
+fn an_interface_without_a_device_can_be_added_again() {
+    let nic = super::net::unused_nic();
+    let (_events, _machine) = machine(Box::new(move |vm, root, _| {
+        for left in 0..2 {
+            THREADS_LEFT.set(left);
+            let result = VirtioPci::nic(vm, &nic).map(drop);
+            THREADS_LEFT.set(usize::MAX);
+            let error = result.unwrap_err();
+            assert_ne!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        }
+        root.add(SLOT, VirtioPci::nic(vm, &nic)?)?;
+        for _ in 0..2 {
+            let error = VirtioPci::nic(vm, &nic).map(drop).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        Ok(())
+    }));
+}
+
 /// The request to end is for `run`, which has not been called yet.
 #[test]
 fn the_wait_for_a_vm_that_has_not_run_lasts_although_the_end_was_requested() {

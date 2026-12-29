@@ -660,6 +660,33 @@ fn a_bug_during_the_stop_is_a_failure_of_the_device() {
     }
 }
 
+/// The last I/O ends during the stop, but its interrupt cannot be sent because of a bug.
+#[test]
+fn a_bug_at_the_end_of_the_stop_is_a_failure_of_the_device() {
+    let (machine, state, mut devices) = two_devices();
+    let device = machine.first();
+    let mut guest = Guest::new(device);
+    guest.offer(1);
+    wait_until("the request", || state.in_flight() == 1);
+    let stopped = std::thread::scope(|scope| {
+        let stop = scope.spawn(|| devices.stop(TIMEOUT));
+        wait_until("the stop", || state.stops.load(Ordering::SeqCst) == 1);
+        machine.logs[0].panic_in_send.store(true, Ordering::SeqCst);
+        state.finish_one();
+        stop.join().unwrap().unwrap()
+    });
+    assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+    machine.logs[0].panic_in_send.store(false, Ordering::SeqCst);
+    drop(stopped);
+    // A reset helps.
+    device.reset();
+    let mut guest = Guest::new(device);
+    guest.offer(1);
+    wait_until("the next request", || state.in_flight() == 1);
+    state.finish_one();
+    assert_eq!(guest.queue.wait_for_used(), (0, 4));
+}
+
 /// There is one guest, so only one can save it at a time.
 #[test]
 fn only_one_caller_can_stop_the_devices() {
