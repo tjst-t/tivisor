@@ -218,6 +218,8 @@ add "$root/target/$profile/tivisor"
 cp -r .tmp/test-kernel "$image$root/.tmp/"
 # Tests compare the code with the documents, and run the script for systemd.
 cp -r docs examples "$image$root/"
+# One compares the source with its own lists.
+cp -r crates/tivisor/src "$image$root/crates/tivisor/"
 # From scripts/build-firmware.sh. Without it, the tests that need it fail and say so.
 [ ! -f .tmp/firmware/OVMF.fd ] || {
     mkdir "$image$root/.tmp/firmware"

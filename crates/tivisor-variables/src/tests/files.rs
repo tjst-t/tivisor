@@ -167,11 +167,13 @@ fn only_the_owner_may_have_access_to_the_directory() {
     assert!(is_io(&test.0.join("missing")));
     test.write("file", b"");
     assert!(is_io(&test.0.join("file")));
-    // `/` belongs to root, who can only run this in a VM for tests.
+    // `/` belongs to somebody else, except if root runs this in a VM for tests. That is not always
+    // root, for example in such a VM.
     // SAFETY: the call has no operands.
     if unsafe { libc::geteuid() } != 0 {
+        let expected = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/").unwrap());
         let error = Directory::open("/".as_ref()).unwrap_err();
-        assert!(matches!(error, DirectoryError::Access { owner: 0, .. }));
+        assert!(matches!(error, DirectoryError::Access { owner, .. } if owner == expected));
     }
 }
 
