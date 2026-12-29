@@ -86,14 +86,14 @@ fn canceled_calls_are_never_sent() {
     ));
 }
 
-/// The last VM is gone, so its request is not sent if the thread had no time for it yet.
-#[test]
-fn a_call_replaces_a_request_that_was_not_sent() {
-    let (setup, service) = Setup::new(Timeouts::USUAL, |request, _, reply| match request {
-        Request::Guest(_) => vec![Step::Saving(true), Step::Reply(reply)],
+/// The VM has gone during a request, and the thread does nothing until the last value is dropped. The
+/// process only answers the request if `is_answered`.
+fn with_busy_thread(is_answered: bool) -> (Setup, Service, Sender<()>) {
+    let (setup, service) = Setup::new(Timeouts::USUAL, move |request, _, reply| match request {
+        Request::Guest(_) if is_answered => vec![Step::Saving(true), Step::Reply(reply)],
+        Request::Guest(_) => vec![Step::Saving(true)],
         _ => vec![Step::Reply(reply)],
     });
-    // Keeps the thread busy.
     let (at_notice, is_there) = channel();
     let (go, wait) = channel::<()>();
     let wait = Mutex::new(wait);
@@ -104,6 +104,13 @@ fn a_call_replaces_a_request_that_was_not_sent() {
     assert!(setup.begin(&variable(3, &[])));
     is_there.recv_timeout(LONG).unwrap();
     assert_eq!(setup.device.wait(|| true), Waited::Ended);
+    (setup, service, go)
+}
+
+/// The last VM is gone, so its request is not sent if the thread had no time for it yet.
+#[test]
+fn a_call_replaces_a_request_that_was_not_sent() {
+    let (setup, service, go) = with_busy_thread(true);
     let next = setup.next_device(40);
     assert!(command(&next, 2));
     let (at_call, is_added) = channel();
@@ -128,6 +135,61 @@ fn a_call_replaces_a_request_that_was_not_sent() {
     assert!(matches!(requests[..], [Request::Guest(_), Request::Reset]));
 }
 
+/// The caller gives up at the same time as another one begins, so it must not take the new request away.
+#[test]
+fn a_canceled_call_does_not_remove_a_later_one() {
+    let (setup, service, go) = with_busy_thread(true);
+    let (at_call, is_added) = channel();
+    thread::scope(|scope| {
+        let (begin, begins) = channel::<()>();
+        let (variables, at_call) = (&setup.variables, &at_call);
+        let later = scope.spawn(move || {
+            begins.recv().unwrap();
+            let is_canceled = || {
+                let _ = at_call.send(());
+                false
+            };
+            let limit = Instant::now() + LONG;
+            variables.call(Request::Finish, Some(limit), is_canceled)
+        });
+        let is_canceled = || {
+            begin.send(()).unwrap();
+            is_added.recv_timeout(LONG).unwrap();
+            true
+        };
+        let earlier = setup.variables.call(Request::Reset, None, is_canceled);
+        assert_eq!(earlier, Err(CallError::Canceled));
+        drop(go);
+        let later = later.join().unwrap();
+        assert!(matches!(later, Ok(Reply::Finished(_))), "{later:?}");
+    });
+    let requests = setup.end(service);
+    assert!(matches!(requests[..], [Request::Guest(_), Request::Finish]));
+}
+
+/// Two calls come before the thread looks at the first one.
+#[test]
+fn a_later_limit_does_not_replace_an_earlier_one() {
+    let (setup, service, go) = with_busy_thread(false);
+    let start = Instant::now();
+    let limit = Some(start + Duration::from_millis(300));
+    let first = setup.variables.call(Request::Reset, limit, || true);
+    assert_eq!(first, Err(CallError::Canceled));
+    let go = Mutex::new(Some(go));
+    // Only when the second call is there, the thread continues.
+    let is_canceled = || {
+        drop(go.lock().unwrap().take());
+        false
+    };
+    let limit = Some(start + LONG);
+    let second = setup.variables.call(Request::Finish, limit, is_canceled);
+    let failed = CallError::Failed(VariablesFault::Connection(Fault::TimedOut));
+    assert_eq!(second, Err(failed));
+    // Without the first limit, a change has 15 seconds.
+    assert!(start.elapsed() < Duration::from_secs(10));
+    setup.end(service);
+}
+
 /// Also if nothing else is in progress.
 #[test]
 fn a_limit_is_for_the_call_itself() {
@@ -145,15 +207,22 @@ fn a_limit_is_for_the_call_itself() {
 /// A reset that was sent already has to be answered before the last request.
 #[test]
 fn the_end_comes_after_a_reset_that_nobody_waits_for() {
-    let (setup, service, release) = stepwise(Timeouts::USUAL);
+    let (arrived, arrives) = channel();
+    let (release, wait) = channel::<()>();
+    let (setup, service) = Setup::new(Timeouts::USUAL, move |_, _, reply| {
+        arrived.send(()).unwrap();
+        // The test has ended if there is an error.
+        let _ = wait.recv();
+        vec![Step::Reply(reply)]
+    });
     let is_canceled = AtomicBool::new(false);
     thread::scope(|scope| {
         let reset = scope.spawn(|| {
             let is_canceled = || is_canceled.load(Ordering::SeqCst);
             setup.variables.call(Request::Reset, None, is_canceled)
         });
-        // Until it is sent.
-        thread::sleep(Duration::from_millis(200));
+        // One that was not sent would be given up.
+        arrives.recv_timeout(LONG).unwrap();
         is_canceled.store(true, Ordering::SeqCst);
         assert_eq!(reset.join().unwrap(), Err(CallError::Canceled));
     });

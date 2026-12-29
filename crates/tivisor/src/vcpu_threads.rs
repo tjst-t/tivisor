@@ -432,6 +432,8 @@ pub struct NotEnded {
     pub vcpus: Vec<u32>,
     /// Why others have ended, as in [`Ended::failures`].
     pub failures: Vec<Failure>,
+    /// Why the VM had to end, if that was a fault of its UEFI variables. Only the machine knows this.
+    pub variables: Option<VariablesFault>,
 }
 
 impl fmt::Display for NotEnded {
@@ -633,6 +635,7 @@ impl VcpuThreads {
             return Err(NotEnded {
                 vcpus: left,
                 failures: ended.failures,
+                variables: None,
             });
         }
         Ok(ended)

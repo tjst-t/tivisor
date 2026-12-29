@@ -538,13 +538,16 @@ fn load_candidate<F: Files>(
         true => Kind::Prepared,
         false => Kind::Valid,
     };
-    match read(files, Name::Generation(generation.number, kind))? {
+    let name = Name::Generation(generation.number, kind);
+    match read(files, name)? {
         Ok(stored) if stored.generation == generation => Ok(Candidate {
             generation,
             about: stored.about,
             content: stored.content,
             is_prepared,
         }),
+        // It was good a moment ago, so this is about the disk.
+        Err(Damage::Unreadable(text)) => Err(OpenError::File(name, io::Error::other(text))),
         _ => Err(io::Error::other("a file has changed while the store was locked").into()),
     }
 }

@@ -87,6 +87,7 @@ impl State {
         let progress = self.progress.as_ref();
         let is_decided = self.end
             || self.over
+            || self.next_vm_failed
             || self.known_result().is_some()
             || progress.is_some_and(Progress::is_last);
         self.ends_by_variables = !is_decided;

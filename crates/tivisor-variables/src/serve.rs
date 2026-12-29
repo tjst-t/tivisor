@@ -273,9 +273,13 @@ fn describe_error(error: &OpenError) -> Why {
             "Use the version of TiVisor that has written them. If there is none, they are damaged. \
              Keep the store as it is"
         }
-        OpenError::NewestDamaged(_, Damage::Unreadable(_))
-        | OpenError::RecordedDamaged(_, Damage::Unreadable(_)) => {
+        OpenError::NewestDamaged(_, Damage::Unreadable(_)) => {
             "Check the disk first: if it can be read again, nothing is lost"
+        }
+        // Unlike a valid one, it does not stay (10.3).
+        OpenError::RecordedDamaged(_, Damage::Unreadable(_)) => {
+            "Check the disk first, and start again: if it can be read then, nothing is lost. If you go \
+             back, it is removed, even if it is good"
         }
         OpenError::NewestDamaged(..) | OpenError::RecordedDamaged(..) => "Keep the store as it is",
         OpenError::Older(_) | OpenError::OwnerTooSmall(_) => {

@@ -400,6 +400,29 @@ fn a_candidate_that_changes_while_it_is_read_is_not_used() {
     }
 }
 
+/// The disk fails only when the candidate is read again. Nobody has changed the file then.
+#[test]
+fn an_error_of_the_disk_is_no_change() {
+    let valid = files().good(1, 1, "valid").good(1, 2, "valid");
+    let prepared = files().good(1, 1, "valid").good(1, 2, "prepared");
+    for (store, kind) in [(valid, Kind::Valid), (prepared, Kind::Prepared)] {
+        // After the names and each generation.
+        let files = store.files();
+        files.set_plan(Plan::FailsAt(3, libc::EIO));
+        let result = Locked::of(files.clone()).open(recorded(1, 2));
+        let Err(OpenError::File(name, e)) = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(*name, Name::Generation(number(1, 2), kind));
+        let expected = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+        assert_eq!(e.to_string(), expected);
+        assert_eq!(files.log().len(), 4);
+        // Nothing is lost.
+        files.set_plan(Plan::Works);
+        Locked::of(files).open(recorded(1, 2)).unwrap();
+    }
+}
+
 /// The owner has changed since the copy, so nothing in it can be used without a choice.
 #[test]
 fn a_copy_from_before_another_owner_shows_what_it_has() {

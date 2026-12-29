@@ -170,3 +170,109 @@ fn the_debug_output_has_no_secrets() {
     drop(setup);
     service.end();
 }
+
+/// Another vCPU changes the header again and again while the device looks at it. What was checked is what
+/// is sent.
+#[test]
+fn the_guest_cannot_change_a_request_after_its_check() {
+    const SIZE: u32 = 100;
+    /// Of requests of each length.
+    const ENOUGH: usize = 3000;
+    // The type and the length of the last request that was sent.
+    let headers = [
+        variable(3, &[1; 60]),
+        message(POLICY, &[1; 20]),
+        message([9; 16], &[1; 30]),
+        message(VARIABLE, &[1; 70]),
+        message(POLICY, &[1; 5]),
+    ];
+    let headers = headers.map(|mut header| {
+        header.truncate(24);
+        header
+    });
+    let (setup, service) = Setup::new(Timeouts::USUAL, |request, _, reply| {
+        let Request::Guest(request) = request else {
+            panic!("another request");
+        };
+        let bytes = request.bytes();
+        let len = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        assert_eq!(bytes.len() as u64, 24 + len, "{bytes:x?}");
+        let least = match <[u8; 16]>::try_from(&bytes[..16]).unwrap() {
+            VARIABLE => 16,
+            POLICY => 20,
+            other => panic!("{other:x?}"),
+        };
+        assert!(len >= least, "{bytes:x?}");
+        vec![Step::Reply(reply)]
+    });
+    setup.memory.guest_write(BUFFER, &[1; SIZE as usize]);
+    let (is_over, is_ready) = (AtomicBool::new(false), Barrier::new(2));
+    let mut sent = 0;
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            is_ready.wait();
+            for header in headers.iter().cycle() {
+                setup.memory.guest_write(BUFFER, header);
+                if is_over.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        });
+        is_ready.wait();
+        let start = Instant::now();
+        while sent < ENOUGH && start.elapsed() < LONG {
+            setup.set_buffer(BUFFER, SIZE);
+            if command(&setup.device, 2) {
+                // The reply also has a header, which the other thread writes again.
+                if setup.device.wait(|| false) != Waited::Done {
+                    break;
+                }
+                sent += 1;
+            }
+        }
+        is_over.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(setup.fault(), None);
+    // Not less because of a slow host: that would prove nothing.
+    assert_eq!(setup.end(service).len(), ENOUGH);
+}
+
+/// A vCPU that sees the success also sees the whole reply.
+#[test]
+fn the_reply_comes_before_the_success() {
+    let (setup, service) = Setup::new(Timeouts::USUAL, |request, _, _| {
+        let Request::Guest(request) = request else {
+            panic!("another request");
+        };
+        let reply = request.bytes().iter().map(|byte| !byte).collect();
+        vec![Step::Reply(Reply::Guest(reply))]
+    });
+    // Long, so that there is time to look before all of it is there.
+    let request = variable(3, &vec![5; 0x1_0000 - 40]);
+    let reply: Vec<_> = request.iter().map(|byte| !byte).collect();
+    for _ in 0..200 {
+        assert!(setup.begin(&request));
+        let is_ready = Barrier::new(2);
+        thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let mut end = [0; 8];
+                is_ready.wait();
+                while status(&setup.device) == BUSY {
+                    std::hint::spin_loop();
+                }
+                // The end is written last.
+                let at = BUFFER + request.len() as u64 - 8;
+                setup.memory.read(at, &mut end).unwrap();
+                let mut all = vec![0; request.len()];
+                setup.memory.read(BUFFER, &mut all).unwrap();
+                (end, all)
+            });
+            is_ready.wait();
+            assert_eq!(setup.device.wait(|| false), Waited::Done);
+            let (end, all) = other.join().unwrap();
+            assert_eq!(end, reply[reply.len() - 8..]);
+            assert!(all == reply);
+        });
+    }
+    setup.end(service);
+}

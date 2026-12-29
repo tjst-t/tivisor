@@ -428,8 +428,8 @@ pub enum MachineError {
     /// [`Firmware::variables`] needs.
     FirmwareWithoutVariables,
     /// The vCPUs did not end in time. Some of their threads still exist. This is also the
-    /// error if others have failed, which it tells, and if the guest asked for a reset or
-    /// turned its power off.
+    /// error if others or the UEFI variables have failed, which it tells, and if the guest asked for
+    /// a reset or turned its power off.
     NotEnded(NotEnded),
     /// I/O of the last VM did not finish in time. It could still write to the RAM or to a
     /// disk, so there must not be another VM, and nobody else may use the disks (S-R1, D-37). This
@@ -491,7 +491,13 @@ impl fmt::Display for MachineError {
                 "the firmware does not use the device for the UEFI variables, so it would not keep them; \
                  this needs an image that was built for it"
             ),
-            Self::NotEnded(e) => write!(f, "cannot end the VM: {e}"),
+            Self::NotEnded(e) => {
+                // First, because it is the cause, and was told alone until now.
+                if let Some(fault) = e.variables {
+                    writeln!(f, "{}", Self::VariablesFailed(fault))?;
+                }
+                write!(f, "cannot end the VM: {e}")
+            }
             Self::IoNotFinished { slots } => write!(
                 f,
                 "the devices in PCI slots {slots:?} still have unfinished I/O of the last VM"
@@ -3279,9 +3285,12 @@ impl Machine {
                 control: ending.control().unwrap_or(control),
                 failures: ended.failures,
             }),
-            Err(e) => {
-                // Before the event below, whose receiver can take long.
-                self.shared.lock().next_vm_failed = true;
+            Err(mut e) => {
+                let mut state = self.shared.lock();
+                // Before the event below, whose receiver can take long. It also decides the error, so
+                // a later fault of the variables is not the reason.
+                state.next_vm_failed = true;
+                e.variables = state.variables_fault.filter(|_| state.ends_by_variables);
                 Err(MachineError::NotEnded(e))
             }
         };

@@ -137,6 +137,8 @@ struct Orders {
     power_off: AtomicBool,
     reset: AtomicBool,
     begun: AtomicU64,
+    /// How many requests of the guest the other process has got.
+    arrived: AtomicU64,
     done: AtomicU64,
     /// The reply was for the buffer of another vCPU.
     elsewhere: AtomicU64,
@@ -150,6 +152,9 @@ struct Orders {
     too_early: AtomicU64,
     /// No other VM can be built.
     cannot_be_built: AtomicBool,
+    /// The next read keeps its vCPU until somebody ends this, and whether one is there.
+    block: Mutex<Option<Receiver<()>>>,
+    is_blocked: AtomicBool,
 }
 
 impl Device for Orders {
@@ -159,6 +164,11 @@ impl Device for Orders {
             self.too_early.fetch_add(1, SeqCst);
         }
         data.fill(self.order.load(SeqCst));
+        let block = self.block.lock().unwrap().take();
+        if let Some(block) = block {
+            self.is_blocked.store(true, SeqCst);
+            let _ = block.recv();
+        }
         if self.power_off.swap(false, SeqCst) {
             return Some(ConfigChange::PowerOff);
         }
@@ -241,8 +251,11 @@ struct Options {
     panics_at_pause: bool,
     /// The machine learns which generation to use.
     is_prepared: bool,
-    /// Keeps the control thread at the event for the fault until the other end is gone.
+    /// Keeps the control thread at the event for the fault, or for a signal that was not sent, until
+    /// the other end is gone.
     gate: Option<Receiver<()>>,
+    /// How long the vCPUs have to end, if not as long as usual.
+    end_timeout: Option<Duration>,
 }
 
 impl Default for Options {
@@ -257,6 +270,7 @@ impl Default for Options {
             panics_at_pause: false,
             is_prepared: true,
             gate: None,
+            end_timeout: None,
         }
     }
 }
@@ -293,7 +307,12 @@ impl Options {
                     for_service.is_active.store(is_active, SeqCst);
                     vec![Step::Reply(reply)]
                 }
-                _ => script(request, number, reply),
+                _ => {
+                    if let Request::Guest(_) = request {
+                        for_service.arrived.fetch_add(1, SeqCst);
+                    }
+                    script(request, number, reply)
+                }
             }
         });
         let variables = Variables::start(Client::new(ours, self.timeouts).unwrap()).unwrap();
@@ -308,7 +327,10 @@ impl Options {
         let gate = self.gate;
         config.on_event = Box::new(move |_, event| {
             assert!(event != Event::Paused || !self.panics_at_pause, "expected");
-            let is_fault = matches!(event, Event::VariablesFailed { .. });
+            let is_fault = matches!(
+                event,
+                Event::VariablesFailed { .. } | Event::SignalNotSent { .. }
+            );
             let _ = sender.send(event);
             if let Some(gate) = gate.as_ref().filter(|_| is_fault) {
                 let _ = gate.recv();
@@ -324,6 +346,9 @@ impl Options {
             vm.write_ram(DESCRIPTORS, &[0x0f, 0, 0x10, 0x60, 0x01, 0])?;
             vm.write_ram(DESCRIPTORS + 0x18, &0x00cf_9300_0000_ffffu64.to_le_bytes())?;
             editor.add_ports(PORT, 1, Arc::clone(&for_guest) as _)?;
+            if let Some(timeout) = self.end_timeout {
+                editor.ending.set_timeout_for_test(timeout);
+            }
             Ok(())
         });
         let machine = Machine::new(Host::open().unwrap(), config).unwrap();
@@ -372,14 +397,21 @@ impl Guest {
 
     /// The guest begins a request, and does nothing after that.
     fn begin(&self) {
-        let before = self.orders.begun.load(SeqCst);
+        let before = self.orders.arrived.load(SeqCst);
         self.order(SEND);
-        wait_until("a request begins", || {
-            self.orders.begun.load(SeqCst) > before
+        // `begun` is not enough. The guest changes it just before the request.
+        wait_until("a request arrives", || {
+            self.orders.arrived.load(SeqCst) > before
         });
         self.order(IDLE);
-        // The guest says it just before.
-        thread::sleep(Duration::from_millis(50));
+    }
+
+    /// Keeps the vCPU in a device until the result is dropped.
+    fn block(&self) -> Sender<()> {
+        let (open, block) = channel();
+        *self.orders.block.lock().unwrap() = Some(block);
+        wait_until("a vCPU is blocked", || self.orders.is_blocked.load(SeqCst));
+        open
     }
 
     /// The other process, or the connection to it, ends.
@@ -509,19 +541,16 @@ fn the_guest_gets_its_replies_in_every_vm() {
 #[test]
 fn the_wait_does_not_grow_with_the_vcpus() {
     for vcpus in [1, crate::saved::MAX_VCPUS.min(255) as u32] {
-        let (mut script, release) = stepwise();
-        let (arrived, arrives) = channel();
+        let (script, release) = stepwise();
         let guest = Options {
             vcpus,
-            ..Options::with_script(Box::new(move |request, number, reply| {
-                let _ = arrived.send(());
-                script(request, number, reply)
-            }))
+            ..Options::with_script(script)
         }
         .start();
         guest.order(SEND);
         // The guest tells that it begins just before that. A pause between them needs no reply.
-        arrives.recv_timeout(TIMEOUT).expect("the request arrives");
+        let arrived = || guest.orders.arrived.load(SeqCst);
+        wait_until("the request arrives", || arrived() == 1);
         let others = u64::from(vcpus) * 2;
         wait_until("all vCPUs have asked", || {
             guest.orders.begun.load(SeqCst) >= if vcpus == 1 { 1 } else { others }
@@ -541,8 +570,14 @@ fn the_wait_does_not_grow_with_the_vcpus() {
         });
         // Only one had to be answered.
         assert_eq!(guest.done(), 0);
+        assert_eq!(arrived(), 1, "{vcpus}");
         guest.order(IDLE);
-        guest.handle.resume(TIMEOUT).unwrap();
+        // The others can still send one. Without an answer, it would become a fault while the resume
+        // takes its time.
+        drop(release);
+        let resumed = guest.handle.resume(TIMEOUT);
+        let variables = guest.handle.status().variables;
+        assert_eq!(resumed, Ok(()), "{vcpus}: {variables:?}");
         // With others, the vCPU can already see the status of the next request.
         if vcpus == 1 {
             wait_until("the guest has the reply", || guest.done() == 1);
@@ -550,9 +585,8 @@ fn the_wait_does_not_grow_with_the_vcpus() {
         assert_eq!(guest.orders.wrong.load(SeqCst), 0);
         guest.handle.end();
         assert_requested(&guest.result);
-        drop(release);
-        // The others can have sent one more after the pause.
-        assert!(guest.end().len() <= if vcpus == 1 { 1 } else { 2 });
+        // Each of the others can have sent one after the pause.
+        assert!(guest.end().len() <= vcpus as usize);
     }
 }
 
@@ -803,8 +837,10 @@ fn nothing_lets_the_vcpus_run_after_a_fault() {
     guest.handle.pause(TIMEOUT).unwrap();
     guest.cut_and_wait();
     // The reason is known before anything of the VM has ended.
-    let error = guest.handle.status().error.unwrap();
-    assert!(error.contains("UEFI variables"), "{error}");
+    let fault = guest.handle.0.lock().variables_fault.unwrap();
+    let error = MachineError::VariablesFailed(fault).to_string();
+    assert_eq!(guest.handle.status().error, Some(error.clone()));
+    assert_eq!(guest.handle.result(), Some(Err(error.clone())));
     {
         let mut state = guest.handle.0.lock();
         let vcpus = state.announced_vcpus().unwrap().clone();
@@ -817,12 +853,91 @@ fn nothing_lets_the_vcpus_run_after_a_fault() {
     let wait = guest.handle.0.wait_until_gone(|| false, TIMEOUT, true);
     assert_eq!(wait, Wait::Ended);
     assert!(!guest.handle.0.wait_for_start(None));
+    // It would never be done.
+    assert_eq!(guest.handle.reset(), Err(OperationError::Ended));
+    assert!(!guest.handle.0.lock().reset);
     assert_eq!(
         try_to_save(&guest.handle),
         [Code::UefiVarsFault, Code::MachineNotSaveable]
     );
     drop(open);
+    // The same is the result.
+    wait_until("the machine has ended", || {
+        guest.handle.state() == VmState::Ended
+    });
+    assert_eq!(guest.handle.status().error, Some(error));
     guest.assert_failed();
+}
+
+/// A vCPU does not end in time, so the error is another one. It still tells the fault, which was known
+/// before.
+#[test]
+fn a_vcpu_that_does_not_end_does_not_hide_the_fault() {
+    let guest = Options {
+        end_timeout: Some(Duration::from_secs(1)),
+        ..Options::default()
+    }
+    .start();
+    guest.assert_works();
+    guest.order(IDLE);
+    let blocked = guest.block();
+    guest.cut_and_wait();
+    let before = guest.handle.status().error.unwrap();
+    let result = guest.result();
+    let Err(MachineError::NotEnded(e)) = &result else {
+        panic!("{result:?}");
+    };
+    let fault = guest.handle.0.lock().variables_fault;
+    assert!(fault.is_some() && e.variables == fault, "{e:?}");
+    let error = result.unwrap_err().to_string();
+    let expected = [&before, "cannot end the VM: ..."].join("\n");
+    let expected = expected.trim_end_matches("...");
+    assert!(error.starts_with(expected), "{error}");
+    assert_eq!(guest.handle.status().error, Some(error));
+    guest.assert_no_other_vm();
+    drop(blocked);
+    guest.end();
+}
+
+/// It is already decided that the vCPUs have not ended when the variables fail.
+#[test]
+fn a_fault_is_not_why_a_vcpu_has_not_ended_before() {
+    for failure_timeout in [Duration::ZERO, Duration::MAX] {
+        let (open, gate) = channel();
+        let guest = Options {
+            end_timeout: Some(Duration::from_secs(1)),
+            failure_timeout,
+            gate: Some(gate),
+            ..Options::default()
+        }
+        .start();
+        guest.assert_works();
+        guest.order(IDLE);
+        let blocked = guest.block();
+        let vcpus = guest.handle.0.lock().announced_vcpus().cloned().unwrap();
+        vcpus.set_signal_error_for_test(libc::EAGAIN);
+        drop(vcpus);
+        guest.handle.reset().unwrap();
+        wait_until("the vCPU has not ended", || {
+            guest.handle.0.lock().next_vm_failed
+        });
+        guest.cut_and_wait();
+        // Nobody may tell another reason than the machine will.
+        assert_eq!(guest.handle.result(), None);
+        drop(open);
+        let result = guest.result();
+        let Err(MachineError::NotEnded(e)) = &result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(e.variables, None);
+        assert_eq!(
+            guest.handle.status().error,
+            Some(result.unwrap_err().to_string())
+        );
+        guest.assert_no_other_vm();
+        drop(blocked);
+        guest.end();
+    }
 }
 
 /// The guest can still run for a moment. A power-off then is not why the machine ends.
