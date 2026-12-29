@@ -16,6 +16,8 @@ const ABI: libc::c_long = 5;
 const WRITE_FILE: u64 = 1 << 1;
 /// `LANDLOCK_ACCESS_FS_READ_FILE`.
 const READ_FILE: u64 = 1 << 2;
+/// `LANDLOCK_ACCESS_FS_READ_DIR`.
+const LIST: u64 = 1 << 3;
 /// `LANDLOCK_ACCESS_FS_REMOVE_FILE`.
 const REMOVE_FILE: u64 = 1 << 5;
 /// `LANDLOCK_ACCESS_FS_MAKE_REG`.
@@ -92,6 +94,11 @@ impl Ruleset {
             directory,
             READ_FILE | WRITE_FILE | CREATE_FILE | REMOVE_FILE,
         )
+    }
+
+    /// Also allows to list the names in this directory and below.
+    pub fn allow_list(&mut self, directory: &File) -> io::Result<()> {
+        self.allow(directory, LIST)
     }
 
     fn allow(&mut self, directory: &File, allowed: u64) -> io::Result<()> {

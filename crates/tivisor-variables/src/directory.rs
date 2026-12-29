@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tivisor_common::generation::GenerationNumber;
+use tivisor_common::landlock::Ruleset;
 use tivisor_common::open_file::status;
 use tivisor_common::seccomp::{Allowed, Argument};
 
@@ -324,6 +325,12 @@ impl Directory {
         ] {
             allowed.add(call, []);
         }
+    }
+
+    /// Allows to change what is in the directory, and nothing outside of it.
+    pub(crate) fn allow_changes(&self, files: &mut Ruleset) -> io::Result<()> {
+        files.allow_list(&self.file)?;
+        files.allow_replace(&self.file)
     }
 
     /// The descriptor, for the restrictions of the process.

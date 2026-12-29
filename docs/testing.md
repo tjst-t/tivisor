@@ -51,7 +51,7 @@ Some tests take minutes, so `cargo test` shows them as ignored. This runs all of
 ```sh
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp
 scripts/long-tests.sh clock    # only one part, here the long tests in tests/clock.rs
-scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 7 minutes
+scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 15 minutes
 ```
 
 The steps `lib` and `uefi` also need the second image of the firmware, which no command can use yet:
@@ -106,7 +106,13 @@ One test needs root to become other users. Elsewhere, it succeeds without testin
 TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12
 ```
 
-The tests of the store of the UEFI variables, without the one with the loss of power, also run in that VM, in about 5 minutes:
+An ordinary user has no capabilities, so only root can show that `tivisor-variables` gives them up. After changes to its restrictions:
+
+```sh
+TEST_AS_ROOT=1 TEST_NAME=the_process_has_restrictions scripts/test-on-kernel.sh 6.12
+```
+
+The tests of the store of the UEFI variables, without the one with the loss of power, also run in that VM, in about 15 minutes:
 
 ```sh
 scripts/test-on-kernel.sh 6.12 variables

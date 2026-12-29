@@ -213,6 +213,8 @@ done <"$work/programs"
 [ "$planned" -gt 0 ] || fail "there are no tests to run"
 
 add "$root/target/$profile/tivisor"
+# Only the tests of its own crate have built it.
+[ ! -f "$root/target/$profile/tivisor-variables" ] || add "$root/target/$profile/tivisor-variables"
 cp -r .tmp/test-kernel "$image$root/.tmp/"
 # Tests compare the code with the documents, and run the script for systemd.
 cp -r docs examples "$image$root/"

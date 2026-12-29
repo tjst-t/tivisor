@@ -506,6 +506,116 @@ fn the_calls_are_only_for_the_directory() {
     assert_eq!(added, expected);
 }
 
+/// Everything that the process can still do after its restrictions, besides the common calls that
+/// `tests/common/lists.txt` of the crate `tivisor` has. Whoever adds something here has to know why.
+#[test]
+fn the_calls_of_the_process_are_known() {
+    let test = TestDirectory::new();
+    let directory = test.directory();
+    let mut of_the_store = Allowed::common();
+    directory.add_calls(&mut of_the_store);
+    let added = |list: Allowed| {
+        assert!(list.missing(&of_the_store).is_empty());
+        let mut added = of_the_store.missing(&list);
+        added.sort();
+        added
+    };
+    let mut expected = vec![
+        format!("{} []", libc::SYS_exit_group),
+        format!("{} [LongIs(1, 1)]", libc::SYS_poll),
+        // Without waiting, and without a signal or an address.
+        format!("{} [Is(2, 40)]", libc::SYS_recvmsg),
+        format!("{} [Is(3, 4040), LongIs(4, 0)]", libc::SYS_sendto),
+    ];
+    expected.sort();
+    assert_eq!(
+        added(crate::process::allowed_to_serve(&directory)),
+        expected
+    );
+    // It shows the generation, and has no connection.
+    let mut expected = vec![
+        format!("{} []", libc::SYS_exit_group),
+        format!("{} [LongIs(1, 1)]", libc::SYS_poll),
+        format!("{} [Is(0, 1)]", libc::SYS_write),
+    ];
+    expected.sort();
+    assert_eq!(
+        added(crate::process::allowed_to_create(&directory)),
+        expected
+    );
+}
+
+/// The deadlines of the VMM depend on this (06-variable-service.md, 4.1). Whoever receives a descriptor
+/// also has to close it, and with some descriptors that takes longer than any deadline.
+#[test]
+fn the_process_cannot_send_descriptors() {
+    let test = TestDirectory::new();
+    let directory = test.directory();
+    for list in [
+        crate::process::allowed_to_serve(&directory),
+        crate::process::allowed_to_create(&directory),
+    ] {
+        let allowed: Vec<_> = list
+            .rules()
+            .filter(|(_, _, action)| *action == libc::SECCOMP_RET_ALLOW)
+            .map(|(call, ..)| call)
+            .collect();
+        assert!(allowed.contains(&libc::SYS_exit_group));
+        for call in [
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+            // Another socket or a ring could send them without these calls.
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_connect,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert!(!allowed.contains(&call), "{call}");
+        }
+    }
+}
+
+/// Without the filter of the system calls, which would refuse most of this already.
+#[test]
+fn only_the_store_can_be_used_after_the_restrictions() {
+    let test = TestDirectory::new();
+    let outside = TestDirectory::new();
+    fs::write(outside.0.join("file"), "").unwrap();
+    let directory = test.directory();
+    let mut calls = crate::process::allowed_to_serve(&directory);
+    for call in [
+        libc::SYS_openat,
+        libc::SYS_write,
+        libc::SYS_unlink,
+        libc::SYS_mkdir,
+        libc::SYS_prctl,
+    ] {
+        calls.add(call, []);
+    }
+    let (inside, outside) = (test.0.clone(), outside.0.clone());
+    // They stay with this thread.
+    let thread = thread::spawn(move || {
+        let restrictions = crate::process::Restrictions::new(&directory, calls).unwrap();
+        restrictions.apply().unwrap();
+        fs::write(inside.join("new"), "text").unwrap();
+        fs::remove_file(inside.join("new")).unwrap();
+        [
+            fs::read(outside.join("file")).err(),
+            fs::write(outside.join("file"), "text").err(),
+            fs::write(outside.join("new"), "text").err(),
+            fs::remove_file(outside.join("file")).err(),
+            fs::read("/proc/self/status").err(),
+            // Not even in the store.
+            fs::create_dir(inside.join("directory")).err(),
+        ]
+        .map(|error| error.map(|e| e.kind()))
+    });
+    let results = thread.join().unwrap();
+    assert_eq!(results, [Some(std::io::ErrorKind::PermissionDenied); 6]);
+}
+
 /// Descriptors that cannot be written to a disk show that errors are not lost.
 #[test]
 fn failures_to_write_to_the_disk_are_errors() {

@@ -40,6 +40,7 @@ TiVisor は、x86 の IaaS 向けの、セキュアで軽量な VMM です。KVM
 - ライセンスは Apache-2.0。
 - ほかのプログラムと共有する部品は `crates/tivisor-common` に置く（外部の依存は `libc` だけ）。システムコールの一覧を変えたら、`crates/tivisor/tests/common/lists.txt` も直す。`Allowed::common` に、1 つのプログラムだけに要る呼び出しを足さない（隔離の設計の 2.5）。
 - UEFI 変数の保存先（`crates/tivisor-variables` の `store.rs` と `directory.rs`）を変えたら、`scripts/long-tests.sh variables` と、`docs/testing.md` の停電の試験も実行する。
+- 変数の処理が使う UEFI の結果の値は、`crates/tivisor-variables/src/results.rs` だけに書き、07-variable-interface.md の 3.5 の表と一緒に変える。制限の後に使うシステムコールを足したら、`the_calls_of_the_process_are_known` も直す。ゲストの変数の名前と値は、標準エラーにも、VMM への文にも出さない。
 - 製品のスレッドは `seccomp::spawn` か `seccomp::start` で作り、使うシステムコールの一覧を渡す（D-41）。標準ライブラリや `libc` の関数で作ると clippy がエラーにする。例外は、理由を書いた `expect` で示す。
 - 起動の後（VM の作成とリセットを含む）に使うシステムコールや `ioctl` を足すときは、`isolation.rs` のプロセス全体の一覧にも足す。忘れると、デバッグ版ではスレッドの作成がパニックになるか、プロセスが SIGSYS（終了コード 159）で終わる。起動の後にファイルを開く処理は作れない（隔離の設計の 2 章）。
 

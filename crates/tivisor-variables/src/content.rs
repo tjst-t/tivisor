@@ -10,6 +10,8 @@ use tivisor_common::generation::{Generation, GenerationNumber, Reason, StoreId};
 use tivisor_common::record;
 use tivisor_common::sha256::sha256;
 
+use crate::names::is_key;
+
 const MAGIC: [u8; 8] = *b"TVUEFIV\0";
 /// Changes whenever anything in the format changes.
 const VERSION: u32 = 1;
@@ -174,23 +176,7 @@ impl Variable {
 
     /// PK, KEK, db and dbx have limits of their own.
     pub fn is_key(&self) -> bool {
-        /// 8be4df61-93ca-11d2-aa0d-00e098032b8c
-        const GLOBAL: [u8; 16] = [
-            0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03,
-            0x2b, 0x8c,
-        ];
-        /// d719b2cb-3d3a-4596-a3bc-dad00e67656f
-        const SECURITY: [u8; 16] = [
-            0xcb, 0xb2, 0x19, 0xd7, 0x3a, 0x3d, 0x96, 0x45, 0xa3, 0xbc, 0xda, 0xd0, 0x0e, 0x67,
-            0x65, 0x6f,
-        ];
-        let keys: [&str; 2] = match self.guid {
-            GLOBAL => ["PK", "KEK"],
-            SECURITY => ["db", "dbx"],
-            _ => return false,
-        };
-        keys.iter()
-            .any(|key| key.encode_utf16().eq(self.name.iter().copied()))
+        is_key(self.guid, &self.name)
     }
 
     fn check(&self) -> Result<(), &'static str> {

@@ -1,6 +1,7 @@
 //! What a process gives up for good, besides system calls and files.
 
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::check;
 
@@ -30,4 +31,27 @@ pub fn protect_memory() -> io::Result<()> {
     // SAFETY: the call has no memory operand.
     let result = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, off, unused, unused, unused) };
     check(result.into()).map_err(failed("protect the memory of the process"))
+}
+
+/// Closes everything except for the standard streams and `kept`. The process does not need what
+/// whoever has started it has left open, and that could be anything.
+///
+/// This must be called before the process opens anything else or starts a thread.
+pub fn close_other_descriptors(kept: &[OwnedFd]) -> io::Result<()> {
+    let mut kept: Vec<_> = kept.iter().map(|file| file.as_raw_fd() as u32).collect();
+    kept.sort_unstable();
+    let mut first = libc::STDERR_FILENO as u32 + 1;
+    for number in kept {
+        if first < number {
+            close_range(first, number - 1)?;
+        }
+        first = first.max(number + 1);
+    }
+    close_range(first, u32::MAX)
+}
+
+fn close_range(first: u32, last: u32) -> io::Result<()> {
+    // SAFETY: the call has no memory operand. The caller has promised that nothing in this
+    // process uses these descriptors.
+    check(unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) })
 }

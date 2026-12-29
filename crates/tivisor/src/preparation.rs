@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use tivisor_common::process::close_other_descriptors;
+
 /// How many arenas the C library uses. More of them let threads allocate at the same time, but
 /// that made no difference for a VM (3.4 in docs/spec/05-isolation/02-design.md). With more than
 /// one, a thread that frees memory can also open `/proc/sys/vm/overcommit_memory`.
@@ -254,25 +256,8 @@ pub fn close_inherited<'a>(
     // them.
     let kept = needed.iter().map(|&n| unsafe { OwnedFd::from_raw_fd(n) });
     let kept: Vec<_> = kept.collect();
-    let mut first = libc::STDERR_FILENO as u32 + 1;
-    for number in &kept {
-        let number = number.as_raw_fd() as u32;
-        if first < number {
-            close_range(first, number - 1)?;
-        }
-        first = number + 1;
-    }
-    close_range(first, u32::MAX)?;
+    close_other_descriptors(&kept)?;
     Ok(kept)
-}
-
-fn close_range(first: u32, last: u32) -> io::Result<()> {
-    // SAFETY: the call has no memory operand. The caller has promised that nothing in this
-    // process uses these descriptors.
-    match unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
 }
 
 /// Lets the C library use a fixed number of arenas. Otherwise it calculates one from the number of

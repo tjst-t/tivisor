@@ -5,14 +5,24 @@ use tivisor_common::generation::{Generation, GenerationNumber, Reason, StoreId};
 use crate::content::*;
 use crate::store::*;
 
+mod arguments;
 pub(crate) mod files;
 mod format;
+mod guest;
 mod hostile;
 mod killed;
 mod memory;
 mod open;
 mod power_loss;
+#[path = "../../tests/common/requests.rs"]
+mod requests;
+mod rules;
+mod serve;
+mod state;
 mod stops;
+#[path = "../../../tivisor-common/tests/common/variable_peer.rs"]
+#[allow(dead_code, reason = "other crates use the rest")]
+mod variable_peer;
 mod vm;
 mod world;
 
