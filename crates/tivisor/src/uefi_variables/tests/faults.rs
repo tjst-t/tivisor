@@ -170,7 +170,7 @@ fn a_fault_is_noticed_without_a_request() {
     });
     assert_eq!(setup.send(&variable(3, &[])), Waited::Done);
     let failed = Notice::Failed(VariablesFault::Connection(Fault::Closed));
-    assert_eq!(setup.notices.recv_timeout(LONG), Ok(failed));
+    assert_eq!(setup.notices.recv_timeout(LONG), Ok(failed.clone()));
     // Whoever begins to listen later learns it too.
     let (sender, notices) = channel();
     setup

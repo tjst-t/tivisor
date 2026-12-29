@@ -20,6 +20,9 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use tivisor_common::generation::Generation;
+use tivisor_common::variables::Note;
+
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
 use crate::clock::ClockStatus;
@@ -154,6 +157,14 @@ impl ControlHandle {
         match self.variables.as_ref().map(|device| device.wait(is_over)) {
             Some(Waited::Done) => Outcome::Done,
             Some(Waited::Ended | Waited::Failed) | None => Outcome::Terminated,
+        }
+    }
+
+    /// See [`Variables::activate`](crate::uefi_variables::Variables::activate).
+    pub(crate) fn activate_variables(&self, generation: Generation) -> Result<(), VariablesFault> {
+        match &self.variables {
+            Some(device) => device.activate(generation),
+            None => Err(VariablesFault::Defect),
         }
     }
 
@@ -464,6 +475,9 @@ pub enum Event {
     /// The guest changes its UEFI variables so often that the process that keeps them has delayed it.
     /// This is sent at most once a minute, also after a reset.
     VariablesDelayed,
+    /// The process that keeps the UEFI variables wants to tell the user something, when it begins to use
+    /// them or refuses that. TiVisor has not checked it.
+    VariablesNote(Note),
     /// The host did not give all the 2 MiB pages that were checked when the RAM was
     /// allocated (D-11). The VM runs, but probably slower. This is sent once, and not again
     /// after a reset.
@@ -735,6 +749,11 @@ impl Limits {
     pub(crate) fn report_variables(&mut self, fault: VariablesFault) {
         let error = fault.to_string();
         self.report_state(Event::VariablesFailed { error });
+    }
+
+    /// Reports a note that no control thread has got.
+    pub(crate) fn report_variables_note(&mut self, note: Note) {
+        self.report_state(Event::VariablesNote(note));
     }
 
     /// Reports a reset. If the guest caused it, counts it and returns when the next VM may

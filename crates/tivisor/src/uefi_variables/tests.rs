@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tivisor_common::generation::GenerationNumber;
+use tivisor_common::generation::{Generation, GenerationNumber};
 use tivisor_common::variables::{
     Client, Fault, Hello, Image, Phase, Recorded, Reply, Request, Timeouts,
 };
@@ -69,8 +69,8 @@ struct Setup {
     notices: Receiver<Notice>,
 }
 
-/// Goes to the state in which the guest runs.
-pub(crate) fn activate(variables: &Variables) {
+/// Goes to the state before the guest runs, and returns the generation for it.
+pub(crate) fn prepare(variables: &Variables) -> Generation {
     let call = |request| variables.call(request, None, || false).unwrap();
     call(Request::Hello(Hello::new(Image::Variables)));
     call(Request::Open(Recorded {
@@ -87,7 +87,7 @@ pub(crate) fn activate(variables: &Variables) {
             sequence: 2
         }
     );
-    call(Request::Activate(generation));
+    generation
 }
 
 impl Setup {
@@ -108,7 +108,9 @@ impl Setup {
             }
         });
         let variables = Variables::start(Client::new(ours, timeouts).unwrap()).unwrap();
-        activate(&variables);
+        let generation = prepare(&variables);
+        let activated = variables.call(Request::Activate(generation), None, || false);
+        assert!(matches!(activated, Ok(Reply::Activated { .. })));
         let (sender, notices) = channel();
         variables.on_notice(move |notice| {
             let _ = sender.send(notice);
@@ -176,7 +178,7 @@ impl Setup {
     fn fault(&self) -> Option<Fault> {
         self.variables.fault().map(|fault| match fault {
             VariablesFault::Connection(fault) => fault,
-            VariablesFault::Defect => panic!("the thread has panicked"),
+            fault => panic!("{fault}"),
         })
     }
 

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{error, fmt, io};
 
-use tivisor_common::variables::{self, Client, Fault, Progress, Reply, Request};
+use tivisor_common::generation::Generation;
+use tivisor_common::variables::{self, Client, Fault, Note, Progress, Reply, Request};
 
 use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
 use crate::virtio::Signal;
@@ -43,6 +44,13 @@ fn allowed(signal: RawFd) -> Allowed {
 pub enum VariablesFault {
     /// The connection to the process that keeps them.
     Connection(Fault),
+    /// The process has refused to use the generation of this start. Whatever it says, it is not known
+    /// whether it has changed something.
+    Refused,
+    /// Nobody has told the VM which generation to use ([`Machine::use_variables`]).
+    ///
+    /// [`Machine::use_variables`]: crate::machine::Machine::use_variables
+    NotPrepared,
     /// The thread has a defect.
     Defect,
 }
@@ -51,6 +59,11 @@ impl fmt::Display for VariablesFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connection(fault) => write!(f, "{fault}"),
+            Self::Refused => write!(
+                f,
+                "the process that keeps them has refused to begin, and may have changed them"
+            ),
+            Self::NotPrepared => write!(f, "TiVisor has a defect: they were not prepared"),
             Self::Defect => write!(f, "TiVisor has a defect: the thread for them has panicked"),
         }
     }
@@ -59,13 +72,17 @@ impl fmt::Display for VariablesFault {
 impl error::Error for VariablesFault {}
 
 /// Something that the VM has to know.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     /// This is the last one. A vCPU that waits for a reply only learns it after this, so whoever gets
     /// the notice can keep all vCPUs from running first.
     Failed(VariablesFault),
     /// The process has delayed a change, because the guest makes too many.
     Delayed,
+    /// The generation of this start is in use (`Variables::activate`), so the guest can run.
+    Activated,
+    /// The process wants to tell the user something. This comes before the notice about what it did.
+    Note(Note),
 }
 
 /// Why [`Variables::call`] has no reply.
@@ -112,9 +129,18 @@ struct Job {
 
 type OnNotice = Arc<dyn Fn(Notice) + Send + Sync>;
 
+/// Who gets the reply to the request that is in progress.
+enum Receiving {
+    Caller(SyncSender<Reply>),
+    /// Whoever gets the notices, about [`Request::Activate`].
+    Notices,
+}
+
 /// At most one job of each kind waits, however often the guest or the operator asks.
 #[derive(Default)]
 struct State {
+    /// For the start. This comes before all others.
+    activate: Option<Generation>,
     /// Of the guest.
     guest: Option<Job>,
     /// Of the VMM. This comes after the guest has got its reply.
@@ -232,6 +258,23 @@ impl Variables {
         }
     }
 
+    /// Uses this generation, which has to be the prepared one. This does not wait:
+    /// [`Notice::Activated`] tells that the guest can run, and otherwise there is
+    /// [`Notice::Failed`]. If the connection has ended already, the result is why, and there may be no
+    /// notice.
+    pub(crate) fn activate(&self, generation: Generation) -> Result<(), VariablesFault> {
+        let shared = self.shared();
+        let mut state = shared.lock();
+        match state.end {
+            Some(End::Failed(fault)) => return Err(fault),
+            Some(_) => return Err(VariablesFault::Connection(Fault::Closed)),
+            None => {}
+        }
+        state.activate = Some(generation);
+        shared.wake.send();
+        Ok(())
+    }
+
     /// Sends a request of the guest. The result is disconnected if there will be no reply.
     pub(super) fn ask(&self, request: Request) -> Receiver<Reply> {
         let (_, reply) = self.add(request, None, |state| &mut state.guest);
@@ -322,26 +365,33 @@ fn run(shared: &Shared, mut client: Client) {
 fn handle_jobs(
     shared: &Shared,
     client: &mut Client,
-    current: &mut Option<SyncSender<Reply>>,
+    current: &mut Option<Receiving>,
 ) -> Result<End, Fault> {
     loop {
         // First, so that whatever comes after this wakes the thread.
         shared.wake.clear();
-        let job = {
+        let (job, activate, limit) = {
             let mut state = shared.lock();
             if state.is_unused {
                 return Ok(End::Unused);
             }
-            if let Some(limit) = state.limit.take() {
+            let limit = state.limit.take();
+            if let Some(limit) = limit {
                 client.limit_to(limit);
             }
-            match current {
-                None => state.guest.take().or_else(|| state.call.take()),
-                Some(_) => None,
-            }
+            let activate = state.activate.take_if(|_| current.is_none());
+            let job = match (&current, &activate) {
+                (None, None) => state.guest.take().or_else(|| state.call.take()),
+                _ => None,
+            };
+            (job, activate, limit)
         };
-        if let Some(job) = job {
-            *current = Some(job.reply);
+        if let Some(generation) = activate {
+            *current = Some(Receiving::Notices);
+            // The limit of a call that already waits for this.
+            client.start(Request::Activate(generation), limit)?;
+        } else if let Some(job) = job {
+            *current = Some(Receiving::Caller(job.reply));
             client.start(job.request, job.limit)?;
         }
         match client.proceed()? {
@@ -350,9 +400,26 @@ fn handle_jobs(
             Progress::Saving { was_delayed: true } => shared.notify(Notice::Delayed),
             Progress::Reply(reply) => {
                 let is_last = matches!(reply, Reply::Refused(_) | Reply::Finished(_));
-                if let Some(receiver) = current.take() {
-                    // Nobody needs it any more if the VM ends.
-                    let _ = receiver.send(reply);
+                match current.take() {
+                    Some(Receiving::Caller(receiver)) => {
+                        // Nobody needs it any more if the VM ends.
+                        let _ = receiver.send(reply);
+                    }
+                    Some(Receiving::Notices) => {
+                        let (note, is_active) = match reply {
+                            Reply::Activated { note } => (note, true),
+                            Reply::Refused(refusal) => (refusal.note, false),
+                            _ => return Ok(End::Failed(VariablesFault::Defect)),
+                        };
+                        if !note.is_empty() {
+                            shared.notify(Notice::Note(note));
+                        }
+                        if !is_active {
+                            return Ok(End::Failed(VariablesFault::Refused));
+                        }
+                        shared.notify(Notice::Activated);
+                    }
+                    None => {}
                 }
                 if is_last {
                     return Ok(End::Finished);

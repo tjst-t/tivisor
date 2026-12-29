@@ -145,6 +145,7 @@ impl Content {
                 None,
                 "the guest changes its UEFI variables too often, so it has to wait".into(),
             ),
+            Event::VariablesNote(note) => warning("uefi_variables_note", None, note.to_string()),
             Event::HugePagesMissing(status) => {
                 warning("huge_pages_missing", None, status.to_string())
             }

@@ -4,6 +4,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 
+use tivisor_common::variables::Note;
+
 use super::vm::{VM, asked, at, check, decide, fields, read as read_reply, running, status, text};
 use super::*;
 use crate::api::control::Reply;
@@ -293,6 +295,13 @@ fn every_event_of_the_vm_has_a_name() {
             "uefi_variables_delayed",
             None,
             "the guest changes its UEFI variables too often, so it has to wait",
+        ),
+        (
+            Event::VariablesNote(Note::new("a file is broken")),
+            "uefi_variables_note",
+            None,
+            "message from the process with the UEFI variables, not checked by TiVisor: \
+             \"a file is broken\"",
         ),
         (
             Event::HugePagesMissing(RamStatus {

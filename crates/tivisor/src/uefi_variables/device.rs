@@ -3,10 +3,11 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tivisor_common::generation::Generation;
 use tivisor_common::variables::{Phase, Reply, Request};
 
 use super::request::{self, Place, Status, Wanted};
-use super::thread::{LOOK_INTERVAL, Variables};
+use super::thread::{LOOK_INTERVAL, Variables, VariablesFault};
 use crate::address_map::UEFI_VARIABLES;
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::memory::GuestMemory;
@@ -95,6 +96,11 @@ impl VariableDevice {
         self.registers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`Variables::activate`].
+    pub(crate) fn activate(&self, generation: Generation) -> Result<(), VariablesFault> {
+        self.variables.activate(generation)
     }
 
     /// Whether the firmware has sent a request for the variables since the start of this VM. Another

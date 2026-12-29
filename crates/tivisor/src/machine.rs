@@ -14,7 +14,8 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
-use tivisor_common::variables::{Fault, Reply, Request};
+use tivisor_common::generation::Generation;
+use tivisor_common::variables::{Fault, Note, Reply, Request};
 
 use crate::address_map::{AddressMap, LayoutError, ram_before_changes};
 use crate::bars::{self, BarId, BarsDoNotFit};
@@ -52,11 +53,13 @@ use crate::vcpu_threads::{
 use crate::vm::{self, RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch, kvm_error};
 use crate::vmgenid::{self, GenerationId};
 
+mod activation;
 mod disk_pause;
 mod restore;
 mod save;
 mod state;
 
+use activation::Activation;
 pub use disk_pause::FailedWrites;
 pub use restore::SavedVm;
 pub use state::{Action, PauseReasons, VmState};
@@ -891,6 +894,10 @@ struct State {
     next_vm_failed: bool,
     /// Whether another process keeps the UEFI variables.
     has_variables: bool,
+    /// Whether that process uses the generation of this start. Before that, nothing of a VM may run.
+    activation: Activation,
+    /// From that process, for the user. Nobody has told it yet, because there was no VM.
+    variables_note: Option<Note>,
     /// Why nobody can use them any more. No vCPU may begin to run after that, and there is never
     /// another VM.
     variables_fault: Option<VariablesFault>,
@@ -985,7 +992,7 @@ impl State {
     /// changed something.
     fn run_vcpus(&mut self, vcpus: &ThreadsHandle) {
         // They were asked to end, but possibly not told yet.
-        if self.variables_fault.is_some() {
+        if self.variables_fault.is_some() || !self.variables_are_active(vcpus) {
             return;
         }
         // First, so that it comes before the events that the guest causes. Nobody sees it if the
@@ -1171,6 +1178,8 @@ impl Shared {
                 next_vm_failed: false,
                 // `Machine::with_stage` sets it.
                 has_variables: false,
+                activation: Activation::NotNeeded,
+                variables_note: None,
                 variables_fault: None,
                 ends_by_variables: false,
                 failures_are_final: false,
@@ -1260,22 +1269,13 @@ impl Shared {
                     vcpus.send_event(Event::VariablesDelayed);
                 }
             }
-            Notice::Failed(fault) => {
-                if state.variables_fault.is_some() {
-                    return;
-                }
-                let progress = state.progress.as_ref();
-                let is_decided = state.end
-                    || state.over
-                    || state.known_result().is_some()
-                    || progress.is_some_and(Progress::is_last);
-                state.ends_by_variables = !is_decided;
-                state.variables_fault = Some(fault);
-                // Before they are announced, `Machine::run_threads` looks at the state itself.
-                if let Some(vcpus) = state.announced_vcpus() {
-                    vcpus.variables_have_failed(fault);
-                }
-            }
+            Notice::Note(note) => match state.announced_vcpus() {
+                Some(vcpus) => vcpus.send_event(Event::VariablesNote(note)),
+                // `Machine::run_threads` or `Machine::run` tells it.
+                None => state.variables_note = Some(note),
+            },
+            Notice::Activated => state.variables_have_begun(),
+            Notice::Failed(fault) => state.variables_have_failed(fault),
         }
         drop(state);
         self.changed.notify_all();
@@ -1823,6 +1823,7 @@ impl<'a> Operation<'a> {
             self.wait_for_disks(reasons.disk_error, limit);
             return Ok(());
         }
+        self.wait_for_variables(limit)?;
         let running = limit.wait(
             |look| vcpus.wait_until_running(look),
             |e| matches!(e, ThreadsError::NoAnswer(_)),
@@ -1967,10 +1968,11 @@ impl MachineHandle {
     /// either not lost, or never starts.
     ///
     /// Here, a restored VM has started as soon as its devices may continue, because they can change
-    /// its disks from then on. Its power button can need a moment longer.
+    /// its disks from then on. Its power button can need a moment longer. A VM that waits for the
+    /// process that keeps its UEFI variables has not started.
     pub fn end_unless_started(&self) -> bool {
         let mut state = self.0.lock();
-        if state.started || state.has_continued {
+        if (state.started || state.has_continued) && !state.waits_for_variables() {
             return true;
         }
         self.0.end(&mut state);
@@ -2088,6 +2090,10 @@ impl MachineHandle {
     /// or the devices of a saved VM continue is not canceled any more. Such a resume, and one of a
     /// restored VM, can still take some time, and so can the end of a save.
     ///
+    /// This is also true if the VM still waits for the process that keeps its UEFI variables, although
+    /// [`Self::has_continued`] can be true then. A resume that waits for that ends with
+    /// [`OperationError::ResumeInterrupted`].
+    ///
     /// From now on, no disk pauses the VM ([`PauseReasons::disk_error`]), but one that has done so
     /// already keeps it paused.
     pub fn cancel_operations(&self) -> bool {
@@ -2095,6 +2101,10 @@ impl MachineHandle {
         state.cancels_operations = true;
         state.withdraw_disk_pause();
         self.0.changed.notify_all();
+        // Nothing has run, and `State::run_vcpus` refuses it from now on.
+        if state.waits_for_variables() {
+            return true;
+        }
         // The operations look at this under the same lock before they change it.
         if let Some(operating) = &state.operating
             && operating.lets_guest_run
@@ -2335,6 +2345,9 @@ impl Drop for Finish {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         (state.end, state.over, state.reset) = (false, false, false);
+        if state.activation == Activation::DoneTooLate {
+            state.activation = Activation::Done;
+        }
         state.next_vm_failed = false;
         state.cancels_operations = false;
         state.runner = None;
@@ -2609,7 +2622,10 @@ impl Machine {
             state.id = id;
             let vcpus = 0..plan.topology.vcpus();
             state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
-            state.has_variables = plan.boot.variables().is_some();
+            if plan.boot.variables().is_some() {
+                state.has_variables = true;
+                state.activation = Activation::NotPrepared;
+            }
         }
         if let Some(variables) = plan.boot.variables() {
             // The connection must not keep the machine, which has the connection.
@@ -2628,6 +2644,19 @@ impl Machine {
             saved_vm_is_gone: false,
             variables_were_used: false,
             shared,
+        }
+    }
+
+    /// Tells which generation of the UEFI variables this start uses, for a machine with
+    /// [`Firmware::variables`]. It has to be the one that the other process has prepared. Whoever keeps
+    /// an ownership record writes it there first. Without this, [`Self::run`] fails.
+    ///
+    /// The machine lets that process use it ([`Request::Activate`]) once, just before the first device
+    /// or guest runs, also after resets and pauses. Until that has succeeded, nothing of the VM runs.
+    pub fn use_variables(&self, generation: Generation) {
+        let mut state = self.shared.lock();
+        if let Activation::NotPrepared = state.activation {
+            state.activation = Activation::Prepared(generation);
         }
     }
 
@@ -2675,6 +2704,11 @@ impl Machine {
             state.not_restored = false;
             state.unchanged_at_end = None;
             state.disks_at_end = None;
+            if let Activation::NotPrepared = state.activation
+                && state.variables_fault.is_none()
+            {
+                state.variables_fault = Some(VariablesFault::NotPrepared);
+            }
             // Also if that was after the end of the last call.
             state.ends_by_variables = state.variables_fault.is_some();
         }
@@ -2682,7 +2716,7 @@ impl Machine {
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Over);
         self.stage.drop_remains();
-        let fault = {
+        let (fault, note) = {
             let mut state = self.shared.lock();
             // From now on, `progress` does not tell this any more.
             state.over = true;
@@ -2697,10 +2731,13 @@ impl Machine {
                 Err(e) => Err(e.to_string()),
             });
             state.progress = None;
-            state.variables_fault
+            (state.variables_fault, state.variables_note.take())
         };
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Forgotten);
+        if let (Some(note), Some(limits)) = (note, self.stage.limits()) {
+            limits.report_variables_note(note);
+        }
         if let (Some(fault), Some(limits)) = (fault, self.stage.limits()) {
             limits.report_variables(fault);
         }
@@ -3173,6 +3210,9 @@ impl Machine {
                 }
             }
             state.started = true;
+            if let Some(note) = state.variables_note.take() {
+                threads.handle().send_event(Event::VariablesNote(note));
+            }
             if ends {
                 threads.handle().end();
             } else if state.may_run() {

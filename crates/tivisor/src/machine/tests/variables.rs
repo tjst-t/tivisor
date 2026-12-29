@@ -17,7 +17,9 @@ use crate::device_state::random_numbers;
 use crate::save::{SaveError, SaveFiles};
 use crate::uefi::{Running, image_with};
 use crate::uefi_variables::tests::peer::{Service, Step, Usual, pair};
-use crate::uefi_variables::tests::{activate, timeouts, variable};
+use crate::uefi_variables::tests::{prepare, timeouts, variable};
+
+mod activation;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Nothing that must not wait needs this long.
@@ -141,12 +143,21 @@ struct Orders {
     was_busy: AtomicU64,
     wrong: AtomicU64,
     selected: AtomicU64,
+    /// The other process has said that the guest may run.
+    is_active: AtomicBool,
+    /// How often the guest did something, and how often that was before `is_active`.
+    reads: AtomicU64,
+    too_early: AtomicU64,
     /// No other VM can be built.
     cannot_be_built: AtomicBool,
 }
 
 impl Device for Orders {
     fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.reads.fetch_add(1, SeqCst);
+        if !self.is_active.load(SeqCst) {
+            self.too_early.fetch_add(1, SeqCst);
+        }
         data.fill(self.order.load(SeqCst));
         if self.power_off.swap(false, SeqCst) {
             return Some(ConfigChange::PowerOff);
@@ -173,6 +184,9 @@ impl Device for Orders {
 
 /// How the other process answers the requests after the start.
 type Script = Box<dyn FnMut(&Request, u64, Reply) -> Vec<Step> + Send>;
+
+/// How it answers [`Request::Activate`], from the usual answer. It can wait first.
+type Activate = Box<dyn FnOnce(Reply) -> Reply + Send>;
 
 /// The result of the reply is different from the one that the guest has set.
 fn answer(reply: Reply) -> Vec<Step> {
@@ -220,6 +234,13 @@ struct Options {
     failure_timeout: Duration,
     timeouts: Timeouts,
     script: Script,
+    activate: Activate,
+    /// The guest does not run before a resume.
+    is_paused: bool,
+    /// The receiver of the events panics when the VM is paused.
+    panics_at_pause: bool,
+    /// The machine learns which generation to use.
+    is_prepared: bool,
     /// Keeps the control thread at the event for the fault until the other end is gone.
     gate: Option<Receiver<()>>,
 }
@@ -231,6 +252,10 @@ impl Default for Options {
             failure_timeout: Duration::ZERO,
             timeouts: Timeouts::USUAL,
             script: usual(),
+            activate: Box::new(|reply| reply),
+            is_paused: false,
+            panics_at_pause: false,
+            is_prepared: true,
             gate: None,
         }
     }
@@ -255,17 +280,24 @@ impl Options {
         let (ours, theirs) = pair();
         let socket = theirs.try_clone().unwrap();
         let (mut usual, mut script) = (Usual::default(), self.script);
+        let orders = Arc::new(Orders::default());
+        let (for_service, mut activate) = (Arc::clone(&orders), Some(self.activate));
         let service = Service::start(theirs, false, move |request, number| {
             let reply = usual.answer(request);
             match request {
-                Request::Open(_) | Request::Prepare { .. } | Request::Activate(_) => {
+                Request::Open(_) | Request::Prepare { .. } => vec![Step::Reply(reply)],
+                Request::Activate(_) => {
+                    let activate = activate.take().expect("there is only one");
+                    let reply = activate(reply);
+                    let is_active = matches!(reply, Reply::Activated { .. });
+                    for_service.is_active.store(is_active, SeqCst);
                     vec![Step::Reply(reply)]
                 }
                 _ => script(request, number, reply),
             }
         });
         let variables = Variables::start(Client::new(ours, self.timeouts).unwrap()).unwrap();
-        activate(&variables);
+        let generation = prepare(&variables);
         let boot = BootSource::Firmware(Firmware {
             variables: Some(variables.clone()),
             ..Firmware::new(image_with(uses_variables()))
@@ -275,13 +307,13 @@ impl Options {
         let (sender, events) = channel();
         let gate = self.gate;
         config.on_event = Box::new(move |_, event| {
+            assert!(event != Event::Paused || !self.panics_at_pause, "expected");
             let is_fault = matches!(event, Event::VariablesFailed { .. });
             let _ = sender.send(event);
             if let Some(gate) = gate.as_ref().filter(|_| is_fault) {
                 let _ = gate.recv();
             }
         });
-        let orders = Arc::new(Orders::default());
         let for_guest = Arc::clone(&orders);
         config.add_devices = Box::new(move |vm, _, editor| {
             if for_guest.cannot_be_built.load(SeqCst) {
@@ -295,6 +327,12 @@ impl Options {
             Ok(())
         });
         let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        if self.is_prepared {
+            machine.use_variables(generation);
+        }
+        if self.is_paused {
+            machine.pause_at_start();
+        }
         let handle = machine.handle();
         let (sender, result) = channel();
         run(machine, sender);
@@ -407,12 +445,22 @@ impl Guest {
             variables,
             result,
             service,
+            orders,
             ..
         } = self;
+        assert_eq!(orders.too_early.load(SeqCst), 0);
         drop(result);
         drop(variables);
         let start = Instant::now();
-        let requests = service.end().1.split_off(3);
+        let mut requests = service.end().1;
+        assert!(matches!(
+            requests[..2],
+            [Request::Open(_), Request::Prepare { .. }]
+        ));
+        let is_activation = |request: &&Request| matches!(request, Request::Activate(_));
+        assert!(requests.iter().filter(is_activation).count() <= 1);
+        requests.drain(..2);
+        requests.retain(|request| !is_activation(&request));
         assert!(start.elapsed() < TIMEOUT);
         requests
     }
@@ -920,7 +968,9 @@ fn a_reset_that_comes_with_a_failure_is_still_done() {
     }
     .start();
     wait_until("the guest runs", || {
-        guest.handle.0.lock().progress.is_some() && guest.handle.0.lock().started
+        let state = guest.handle.0.lock();
+        // The thread of the variables needs this lock before the guest can run.
+        state.progress.is_some() && state.started && !state.waits_for_variables()
     });
     {
         let mut state = guest.handle.0.lock();
@@ -1233,11 +1283,14 @@ fn the_other_image_is_stopped() {
     let (ours, theirs) = pair();
     let service = Service::usual(theirs, false);
     let variables = Variables::start(Client::new(ours, Timeouts::USUAL).unwrap()).unwrap();
-    activate(&variables);
+    let generation = prepare(&variables);
     if let BootSource::Firmware(firmware) = &mut config.boot {
         firmware.variables = Some(variables);
     }
-    let result = Machine::new(Host::open().unwrap(), config).unwrap().run();
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    machine.use_variables(generation);
+    let result = machine.run();
+    drop(machine);
     assert!(
         matches!(result, Err(MachineError::FirmwareWithoutVariables)),
         "{result:?}"
@@ -1270,14 +1323,16 @@ fn the_right_image_uses_the_device() {
         vec![Step::Reply(reply)]
     });
     let variables = Variables::start(Client::new(ours, Timeouts::USUAL).unwrap()).unwrap();
-    activate(&variables);
+    let generation = prepare(&variables);
     let boot = BootSource::Firmware(Firmware {
         variables: Some(variables.clone()),
         ..Firmware::new(image)
     });
     let config = Config::new(Topology::one_package(1), 256 << 20, boot, Duration::ZERO);
-    let running = Running::new(config, |config| {
-        Machine::new(Host::open().unwrap(), config).unwrap()
+    let running = Running::new(config, move |config| {
+        let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        machine.use_variables(generation);
+        machine
     });
     let first = requests.recv_timeout(TIMEOUT).unwrap();
     // It asks for the largest size, and more follow.

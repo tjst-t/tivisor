@@ -18,6 +18,8 @@ use kvm_bindings::{
     kvm_nested_state, kvm_regs, kvm_sregs, kvm_sregs2, kvm_vcpu_events, kvm_xcrs, kvm_xsave,
 };
 
+use tivisor_common::generation::Generation;
+
 use crate::bus::Bus;
 use crate::control::{ControlHandle, Event};
 use crate::on_panic;
@@ -750,6 +752,15 @@ impl ThreadsHandle {
     pub(crate) fn send_event(&self, event: Event) {
         if let Some(control) = &self.0.lock().control {
             control.send_event(event);
+        }
+    }
+
+    /// Asks the process that keeps the UEFI variables to use this generation. The answer is a notice for
+    /// the machine. Nothing happens if the vCPUs have to end.
+    pub(crate) fn activate_variables(&self, generation: Generation) -> Result<(), VariablesFault> {
+        match &self.0.lock().control {
+            Some(control) => control.activate_variables(generation),
+            None => Ok(()),
         }
     }
 
