@@ -299,7 +299,7 @@ If the VM has [a journal of its own](#the-output-of-the-guest), the messages of 
 **Case 1: the record could not be written after the save.** All of this is true:
 
 - `sudo tivisor-vm continue vm1` shows `the VM was not stopped properly after its last start`.
-- The journal has exactly one `warning: --ownership`, and after it `The disks still fit to the saved data with the ID`. The same ID follows `has the ID` in the output of `continue`. A second warning, for example from a restore that has failed, means that this is not case 1.
+- The journal has exactly one `warning: --ownership`, and after it `The disks still fit to the saved data with the ID`. The same ID follows `has the ID` in the output of `continue`. A second warning, for example from a restore that has failed, or because somebody has changed the record, means that this is not case 1.
 
 **Case 2: the host has got another machine ID after the save.** All of this is true:
 

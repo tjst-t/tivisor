@@ -51,11 +51,21 @@ const REMOVED: &str = "somebody has removed the record, and may have started the
                        create a new one, make sure that the VM does not run anywhere. The new record knows \
                        nothing about saved data";
 
-/// What follows if somebody else has changed the record, after the thread for signals has warned. That
-/// warning can have said which saved data fit to the disks.
-const CHANGED: &str = "whoever has changed the record can have run the VM. So what was said before \
+/// What follows if somebody else has changed the record, and the VM has not run in this process.
+const CHANGED: &str = "whoever has changed the record can have run the VM. Make sure that the VM does \
+                       not run anywhere";
+
+/// [`CHANGED`] after the thread for signals has warned. That warning can have said which saved data fit
+/// to the disks.
+const CHANGED_LATER: &str = "whoever has changed the record can have run the VM. So what was said before \
                        about saved data and these disks can be wrong. Make sure that the VM does not run \
                        anywhere";
+
+/// [`REMOVED`] after the thread for signals has warned.
+const REMOVED_LATER: &str = "somebody has removed the record, and can have run the VM without it. So \
+                             what was said before about saved data and these disks can be wrong. Before \
+                             you create a new record, make sure that the VM does not run anywhere. The \
+                             new record knows nothing about saved data";
 
 /// Which saved data have the last state of the VM, so that its disks still fit to them. There can be
 /// others, also newer ones, and with those, the disks would be destroyed.
@@ -497,6 +507,16 @@ impl NotBegun {
     pub(super) fn warn(&self, was_told: bool, messages: &Output) {
         warn_of_error(&self.path, &self.reason, was_told, messages);
     }
+
+    /// Somebody else has changed the record, and it is decided how the process ends, so nobody reports
+    /// [`Self::error`]. This process has not written anything.
+    pub(super) fn warn_of_change(&self, messages: &Output) {
+        let follows = match self.reason.is_removed() {
+            true => REMOVED,
+            false => CHANGED,
+        };
+        warn_with(&self.path, &self.reason, follows, messages);
+    }
 }
 
 /// What is known about the record after [`Ready::begin`] has failed.
@@ -692,8 +712,8 @@ fn warn_of_error(path: &Path, e: &OwnershipError, was_told: bool, messages: &Out
     match (was_told, e.is_removed()) {
         (false, false) => warn_with(path, e, IN_USE, messages),
         (false, true) => warn_with(path, e, REMOVED, messages),
-        (true, false) if is_change => warn_with(path, e, CHANGED, messages),
-        (true, true) => warn_with(path, e, &format!("{REMOVED}. {CHANGED}"), messages),
+        (true, false) if is_change => warn_with(path, e, CHANGED_LATER, messages),
+        (true, true) => warn_with(path, e, REMOVED_LATER, messages),
         (true, false) => messages.message(&format!(
             "--ownership {path:?}: {e}, so the record can still say that the VM is in use"
         )),
@@ -1385,17 +1405,75 @@ mod tests {
                 }
                 vm.2.message("the end");
                 let text = vm.messages(reader);
-                let (before, after) = text
-                    .split_once("whoever has changed the record")
-                    .expect(&text);
+                let expected = if is_removed {
+                    REMOVED_LATER
+                } else {
+                    CHANGED_LATER
+                };
+                let (before, after) = text.split_once(expected).expect(&text);
                 assert!(is_advised(before, Some(LastState::Given), false), "{text}");
-                let expected = " can have run the VM. So what was said before about saved data and \
-                                these disks can be wrong. Make sure that the VM does not run anywhere";
-                assert!(after.starts_with(expected), "{text}");
-                assert_eq!(text.contains(REMOVED), is_removed, "{text}");
+                assert!(!text.contains(REMOVED), "{text}");
                 assert_eq!(text.matches(IN_USE).count(), 1, "{text}");
                 for wrong in [STILL_USABLE, DISKS_FIT, "rolled-back"] {
                     assert!(!after.contains(wrong), "{text}");
+                }
+            }
+        }
+    }
+
+    /// It was decided how the process ends while the main thread writes that the VM is in use, so nobody
+    /// reports the error of the main thread. Also if the thread for signals has warned before.
+    #[test]
+    fn a_record_that_cannot_be_written_during_the_end_is_told_once() {
+        for has_warned in [false, true] {
+            for (n, (error, is_change)) in errors().into_iter().enumerate() {
+                let is_unknown = matches!(error, OwnershipError::Unknown(_));
+                let is_removed = error.is_removed();
+                let given = SavedId::random().unwrap();
+                let (vm, ready, reader) = Vm::prepared_with(
+                    &format!("during-the-end-{n}-{has_warned}"),
+                    Usage::Stopped,
+                    Claim::Continues,
+                    Some(given),
+                    Some(given),
+                );
+                let mut interruption = Interruption::default();
+                interruption.ownership = vm.1.clone();
+                interruption.is_restored = true;
+                interruption.if_not_run = Some(IfNotRun::StillUsable);
+                vm.1.announce(&ready);
+                interruption.decide(Outcome::not_created("a test"));
+                let interruption = Mutex::new(interruption);
+                if has_warned {
+                    end::warn_about_record(&interruption, &vm.2);
+                }
+                vm.2.message("the write fails");
+                let failure = NotBegun::new("d".into(), error, None);
+                interruption.lock().unwrap().not_begun(&failure, &vm.2);
+                vm.2.message("the end");
+                let text = vm.messages(reader);
+                let (_, after) = text.split_once("the write fails").unwrap();
+                let expected = match (is_unknown, is_change, is_removed) {
+                    (_, true, true) if has_warned => REMOVED_LATER,
+                    (_, true, true) => REMOVED,
+                    (_, true, false) if has_warned => CHANGED_LATER,
+                    (_, true, false) => CHANGED,
+                    (true, false, _) if has_warned => STILL_IN_USE,
+                    (true, false, _) => IN_USE,
+                    (false, false, _) => STILL_USABLE,
+                };
+                for one in [
+                    REMOVED_LATER,
+                    REMOVED,
+                    CHANGED_LATER,
+                    CHANGED,
+                    STILL_IN_USE,
+                    IN_USE,
+                    STILL_USABLE,
+                    DISKS_FIT,
+                ] {
+                    let count = after.matches(one).count();
+                    assert_eq!(count, usize::from(one == expected), "{one}: {text}");
                 }
             }
         }
@@ -1779,6 +1857,15 @@ mod tests {
     const REMOVED: &str = "somebody has removed the record, and may have started the VM without it. \
                            Before you create a new one, make sure that the VM does not run anywhere. \
                            The new record knows nothing about saved data";
+    const REMOVED_LATER: &str = "somebody has removed the record, and can have run the VM without it. \
+                                 So what was said before about saved data and these disks can be wrong. \
+                                 Before you create a new record, make sure that the VM does not run \
+                                 anywhere. The new record knows nothing about saved data";
+    const CHANGED: &str = "whoever has changed the record can have run the VM. Make sure that the VM \
+                           does not run anywhere";
+    const CHANGED_LATER: &str = "whoever has changed the record can have run the VM. So what was said \
+                                 before about saved data and these disks can be wrong. Make sure that \
+                                 the VM does not run anywhere";
 
     /// Everything that the user learns about the disks and these saved data. If others follow, the message
     /// about them tells for which disks these data do not fit.

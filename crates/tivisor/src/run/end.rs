@@ -623,6 +623,8 @@ impl Interruption {
                 self.if_not_run = None;
                 if was_told || failure.is_unknown() {
                     failure.warn(was_told, messages);
+                } else if self.is_over() {
+                    failure.warn_of_change(messages);
                 }
             }
         }
