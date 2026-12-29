@@ -64,15 +64,17 @@ If they do not fit, TiVisor refuses to start or to restore the VM. The VM has no
 
 ### 2. Find out which ones belong together
 
+**If the VM has run on two hosts, or with two copies of its record or store, since they were the same,** neither side is simply the newer one. Take the last line of the table in step 3. If both sides have used the same disks, the file systems of the guest are probably damaged.
+
 **First the disks.** The VM has to continue from the moment of its disks, and everything else has to fit to that. The right ones are those with which the VM ran last, on any host. The only exception is that somebody has given up everything since an earlier moment on purpose, and has set all disks back to it.
 
 **Then the others.** Answer these questions about the ones that you have now. The message has the numbers, and `tivisor ownership show DIR` prints what a record says.
 
 | Question | How to find out |
 |---|---|
-| Is the **record** the last one? | It is the one that the last start of the VM has used. It is not if it comes from a backup or a snapshot, or if the VM has run on another host since then. If the message warns that it can be an older copy, find out what has happened before you go on |
-| Is the **store** the one that was last used with these disks? | All generations of one store begin with the same 32 digits. After them comes the number: a larger one is newer, and the part before the `-` counts first. If two have the same number, but other digits at the end, the store was copied and both copies were used: only one of them belongs to the disks |
-| Do the **saved data** fit to the disks? | `tivisor restore` prints the ID of its saved data. **To the newest disks**, only those fit that the last record names in its line `Last saved VM`. If it says `none`, there are none. **All others** only fit to disks that were set back to exactly the moment of that save |
+| Is the **record** the last one? | It is the one that the last start of the VM has used, on any host. It is an older copy if it comes from a backup or a snapshot, or if the VM has run or was saved after this record was written. So look for all saved data and disks of the VM: **if some are newer than what the record says, the record is an older copy.** If the message warns about an older copy, find out what has happened before you go on. **If there is no warning, that proves nothing:** TiVisor cannot notice an older copy if the UEFI variables have not changed since then |
+| Is the **store** the newest one? | It is the one that the last start of the VM has used, or in which somebody has changed the keys since then. Keep using it also if you have set the disks back: only this one has the last keys and the last revocation list. All generations of one store begin with the same 32 digits. After them comes the number: a larger one is newer, and the part before the `-` counts first. If two have the same number, but other digits at the end, the store was copied and both copies were used: take the last line of the table |
+| Do the **saved data** fit to the disks? | `tivisor saved show DIR` prints the ID of the saved data in `DIR`, and runs nothing. **To the newest disks**, only those fit that the last record names in its line `Last saved VM`. If it says `none`, there are none, with one exception: at the end of the VM, `tivisor` could not write the record and said `The disks still fit to`. [This page](save-restore.md#preventing-that-a-vm-runs-twice) tells when that is still true. **All others** only fit to disks that were set back to exactly the moment of that save |
 
 ### 3. Do what applies
 
@@ -81,32 +83,40 @@ Read from the top, and take the first line that is certainly true. **If you are 
 | | What is true | What to do |
 |---|---|---|
 | **a** | The path of the store or of the record is wrong, its file system is not mounted, or it belongs to another VM | Use the right path. Start with `--ownership-claim continues` if the disks are the newest ones. If they were set back, go on with the next line |
-| **b** | Somewhere there is the last record, or the store that was last used with these disks, but the command has not used it | Use these from now on, and leave the disks as they are. Start with `--ownership-claim continues` if the disks are the newest ones. If they were set back, go on with the next line |
-| **c** | The message says that the VM belongs to another host, or the record is lost | [Create a new record](#create-a-new-record), if the conditions there are true. If not, the last line |
-| **d** | The disks are the newest ones, but the VM has run after this record was written | The last line. Do not use any saved data that this record knows: the disks are newer than those |
+| **b** | Somewhere there is the last record, or the newest store, but the command has not used it | Use these from now on, and leave the disks as they are. Start with `--ownership-claim continues` if the disks are the newest ones. If they were set back, go on with the next line |
+| **c** | The message says that the VM belongs to another host, or the record is lost | If the other host still works, start the VM there. You have found the right one if `tivisor ownership show` with this record prints `Host: this` on it. Otherwise, [create a new record](#create-a-new-record), if the conditions there are true. If they are not, the last line |
+| **d** | The disks are the newest ones, but the record is an older copy: after it was written, the VM was started with another record, or with another copy of this one | The last line. Do not use any saved data that this record knows: the disks are newer than those |
 | **e** | You want to continue a saved VM, and its saved data fit to the disks | [Restore it](#restore-with-the-variables-of-the-save) |
 | **f** | No store of this VM is left, not even an older copy, or all of them are damaged. And there are no saved data that fit to the disks, or you give up what was in the memory of the guest | [Give the VM a new store](#give-the-vm-a-new-store). It loses its UEFI variables |
 | **g** | There are no saved data that fit to the disks, or you give up what was in the memory of the guest | [Start it from its disks](#start-from-the-disks) |
-| **h** | Something else, you are not sure, or TiVisor still refuses after one of the other lines | Do nothing with the VM, and keep all copies. This page has no steps for this case yet, for example for choosing one of several stores |
+| **h** | The VM has run on two hosts or with two copies, something else is true, you are not sure, or TiVisor still refuses after one of the other lines | Do nothing with the VM, and keep all copies. This page has no steps for this case yet, for example for choosing one of several stores |
 
 ### Restore with the variables of the save
 
 **Only if the saved data fit to the disks.** If the disks are the newest ones, the ID of the saved data has to be the one in the line `Last saved VM` of the last record. (A record that you have just [created](#create-a-new-record) knows none. The conditions there replace this.) Saved data with another ID are only right after all disks were set back to the moment of that save. TiVisor cannot check that.
 
-Use `tivisor restore` with `--ownership-claim rolled-back`. The UEFI variables, with the keys and the revocation list (dbx), are then those of the save.
+1. `tivisor saved show DIR` prints the ID. Compare it first: `tivisor restore` prints it too, but does not wait for an answer.
+2. Start `tivisor-variables serve` with `--for-restore`, also for a store that exists already.
+3. **If the disks are the newest ones, first use `tivisor restore` with `--ownership-claim continues`.** It refuses all saved data but those that the record names, and changes nothing then. If it refuses because of the saved data, do not go on: look again which ones are right.
+4. Use `--ownership-claim rolled-back` only if you have set the disks back, if the store or the record is new, or if step 3 has refused only because of the UEFI variables. They are then those of the save, with its keys and its revocation list (dbx).
 
-- If you still have the store of this VM, use that. If it is lost, create an empty directory for a new one, and start `tivisor-variables serve` with `--for-restore --new-store`. If that attempt fails, use another empty directory for the next one. Never use the old store or a copy of it after that, even if somebody finds it later.
+- If you still have the store of this VM, use that. If it is lost, create an empty directory for a new one, and start `tivisor-variables serve` with `--new-store` in addition. If that attempt fails, use another empty directory for the next one. Never use the old store or a copy of it after that, even if somebody finds it later.
 - If somebody has changed the keys or the revocation list after the save, make this change again.
 
 ### Start from the disks
 
 The guest starts as after a power failure. What was in its memory at a save is lost, and none of its saved data can be used with these disks after that.
 
+**If the disks are the newest ones, first use `tivisor run` with `--ownership-claim continues`,** if you have not done that yet with these things. It keeps the protection, and changes nothing if it refuses.
+
 **If the disks are the newest ones, the store is the last one, and the record only refuses because of its `Last saved VM`,** use `tivisor run` with `--ownership-claim discards-saved`. It gives this saved VM up. TiVisor still refuses an older store then.
 
 **Otherwise,** use `tivisor run` with `--ownership-claim rolled-back`:
 
-- Use the store that belongs to these disks. If the newest store that is left is older, TiVisor accepts that one with this claim, if it is from the same store and the same owner number. The keys and the revocation list are then old too: install the updates of the dbx again. Do not set the disks back for that.
+- **Use the newest store, also with older disks.** It has the last keys and the last revocation list (dbx). Do not set it back together with the disks.
+- Only if the newest store is lost, use the newest copy of it that is left. TiVisor accepts an older one with this claim, if it is from the same store and the same owner number. The keys and the revocation list are then old too: install the updates of the dbx again. Do not set the disks back for that.
+- **If the store and the record are both older copies, nothing refuses and nothing warns,** for example after a snapshot of the whole host was set back. The keys and the revocation list are old then too. Install the updates of the dbx again.
+- If the last record is lost, a choice of `tivisor ownership set-variables` that was made after your copy of it is lost too. Look at the keys in the guest, and make the change again.
 - Never use the stores and the copies that you have not chosen again.
 
 **Use `rolled-back` and `discards-saved` for this one command only**, also after a restore, and never write them into anything that starts the VM by itself. `rolled-back` turns off the protection against old copies, and `discards-saved` gives up a saved VM.

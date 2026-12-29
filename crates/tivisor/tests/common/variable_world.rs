@@ -207,7 +207,6 @@ const EVERYTHING: Claim = Claim::RolledBack(Rollback::ALL);
 struct Backup<S> {
     record: Contents,
     files: S,
-    content: u8,
     disk: u8,
 }
 
@@ -256,17 +255,22 @@ enum End {
     Killed,
     /// The guest changes a variable, and stops.
     Stopped,
+    /// The same two, but the guest only changes its disks. So no variable shows that it has run.
+    KilledUnchanged,
+    StoppedUnchanged,
     /// The VM is saved without a change, and stops.
     Saved,
     /// The same, but it was only paused: nothing has run, and what was prepared stays that way.
     SavedEarly,
 }
 
-const ENDS: [End; 6] = [
+const ENDS: [End; 8] = [
     End::Undone,
     End::KilledEarly,
     End::Killed,
     End::Stopped,
+    End::KilledUnchanged,
+    End::StoppedUnchanged,
     End::Saved,
     End::SavedEarly,
 ];
@@ -300,7 +304,6 @@ impl<S: Store> World<S> {
             backup: Backup {
                 record: record.clone(),
                 files: files.clone(),
-                content: 1,
                 disk: 1,
             },
             record,
@@ -412,6 +415,11 @@ impl<S: Store> World<S> {
                 new.files.activate(&used);
                 used
             }
+            End::KilledUnchanged | End::StoppedUnchanged => {
+                new.files.activate(&used);
+                new.disk = new.name();
+                used
+            }
             End::Killed | End::Stopped => {
                 new.files.activate(&used);
                 let name = new.name();
@@ -429,7 +437,7 @@ impl<S: Store> World<S> {
                 disk: new.disk,
             });
         }
-        if is_saved || end == End::Stopped {
+        if is_saved || matches!(end, End::Stopped | End::StoppedUnchanged) {
             let last = Generations {
                 variables: Some(last),
                 tpm: None,
@@ -614,7 +622,6 @@ impl<S: Store> World<S> {
         let backup = Backup {
             record: self.record.clone(),
             files: self.files.clone(),
-            content: self.content,
             disk: self.disk,
         };
         all.push(Self {
@@ -781,7 +788,7 @@ impl<S: Store> World<S> {
                 continue;
             }
             assert_ne!(after.recorded().store, self.recorded().store);
-            if matches!(end, End::KilledEarly | End::Saved | End::SavedEarly) {
+            if !matches!(end, End::Killed | End::Stopped) {
                 assert_eq!(after.content, saved.variables.hash[1]);
             }
             // The old store is wrong now, and the new one is right.
@@ -838,20 +845,35 @@ impl<S: Store> Situation<'_, S> {
         self.used.is_record_last && self.used.record == self.real.record
     }
 
-    /// The content of the variables that belong to the disks. `None` if the user cannot know it.
-    fn right_content(&self) -> Option<u8> {
-        let Self { used, real, .. } = self;
-        match used.disk {
-            disk if disk == real.disk => Some(real.content),
-            disk if disk == real.backup.disk => Some(real.backup.content),
-            _ => None,
-        }
+    /// The content of the newest variables. They are also right if the disks were set back, because only
+    /// they have the last keys.
+    fn right_content(&self) -> u8 {
+        self.real.content
+    }
+
+    /// Whether these are the newest variables. An older generation can have the same content.
+    fn is_right(&self, files: &S) -> bool {
+        let all = |files: &S| -> Vec<Generation> {
+            let all = files.valid().iter().chain(files.prepared());
+            all.cloned().collect()
+        };
+        let mut newest = all(&self.real.files);
+        newest.retain(|generation| generation.hash[1] == self.right_content());
+        let newest = newest
+            .into_iter()
+            .max_by_key(|generation| generation.number);
+        newest.is_some_and(|newest| all(files).contains(&newest))
     }
 
     fn has_right_store(&self) -> bool {
-        let files = &self.used.files;
-        let mut all = files.valid().iter().chain(files.prepared());
-        all.any(|generation| Some(generation.hash[1]) == self.right_content())
+        self.is_right(&self.used.files)
+    }
+
+    /// Whether the user could still use it.
+    fn is_right_store_left(&self) -> bool {
+        let others = [&self.real.files, &self.real.backup.files];
+        self.has_right_store()
+            || (self.has_last && others.into_iter().any(|files| self.is_right(files)))
     }
 
     /// Step 2: whether the saved data fit to the disks, as far as the user can know it. The last record
@@ -928,6 +950,14 @@ impl<S: Store> Situation<'_, S> {
 
     /// The command of the section to which the table points. If it is refused too, the user stops.
     fn last_command(&self, directory: &Path, from: Source, line: Line) -> Line {
+        // With the newest disks, this comes first, because it refuses the wrong saved data and store.
+        if from != Source::SavedWithNewStore && !self.is_set_back() {
+            let end = End::KilledEarly;
+            if let Ok(allowed) = self.used.start(directory, Claim::Continues, from, end) {
+                self.check(&allowed, from);
+                return line;
+            }
+        }
         match self
             .used
             .start(directory, EVERYTHING, from, End::KilledEarly)
@@ -948,14 +978,25 @@ impl<S: Store> Situation<'_, S> {
             // An old memory never gets newer disks, and the reverse.
             assert_eq!(saved.unwrap().disk, self.used.disk, "{self:?}");
         }
-        // Whoever gets older keys knows it.
+        // Whoever gets older keys knows it. TiVisor names all that was prepared and that it does not use.
+        let is_unused = |prepared: &Generation| {
+            prepared.hash[1] == self.right_content() && *prepared != *self.used.recorded()
+        };
         let is_warned = start.problems.mismatch
+            || self.used.files.prepared().iter().any(is_unused)
             || start.problems.unverified
             || start.replaced.is_some_and(|replaced| replaced.loses_changes)
             // The document says it, and there is no store any more that could prove it.
-            || from == Source::SavedWithNewStore;
-        let is_right = Some(after.content) == self.right_content();
-        assert!(is_right || is_warned || self.is_set_back(), "{self:?}");
+            || from == Source::SavedWithNewStore
+            // The document says this too: nothing that is left is newer than these copies.
+            || (self.is_set_back() && !self.has_last_record() && !self.is_right_store_left())
+            // And this: only the lost record knows that somebody has chosen others.
+            || (self.is_set_back()
+                && !self.has_last_record()
+                && !self.has_last
+                && self.real.record.variables_chosen);
+        let is_right = after.content == self.right_content();
+        assert!(is_right || is_warned, "{self:?}");
     }
 }
 

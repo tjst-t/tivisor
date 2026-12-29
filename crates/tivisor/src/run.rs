@@ -1186,10 +1186,10 @@ fn create(
             (None, _) => None,
             (Some(service), Some(recorded)) => {
                 let found = service.open(recorded, is_over);
-                Some(found.map_err(|e| reading.refused_by_store(&e))?)
+                Some(found.map_err(|e| reading.refused_by_store(&e, service.source()))?)
             }
             // Without a record, the VM is refused whatever the other process has.
-            (Some(_), None) => Some(variables::nothing_found()),
+            (Some(service), None) => Some(variables::nothing_found(service)),
         };
         let ready = reading.prepare(restored, found)?;
         let mut interruption = lock(interruption);
@@ -1209,9 +1209,9 @@ fn create(
         VmSource::New(vm) => {
             let mut boot = boot?;
             if let (BootSource::Firmware(firmware), Some(info)) = (&mut boot, &image_info) {
-                if let Some(connection) = connection {
+                if let Some((connection, from)) = connection.zip(arguments.variables.as_ref()) {
                     info.check_with_variables(&firmware.image)?;
-                    let started = variables::Service::start(connection, messages.clone())?;
+                    let started = variables::Service::start(connection, from, messages.clone())?;
                     started.greet(is_over)?;
                     firmware.variables = Some(started.variables());
                     service = Some(started);

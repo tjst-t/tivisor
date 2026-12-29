@@ -1,45 +1,51 @@
 ## no variables, run, from before its first start
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables; not used yet: abababababababababababababababab:0000000000000005-0000000000000001:0101
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no variables, run, from before another owner
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables that fit; the newest are abababababababababababababababab:0000000000000004-0000000000000007:0707
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no variables, run, a number that is too large
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables; not used yet: abababababababababababababababab:0000000000000006-0000000000000001:0101
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no variables, run, nothing
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no variables, run, a former owner has gone on
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables that fit; the newest are abababababababababababababababab:0000000000000004-0000000000000012:1212
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no variables, restore, a former owner has gone on
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables that fit; the newest are abababababababababababababababab:0000000000000004-0000000000000012:1212
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000004-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
@@ -48,30 +54,34 @@ hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; its last state is in the saved data SAVED-ID
 store: no variables
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no variables, restore, from before another owner
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables that fit; the newest are abababababababababababababababab:0000000000000004-0000000000000007:0707
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no variables, restore, nothing
 the store has no UEFI variables that the VM could use, and without them, it would lose its keys
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: no variables
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## saved data without variables
 the saved data have no UEFI variables, but the VM keeps its own
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: no variables
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
@@ -80,36 +90,41 @@ hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 the UEFI variables in the store are not those of the saved data
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; its last state is in the saved data SAVED-ID
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## run, older variables
 the UEFI variables in the store are older than those of the ownership record
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## run, older variables and a change
 the UEFI variables in the store are older than those of the ownership record
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c; not used yet: abababababababababababababababab:0000000000000005-000000000000000d:0d0d
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## run, older variables of another owner
 the UEFI variables in the store are older than those of the ownership record
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000004-000000000000000c:0c0c
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## run, newer variables
 the UEFI variables in the store are newer than those of the ownership record
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000011:1111
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
@@ -117,52 +132,59 @@ hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 the UEFI variables in the store are older than those of the ownership record
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; its last state is in the saved data SAVED-ID
 store: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## choose, no variables in the record
 it is not certain which UEFI variables are right
-ownership record: no variables; the VM was stopped
+ownership record: no variables; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## choose, no variables in the record, restore
 it is not certain which UEFI variables are right
-ownership record: no variables; the VM was stopped
+ownership record: no variables; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## choose, older variables and a change
 it is not certain which UEFI variables are right
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c; not used yet: abababababababababababababababab:0000000000000005-000000000000000d:0d0d
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## choose, newer variables
 it is not certain which UEFI variables are right
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000011:1111
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## choose, others are chosen
 the store does not have the UEFI variables that somebody has chosen
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000011:1111
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## choose, others are chosen, restore
 the store does not have the UEFI variables that somebody has chosen
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-000000000000000f:0f0f
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-000000000000000f:0f0f
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
@@ -170,71 +192,80 @@ hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 ## choose, others are chosen, a number that is too large
 the store does not have the UEFI variables that somebody has chosen
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped; no saved data
 store: no variables; not used yet: abababababababababababababababab:0000000000000006-0000000000000001:0101
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## choose, the chosen ones are lost
 the store does not have the UEFI variables that somebody has chosen
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010, chosen while the VM was stopped; the VM was stopped; no saved data
 store: no variables
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## another store
 this is not the store of the VM for the UEFI variables
 warning: this can be the store of another VM, or it can have been created again. TiVisor cannot compare its numbers with the ownership record, so the record can also be an older copy
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000005-0000000000000009:0909
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## another store with a change
 this is not the store of the VM for the UEFI variables
 warning: this can be the store of another VM, or it can have been created again. TiVisor cannot compare its numbers with the ownership record, so the record can also be an older copy
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000005-0000000000000009:0909; not used yet: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000005-000000000000000a:0a0a
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## another store with a number that is too large
 this is not the store of the VM for the UEFI variables
 warning: this can be the store of another VM, or it can have been created again. TiVisor cannot compare its numbers with the ownership record, so the record can also be an older copy
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000006-0000000000000009:0909
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## another store, restore
 this is not the store of the VM for the UEFI variables
 warning: this can be the store of another VM, or it can have been created again. TiVisor cannot compare its numbers with the ownership record, so the record can also be an older copy
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000005-0000000000000009:0909; not used yet: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000005-000000000000000a:0a0a
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## another store of the TPM
 this is not the store of the VM for the TPM
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; TPM abababababababababababababababab:0000000000000005-0000000000000001:0101; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; TPM abababababababababababababababab:0000000000000005-0000000000000001:0101; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; TPM cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000005-0000000000000001:0101
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## a former owner
 the generation abababababababababababababababab:0000000000000004-0000000000000011:1111 of the UEFI variables does not belong to the ownership record: another owner has written it
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000004-0000000000000011:1111
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## a former owner, restore
 the generation abababababababababababababababab:0000000000000004-0000000000000011:1111 of the UEFI variables does not belong to the ownership record: another owner has written it
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000004-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000004-0000000000000011:1111
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000004-0000000000000011:1111
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
@@ -242,96 +273,134 @@ hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 ## a later owner
 the generation abababababababababababababababab:0000000000000006-0000000000000001:0101 of the UEFI variables does not belong to the ownership record: another owner has written it
 warning: there are newer UEFI variables than those of the ownership record. If the VM has run, on this or on another host, after this record was written, the record is an older copy, the disks are newer than it, and the saved data that it names must not be used
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000006-0000000000000001:0101
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
+note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
+hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
+
+## run, older variables, killed
+the UEFI variables in the store are older than those of the ownership record; the VM was not stopped properly, so its state cannot be verified
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was not stopped properly after its last start; no saved data
+store: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
+note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
+hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
+
+## another host
+the VM belongs to another host, or the machine ID of this host has changed
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
+store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
+note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
+hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
+
+## another store with nothing but a change
+the store has no UEFI variables that the VM could use, and without them, it would lose its keys
+warning: this can be the store of another VM, or it can have been created again. TiVisor cannot compare its numbers with the ownership record, so the record can also be an older copy
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
+store: no variables; not used yet: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:0000000000000005-000000000000000a:0a0a
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## only a part was set back, run
 only a part of the disks, the UEFI variables and the TPM was rolled back
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; set back since then: disks
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data; set back since then: disks
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## only a part was set back, restore
 only a part of the disks, the UEFI variables and the TPM was rolled back
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no answer about the variables
 the UEFI variables of the VM were not prepared
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 hint: this is a mistake of tivisor-variables, or it has another version than tivisor. The VM and its ownership record are as before. Use the same version of both, and try the same again
 
 ## a wrong answer about the variables, restore
 the generation abababababababababababababababab:0000000000000005-0000000000000001:0101 is not one that the VM may use for its UEFI variables
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 hint: this is a mistake of tivisor-variables, or it has another version than tivisor. The VM and its ownership record are as before. Use the same version of both, and try the same again
 
 ## a later owner of the TPM
 the generation abababababababababababababababab:0000000000000006-0000000000000001:0101 of the TPM does not belong to the ownership record: another owner has written it
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; TPM abababababababababababababababab:0000000000000005-0000000000000001:0101; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; TPM abababababababababababababababab:0000000000000005-0000000000000001:0101; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; TPM abababababababababababababababab:0000000000000006-0000000000000001:0101
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## a saved VM
-the last state of the VM is in the saved data SAVED-ID, with what was in its memory
+the ownership record says that the last state of the VM is in the saved data SAVED-ID, with what was in its memory
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; its last state is in the saved data SAVED-ID
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## other saved data are the last ones
-the last state of the VM is in the saved data with the ID SAVED-ID, and its disks fit to these
+the ownership record says that the last state of the VM is in the saved data with the ID SAVED-ID. If the record is right, the disks fit to those
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; its last state is in the saved data SAVED-ID
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data OTHER-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## no saved data are the last ones
-these saved data do not have the last state of the VM: it has run after they were saved, or they have been used already, or they are from another VM
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+the ownership record says that these saved data do not have the last state of the VM: it has run after they were saved, or they have been used already, or they are from another VM
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## restore, nothing to discard
 a saved VM can only be given up without a rollback if the VM keeps its UEFI variables and starts without saved data
-ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 saved data SAVED-ID: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## without variables, a saved VM
-the last state of the VM is in the saved data SAVED-ID, with what was in its memory
+the ownership record says that the last state of the VM is in the saved data SAVED-ID, with what was in its memory
 hint: to continue the VM, use tivisor restore with the directory of these saved data and --ownership-claim continues, if nobody has changed its disks since then. To give them up and start the VM without them, use --ownership-claim rolled-back: what was in the memory of the guest is then lost, as after a power cut, and these saved data cannot be used with these disks any more
+note: this is only right if the VM has not run, on any host, since the record was written. If there are newer saved data or newer disks than those that the record knows, it is an older copy, and the saved data that it names must not be used with newer disks
 
 ## without variables, other saved data are the last ones
-the last state of the VM is in the saved data with the ID SAVED-ID, and its disks fit to these
+the ownership record says that the last state of the VM is in the saved data with the ID SAVED-ID. If the record is right, the disks fit to those
 hint: to continue the VM, use tivisor restore with the directory of those saved data; for all others, it says this again and changes nothing. Only to give that state up: the memory in saved data only fits to the disks from the same moment. First set the disks back to the moment of the save, or use copies of them that were made while the VM was still stopped after the save. A copy from later does not fit if the VM has run in between. Only then, add --ownership-claim rolled-back. TiVisor cannot check whether that is true, and with other disks, the file systems of the guest can be destroyed
+note: this is only right if the VM has not run, on any host, since the record was written. If there are newer saved data or newer disks than those that the record knows, it is an older copy, and the saved data that it names must not be used with newer disks
 
 ## without variables, no saved data are the last ones
-these saved data do not have the last state of the VM: it has run after they were saved, or they have been used already, or they are from another VM
+the ownership record says that these saved data do not have the last state of the VM: it has run after they were saved, or they have been used already, or they are from another VM
 hint: the memory in saved data only fits to the disks from the same moment. First set the disks back to the moment of the save, or use copies of them that were made while the VM was still stopped after the save. A copy from later does not fit if the VM has run in between. Only then, add --ownership-claim rolled-back. TiVisor cannot check whether that is true, and with other disks, the file systems of the guest can be destroyed
 
 ## without variables, killed
-the VM was not stopped properly after its last start, so it can have run after these data were saved
+the ownership record says that the VM was not stopped properly after its last start, so it can have run after these data were saved
 hint: the memory in saved data only fits to the disks from the same moment. First set the disks back to the moment of the save, or use copies of them that were made while the VM was still stopped after the save. A copy from later does not fit if the VM has run in between. Only then, add --ownership-claim rolled-back. TiVisor cannot check whether that is true, and with other disks, the file systems of the guest can be destroyed
 
 ## without variables, the disks were set back
-the last state of the VM is in the saved data with the ID SAVED-ID, and its disks fit to these
+the ownership record says that the last state of the VM is in the saved data with the ID SAVED-ID. If the record is right, the disks fit to those
 hint: to continue the VM, use tivisor restore with the directory of those saved data; for all others, it says this again and changes nothing. Only to give that state up: the memory in saved data only fits to the disks from the same moment. First set the disks back to the moment of the save, or use copies of them that were made while the VM was still stopped after the save. A copy from later does not fit if the VM has run in between. Only then, add --ownership-claim rolled-back. TiVisor cannot check whether that is true, and with other disks, the file systems of the guest can be destroyed
+note: this is only right if the VM has not run, on any host, since the record was written. If there are newer saved data or newer disks than those that the record knows, it is an older copy, and the saved data that it names must not be used with newer disks
 
 ## without variables, nothing to discard
 a saved VM can only be given up without a rollback if the VM keeps its UEFI variables and starts without saved data

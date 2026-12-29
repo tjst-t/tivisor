@@ -369,6 +369,8 @@ pub(super) struct FoundVariables {
     /// The generation that the start would use.
     pub(super) candidate: Option<Generation>,
     pub(super) store: VariableStore,
+    /// The argument with which the user has named that process.
+    pub(super) source: String,
 }
 
 /// The record was read, and nobody has decided anything.
@@ -393,10 +395,10 @@ impl Reading {
 
     /// The message for the user if the process with the UEFI variables does not open the store for this
     /// record, for example because the store is newer. `error` tells why.
-    pub(super) fn refused_by_store(&self, error: &str) -> String {
+    pub(super) fn refused_by_store(&self, error: &str, source: &str) -> String {
         match self.current.record() {
             Some(record) => {
-                let error = hints::refused_by_store(error, record.contents());
+                let error = hints::refused_by_store(error, record.contents(), source);
                 format!("--ownership {:?}: {error}", self.path)
             }
             None => error.into(),
@@ -418,9 +420,9 @@ impl Reading {
             current,
         } = self;
         let new = GenerationId::random().map_err(|e| format!("no random number: {e}"))?;
-        let (candidate, variables) = match variables {
-            Some(found) => (found.candidate, Some(found.store)),
-            None => (None, None),
+        let (candidate, variables, source) = match variables {
+            Some(found) => (found.candidate, Some(found.store), found.source),
+            None => (None, None, String::new()),
         };
         let request = StartRequest {
             host,
@@ -442,7 +444,7 @@ impl Reading {
         let record = current.record().cloned();
         let prepared = current
             .prepare(&request)
-            .map_err(|e| refused(&path, &e, &request, record.as_ref()))?;
+            .map_err(|e| refused(&path, &e, &request, record.as_ref(), &source))?;
         // Nobody knows whether there are any (5.1).
         let loses_saved_data = prepared.start().problems.unverified && restored.is_none();
         let given = restored.map(|restored| restored.id);
@@ -462,6 +464,7 @@ impl Reading {
             prepared,
             request,
             record,
+            source,
         })
     }
 }
@@ -471,8 +474,9 @@ fn refused(
     error: &OwnershipError,
     request: &StartRequest,
     record: Option<&Record>,
+    source: &str,
 ) -> String {
-    let error = hints::describe(error, request, record);
+    let error = hints::describe(error, request, record, source);
     format!("--ownership {path:?}: {error}")
 }
 
@@ -486,6 +490,7 @@ pub(super) struct Ready {
     /// What was decided about, for the message if the variables are wrong.
     request: StartRequest,
     record: Option<Record>,
+    source: String,
 }
 
 impl Ready {
@@ -552,7 +557,8 @@ impl Ready {
     pub(super) fn set_variables(&mut self, prepared: Generation) -> Result<(), String> {
         self.prepared.set_variables(prepared).map_err(|refusal| {
             let error = OwnershipError::Refused(refusal);
-            refused(&self.path, &error, &self.request, self.record.as_ref())
+            let record = self.record.as_ref();
+            refused(&self.path, &error, &self.request, record, &self.source)
         })
     }
 
@@ -585,6 +591,7 @@ impl Ready {
             prepared,
             request: _,
             record: _,
+            source: _,
         } = self;
         match prepared.begin(&store) {
             Ok(started) => Ok(InUse {

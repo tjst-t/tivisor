@@ -118,7 +118,7 @@ Last saved VM:  91d3e07ab2c84f56a7e0c91b3d5f2846
 ```
 
 - `Usage` is `stopped`, or `in_use` if the VM runs or was not stopped properly. The record cannot tell which of these two it is.
-- `Last saved VM` is the ID of the saved data with the last state of the VM, or `none`. `tivisor saved show` prints the ID of saved data, see below.
+- `Last saved VM` is the ID of the saved data with the last state of the VM, or `none`. After an end that could not be written to the record, it can be `none` although the disks fit to saved data: `tivisor` then says `The disks still fit to`, see below. `tivisor saved show` prints the ID of saved data.
 - `Host` is `other` if the record belongs to another host, or if the machine ID of this host has changed. It is `unknown` if `tivisor` cannot use the machine ID of this host (`/etc/machine-id`).
 - `Rolled back` is only there if somebody has registered in the record that parts of the VM were set back. It names them without spaces, for example `disks,tpm`.
 - If a script reads this, it should only use the first word of a value, and ignore lines with other names. Later versions can add some.
@@ -147,6 +147,8 @@ Files:          belong together (the content of the RAM was not checked)
 | `rolled-back` | You have set the disks back to an earlier moment, for example with a snapshot | A new one, so that the guest can learn it |
 | `unknown` | You do not know it. Only for `tivisor run` | A new one |
 
+**The messages about the record tell what the record says, not what has really happened.** If somebody has set back the record, for example from a backup, it is an older copy, and `tivisor` cannot notice that. So before you follow a message, check whether there are newer saved data or newer disks of the VM than those that the record knows. If there are, do not use the saved data that it names with the newer disks: that would destroy the file systems of the guest. Look for the newest record first.
+
 **If `tivisor run` refuses because the last state is in saved data,** you have two possibilities:
 
 1. Continue the VM: `tivisor restore` with the directory of the saved data and `--ownership-claim continues`, if nobody has changed the disks since then.
@@ -154,7 +156,7 @@ Files:          belong together (the content of the RAM was not checked)
 
 **If `tivisor restore` refuses because the data do not have the last state,** the VM has run after the save, or may have done so. The message tells which. Its disks have changed since then, and the memory in the saved data does not fit to them. **First set the disks back to the moment of the save. Only then use `--ownership-claim rolled-back`.** `tivisor` believes this and cannot check it. If it is not true, the guest destroys its file systems. If you have no disks from that moment, delete the saved data and use `tivisor run`.
 
-**If the message says that the last state is in other saved data,** first look for those: `tivisor restore` with their directory and `--ownership-claim continues` continues the VM. With the wrong directory, it refuses again and changes nothing. To set the disks back for older data gives the newer state up.
+**If the message says that the last state is in other saved data,** first look for those. `tivisor saved show` prints the ID of the saved data in a directory. Then `tivisor restore` with their directory and `--ownership-claim continues` continues the VM. With the wrong directory, it refuses again and changes nothing. To set the disks back for older data gives the newer state up.
 
 **After `SIGKILL` or a power cut,** the record does not say whether the VM was saved at its end, also if `tivisor save` has succeeded before. Nobody knows then whether the VM has run after the save, so `tivisor restore` refuses. Copies of the disks from after the save are only right if they were made while the VM was still paused by the save, or had ended because of it. A copy from later does not fit if the VM has continued in between. `tivisor run --ownership-claim continues` still works: it warns, and the guest starts as after a power cut. **Saved data from after the last start of the VM are then lost,** because they do not fit to the disks any more. If you need them, copy the disks before you start the VM again, also if a service manager would do that by itself.
 

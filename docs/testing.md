@@ -36,6 +36,8 @@ scripts/build-firmware.sh      # see docs/uefi.md
 cargo test
 ```
 
+A test with an ownership record can fail once in a while with `the VM is already running or starting on this host` (`Running`), although nothing else uses it: `systemd-tmpfiles-clean.service` locks each directory in `/tmp` for a moment while it looks for old files, usually once a day. `systemctl show systemd-tmpfiles-clean.service -p ExecMainStartTimestamp` tells when that was. If it is not the same moment, look for another reason.
+
 The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` directory on a file system with direct I/O in units of 512 bytes, such as ext4 on most disks.
 
 Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.

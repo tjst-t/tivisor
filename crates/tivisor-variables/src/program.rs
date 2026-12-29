@@ -40,7 +40,7 @@ pub fn main() -> ExitCode {
                 }
             }
             Err(text) => {
-                log.write(text);
+                log.write(format_args!("the store {store:?}: {text}"));
                 ExitCode::FAILURE
             }
         },
@@ -59,7 +59,10 @@ pub fn main() -> ExitCode {
             };
             match end {
                 End::Finished => {}
-                End::NotActivated(text) | End::Lost(text) => log.write(text),
+                // The most frequent reason is a wrong path, or a file system that is not mounted.
+                End::NotActivated(text) | End::Lost(text) => {
+                    log.write(format_args!("the store {store:?}: {text}"));
+                }
             }
             ExitCode::from(code)
         }

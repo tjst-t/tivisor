@@ -27,26 +27,44 @@ const MISTAKE: &str = "this is a mistake of tivisor-variables, or it has another
                        The VM and its ownership record are as before. Use the same version of both, and \
                        try the same again";
 
-/// The message for the user. `record` is the one that was read for this start.
+/// The message for the user. `record` is the one that was read for this start, and `source` is the
+/// argument for the process with the UEFI variables, if the VM keeps them.
 pub(super) fn describe(
     error: &OwnershipError,
     request: &StartRequest,
     record: Option<&Record>,
+    source: &str,
 ) -> String {
     let OwnershipError::Refused(refusal) = error else {
         return error.to_string();
     };
     match &request.variables {
-        Some(store) => with_variables(refusal, request, store, record.map(Record::contents)),
+        Some(store) => with_variables(
+            refusal,
+            request,
+            store,
+            record.map(Record::contents),
+            source,
+        ),
         None => without_variables(refusal, request),
     }
 }
 
 /// The same if the process with the UEFI variables has refused before the record could. `error` is from
 /// that process, so nobody has checked it, and nothing here depends on it.
-pub(super) fn refused_by_store(error: &str, record: &Contents) -> String {
-    let record = of_record(record);
-    format!("{error}\nwarning: {IF_NEWER}\nownership record: {record}\nnote: {NOTE}\nhint: {STEPS}")
+pub(super) fn refused_by_store(error: &str, record: &Contents, source: &str) -> String {
+    let (record, connection) = (of_record(record), connection(source));
+    format!(
+        "{error}\nwarning: {IF_NEWER}\nownership record: {record}\n{connection}\nnote: {NOTE}\n\
+         hint: {STEPS}"
+    )
+}
+
+/// Where to look for a wrong path. This process does not know the directory of the store.
+fn connection(source: &str) -> String {
+    format!(
+        "connection: {source}. The store is the directory that this tivisor-variables was started with"
+    )
 }
 
 const IF_NEWER: &str = "if the store is newer than the ownership record, the record can be an older copy. \
@@ -58,6 +76,7 @@ fn with_variables(
     request: &StartRequest,
     store: &VariableStore,
     record: Option<&Contents>,
+    source: &str,
 ) -> String {
     let headline = match refusal {
         Refusal::NotOwner(_) => OTHER_HOST.into(),
@@ -73,6 +92,7 @@ fn with_variables(
         lines.push(format!("ownership record: {}", of_record(record)));
     }
     lines.push(format!("store: {}", of_store(request, store)));
+    lines.push(connection(source));
     if let Some(restored) = request.restored {
         let variables = variables(store.saved());
         lines.push(format!("saved data {}: {variables}", restored.id));
@@ -126,8 +146,9 @@ fn of_record(record: &Contents) -> String {
         Usage::Stopped => "; the VM was stopped",
         Usage::InUse => "; the VM was not stopped properly after its last start",
     };
-    if let Some(id) = saved_state {
-        text += &format!("; its last state is in the saved data {id}");
+    match saved_state {
+        Some(id) => text += &format!("; its last state is in the saved data {id}"),
+        None => text += "; no saved data",
     }
     if let Some(rollback) = rollback {
         let parts = [
@@ -188,17 +209,20 @@ fn without_variables(refusal: &Refusal, request: &StartRequest) -> String {
                     new directory with a record"
                 .into();
         }
-        Refusal::HasSavedState(_) => String::from(
-            "to continue the VM, use tivisor restore with the directory of these saved data and \
+        Refusal::HasSavedState(_) => {
+            String::from(
+                "to continue the VM, use tivisor restore with the directory of these saved data and \
              --ownership-claim continues, if nobody has changed its disks since then. To give them up \
              and start the VM without them, use --ownership-claim rolled-back: what was in the memory \
              of the guest is then lost, as after a power cut, and these saved data cannot be used with \
              these disks any more",
-        ),
+            ) + OLD_RECORD
+        }
         // Setting the disks back would lose this newer state.
         Refusal::NotLastState { last: Some(_), .. } => format!(
             "to continue the VM, use tivisor restore with the directory of those saved data; for all \
-             others, it says this again and changes nothing. Only to give that state up: {SET_BACK}"
+             others, it says this again and changes nothing. Only to give that state up: \
+             {SET_BACK}{OLD_RECORD}"
         ),
         Refusal::NotLastState { .. } => SET_BACK.into(),
         Refusal::CannotDiscard if request.restored.is_some() => format!(
@@ -229,6 +253,12 @@ fn without_variables(refusal: &Refusal, request: &StartRequest) -> String {
     format!("{refusal}\nhint: {hint}")
 }
 
+/// The record cannot know it if somebody has set back only the record. Nothing warns about that.
+const OLD_RECORD: &str = "\nnote: this is only right if the VM has not run, on any host, since the record was \
+                          written. If there are newer saved data or newer disks than those that the record \
+                          knows, it is an older copy, and the saved data that it names must not be used with \
+                          newer disks";
+
 /// Whoever is told to claim a rollback also reads this. `discards-saved` does not exist for VMs without
 /// `--variables-with`, and this is only for them.
 const ONCE: &str = "use --ownership-claim rolled-back for one start only, and never write it into \
@@ -248,6 +278,7 @@ mod tests {
 
     const EVERYTHING: Claim = Claim::RolledBack(Rollback::ALL);
     const OWNER: u64 = 5;
+    const SOURCE: &str = "--variables-with fd=3";
 
     fn generation(store: u8, owner: u64, sequence: u64) -> Generation {
         Generation {
@@ -358,7 +389,7 @@ mod tests {
         fn text(&self) -> String {
             let refusal = OwnershipError::Refused(self.refusal());
             let record = Record::new(self.record.clone()).unwrap();
-            describe(&refusal, &self.request, Some(&record))
+            describe(&refusal, &self.request, Some(&record), SOURCE)
         }
     }
 
@@ -532,6 +563,16 @@ mod tests {
                 .record(|contents| contents.generations.variables = some(4, 16))
                 .restores(id, some(4, 17)),
             Case::new("a later owner", Continues, some(6, 1), &[]),
+            Case::new("run, older variables, killed", Continues, some(5, 12), &[])
+                .record(|contents| contents.usage = Usage::InUse),
+            Case::new("another host", Continues, some(5, 16), &[])
+                .record(|contents| contents.owner.host = HostId::new(b"other").unwrap()),
+            Case::new(
+                "another store with nothing but a change",
+                Continues,
+                None,
+                &[generation(0xcd, 5, 10)],
+            ),
             Case::new("only a part was set back, run", Continues, some(5, 16), &[])
                 .record(|contents| contents.rollback = Some(disks)),
             Case::new(
@@ -611,11 +652,15 @@ mod tests {
 warning: if the store is newer than the ownership record, the record can be an older copy. The disks are \
 newer than it then, and the saved data that it names must not be used
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM \
-was stopped
+was stopped; no saved data
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
 note: do not start or restore this VM before you know which of its disks, store, ownership record and \
 saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the steps";
-        assert_eq!(refused_by_store("the reason", &case.record), expected);
+        assert_eq!(
+            refused_by_store("the reason", &case.record, SOURCE),
+            expected
+        );
     }
 
     fn all() -> Vec<(Case, String)> {
@@ -795,6 +840,8 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
             for shown in found.into_iter().chain(store.prepared()) {
                 assert!(next.contains(&shown.to_string()), "{shown}: {text}");
             }
+            let next = lines.next().unwrap();
+            assert!(next.starts_with("connection: --variables-with "), "{text}");
             if let Some(restored) = case.request.restored {
                 let next = lines.next().unwrap();
                 assert!(next.starts_with(&format!("saved data {}: ", restored.id)));
@@ -807,6 +854,8 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
                 Some(10 | 11) => assert_eq!(rest, [format!("hint: {MISTAKE}")]),
                 _ => assert_eq!(rest, [format!("note: {NOTE}"), format!("hint: {STEPS}")]),
             }
+            // The one argument that it names is the one that the user has given, and nothing to try.
+            let text = text.replace("connection: --variables-with", "");
             for word in [
                 "--",
                 "tivisor run",

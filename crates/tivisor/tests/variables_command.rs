@@ -817,6 +817,10 @@ fn a_refusal_has_the_warnings_and_the_facts() {
         for part in expected {
             assert!(errors.contains(part), "{part:?}: {errors}");
         }
+        assert!(
+            errors.contains("connection: --variables-with fd="),
+            "{errors}"
+        );
         assert!(errors.contains("docs/uefi-variables.md has the steps"));
     };
     let all: Vec<_> = (0..3)

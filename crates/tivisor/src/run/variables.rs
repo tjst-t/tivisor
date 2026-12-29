@@ -13,6 +13,7 @@
 //! something is as before.
 
 use std::ffi::OsStr;
+use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -80,6 +81,16 @@ pub(super) enum Arguments {
     Socket(PathBuf),
 }
 
+/// As in the command line, for messages.
+impl fmt::Display for Arguments {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Descriptor(number) => write!(f, "{NAME} fd={number}"),
+            Self::Socket(path) => write!(f, "{NAME} socket={path:?}"),
+        }
+    }
+}
+
 impl Arguments {
     /// The error is a message for the user.
     pub(super) fn parse(value: &OsStr) -> Result<Self, String> {
@@ -120,17 +131,11 @@ impl Arguments {
         is_over: impl Fn() -> bool,
         messages: &Output,
     ) -> Result<Client, String> {
-        let (socket, name) = match self {
-            Self::Descriptor(number) => {
-                let name = format!("{NAME} fd={number}");
-                (received::duplicate(inherited, *number), name)
-            }
-            Self::Socket(path) => {
-                let name = format!("{NAME} socket={path:?}");
-                (connect_patiently(path.as_os_str(), is_over), name)
-            }
+        let socket = match self {
+            Self::Descriptor(number) => received::duplicate(inherited, *number),
+            Self::Socket(path) => connect_patiently(path.as_os_str(), is_over),
         };
-        let failed = |e: io::Error| format!("cannot use {name}: {e}");
+        let failed = |e: io::Error| format!("cannot use {self}: {e}");
         let socket = socket.map_err(failed)?;
         // SAFETY: the call has no memory operand and cannot fail.
         let own_user = unsafe { libc::geteuid() };
@@ -219,17 +224,29 @@ fn peer_user(socket: &OwnedFd) -> io::Result<libc::uid_t> {
 pub(super) struct Service {
     variables: Variables,
     messages: Output,
+    /// How the user has named the other process.
+    source: String,
 }
 
 impl Service {
-    /// Creates the thread for the connection.
-    pub(super) fn start(client: Client, messages: Output) -> Result<Self, String> {
+    /// Creates the thread for the connection that `arguments` have made.
+    pub(super) fn start(
+        client: Client,
+        arguments: &Arguments,
+        messages: Output,
+    ) -> Result<Self, String> {
         let variables = Variables::start(client)
             .map_err(|e| format!("cannot start the thread for the UEFI variables: {e}"))?;
         Ok(Self {
             variables,
             messages,
+            source: arguments.to_string(),
         })
+    }
+
+    /// The argument for the other process.
+    pub(super) fn source(&self) -> &str {
+        &self.source
     }
 
     /// For the machine.
@@ -294,6 +311,7 @@ impl Service {
         Ok(FoundVariables {
             candidate: candidate.map(|candidate| candidate.generation),
             store,
+            source: self.source.clone(),
         })
     }
 
@@ -343,10 +361,11 @@ impl Service {
 }
 
 /// For a VM without a record, which is refused.
-pub(super) fn nothing_found() -> FoundVariables {
+pub(super) fn nothing_found(service: &Service) -> FoundVariables {
     FoundVariables {
         candidate: None,
         store: VariableStore::default(),
+        source: service.source.clone(),
     }
 }
 

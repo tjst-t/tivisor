@@ -316,25 +316,27 @@ impl fmt::Display for Refusal {
             ),
             Self::HasSavedState(id) => write!(
                 f,
-                "the last state of the VM is in the saved data {id}, with what was in its memory"
+                "the ownership record says that the last state of the VM is in the saved data {id}, \
+                 with what was in its memory"
             ),
             Self::NotLastState { last: Some(id), .. } => write!(
                 f,
-                "the last state of the VM is in the saved data with the ID {id}, and its disks fit \
-                 to these"
+                "the ownership record says that the last state of the VM is in the saved data with \
+                 the ID {id}. If the record is right, the disks fit to those"
             ),
             Self::NotLastState {
                 usage: Usage::InUse,
                 ..
             } => write!(
                 f,
-                "the VM was not stopped properly after its last start, so it can have run after \
-                 these data were saved"
+                "the ownership record says that the VM was not stopped properly after its last \
+                 start, so it can have run after these data were saved"
             ),
             Self::NotLastState { .. } => write!(
                 f,
-                "these saved data do not have the last state of the VM: it has run after they were \
-                 saved, or they have been used already, or they are from another VM"
+                "the ownership record says that these saved data do not have the last state of the \
+                 VM: it has run after they were saved, or they have been used already, or they are \
+                 from another VM"
             ),
             Self::UnknownDisks => {
                 write!(f, "it is not known whether the disks fit to the saved data")

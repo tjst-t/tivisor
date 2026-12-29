@@ -818,6 +818,7 @@ fn only_new_and_private_directories_get_a_store() {
         assert_eq!(output.status.code(), Some(1), "{text}");
         assert!(output.stdout.is_empty());
         assert!(text.contains(expected), "{text}");
+        assert!(text.contains(&format!("the store {store:?}: ")), "{text}");
     };
     let before = place.names();
     refuse(&place.store(), "needs an empty directory");
@@ -855,7 +856,11 @@ fn stores_that_cannot_be_used_are_refused() {
         assert_eq!(refusal.outcome, Outcome::Unchanged);
         let (code, text) = process.end();
         assert_eq!(code, 1);
-        (refusal.note.text().to_string(), text)
+        // The reason is often a wrong path. The VMM does not learn the right one.
+        assert!(text.contains(&format!("the store {store:?}: ")), "{text}");
+        let note = refusal.note.text().to_string();
+        assert!(!note.contains(store.to_str().unwrap()), "{note}");
+        (note, text)
     };
     let (place, first) = Place::with_store();
     // Empty, although the record knows variables.
