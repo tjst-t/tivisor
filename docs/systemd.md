@@ -192,7 +192,7 @@ The largest VM in the measurements had 16 GiB, so the last value is only calcula
 
 **CPU time:** `CPUQuota=` limits the vCPUs together with the threads for disks, the network and the API. With 100% for each vCPU, a guest that uses all its vCPUs and its disks gets a little less than the full vCPUs. A smaller value slows the VM down.
 
-**Threads:** `TasksMax=600` is enough for the largest VM, also with the most `io-threads`. With `--memory-allocation prepared`, there are up to 7 more threads while the RAM is allocated, before the threads of the vCPUs exist. If the limit does not allow them, fewer threads do the work.
+**Threads:** `TasksMax=1024` is enough for the largest VM, also with the most `io-threads`. If you have set a smaller limit yourself, compare it with [the number of threads](running.md#threads) that your VM needs. If the limit is too small, the VM does not start, or ends when the guest restarts.
 
 ## Other disks, and the network
 

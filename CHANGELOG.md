@@ -9,7 +9,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 **What it can do:**
 
 - Start a VM from a disk with UEFI firmware, or start a Linux kernel directly, with up to 255 vCPUs
-- Disks (virtio-blk, raw files and block devices) and network interfaces (virtio-net, connected to a tap)
+- Disks (virtio-blk, raw files and block devices) and network interfaces (virtio-net, connected to a tap). Each has a thread of its own, so a busy one does not delay the others
 - Optionally pause the VM, instead of giving the guest an error, if a write fails because the host has no space or its storage has an I/O error (`--write-errors pause`), and continue it with `tivisor resume --retry-disks`
 - Optionally let the guest give back space of a disk that it does not use any more, for example with `fstrim` (`--disk-with discard,file=FILE`)
 - Optionally let the host do more reads and writes of a disk at the same time (`--disk-with io-threads=N,file=FILE`)
@@ -26,5 +26,6 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 
 - UEFI variables are lost at every restart, and Secure Boot does not protect the VM.
 - A saved VM can only be restored by a version of TiVisor with the same format. Before you install another version, restore each saved VM.
+- If you limit the number of threads yourself, for example in a container, compare the limit with [what a VM needs](docs/running.md#threads). If you have copied an older version of the examples for systemd, change `TasksMax=600` to `TasksMax=1024`.
 - The firmware is not in the archive. `scripts/build-firmware.sh` builds it.
 - The [README](README.md) says what is missing and what was tested.

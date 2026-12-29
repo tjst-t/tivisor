@@ -80,7 +80,7 @@
 
 ### 2.4 制限を外す方法
 
-調査のために、制限を外す引数（`--isolation off`）を用意する。使うと、毎回警告を出す。外すのは 2 章の制限（引き継いだ記述子を閉じることを除く）と、`vcpu-N`、`ram`、`interrupt-timer`、`signals`、`output`、`backtraces`、`api-control`、`api-operation`、`console` の一覧である。`virtio`、`disk`、`nic`、`variables`、`api`、`api-close` の一覧は、外さない。ゲストか接続した相手のデータを直接扱い、`variables` のほかは、この設計より前から一覧があったためである（D-35）。このため、seccomp を使えないホストでは、`--isolation off` でも起動しない。用意しないと、一覧の不足で VM が終わったときに、更新を待つほかに方法がなくなる。
+調査のために、制限を外す引数（`--isolation off`）を用意する。使うと、毎回警告を出す。外すのは 2 章の制限（引き継いだ記述子を閉じることを除く）と、`vcpu-N`、`ram`、`interrupt-timer`、`signals`、`output`、`backtraces`、`api-control`、`api-operation`、`console` の一覧である。`virtio`、`virtio-nic`、`disk`、`nic`、`variables`、`api`、`api-close` の一覧は、外さない。ゲストか接続した相手のデータを直接扱い、`variables` のほかは、この設計より前から一覧があったためである（D-35）。このため、seccomp を使えないホストでは、`--isolation off` でも起動しない。用意しないと、一覧の不足で VM が終わったときに、更新を待つほかに方法がなくなる。
 
 ### 2.5 ほかのプログラムと共有する部品
 
@@ -141,7 +141,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 |---|---|
 | ディスクの追加（#34） | 管理 API で記述子を受け取る。`fcntl`（`F_GETFL`）、`lseek`、`fstat` と、直接 I/O の単位を調べる `statx` を許可する。`O_DIRECT` とロックは VMM が付ける（5.3）ので、足せる指定をした VM だけに、`fcntl` の `F_SETFL` と `F_OFD_SETLK` も許可する。いまはどちらも制限の前だけで使い、許可していない |
 | NIC の追加（#34） | 記述子と MTU を、管理 API で受け取る。いまは MTU をソケットで調べているが、制限の後はソケットを作れないためである。`ioctl` の `TUNGETIFF` と `TUNSETVNETHDRSZ` を許可する。いまは、どちらも NIC のある VM の復元だけで許可している |
-| 足した装置を処理するスレッド | 装置用のスレッドの一覧も広げられないので、新しいスレッドを作る。作るのはメインとする。スレッドは、作った側の一覧を引き継ぐので、`api-operation` が作ると、必要な呼び出しを許可できない。どのスレッドで処理するかは、#139 と合わせて決める |
+| 足した装置を処理するスレッド | 装置ごとに新しいスレッドを作る（#331）。作るのはメインとする。スレッドは、作った側の一覧を引き継ぐので、`api-operation` が作ると、必要な呼び出しを許可できない |
 | 保存（#76） | 記述子を受け取って書く。ファイルは開かない。どの VM も後から保存できるので、`--api` があれば、必要な呼び出し（4.1 の `api-operation`）を許可する |
 | 復元（#84、コマンドは #254） | 保存データのファイルは準備のときに開き、解析は制限の後に行う。状態のファイルは `SavedState::read_from_file` で読む（`pread64`）。標準ライブラリの `read` では、許可した長さを超える。コマンドでは、ディレクトリを `O_PATH` で開き、その中の 2 つのファイルを `O_NOFOLLOW` で開く。空きメモリの量も、制限の前に読む。復元する VM だけに、4.1 の呼び出しを許可する（`Uses::restore`） |
 | 直接割り当て（VFIO。#140） | 装置の記述子は、準備のときに開くか、受け取る。リセットでは開き直さない。VFIO と iommufd への `ioctl`、`KVM_IRQFD` などを、割り当てを使う VM だけで許可する。BAR のマップは準備のときに済ませるので、記述子を渡す `mmap` は足さない。**割り当てなしで起動した VM には、後から足せない。** RAM の登録は、リセットのたびに要る。固定した RAM は、`RLIMIT_MEMLOCK` に数えられる。呼び出しの一覧と、上限の扱いの案は、[第 6 回](../06-device-assignment/02-design.md)の D-52 と D-57 に書いた |
@@ -202,7 +202,8 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
 | メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`） | NIC があれば、tap を調べる `ioctl`（`TUNGETIFF`）。ディスクがあれば、内容を比べる `preadv2`（第 3 回の S-J9） |
 | `ram`（最大 7 つ。`--memory-allocation prepared` で、VM を作る間だけ） | 共通だけ。RAM の確保は `madvise` | |
-| `virtio` | `epoll_wait`、`read`（長さ 8）、`ioctl`（`KVM_SIGNAL_MSI`） | NIC があれば、tap への `readv` と `writev` |
+| `virtio`（ディスクと乱数の装置に 1 つずつ） | `epoll_wait`（自分の epoll だけ）、`ioctl`（自分の VM への `KVM_SIGNAL_MSI` だけ） | |
+| `virtio-nic`（NIC に 1 つずつ） | `virtio` と同じ | 自分の tap への `readv` と `writev` |
 | `disk` | `preadv2`、`pwritev2`、`fdatasync`（保存のためのものも。第 3 回の S-J8 と S-J9）、`fallocate` | ブロックデバイスでは `ioctl`（`BLKDISCARD`） |
 | `nic` | | `ioctl`（`TUNSETOFFLOAD`）。復元した VM では、ヘッダーの大きさを設定する `TUNSETVNETHDRSZ` も使う |
 | `variables`（UEFI の変数を保存する VM だけ） | `sendto`、`recvmsg`（通信の相手である `tivisor-variables` との接続）、`poll`、`read`（長さ 8） | |
@@ -271,7 +272,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 |---|---|
 | `vcpu-N` | VM の作成、スレッドの作成、`memfd_create`、記述子を渡す `mmap` は使えない。`KVM_RUN` を最初に調べる |
 | `interrupt-timer`、`signals`、`output`、`backtraces` | どれも短い。`output` の `write` と `poll` は、受け取り側の記述子と、1 つの記述子を期限なしで待つ形に限る |
-| `virtio`、`disk`、`nic` | 前からの一覧を使う。`nic` には、復元した VM に限り `TUNSETVNETHDRSZ` を足す（#85、#243） |
+| `virtio`、`virtio-nic`、`disk`、`nic` | 前からの一覧を使う。装置ごとにスレッドを分けたとき（#331）に、`virtio` の一覧の記述子を、その装置のものに限った（D-35）。`nic` には、復元した VM に限り `TUNSETVNETHDRSZ` を足す（#85、#243） |
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
 | `api-close`、`ram` | 共通の一覧だけ |
@@ -477,14 +478,33 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 
   - 増やした 1 本につき、最大で約 1.1 MiB だった。余裕を見て 1.25 MiB とする。
   - どの構成でも、上の式の `MemoryMax=` の中で、負荷をかけたまま保存に成功した（RAM は `prepared` で全部確保、各 1 回）。
-  - 255 vCPU、ディスク 4 台に 64 本ずつでは、524 スレッドだった。NIC は 1 個につき 1 つ増え、最大の構成（あと 26 個）でも約 550 なので、`TasksMax=600` は変えない。UEFI の変数を保存する VM では `variables` が 1 つ増えるが、この余裕に収まる。`tivisor-variables` も同じサービスで動かすなら、そのスレッドも数に入る（#344 で決める）。
+  - スレッドの数は、下の表にまとめた。
 - リセットを繰り返しても増えなかった。
+- 装置用のスレッドを装置ごとに分けても（#331）、使用量の差はばらつきに隠れた。RAM 4 GiB、16 vCPU、ディスク 28 台で、分ける前は 44.7 と 54.3 MiB、分けた後は 46.1 と 51.2 MiB だった。上の式は変えない。
 - **保存のときは、書いたファイルのページキャッシュも同じ上限に数えられる。** 保存は 64 MiB ごとに書き出しを待つので、その分が要る。RAM 2 GiB、2 vCPU、ディスク 1 台で、RAM をすべて使わせて保存すると、RAM に足した量が 64 MiB と 80 MiB のときは、保存中に VMM がメモリ不足で強制終了された。96、128、160、192、256 MiB では、それぞれ 8 回とも成功した。RAM 8 GiB、64 vCPU、28 ディスクでは、384 MiB で 4 回とも成功した。
 - `tmpfs` に保存すると、書いた分が回収されないので、上限を超える。128 MiB を足した VM が強制終了された。
 - 復元に、通常の動作より多くのメモリは要らなかった。RAM 2 GiB に 64〜256 MiB を足した 4 通りと、RAM 8 GiB、8 vCPU、ディスク 4 台に 384 MiB を足した場合に、復元と、その後の保存が成功した。
 - 入れ子の VM の中（Linux 6.12、Debian 13 の systemd 257）でも測った。RAM 1 GiB、2 vCPU、ディスク 1 台で RAM をすべて使うゲストは 26 MiB、同じ構成でディスク 2 台と NIC 1 個の Debian は 14 MiB（RAM の一部だけを使った状態）だった。前者は、上の規則の 1296 MiB で、5 回続けて保存できた。どちらも一般ユーザーでの測定と同じくらいなので、大きいほうの一般ユーザーの値から規則を決めた。
 - 測り方：`systemd-run --user` で `MemoryMax=` と `MemorySwapMax=0` を付けて起動し、`memory.current` から `memory.stat` の `file`（RAM とページキャッシュ）を引いた。スレッド数は `pids.peak` である。
 - スワップのあるホストでは測っていない。
+
+**`TasksMax=` は 1024 とする（#331）。** スレッドの数は次のとおりである。
+
+| スレッド | 数 | 最大の構成 |
+|---|---|---|
+| 固定（メイン、シリアルの出力、シグナル、API、コンソール、時計など。KVM がカーネルの中に作る 1 つを含む） | 12（管理 API を使うとき） | 12 |
+| `vcpu-N` | vCPU に 1 つ | 255 |
+| `disk` | ディスクに 8〜64、VM 全体で 256 まで | 256（4 台に 64 本ずつ） |
+| `virtio`（ディスク） | ディスクに 1 つ | 4 |
+| `virtio-nic` と `nic` | NIC に 1 つずつ | 52（NIC 26 個） |
+| `virtio`（乱数の装置） | 1 つ | 1 |
+| `variables` | UEFI の変数を保存する VM に 1 つ | 1 |
+| **合計** | | **581** |
+
+- **測った値（`pids.peak`、Linux 7.0、2026-12-29）：** 255 vCPU、ディスク 4 台に 64 本ずつ、API あり、`prepared` で 528 だった。表の計算（12＋255＋256＋4＋1）と一致する。リセットの繰り返し、保存、復元でも増えなかった。NIC と変数の分は、計算で足した。
+- **リセットで、前と次の VM のスレッドは重ならない。** 次の VM は、前の VM の I/O がすべて終わり、装置のスレッドが手放してから作るためである。書き込みを 1 回 3 秒に遅らせ、書き続けながらリセットしても増えなかった。手放した後に終わりかけている `disk` のスレッドがすべて残っていても、837 である。
+- `prepared` の手伝いのスレッド（最大 7 つ）は、vCPU と装置のスレッドがないときだけあるので、最大値は増えない。
+- 1024 は、この最大に余裕を足した値である。足りないと、VM を作れず、リセットでは VM が終わる（終了コード 3）。`tivisor-variables` も同じサービスで動かすなら、そのスレッドも数に入る（#344 で決める）。
 
 - `PrivateNetwork=yes` は、tap を開く前に使うと、ホストの tap が見えなくなる。`--nic-with …,fd=N` なら使えるが、systemd とシェルだけでは、tap を選ぶ `ioctl` を終えた記述子を作れない。起動用の部品（#174）で使う。
 

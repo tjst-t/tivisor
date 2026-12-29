@@ -120,6 +120,28 @@ The VM has a serial port, a virtio-rng for random numbers, and the disks and net
 - `--nic-with mac=MAC,mtu=MTU,fd=N` is for [a tap that is already open](#files-that-are-already-open).
 - **TiVisor does not keep a guest from sending with the MAC or IP addresses of others.** Filter that on the host, for example with nftables, if you do not trust the guest.
 
+## Threads
+
+A VM needs this number of threads:
+
+| For | Threads |
+|---|---|
+| The process itself, with `--api` | 12 |
+| Each vCPU | 1 |
+| Each disk | 1, and as many as its `io-threads` (8 by default) |
+| Each network interface | 2 |
+| The random number device, which every VM has | 1 |
+
+For example, a VM with 4 vCPUs, 2 disks and 1 network interface needs 12 + 4 + 2 × 9 + 2 + 1 = 37. The largest possible VM needs about 580. Most of them sleep if the guest does nothing.
+
+**If you limit the number of threads, allow more than that,** at least as many more as there are `io-threads`: after a restart of the guest, the old ones can take a moment to end. If a thread cannot be created, the VM does not start (exit code 1), or it ends when the guest restarts (exit code 3; with [`--failure-timeout`](management-api.md), it stays for a while, and `tivisor reset` can start it again). The message contains the name of the thread. These limits can be the reason:
+
+- `pids.max` of the cgroup or of one above it. This is `TasksMax=` with systemd and `--pids-limit` with Docker and Podman. Podman has a limit of 2048 by default.
+- `RLIMIT_NPROC` (`ulimit -u`), which counts all threads of the user on the host, not only those of this VM.
+- `kernel.threads-max` and `kernel.pid_max` for the whole host.
+
+Each thread for a device can use one CPU completely while its device is busy. To limit the CPU time of a VM, limit the whole process, for example with [`CPUQuota=`](systemd.md#limits).
+
 ## Identity of the VM
 
 Programs in the guest can read who the VM is, for example cloud-init, `dmidecode` and `/sys/class/dmi/id` (SMBIOS). `--uuid UUID` sets the UUID of the system, and `--system-serial-number TEXT` its serial number, with up to 255 printable ASCII characters and no space at the beginning or the end. Without them, the guest is told that there is none.

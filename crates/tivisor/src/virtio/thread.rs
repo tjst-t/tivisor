@@ -63,7 +63,7 @@ impl Signal {
     /// Sends the signal. This does not block, and any thread can call it with any lock.
     pub(crate) fn send(&self) {
         let one = 1u64.to_ne_bytes();
-        // This fails only if the counter is full. Then the thread wakes up anyway.
+        // This fails only if the counter is full, which needs almost 2^64 signals.
         // SAFETY: the buffer is valid for the given length.
         let _ = unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) };
     }

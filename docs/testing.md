@@ -68,6 +68,8 @@ scripts/tap-tests.sh           # needs ip, tc, unshare and setpriv
 
 The script creates the interfaces in a new network namespace, which ends with it, so the network of the host does not change. If the host does not allow user namespaces, the script says so and uses `sudo` for that step. The tests themselves run without privileges. `cargo test` never uses `sudo`. It covers most of the same code with sockets instead of a tap.
 
+`scripts/tap-tests.sh --measure ROUNDS NAME=PROGRAM...` runs no tests. In the same kind of namespace, it measures the speed of one and two interfaces with each of the programs, for example with a `tivisor` from before and after a change. This takes about a minute for each program and round.
+
 One test uses the management API with `varlinkctl` (systemd 255 or newer), which not every host has:
 
 ```sh
