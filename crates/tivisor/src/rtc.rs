@@ -80,7 +80,7 @@ fn days_before(year: i64, month: i64) -> i64 {
 }
 
 /// The year, month and day that is `days` after 1970-01-01.
-fn date(days: i64) -> (i64, i64, i64) {
+pub(crate) fn date(days: i64) -> (i64, i64, i64) {
     // This year or the next one is right, and the same holds for the month.
     let mut year = 1970 + (days * 400).div_euclid(DAYS_IN_400_YEARS) - 1;
     while days_before(year + 1, 1) <= days {

@@ -23,6 +23,7 @@ mod panics;
 mod preparation;
 mod run;
 mod save_command;
+mod saved_command;
 mod saved_files;
 mod signals;
 #[cfg(test)]
@@ -51,6 +52,8 @@ Commands:
            restore
   ownership show DIR
            Show what the record says: whether the VM was stopped, and which saved VM continues it
+  saved show DIR
+           Show the ID of a saved VM, without restoring it
   check    List the required host features and whether each one is available, and the CPU
            features that guests do not see
   help     Show this message
@@ -324,6 +327,14 @@ Arguments of terminate:
                       the disks since then.
 The command does not wait until the process of the VM has ended.
 
+saved show prints the ID of the saved VM in the directory DIR, which is the argument of restore,
+when it was saved, and whether the files state and ram belong together. The time comes from the
+clock of the host, so it does not prove which of two saves is newer. Compare the ID with the line
+Last saved VM of ownership show before you restore a VM. It does not tell whether a VM has run
+since that save, whether the disks fit to it, whether the content of the RAM is undamaged, or
+whether this host can restore it.
+It uses no disk, no network interface and no ownership record, and changes nothing.
+
 Exit codes of run and restore:
   0      The guest turned the power off, also after a signal has asked it to do that, or the
          command terminate ended the VM. A warning tells if a write to a disk still waited then,
@@ -508,6 +519,20 @@ fn main() -> ExitCode {
                 Err(e) => e,
             }
         }
+        [cmd, arg] if cmd == saved_command::NAME && is_help(arg) => return print(USAGE),
+        [cmd, rest @ ..] if cmd == saved_command::NAME => match saved_command::parse(rest) {
+            Ok(directory) => {
+                hide_from_the_vmm();
+                return match saved_command::show(&directory) {
+                    Ok(text) => print(&text),
+                    Err(e) => {
+                        print_error(&format!("error: {e}"));
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            Err(e) => e,
+        },
         [] => "a command is missing".into(),
         [cmd, ..] if cmd == "check" || cmd == "help" || is_version(cmd) => {
             format!("{cmd:?} has no arguments")

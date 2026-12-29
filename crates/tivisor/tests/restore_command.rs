@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, FileType, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -34,11 +35,14 @@ mod boot;
 mod directory;
 #[path = "common/pass.rs"]
 mod pass;
+#[path = "common/refuse.rs"]
+mod refuse;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/uefi.rs"]
 mod uefi;
 use directory::Directory;
+use refuse::refuse;
 
 /// Only for something that has gone wrong, also on a busy host.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -390,6 +394,45 @@ impl Saved {
         errors
     }
 
+    /// `tivisor saved show`: the exit code, the output and the messages. The process has no access to
+    /// KVM or a tap, and cannot lock or write a file. It ends at once in any case.
+    fn show(&self) -> (Option<i32>, String, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.args(["saved", "show"]).arg(self.path());
+        for call in [
+            libc::SYS_ioctl,
+            libc::SYS_flock,
+            libc::SYS_pwrite64,
+            libc::SYS_ftruncate,
+        ] {
+            refuse(&mut command, call, None);
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let before = self.content();
+        let mut process = Guard(command.spawn().unwrap());
+        wait_until("the command ends", || {
+            process.0.try_wait().unwrap().is_some()
+        });
+        assert!(self.content() == before);
+        let (mut output, mut errors) = (String::new(), String::new());
+        let (stdout, stderr) = (process.0.stdout.take(), process.0.stderr.take());
+        stdout.unwrap().read_to_string(&mut output).unwrap();
+        stderr.unwrap().read_to_string(&mut errors).unwrap();
+        (process.0.wait().unwrap().code(), output, errors)
+    }
+
+    #[track_caller]
+    fn is_not_shown(&self, message: &str) {
+        let (code, output, errors) = self.show();
+        assert_eq!((code, &*output), (Some(1), ""), "{message}: {errors}");
+        assert!(
+            errors.starts_with("tivisor: error: cannot ")
+                || errors.starts_with("tivisor: error: the file "),
+            "{errors}"
+        );
+        assert!(errors.contains(message), "{message}: {errors}");
+    }
+
     /// The disks and the saved data: what kind of file each is, its size, when it was changed, and
     /// what is in it. Some of the files are missing, no files, or too large to read.
     fn content(&self) -> Vec<Option<Content>> {
@@ -618,6 +661,76 @@ fn a_restored_vm_that_fails_must_not_be_restored_again() {
     assert!(errors.contains("warning: --isolation off"), "{errors}");
 }
 
+/// The ID can be compared before anything uses the files.
+#[test]
+fn saved_data_can_be_shown_without_a_restore() {
+    for (saved, start, ram) in [
+        (Saved::new(&[false]), "kernel", "64"),
+        (Saved::with_firmware(&[]), "uefi", "256"),
+    ] {
+        saved.change(|state| state.contents.clocks.real_time = 951_868_799_999_999_999);
+        let id = saved.state().id;
+        let expected = format!(
+            "Saved VM:       {id}\n\
+             Saved at:       2000-02-29T23:59:59Z\n\
+             Start:          {start}\n\
+             RAM:            {ram} MiB\n\
+             Files:          belong together (the content of the RAM was not checked)\n"
+        );
+        for _ in 0..2 {
+            assert_eq!(saved.show(), (Some(0), expected.clone(), String::new()));
+        }
+        // It is the one that a restore shows.
+        let restored = saved.restore(&[]);
+        restored
+            .errors
+            .wait_for(&format!("restored the saved VM {id}"));
+        restored.turn_off();
+    }
+}
+
+/// The files can come from an attacker, so the process that reads them has restrictions, and other
+/// processes of the user get nothing through it.
+#[test]
+fn the_process_that_shows_saved_data_has_restrictions() {
+    use std::os::unix::fs::MetadataExt;
+    let saved = Saved::new(&[]);
+    // It waits at its last step, because its output is full.
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    // SAFETY: the call has no memory operand.
+    let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+    let full = vec![b' '; usize::try_from(size).unwrap()];
+    writer.write_all(&full).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.args(["saved", "show"]).arg(saved.path());
+    command.stdout(writer);
+    let mut process = Guard(command.spawn().unwrap());
+    // It has the other end of the pipe.
+    drop(command);
+    // Every process can have some already, for example in a container.
+    let filters = |place: &Path| -> u32 {
+        let status = fs::read_to_string(place.join("status")).unwrap();
+        let count = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:"));
+        count.unwrap().trim().parse().unwrap()
+    };
+    let inherited = filters(Path::new("/proc/thread-self"));
+    let place = PathBuf::from(format!("/proc/{}", process.0.id()));
+    wait_until("the process has a filter", || {
+        assert_eq!(process.0.try_wait().unwrap(), None);
+        filters(&place) == inherited + 1
+    });
+    let status = fs::read_to_string(place.join("status")).unwrap();
+    assert!(status.contains("NoNewPrivs:\t1\n"), "{status}");
+    // The files of a process that nobody else can use belong to root.
+    assert_eq!(fs::metadata(place.join("fd")).unwrap().uid(), 0);
+    let mut output = String::new();
+    reader.read_to_string(&mut output).unwrap();
+    assert!(output.contains("Saved VM:"), "{output}");
+    assert!(process.0.wait().unwrap().success());
+}
+
 /// Whatever is wrong with the files, the process ends soon, with a reason and without damage.
 #[test]
 fn unusable_saved_data_are_refused() {
@@ -729,12 +842,14 @@ fn unusable_saved_data_are_refused() {
         };
         change(&path);
         saved.is_refused(&mut saved.command(), message);
+        saved.is_not_shown(message);
     }
     // The two files are good, but not from the same save.
     put_back();
     let other = Saved::new(&[false]);
     fs::copy(other.path().join("ram"), saved.path().join("ram")).unwrap();
     saved.is_refused(&mut saved.command(), "belongs to the saved state");
+    saved.is_not_shown("belongs to the saved state");
     saved.is_refused(&mut saved.command(), "hint: both files in the directory");
     // None of this has changed anything, so the data still work.
     put_back();

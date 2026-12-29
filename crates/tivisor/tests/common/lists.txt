@@ -324,3 +324,9 @@ recvmsg(Is(2, 0x40))
 poll(LongIs(1, 0x1))
 poll(LongIs(1, 0x2))
 read(Is(0, WAKE), LongIs(2, 0x8))
+
+[saved show]
+pread64()
+fstat()
+write(Is(0, 0x1))
+exit_group()

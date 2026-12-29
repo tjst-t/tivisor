@@ -16,6 +16,7 @@ use std::ops::Range;
 use super::SavedId;
 use super::file::{Content, Source, Target};
 use super::format::crc32;
+use crate::address_map::AddressMap;
 use crate::memory::{CheckedAllocation, GuestMemory, RamStatus};
 use crate::range_map::AddressRange;
 use crate::vm::VmError;
@@ -328,6 +329,16 @@ impl Waiting {
     fn is_enough(&self) -> bool {
         self.bytes >= SYNC_AFTER_BYTES || self.writes >= SYNC_AFTER_WRITES
     }
+}
+
+/// Checks that `file` has the RAM of the state with this ID and these addresses. The RAM itself is not
+/// read, and nobody could notice if it was changed.
+pub(super) fn check_ram(
+    addresses: &AddressMap,
+    id: SavedId,
+    file: &File,
+) -> Result<(), RamFileError> {
+    Layout::new(addresses.ram_ranges())?.check(id, file)
 }
 
 /// Prepares `ram` and copies the RAM of a saved VM from `file` to it. `ram` must be new.

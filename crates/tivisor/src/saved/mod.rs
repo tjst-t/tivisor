@@ -326,6 +326,12 @@ impl SavedState {
         Self::read_from(FromStart { file, position: 0 })
     }
 
+    /// Whether `file` is the file with the RAM of this state: its header and its length. This does not
+    /// read the RAM, so it does not find a change there.
+    pub fn check_ram(&self, file: &File) -> Result<(), RamFileError> {
+        ram::check_ram(&self.contents.configuration.addresses, self.id, file)
+    }
+
     /// Reads and checks a state that is everything until the end of `input`.
     pub fn read_from(mut input: impl Read) -> Result<Self, SavedStateError> {
         /// The length in the header can be wrong, so memory is only allocated for this much

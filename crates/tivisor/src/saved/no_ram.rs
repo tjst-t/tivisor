@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 
 use super::SavedId;
+use crate::address_map::AddressMap;
 use crate::memory::{CheckedAllocation, GuestMemory, RamStatus};
 
 /// Why the RAM was not written or read.
@@ -28,6 +29,10 @@ impl fmt::Display for RamFileError {
 }
 
 impl std::error::Error for RamFileError {}
+
+pub(super) fn check_ram(_: &AddressMap, _: SavedId, _: &File) -> Result<(), RamFileError> {
+    Err(RamFileError::Io(io::ErrorKind::Unsupported.into()))
+}
 
 pub(crate) fn read_ram(
     _: GuestMemory,

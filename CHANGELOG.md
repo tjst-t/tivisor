@@ -17,7 +17,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 - Start with files that another program has already opened: `--disk-with …,fd=N`, `--nic-with mac=MAC,mtu=MTU,fd=N`, and `/dev/fd/N` for the kernel, the initramfs and the firmware
 - Refuse an image of the firmware that cannot start in the VM, if the file that `scripts/build-firmware.sh` writes next to it says so (`--firmware-info`)
 - Restart and power off by the guest, and a serial console
-- Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice. `tivisor ownership show` prints what it says
+- Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice. `tivisor ownership show` prints what it says, and `tivisor saved show` the ID of a saved VM
 - A management API on a UNIX socket, and commands that use it
 - Isolation of the process from the host with seccomp and Landlock, without root
 - Units for systemd that run each VM as its own user

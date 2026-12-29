@@ -505,6 +505,16 @@ impl ClockState {
         ))
     }
 
+    /// [`Self::real_time`] as text, such as `2000-02-29T23:59:59Z`. The clock of the host can have been
+    /// wrong, so this does not tell which of two states is newer.
+    pub fn utc(&self) -> String {
+        // Below 2^34, so it always fits.
+        let seconds = (self.real_time / 1_000_000_000).cast_signed();
+        let (year, month, day) = crate::rtc::date(seconds / 86_400);
+        let (hour, minute, second) = (seconds / 3_600 % 24, seconds / 60 % 60, seconds % 60);
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    }
+
     /// How long the guest had been stopped when the clocks were read.
     pub(crate) fn stopped(&self) -> Duration {
         Duration::from_nanos(self.stopped)

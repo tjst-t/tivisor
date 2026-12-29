@@ -54,7 +54,7 @@ pub const MAY_BE_OLD: &str = "the VM can have run after the save. Then the files
      it has not run, do not use the files: start it from its original disks with tivisor run";
 
 /// How to use files of a save that nobody has seen the end of. The VM of that save must have ended. The
-/// warning is the first, because there is no way to only check the files.
+/// warning is the first, because `tivisor saved show` does not find out whether the VM has run.
 pub fn use_unknown_files() -> String {
     format!(
         "warning: {MAY_BE_OLD}\n\
