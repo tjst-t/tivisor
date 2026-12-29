@@ -39,7 +39,7 @@ TiVisor は、x86 の IaaS 向けの、セキュアで軽量な VMM です。KVM
 - ホストは Linux 6.12 以上。対象ゲストは `docs/spec/00-scope.md` のとおり。
 - ライセンスは Apache-2.0。
 - ほかのプログラムと共有する部品は `crates/tivisor-common` に置く（外部の依存は `libc` だけ）。システムコールの一覧を変えたら、`crates/tivisor/tests/common/lists.txt` も直す。`Allowed::common` に、1 つのプログラムだけに要る呼び出しを足さない（隔離の設計の 2.5）。
-- 保存データの形式か、ゲストから見える表を変えると、`a_change_of_the_format_is_noticed` が失敗する。記録を書き直す前に、版を上げるかを 04-saved-state.md の 1.3 で決める。リリースの版の名前が付いた `tests/saved_formats/` の中は書き直さない。
+- 保存データの形式か、ゲストから見える表を変えると、`a_change_of_the_format_is_noticed` が失敗する。記録を書き直す前に、版を上げるかを 04-saved-state.md の 1.3 で決める。リリースの版の名前が付いた `tests/saved_formats/` の中は書き直さない。名前の変更はテストの `RENAMED` に書く。リリースした後は、テスト用の例の値も変えない。
 - UEFI 変数の保存先（`crates/tivisor-variables` の `store.rs` と `directory.rs`）を変えたら、`scripts/long-tests.sh variables` と、`docs/testing.md` の停電の試験も実行する。
 - 変数の処理が使う UEFI の結果の値は、`crates/tivisor-variables/src/results.rs` だけに書き、07-variable-interface.md の 3.5 の表と一緒に変える。制限の後に使うシステムコールを足したら、`the_calls_of_the_process_are_known` も直す。ゲストの変数の名前と値は、標準エラーにも、VMM への文にも出さない。
 - 製品のスレッドは `seccomp::spawn` か `seccomp::start` で作り、使うシステムコールの一覧を渡す（D-41）。標準ライブラリや `libc` の関数で作ると clippy がエラーにする。例外は、理由を書いた `expect` で示す。

@@ -59,6 +59,26 @@ fi
 formats=crates/tivisor/tests/saved_formats
 [ -n "$draft" ] || diff -r "$formats/current" "$formats/$version" >&2 ||
     fail "$formats/$version is not a copy of $formats/current, see docs/releasing.md"
+# Nobody may change or remove the files of an earlier release whose VMs this one must restore.
+series() {
+    echo "$1" | cut -d . -f 2
+}
+earlier=$(git tag --list 'v0.*' | sed 's/^v//')
+for release in $([ -n "$draft" ] || { echo "$earlier" && ls "$formats"; } | sort -u); do
+    case $release in
+    current | "$version") continue ;;
+    esac
+    if [ ! -d "$formats/$release" ]; then
+        [ "$(series "$release")" -lt "$(($(series "$version") - 1))" ] ||
+            [ "$(series "$release")" -gt "$(series "$version")" ] ||
+            fail "$formats/$release is missing, but this version must restore what $release has saved"
+    else
+        git rev-parse --quiet --verify "refs/tags/v$release" >/dev/null ||
+            fail "there is no tag v$release for $formats/$release. If it exists, run git fetch --tags"
+        git diff --quiet "refs/tags/v$release" HEAD -- "$formats/$release" ||
+            fail "$formats/$release is not as in the release $release. Undo the change"
+    fi
+done
 commit=$(git rev-parse HEAD)
 time=$(git log -1 --format=%ct)
 

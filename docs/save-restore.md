@@ -102,11 +102,12 @@ To move a running VM to a new version of TiVisor, save it with the old version, 
 
 | The VM was saved by | It can be restored by |
 |---|---|
-| any version 0.N.x, for example 0.1.0 | every later version 0.N.x, and every version of the next series, for example 0.1.2, 0.2.0 and 0.2.3 |
+| any version 0.N.x, for example 0.1.5 | every version 0.N.x and every version of the next series, 0.(N+1).x, **if it was released later**. 0.2.0 can only restore it if 0.1.5 was released before |
 | 0.1.x | not directly by 0.3.x. Restore it with a version 0.2.x, save it again, and use that data |
 | a newer version than the one that shall restore it | not promised, even if it sometimes works |
 | a build from before the release of 0.1.0 | not promised |
 
+- The dates in the [changelog](../CHANGELOG.md) show which version was released later. `tivisor saved show DIR` shows which one has saved a VM. If a restore refuses it because of the version, the message names that version too.
 - **Save the VM before you replace the program.** The management API has no such promise yet, so a new `tivisor save` may not work with a VM that the old version still runs. If you have already replaced it, use the `tivisor` of the old version for that VM, for example from its archive.
 - **Keep the old version until the VM runs.** If the new one refuses the saved VM (exit code 1), restore it with the old one.
 - The VM keeps the hardware that it has seen from the start, also when it restarts or is saved again. To get what a new version has added, turn the guest off, and start it with `tivisor run`. A later version can drop very old hardware, and refuse these VMs. The [changelog](../CHANGELOG.md) of the series before will tell you which VMs you have to start again.
@@ -146,6 +147,7 @@ Last saved VM:  91d3e07ab2c84f56a7e0c91b3d5f2846
 ```text
 Saved VM:       91d3e07ab2c84f56a7e0c91b3d5f2846
 Saved at:       2026-12-29T11:49:05Z
+Saved by:       tivisor 0.1.0
 Start:          uefi
 RAM:            1024 MiB
 Files:          belong together (the content of the RAM was not checked)
@@ -153,6 +155,7 @@ Files:          belong together (the content of the RAM was not checked)
 
 - `Saved VM` is the ID. **Compare it before you use `tivisor restore`,** which also prints it, but does not wait for an answer.
 - `Saved at` is the time of the save in UTC, from the clock of the host that saved the VM. It only helps you to recognize the data. **It does not prove which of two saves is newer,** because the clock of a host can be wrong or can have been set back.
+- `Saved by` is the version of TiVisor that has saved the VM. [Updating TiVisor](#updating-tivisor) tells which versions can restore it.
 - `Start` is `kernel` if `tivisor restore` needs `--kernel`, and `uefi` if not.
 - The exit code is 1 if a file is missing, damaged or incomplete, or if the two files are from different saves. The command does not find a change in the content of the RAM.
 - It only reads the two files. So it does not tell whether a VM has run since the save, whether the disks fit to the data, or whether this host can restore them.

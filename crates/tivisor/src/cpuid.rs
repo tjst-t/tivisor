@@ -10,6 +10,8 @@ mod saved;
 pub(crate) use features::shown;
 pub use features::{HiddenFeature, HiddenFeatures};
 pub use saved::CpuidMismatch;
+#[cfg(test)]
+pub(crate) use saved::may_grow;
 pub(crate) use saved::{check_kept, check_saved};
 
 use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
@@ -218,7 +220,7 @@ fn is_amd(supported: &CpuId) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::address_map::AddressMap;
 
@@ -256,6 +258,72 @@ mod tests {
             leaf(0x8000_0026),
         ])
         .unwrap()
+    }
+
+    /// What TiVisor calculates, for hosts with fixed values. A restored VM has to have the same.
+    ///
+    /// The hosts have no features, so one that is shown later changes nothing here.
+    pub(crate) fn calculated() -> Vec<String> {
+        let mut lines = Vec::new();
+        for vendor in [b"GenuineIntel", b"AuthenticAMD"] {
+            let mut leaves = vec![vendor_leaf(vendor)];
+            let mut add = |function, index, [eax, ebx, ecx, edx]: [u32; 4]| {
+                let has_index = matches!(function, 0x4 | 0x7 | 0xb | 0xd | 0x8000_001d);
+                leaves.push(kvm_cpuid_entry2 {
+                    function,
+                    index,
+                    flags: u32::from(has_index) * KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+                    eax,
+                    ebx,
+                    ecx,
+                    edx,
+                    ..Default::default()
+                });
+            };
+            add(0x1, 0, [0x000a_0f11, 0xffff_ffff, 0, 0]);
+            // Data, instructions, level 2, level 3, and the end.
+            for (index, kind) in (0..).zip([0x121, 0x122, 0x143, 0x163, 0]) {
+                let eax = if kind == 0 { 0 } else { 0xfc00_0000 | kind };
+                for leaf in [0x4, 0x8000_001d] {
+                    add(leaf, index, [eax, 0x01c0_003f, 0x3f + index, 0]);
+                }
+            }
+            add(0x7, 0, [9, 0, 0, 0]);
+            for index in 0..3 {
+                add(0xb, index, [0x55, 0x55, index, 0x55]);
+            }
+            add(0xd, 0, [0x207, 0x340, 0xfff, 0]);
+            add(0xd, 1, [0, 0x240, 0, 0]);
+            add(0xd, 2, [0x100, 0x240, 0, 0]);
+            add(0xd, 9, [0x8, 0xa80, 0, 0]);
+            add(0x8000_0000, 0, [0x8000_0021, 0, 0, 0]);
+            add(0x8000_0001, 0, [0, 0, 0, 0]);
+            add(0x8000_0008, 0, [0x3034, 0, 0xffff_ffff, 0]);
+            add(0x8000_001e, 0, [0x55, 0x55, 0x55, 0]);
+            let supported = CpuId::from_entries(&leaves).unwrap();
+            for (topology, vcpu) in [
+                (Topology::one_package(1), 0),
+                (Topology::new(2, 3, 2), 11),
+                (Topology::one_package(255), 254),
+            ] {
+                let id = topology.apic_id(vcpu);
+                let mut cpuid = for_vcpu(&supported, id, &topology, true).unwrap();
+                tell_uefi_address_bits(&mut cpuid);
+                let vendor = std::str::from_utf8(vendor).unwrap();
+                let vcpus = topology.vcpus();
+                for e in cpuid.as_slice() {
+                    let registers = [e.eax, e.ebx, e.ecx, e.edx].map(|r| format!("{r:08x}"));
+                    lines.push(format!(
+                        "{vendor}, vCPU {vcpu} of {vcpus}, {:#010x}.{}: {} (flags {})",
+                        e.function,
+                        e.index,
+                        registers.join(" "),
+                        e.flags
+                    ));
+                }
+            }
+        }
+        lines
     }
 
     fn get(cpuid: &CpuId, function: u32) -> kvm_cpuid_entry2 {

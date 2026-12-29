@@ -7,7 +7,7 @@ use tivisor_common::generation::{Generation, TextError, from_hex};
 use tivisor_common::random;
 
 use super::StoreError;
-use crate::saved::format::{Item, Reader, codes, crc32, read_all, record};
+use crate::saved::format::{Item, Layout, Reader, codes, crc32, read_all, record};
 use crate::saved::{ItemError, SavedId};
 
 const MAGIC: [u8; 8] = *b"TVOWNER\0";
@@ -228,6 +228,10 @@ impl Item<ItemError> for Contents {
         contents.check().map_err(ItemError::from)?;
         Ok(contents)
     }
+
+    fn layout(layout: &mut Layout) -> String {
+        <StoredContents as Item<ItemError>>::layout(layout)
+    }
 }
 
 impl Contents {
@@ -405,6 +409,19 @@ impl Rollback {
 }
 
 impl Record {
+    /// The version of the format, and what is in it, for a comparison with older versions.
+    #[cfg(test)]
+    pub(crate) fn describe() -> (u32, Vec<String>) {
+        let mut layout = Layout::default();
+        let content = <Self as Item<ItemError>>::layout(&mut layout);
+        let first = [
+            format!("longest data: {MAX_LEN} bytes"),
+            format!("content: {content}"),
+        ];
+        let types = layout.lines().map(String::from);
+        (VERSION, first.into_iter().chain(types).collect())
+    }
+
     /// Gives the contents a new revision. Fails if no record can have them.
     pub fn new(contents: Contents) -> Result<Self, StoreError> {
         let revision = random::id()?;

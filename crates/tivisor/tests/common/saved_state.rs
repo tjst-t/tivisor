@@ -1,4 +1,7 @@
 //! A saved state with all items, without KVM.
+//!
+//! The tests in `src/saved/tests/formats.rs` compare the data of the releases with these values. So after a
+//! release, nobody may change them. For something new, add another function that starts from these.
 
 use kvm_bindings::{
     KVM_VCPUEVENT_VALID_NMI_PENDING, KVM_VCPUEVENT_VALID_PAYLOAD, KVM_VCPUEVENT_VALID_SHADOW,
@@ -9,12 +12,13 @@ use tivisor::address_map::AddressMap;
 use tivisor::clock::ClockState;
 use tivisor::interrupts::{IoapicState, Msi, PinState};
 use tivisor::msix::MsixVector;
+use tivisor::pci::PciSlot;
 use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState, PciState};
 use tivisor::power::{GeneralEventState, Pm1State, PowerState};
 use tivisor::rtc::{RtcState, Time};
 use tivisor::saved::{
     Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareImage, FirmwareState,
-    FwCfgState, ItemChecksum, VcpuConfiguration,
+    FwCfgState, ItemChecksum, SavedBy, VcpuConfiguration,
 };
 use tivisor::serial::SerialState;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
@@ -350,6 +354,7 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
     add_nic(&mut configuration, &mut pci);
     add_disk(&mut configuration, &mut pci);
     Contents {
+        saved_by: SavedBy::new("tivisor 1.2.3").unwrap(),
         configuration,
         vcpus: (0..vcpus).map(vcpu).collect(),
         clocks: clocks(vcpus),
@@ -360,6 +365,31 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
         pci,
         firmware: None,
     }
+}
+
+/// Adds a root port in slot 5, and puts all devices but the first one behind it.
+#[allow(dead_code, reason = "not all tests need it")]
+pub fn add_root_port(contents: &mut Contents) {
+    let port = DeviceSlot {
+        slot: 5.into(),
+        kind: DeviceKind::RootPort,
+    };
+    for (number, device) in (0..).zip(&mut contents.configuration.devices[1..]) {
+        let slot = PciSlot::behind_port(5, number);
+        let mut functions = contents.pci.functions.iter_mut();
+        let function = functions.find(|function| function.slot == device.slot);
+        function.unwrap().slot = slot;
+        device.slot = slot;
+    }
+    contents.configuration.devices.insert(1, port);
+    let port = PciFunctionState {
+        slot: 5.into(),
+        registers: vec![0xb1; 4096],
+        bars: [None; 6],
+        device: DeviceState::Empty,
+    };
+    // After the host bridge and the first device.
+    contents.pci.functions.insert(2, port);
 }
 
 /// The width of the addresses in [`uefi_contents`].

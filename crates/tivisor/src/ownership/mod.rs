@@ -27,7 +27,7 @@ mod record;
 mod start;
 mod steps;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod variables;
 
 pub use evidence::{Evidence, evidence};

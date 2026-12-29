@@ -164,6 +164,18 @@ fn rules(function: u32, index: u32) -> [Rule; 4] {
     }
 }
 
+/// Where a later version may show more bits than an earlier one, for EAX, EBX, ECX and EDX, and
+/// whether it may show the leaf at all if the earlier one did not. Its guests can still be restored
+/// then.
+#[cfg(test)]
+pub(crate) fn may_grow(function: u32, index: u32) -> ([u32; 4], bool) {
+    let bits = rules(function, index).map(|rule| {
+        let limits = rule.limits.iter().fold(0, |all, field| all | field);
+        rule.features | limits
+    });
+    (bits, is_optional(function, index))
+}
+
 impl Rule {
     fn accepts(&self, saved: u32, host: u32) -> bool {
         let Self {

@@ -348,7 +348,7 @@ Arguments of terminate:
 The command does not wait until the process of the VM has ended.
 
 saved show prints the ID of the saved VM in the directory DIR, which is the argument of restore,
-when it was saved, and whether the files state and ram belong together. The time comes from the
+when and by which version it was saved, and whether the files state and ram belong together. The time comes from the
 clock of the host, so it does not prove which of two saves is newer. Compare the ID with the line
 Last saved VM of ownership show before you restore a VM. It does not tell whether a VM has run
 since that save, whether the disks fit to it, whether the content of the RAM is undamaged, or

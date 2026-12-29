@@ -91,8 +91,8 @@ use crate::pci_state::{DeviceState, PartlyRecorded, PciFunctionState, PciState};
 use crate::power::PowerManagement;
 use crate::rtc::Rtc;
 use crate::saved::{
-    Configuration, Contents, MachineVersion, RamFileError, SavedId, SavedState, SavedStateError,
-    VcpuConfiguration, write_ram,
+    Configuration, Contents, MachineVersion, RamFileError, SavedBy, SavedId, SavedState,
+    SavedStateError, VcpuConfiguration, write_ram,
 };
 use crate::serial::{Serial, StoppedInput};
 use crate::smbios::SystemIdentity;
@@ -611,6 +611,7 @@ impl<'a> VmWithVcpus<'a> {
             }
         };
         let contents = Contents {
+            saved_by: SavedBy::this_program(),
             configuration: Configuration {
                 topology: source.topology,
                 vcpus: source.vcpus.clone(),

@@ -1,6 +1,6 @@
 # Changelog
 
-Before version 1.0, every version can change the arguments and the management API. The section of a version says what you have to change. Saved VMs of a version 0.N can be restored by all later versions 0.N and by all versions 0.(N+1), as [this page](docs/save-restore.md#updating-tivisor) explains. That begins with 0.1.0.
+Before version 1.0, every version can change the arguments and the management API. The section of a version says what you have to change. Saved VMs of a version 0.N can be restored by all versions 0.N and 0.(N+1) that were released later, as [this page](docs/save-restore.md#updating-tivisor) explains. That begins with 0.1.0.
 
 ## 0.1.0 (not released yet)
 
@@ -18,7 +18,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 - Refuse an image of the firmware that cannot start in the VM, if the file that `scripts/build-firmware.sh` writes next to it says so (`--firmware-info`)
 - **Experimental:** keep the UEFI variables of a VM, such as the boot order, with another process (`--variables-with`, `tivisor-variables`, `tivisor ownership create --variables`, `tivisor ownership set-variables`). There is no way yet to set the keys for Secure Boot, or to save and restore such a VM. `tivisor-variables` has to be built from the source. See [UEFI variables](docs/uefi-variables.md)
 - Restart and power off by the guest, and a serial console
-- Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice. `tivisor ownership show` prints what it says, and `tivisor saved show` the ID of a saved VM
+- Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice. `tivisor ownership show` prints what it says, and `tivisor saved show` the ID of a saved VM, and which version has saved it
 - A management API on a UNIX socket, and commands that use it
 - Isolation of the process from the host with seccomp and Landlock, without root
 - Units for systemd that run each VM as its own user

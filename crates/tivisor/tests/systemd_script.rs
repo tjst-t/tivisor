@@ -884,6 +884,8 @@ fn a_record_that_refuses_a_saved_vm() {
         let give_up = done.text.find("start-from-disk vm1").unwrap();
         assert_eq!(hint.is_some(), has_record, "{}", done.text);
         assert!(hint.is_none_or(|at| at < give_up), "{}", done.text);
+        let update = done.text.find("\"Updating TiVisor\" in docs/systemd.md");
+        assert!(update.unwrap() < give_up, "{}", done.text);
         assert_eq!(host.places(), ["saved"]);
 
         // As the documentation says: once without the record.

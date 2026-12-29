@@ -309,6 +309,7 @@ fn kvm_areas(vcpu: &VcpuState) -> Vec<AddressRange> {
 fn assert_same_state(saved: &Contents, now: &Contents, time: Duration) {
     // Names all fields, so that none can be forgotten.
     let Contents {
+        saved_by,
         configuration,
         vcpus,
         clocks,
@@ -319,6 +320,7 @@ fn assert_same_state(saved: &Contents, now: &Contents, time: Duration) {
         pci,
         firmware,
     } = now;
+    assert_eq!(*saved_by, saved.saved_by);
     assert_eq!(*configuration, saved.configuration);
     assert_eq!(*ioapic, saved.ioapic);
     assert_eq!(*power, saved.power);

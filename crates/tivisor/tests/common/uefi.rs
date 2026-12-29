@@ -59,6 +59,11 @@ pub fn empty_disk() -> Disk {
 
 /// The disk whose file `create` makes. The file has no name any more.
 pub fn disk(create: impl FnOnce(&Path)) -> Disk {
+    Disk::new(disk_file(create).into(), DiskOptions::default()).unwrap()
+}
+
+/// The open file of [`disk`].
+pub fn disk_file(create: impl FnOnce(&Path)) -> File {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("tivisor-uefi-{}-{number}", std::process::id());
@@ -68,7 +73,7 @@ pub fn disk(create: impl FnOnce(&Path)) -> Disk {
     let options = options.read(true).write(true);
     let file = options.custom_flags(libc::O_DIRECT).open(&path);
     fs::remove_file(&path).unwrap();
-    Disk::new(file.unwrap().into(), DiskOptions::default()).unwrap()
+    file.unwrap()
 }
 
 /// What the guest has written to COM1.

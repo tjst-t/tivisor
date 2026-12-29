@@ -37,7 +37,7 @@ cargo build --release
 scripts/build-firmware.sh
 ```
 
-Install them. **To install a new version while VMs exist, [read this first](#rules).**
+Install them. **To install a new version while VMs exist, [read this first](#updating-tivisor).**
 
 ```sh
 sudo install -m 755 target/release/tivisor /usr/local/bin/tivisor
@@ -165,7 +165,7 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
 ### If the VM does not continue
 
-- **`the guest has not run`, and `saved` is as before:** **if the reason is the ownership record, [read this first](#if-the-record-refuses-a-saved-vm).** Otherwise, correct the reason that the command shows, and run it again. If you cannot correct it, for example because a file is damaged, start the VM from its disk.
+- **`the guest has not run`, and `saved` is as before:** **if the reason is the ownership record, [read this first](#if-the-record-refuses-a-saved-vm).** Otherwise, correct the reason that the command shows, and run it again. **If you have installed another version of TiVisor since the save, [put the old one back](#updating-tivisor) before you give anything up.** If you cannot correct the reason, for example because a file is damaged, start the VM from its disk.
 - **`the guest has perhaps run already`:** start it from its disk. This also happens if you stop the service or the host while the VM starts. If you have interrupted `continue`, run it again before you restart the host: systemd forgets then whether the guest has run.
 - **`a save was interrupted`:** there are files with the name `.partial`, which can be the only copy of the memory of the guest. [This page](save-restore.md#saving-a-vm) tells when you can use them, and how to give them their names. Run `continue` again after that. Start from the disk only to give them up.
 
@@ -173,9 +173,37 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
 - **Never start or enable `tivisor-restore@` yourself, and do not change its `Restart=no`.** `systemctl restart` turns the VM off and does not start it again. The service first renames `saved` to `restored`, and each service refuses to start while `restored` exists. So the same data is never used twice, also if the host crashes.
 - **Do not add `ExecStartPost=`, `ExecStop=` or `ExecStopPost=` to `tivisor-restore@`,** also not through `vm.conf`, which both services use. `restored` only becomes `saved` again if the result of the service proves that the guest has not run: TiVisor has refused to restore the VM (exit codes 1 and 2), or systemd could not start it. An error in such a command looks the same.
-- **To install a new version of TiVisor, first save or stop all VMs** with `tivisor-vm save` or `systemctl stop`. Install the new files, and then continue or start the VMs. The new version can continue VMs that the version before it has saved, but an older one may not. [This page](save-restore.md#updating-tivisor) tells which versions fit together. Keep a copy of the old program until all VMs run.
 - **Do not replace `saved` or `restored` by links.** The services refuse to start then.
 - Do not save to a `tmpfs` such as `/dev/shm`. Its content counts for `MemoryMax=` until you delete it, and the host kills the VM during the save.
+
+### Updating TiVisor
+
+[This page](save-restore.md#updating-tivisor) tells which versions can continue a saved VM.
+
+1. **Save or stop all VMs with the old version:** `sudo tivisor-vm save vm1`, or `sudo systemctl stop tivisor@vm1 tivisor-restore@vm1`.
+2. **Keep the old version.** You need it if the new one refuses a saved VM:
+
+   ```sh
+   sudo mkdir -m 755 /usr/local/lib/tivisor-before-update &&
+       sudo cp -p /usr/local/bin/tivisor /usr/local/sbin/tivisor-vm \
+           /etc/systemd/system/tivisor@.service /etc/systemd/system/tivisor-restore@.service \
+           /usr/local/lib/tivisor-before-update/
+   ```
+
+   If the directory exists already, it is from an earlier update. Delete it only if no saved VM needs that version any more.
+3. [Install the new files](#set-up-a-vm), and continue or start the VMs.
+4. **If `continue` says that the guest has not run, and you cannot correct the reason, put the old version back.** Do not use `start-from-disk`, which gives the saved VM up:
+
+   ```sh
+   old=/usr/local/lib/tivisor-before-update
+   sudo install -m 755 $old/tivisor /usr/local/bin/tivisor &&
+       sudo install -m 755 $old/tivisor-vm /usr/local/sbin/tivisor-vm &&
+       sudo install -m 644 $old/tivisor@.service $old/tivisor-restore@.service /etc/systemd/system/ &&
+       sudo systemctl daemon-reload
+   ```
+
+   Then run `continue` again. VMs that the new version runs already go on. Before you save one of them, install the new version again.
+5. When all VMs run, delete `/usr/local/lib/tivisor-before-update`.
 
 ## Limits
 

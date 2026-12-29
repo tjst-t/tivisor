@@ -517,6 +517,7 @@ machine-id は、そのまま外に出さないことが求められる値なの
 |---|---|
 | `Saved VM` | 保存データの ID。`ownership show` の `Last saved VM` と同じ書き方なので、そのまま比べられる |
 | `Saved at` | 保存した時刻（UTC）。`state` に入っている、時計を読んだときのホストの時刻を使う。ホストの時計はずれたり戻ったりするので、見分けるための目安にとどめ、どちらが新しいかの根拠にはしない |
+| `Saved by` | 保存した `tivisor` の版。復元できるかの根拠にはしない（[保存データの形式](../01-vm-execution/04-saved-state.md)の 3.10） |
 | `Start` | `kernel`（復元に `--kernel` が要る）か `uefi` |
 | `RAM` | MiB の数 |
 | `Files` | `belong together`。`ram` のヘッダーと長さが `state` に合う。合わなければ、何も表示せず、終了コード 1 で終わる |

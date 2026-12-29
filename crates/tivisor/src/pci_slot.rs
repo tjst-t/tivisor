@@ -162,6 +162,24 @@ mod tests {
         }
     }
 
+    /// A new kind of place could only use values that older versions refuse.
+    #[test]
+    fn all_other_bytes_are_refused() {
+        let mut accepted = 0;
+        for first in 0..=u8::MAX {
+            let is_possible = usize::from(first & 0x7f) < SLOTS;
+            let one = read_all::<PciSlot>(&[first], 0);
+            assert_eq!(one.is_ok(), is_possible && first < 0x80, "{first:#x}");
+            for second in 0..=u8::MAX {
+                let two = read_all::<PciSlot>(&[first, second], 0);
+                let expected = is_possible && first >= 0x80 && usize::from(second) < FUNCTIONS;
+                assert_eq!(two.is_ok(), expected, "{first:#x} {second:#x}");
+                accepted += u32::from(two.is_ok());
+            }
+        }
+        assert_eq!(accepted, 32 * 8);
+    }
+
     /// The format of a VM without root ports is the same as before there were any.
     #[test]
     fn only_slots_behind_a_port_need_a_second_byte() {

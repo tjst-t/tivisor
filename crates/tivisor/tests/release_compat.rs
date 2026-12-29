@@ -193,12 +193,18 @@ impl Vm {
     fn move_to_next(&mut self) {
         let saved = self.path(&format!("saved-{}", self.moves + 1));
         let mut save = self.tivisor("save");
-        save.arg("--api").arg(self.socket()).arg(saved);
+        save.arg("--api").arg(self.socket()).arg(&saved);
         // A slow host is no reason to fail.
         save.args(["--terminate", "--timeout-seconds=600"]);
         self.run_to_end(&mut save);
         self.check_end();
+        let saved_by = programs::version(self.moves);
         self.moves += 1;
+        // The new version tells which one has saved the VM.
+        let shown = self.tivisor("saved").arg("show").arg(saved).output();
+        let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
+        let line = shown.lines().find_map(|l| l.strip_prefix("Saved by:"));
+        assert_eq!(line.map(str::trim), Some(&*saved_by), "{shown}");
         self.start();
     }
 }
@@ -240,7 +246,7 @@ fn move_to_the_new_version(with_firmware: bool) {
             .all(|(after, before)| after > before),
         "{before:?} {after:?}"
     );
-    let [old, new] = [0, 1].map(programs::version);
+    let [old, new] = [0, 1].map(programs::describe);
     println!("firmware: {with_firmware}, saved by {old}, continued by {new}");
 }
 

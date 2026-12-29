@@ -4,6 +4,7 @@
 //! for the source as it is. Each has the same files, which say how the data are made:
 //!
 //! - `layout.txt`: every section, type of machine and device in words, and all their versions
+//! - `ownership.record`: an ownership record, because a VM that uses one cannot continue without it
 //! - `direct.state`, `uefi.state`, `direct.ram`: the state of a VM that only exists here, for each type
 //!   of machine, and the start of a file with RAM. The second one does not contain its image of the
 //!   firmware
@@ -12,8 +13,11 @@
 //! cannot find.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::FileExt;
+use std::fs::OpenOptions;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{env, fs};
 
@@ -22,18 +26,32 @@ use crate::address_map::AddressMap;
 use crate::firmware::{self, Firmware};
 use crate::host::Host;
 use crate::machine::{BootSource, Config, Machine, VmState};
-use crate::pci::DeviceState;
+use crate::ownership::Record;
+use crate::pci::{DeviceState, PciRoot};
 use crate::save::SaveFiles;
 use crate::smbios::{Hardware, SerialNumber, Uuid};
-use crate::uefi::{Running, empty_disk};
+use crate::uefi::{Running, disk_file, empty_disk};
 use crate::virtio::tests::net::unused_nic;
-use crate::virtio::{BackendState, VirtioPci};
-use crate::{acpi, linux, smbios};
+use crate::virtio::{Disk, DiskOptions, VirtioPci};
+use crate::{acpi, linux, ownership, smbios};
 
 /// Setting this replaces the files in `current`.
 const STORE: &str = "TIVISOR_STORE_SAVED_FORMATS";
 const LAYOUT: &str = "layout.txt";
+const RECORD: &str = "ownership.record";
+const RECORD_TITLE: &str = "ownership record";
 const CPUID: &str = "CPUID";
+const DEVICES: &str = "devices";
+const LONGEST: &str = "longest data";
+
+/// Names that are other ones now, as (old, new). Only the names of types and fields: what they mean
+/// has to be the same. The files of the releases keep the old ones, because nobody changes these files.
+const RENAMED: &[(&str, &str)] = &[];
+
+/// The ID of the examples. All bytes are different, so that another order is noticed.
+const ID: SavedId = SavedId([
+    0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0,
+]);
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -77,7 +95,15 @@ fn describe() -> Description {
         let SectionType { kind, name, .. } = section;
         format!("section {kind}: {name}")
     });
-    all.insert("format".into(), (Some(VERSION), names.collect()));
+    let limits = [
+        format!("{LONGEST}: {} bytes", format::MAX_LEN),
+        // How it depends on the length.
+        format!("memory: {} and {}", memory_for(0), memory_for(1 << 20)),
+    ];
+    let lines = names.chain(limits).collect();
+    all.insert("format".into(), (Some(VERSION), lines));
+    let (version, lines) = Record::describe();
+    all.insert(RECORD_TITLE.into(), (Some(version), lines));
     for (section, content, layout) in &sections {
         let first = format!("content: {content}");
         let types = layout.lines().map(String::from);
@@ -95,8 +121,10 @@ fn describe() -> Description {
         "file of the RAM".into(),
         (Some(ram::VERSION), describe_ram()),
     );
-    all.insert("devices".into(), (None, describe_devices()));
+    all.insert(DEVICES.into(), (None, describe_devices()));
     all.insert(CPUID.into(), (None, describe_cpuid()));
+    let calculated = crate::cpuid::tests::calculated();
+    all.insert("CPUID that is calculated".into(), (None, calculated));
     all
 }
 
@@ -155,35 +183,88 @@ fn describe_machine(machine: MachineVersion) -> Vec<String> {
     lines
 }
 
-/// Which bits of the CPUID a guest can see, whatever the CPU of the host is.
+/// Which bits of the CPUID a guest can see, whatever the CPU of the host is, and where a later version
+/// may show more.
 fn describe_cpuid() -> Vec<String> {
-    let leaves = crate::cpuid::shown()
-        .iter()
-        .flat_map(|(leaf, subleaf, bits)| {
+    let of_vendor = |(vendor, is_amd)| {
+        let leaves = crate::cpuid::shown(is_amd).into_iter();
+        leaves.flat_map(move |(leaf, subleaf, bits)| {
+            let (more, is_optional) = crate::cpuid::may_grow(leaf, subleaf.unwrap_or(0));
             let subleaf = subleaf.map(|subleaf| format!(".{subleaf}"));
-            let name = format!("{leaf:#010x}{}", subleaf.unwrap_or_default());
-            let registers = ["EAX", "EBX", "ECX", "EDX"].into_iter().zip(bits);
-            registers.map(move |(register, bits)| format!("{name} {register}: {bits:#010x}"))
-        });
-    leaves.collect()
+            let name = format!("{vendor} {leaf:#010x}{}", subleaf.unwrap_or_default());
+            let registers = ["EAX", "EBX", "ECX", "EDX"].into_iter();
+            let registers = registers.zip(bits.into_iter().zip(more));
+            let is_new = if is_optional { ", or none" } else { "" };
+            registers.map(move |(register, (bits, more))| {
+                format!("{name} {register}: {bits:#010x}, more in {more:#010x}{is_new}")
+            })
+        })
+    };
+    [("Intel", false), ("AMD", true)]
+        .into_iter()
+        .flat_map(of_vendor)
+        .collect()
 }
 
-/// The bits that `new` does not show any more, for each register.
-fn hidden_bits(old: &[String], new: &[String]) -> Vec<String> {
-    let parse = |line: &str| {
-        let (register, bits) = line.split_once(": 0x").unwrap();
-        (
-            String::from(register),
-            u32::from_str_radix(bits, 16).unwrap(),
-        )
+/// A line of [`describe_cpuid`].
+#[derive(Clone, Copy, Default)]
+struct Shown {
+    bits: u32,
+    /// Where a VM may have had fewer.
+    more: u32,
+    /// A VM may have had nothing in the whole leaf.
+    is_optional: bool,
+}
+
+fn parse_cpuid(lines: &[String]) -> BTreeMap<&str, Shown> {
+    let number = |text: &str| u32::from_str_radix(text.strip_prefix("0x").unwrap(), 16).unwrap();
+    let parse = |line: &'_ String| -> (usize, Shown) {
+        let (register, values) = line.split_once(": ").unwrap();
+        let (bits, more) = values.split_once(", more in ").unwrap();
+        let optional = more.strip_suffix(", or none");
+        let shown = Shown {
+            bits: number(bits),
+            more: number(optional.unwrap_or(more)),
+            is_optional: optional.is_some(),
+        };
+        (register.len(), shown)
     };
-    let new: BTreeMap<_, _> = new.iter().map(|line| parse(line)).collect();
-    let hidden = old.iter().map(|line| {
-        let (register, bits) = parse(line);
-        let hidden = bits & !new.get(&register).copied().unwrap_or(0);
-        (hidden != 0).then(|| format!("  - {register}: {hidden:#010x}"))
+    let lines = lines.iter().map(|line| {
+        let (len, shown) = parse(line);
+        (&line[..len], shown)
     });
-    hidden.flatten().collect()
+    lines.collect()
+}
+
+/// Why a VM of the version `old` would be refused, although the CPU is the same.
+fn cpuid_conflicts(old: &[String], new: &[String]) -> Vec<String> {
+    let (old, new) = (parse_cpuid(old), parse_cpuid(new));
+    let registers: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+    let mut found = Vec::new();
+    for register in registers {
+        let before = old.get(register).copied();
+        let now = new.get(register).copied().unwrap_or_default();
+        let mut add = |bits: u32, what: &str| {
+            if bits != 0 {
+                found.push(format!("  - {register}: {bits:#010x} {what}"));
+            }
+        };
+        let Some(before) = before else {
+            if !now.is_optional {
+                add(now.bits & !now.more, "is new, but has to be equal");
+            }
+            continue;
+        };
+        add(before.bits & !now.bits, "is hidden now");
+        let added = now.bits & !before.bits;
+        add(added & !now.more, "is new, but has to be equal");
+        let stricter = before.more & now.bits & !now.more & !added;
+        add(stricter, "has to be equal now");
+        if before.is_optional && !now.is_optional {
+            add(now.bits, "is not optional any more");
+        }
+    }
+    found
 }
 
 fn describe_ram() -> Vec<String> {
@@ -201,16 +282,28 @@ fn describe_ram() -> Vec<String> {
     lines.collect()
 }
 
-/// The devices of a new VM. A restore refuses a device with other registers than the saved one. The
-/// features are not here: a restored device keeps those that it had, so there can be more.
+/// The devices of a new VM. A restore refuses a device with other registers than the saved one.
 fn describe_devices() -> Vec<String> {
     let boot = BootSource::Firmware(Firmware::new(vec![0xf4; Firmware::IMAGE_SIZE as usize]));
     let mut config = Config::new(Topology::one_package(1), 256 * MIB, boot, Duration::ZERO);
-    config.add_devices = Box::new(|vm, root, _| {
+    let masks = Arc::new(Mutex::new(Vec::new()));
+    let found = Arc::clone(&masks);
+    config.add_devices = Box::new(move |vm, root, _| {
         root.add(1, VirtioPci::rng(vm)?)?;
         root.add(2, VirtioPci::disk(vm, &empty_disk())?)?;
         root.add(3, VirtioPci::nic(vm, &unused_nic())?)?;
         root.add_behind_port(4, vec![VirtioPci::disk_behind_port(vm, &empty_disk())?])?;
+        let discard = DiskOptions {
+            discard: true,
+            ..DiskOptions::default()
+        };
+        root.add(5, VirtioPci::disk(vm, &disk_with(discard))?)?;
+        let read_only = DiskOptions {
+            read_only: true,
+            ..DiskOptions::default()
+        };
+        root.add(6, VirtioPci::disk(vm, &disk_with(read_only))?)?;
+        *found.lock().unwrap() = masks_of(root);
         Ok(())
     });
     let guest = Running::new(config, |config| {
@@ -237,31 +330,65 @@ fn describe_devices() -> Vec<String> {
         "virtio-net",
         "root port",
         "virtio-blk behind a root port",
+        "virtio-blk with discard",
+        "virtio-blk for reading",
         "LPC bridge",
     ];
     let functions = &contents.pci.functions;
-    assert_eq!(functions.len(), names.len());
+    let masks = masks.lock().unwrap();
+    assert_eq!((functions.len(), masks.len()), (names.len(), names.len()));
     let mut lines = Vec::new();
-    for (name, function) in names.iter().zip(functions) {
+    for ((name, function), (slot, masks)) in names.iter().zip(functions).zip(&*masks) {
+        assert_eq!(function.slot, *slot);
         let registers = crc32(&function.registers);
         let bars = function.bars.map(|bar| bar.map_or(0, |bar| bar.size));
         lines.push(format!(
-            "{name}: registers {registers:#010x}, BARs {bars:x?}"
+            "{name}: registers {registers:#010x}, {masks}, BARs {bars:x?}"
         ));
         if let DeviceState::Virtio(state) = &function.device {
             let queues: Vec<_> = state.registers.queues.iter().map(|q| q.max_size).collect();
-            let mut config = state.registers.config.clone();
-            if let BackendState::Disk(_) = state.backend {
-                // The size of the blocks, and more about them. It depends on the file system.
-                config[20..36].fill(0);
-            }
+            let config = &state.registers.config;
             let vectors = state.vectors.len();
             lines.push(format!(
                 "{name}: queues {queues:?}, {vectors} vectors, configuration {config:x?}"
             ));
+            let features = state.registers.offered_features;
+            lines.push(format!("{name}{FEATURES}{features:#018x}"));
         }
     }
     lines
+}
+
+const FEATURES: &str = ": features ";
+
+/// What the guest can change in the registers of each function.
+fn masks_of(root: &PciRoot) -> Vec<(PciSlot, String)> {
+    let functions = root.functions().map(|(slot, function)| {
+        let space = function.saveable().unwrap().config_space().lock().unwrap();
+        let (writable, cleared) = space.masks();
+        let [writable, cleared] = [writable, cleared].map(crc32);
+        (
+            slot,
+            format!("writable {writable:#010x}, cleared by ones {cleared:#010x}"),
+        )
+    });
+    functions.collect()
+}
+
+/// An empty disk with these options.
+fn disk_with(options: DiskOptions) -> Disk {
+    let mut file = disk_file(|path| File::create_new(path).unwrap().set_len(MIB).unwrap());
+    if options.read_only {
+        // It also has to be open only for reading.
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let mut open = OpenOptions::new();
+        file = open
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .unwrap();
+    }
+    Disk::new(file.into(), options).unwrap()
 }
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -276,14 +403,18 @@ fn memory_file() -> File {
 }
 
 /// The states whose data are stored.
+///
+/// **After a release, nobody may change these.** The data of the release are compared with them, byte for
+/// byte. For something new, add another example.
 fn examples() -> [(&'static str, SavedState); 2] {
     let state = |machine, contents| SavedState {
-        id: HEADER.id,
+        id: ID,
         machine,
         contents,
     };
     let direct = example::contents(3, 2, 8 * GIB);
-    let uefi = example::uefi_contents(3, 2, 8 * GIB);
+    let mut uefi = example::uefi_contents(3, 2, 8 * GIB);
+    example::add_root_port(&mut uefi);
     [
         ("direct.state", state(MachineVersion::DirectBoot3, direct)),
         ("uefi.state", state(MachineVersion::Uefi1, uefi)),
@@ -309,21 +440,49 @@ fn image_in(data: &[u8]) -> Option<std::ops::Range<usize>> {
     Some(start..start + Firmware::IMAGE_SIZE as usize)
 }
 
+/// The data without the image of the firmware, which is large and says nothing.
+fn without_image(mut data: Vec<u8>) -> Vec<u8> {
+    if let Some(image) = image_in(&data) {
+        data.drain(image);
+    }
+    data
+}
+
+/// Reverts [`without_image`] for one of the examples.
+fn with_image(mut data: Vec<u8>, example: &SavedState) -> Vec<u8> {
+    if let Some(image) = image_in(&data) {
+        let firmware = example.contents.firmware.as_ref().unwrap();
+        data.splice(image.start..image.start, firmware.image.0.iter().copied());
+    }
+    data
+}
+
 /// All files as the source makes them now.
 fn files_now(description: &Description) -> Vec<(&'static str, Vec<u8>)> {
-    let mut files = vec![(LAYOUT, to_text(description).into_bytes())];
+    let mut files = vec![
+        (LAYOUT, to_text(description).into_bytes()),
+        (RECORD, ownership::tests::example_record()),
+    ];
     for (name, state) in examples() {
-        let mut data = state.to_bytes().unwrap();
-        if let Some(image) = image_in(&data) {
-            data.drain(image);
-        }
-        files.push((name, data));
+        files.push((name, without_image(state.to_bytes().unwrap())));
         if state.machine == MachineVersion::DirectBoot3 {
             let map = &state.contents.configuration.addresses;
             files.push(("direct.ram", ram::start_of_file(map, state.id).0.into()));
         }
     }
     files
+}
+
+/// Replaces whole words.
+fn rename(text: &str, names: &[(&str, &str)]) -> String {
+    let is_end = |c: char| !c.is_alphanumeric() && c != '_';
+    let parts = text.split_inclusive(is_end).map(|part| {
+        let word = part.trim_end_matches(is_end);
+        let new = names.iter().find(|(old, _)| *old == word);
+        let new = new.map_or(word, |(_, new)| new);
+        format!("{new}{}", &part[word.len()..])
+    });
+    parts.collect()
 }
 
 /// The directories of releases, with their descriptions.
@@ -334,9 +493,72 @@ fn releases() -> Vec<(PathBuf, Description)> {
     paths.sort();
     let read = |path: PathBuf| {
         let text = fs::read_to_string(path.join(LAYOUT)).unwrap();
-        (path, from_text(&text))
+        (path, from_text(&rename(&text, RENAMED)))
     };
     paths.into_iter().map(read).collect()
+}
+
+/// The parts of a file with their versions. A part whose version is the same must have the same bytes.
+/// The first one is the file itself.
+fn parts_of<'a>(name: &str, data: &'a [u8]) -> Vec<(String, u32, &'a [u8])> {
+    let version = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    // Each kind of file has its version after eight other bytes.
+    if !name.ends_with(".state") {
+        return vec![("[the file]".into(), version(8), data)];
+    }
+    // Without the length and what comes after it.
+    let mut parts = vec![("[format]".into(), version(8), &data[..32])];
+    let mut at = HEADER_LEN;
+    while at + 4 < data.len() {
+        let kind_and_version = version(at);
+        let end = at + 8 + version(at + 4) as usize;
+        let title = format!("[section {}]", kind_and_version & 0xffff);
+        parts.push((title, kind_and_version >> 16, &data[at..end]));
+        at = end;
+    }
+    parts
+}
+
+/// What `description` cannot show: other bytes for the same example.
+fn conflicts_of_bytes(name: &str, old: &[u8], new: &[u8]) -> Vec<String> {
+    let new = parts_of(name, new);
+    let mut found = Vec::new();
+    for (title, version, data) in parts_of(name, old) {
+        let same = |(t, v, _): &&(String, u32, &[u8])| *t == title && *v == version;
+        if let Some((_, _, other)) = new.iter().find(same).filter(|(_, _, other)| *other != data) {
+            let same = data.iter().zip(*other).take_while(|(a, b)| a == b).count();
+            found.push(format!(
+                "{title} of {name} is still version {version}, but its byte {same} is another one"
+            ));
+        }
+    }
+    found
+}
+
+/// What a line is about: a type or a device.
+fn key<'a>(title: &str, line: &'a str) -> &'a str {
+    let ends: &[char] = if title == DEVICES {
+        &[':']
+    } else {
+        &[' ', ':']
+    };
+    line.split(ends).next().unwrap()
+}
+
+/// Whether both lines have the features of the same device, and `new` has all that `old` has.
+fn has_more_features(old: &str, new: &str) -> bool {
+    let parse = |line: &str| {
+        let (device, features) = line.split_once(FEATURES)?;
+        let features = features.strip_prefix("0x")?;
+        Some((
+            String::from(device),
+            u64::from_str_radix(features, 16).ok()?,
+        ))
+    };
+    let (Some((old_device, old)), Some((device, new))) = (parse(old), parse(new)) else {
+        return false;
+    };
+    old_device == device && old & !new == 0
 }
 
 /// Why data with the description `old` could be misunderstood or refused by a version with the
@@ -360,20 +582,27 @@ fn conflicts(old: &Description, new: &Description) -> Vec<String> {
             continue;
         }
         if title == CPUID {
-            let hidden = hidden_bits(lines, new_lines).join("\n");
-            if !hidden.is_empty() {
-                found.push(format!("[{title}] hides what guests have:\n{hidden}"));
+            let conflicts = cpuid_conflicts(lines, new_lines).join("\n");
+            if !conflicts.is_empty() {
+                found.push(format!("[{title}] has changed for guests:\n{conflicts}"));
             }
             continue;
         }
-        // More numbers and more devices do no harm, because older versions refuse them.
-        let first_word = |line: &str| line.split([' ', ':']).next().map(String::from);
-        let known: BTreeSet<_> = lines.iter().map(|line| first_word(line)).collect();
+        // More numbers and more devices do no harm, because older versions refuse them. A restored
+        // device only uses the features that it had, so there can be more.
+        let known: BTreeSet<_> = lines.iter().map(|line| key(title, line)).collect();
+        let has_codes = is_section || title == RECORD_TITLE;
         let is_harmless = |line: &str| {
-            let is_new = !known.contains(&first_word(line));
-            (is_section && (is_new || line.contains(" = "))) || (title == "devices" && is_new)
+            let is_new = !known.contains(key(title, line));
+            let has_more = || lines.iter().any(|old| has_more_features(old, line));
+            (has_codes && (is_new || line.contains(" = ")))
+                || (title == DEVICES && (is_new || has_more()))
         };
-        let missing = lines.iter().filter(|line| !new_lines.contains(line));
+        let has_all = |old: &String| {
+            let mut new = new_lines.iter();
+            new.any(|new| new == old || (title == DEVICES && has_more_features(old, new)))
+        };
+        let missing = lines.iter().filter(|line| !has_all(line));
         let missing = missing.map(|line| format!("  - {line}"));
         let added = new_lines.iter().filter(|line| !lines.contains(line));
         let added = added.filter(|line| !is_harmless(line));
@@ -388,8 +617,21 @@ fn conflicts(old: &Description, new: &Description) -> Vec<String> {
             ));
         }
     }
+    // Nor can a new version read data that are longer than its limit.
+    let longest = |description: &Description, title: &str| {
+        let lines = lines_of(description, title).unwrap_or_default();
+        let mut limits = lines.iter().filter_map(|l| l.strip_prefix(LONGEST));
+        let limit = limits.next().map(|limit| limit.trim_matches([':', ' ']));
+        limit.map(|limit| limit.split(' ').next().unwrap().parse::<u64>().unwrap())
+    };
+    for title in ["format", RECORD_TITLE] {
+        if longest(new, title) < longest(old, title) {
+            found.push(format!("[{title}] has a lower limit for the length"));
+        }
+    }
     // A number must not get another meaning, whatever the versions are.
     let sections = lines_of(old, "format").into_iter().flatten();
+    let sections = sections.filter(|line| line.starts_with("section "));
     let new_sections = lines_of(new, "format").unwrap_or_default();
     for section in sections {
         let (number, _) = section.split_once(": ").unwrap();
@@ -408,17 +650,35 @@ Otherwise raise the version, and keep the code that reads the old one:
 - [format]: VERSION in src/saved/format.rs
 - [file of the RAM]: VERSION in src/saved/ram.rs
 - a machine: add a new one to `MachineVersion`, and keep the old one for its VMs
+- [ownership record]: VERSION in src/ownership/record.rs
 - [devices]: there is no version. A device of an old VM has to stay as it was
-- [CPUID]: there is no version. A restore refuses a VM that has a feature which is hidden now
-If only the name of a field or type is another one, and its meaning is the same, change the name in the
-layout.txt of the releases too.
+- [CPUID] and [CPUID that is calculated]: there is no version. A restore refuses a VM that has a feature
+  which is hidden now, and one that has another value where `rules` in src/cpuid/saved.rs wants the same
+Never change the files of a release. If only the name of a field or type is another one, and its meaning is
+the same, add both names to `RENAMED` in this file. If you have changed an example, undo that, and add
+another example.
 See chapter 1.3 of docs/spec/01-vm-execution/04-saved-state.md";
 
 /// Fails if a version has stayed the same although something else has not.
 #[track_caller]
-fn agrees_with_releases(description: &Description) {
+fn agrees_with_releases(description: &Description, files: &[(&'static str, Vec<u8>)]) {
+    let examples = examples();
+    let example = |name: &str| examples.iter().find(|(other, _)| *other == name);
+    let complete = |name: &str, data: Vec<u8>| match example(name) {
+        Some((_, state)) => with_image(data, state),
+        None => data,
+    };
     for (path, old) in releases() {
-        let found = conflicts(&old, description).join("\n");
+        let mut found = conflicts(&old, description);
+        for (name, data) in files.iter().filter(|(name, _)| *name != LAYOUT) {
+            // An older release does not have every example.
+            if path.join(name).exists() {
+                let old = complete(name, fs::read(path.join(name)).unwrap());
+                let new = complete(name, data.clone());
+                found.extend(conflicts_of_bytes(name, &old, &new));
+            }
+        }
+        let found = found.join("\n");
         assert!(
             found.is_empty(),
             "{}:\n{found}\n\n{WHAT_TO_DO}",
@@ -431,10 +691,10 @@ fn agrees_with_releases(description: &Description) {
 #[test]
 fn a_change_of_the_format_is_noticed() {
     let description = describe();
-    // First, so that nobody stores a wrong description.
-    agrees_with_releases(&description);
-    let current = directory().join("current");
     let files = files_now(&description);
+    // First, so that nobody stores a wrong description.
+    agrees_with_releases(&description, &files);
+    let current = directory().join("current");
     if env::var_os(STORE).is_some() {
         fs::create_dir_all(&current).unwrap();
         for (name, content) in &files {
@@ -485,12 +745,14 @@ fn titled_lines(description: &Description) -> impl Iterator<Item = String> {
 fn the_data_of_each_release_can_be_read() {
     let paths = releases().into_iter().map(|(path, _)| path);
     for path in paths.chain([directory().join("current")]) {
+        let record = Record::from_bytes(&fs::read(path.join(RECORD)).unwrap());
+        record.unwrap_or_else(|e| panic!("{}/{RECORD}: {e}", path.display()));
         for (name, state) in examples() {
-            let mut data = fs::read(path.join(name)).unwrap();
-            if let Some(image) = image_in(&data) {
-                let firmware = state.contents.firmware.as_ref().unwrap();
-                data.splice(image.start..image.start, firmware.image.0.iter().copied());
+            if !path.join(name).exists() {
+                // The example is newer.
+                continue;
             }
+            let data = with_image(fs::read(path.join(name)).unwrap(), &state);
             let read = SavedState::from_bytes(&data).unwrap_or_else(|e| {
                 panic!(
                     "{}/{name}: {e}.\nEach release has to restore the VMs of the one before. \
@@ -537,7 +799,8 @@ fn conflicts_with_a_release_are_found() {
             |l| l[0].push('1'),
             |l| {
                 let line = l.last().unwrap();
-                let word = line.split([' ', ':']).next().unwrap();
+                l.push(format!("{}: more", key(DEVICES, line)));
+                let word = key("", l.last().unwrap()).to_string();
                 l.push(format!("{word} #99 more: u8"));
             },
         ] {
@@ -564,18 +827,68 @@ fn conflicts_with_a_release_are_found() {
         assert_eq!(conflicts(&old, &new).is_empty(), is_section, "{title}");
     }
 
-    let change_bits = |change: &dyn Fn(u32) -> u32| {
+    let set_bits = |register: &str, change: &dyn Fn(u32) -> u32| {
         with(CPUID, &|_, lines| {
-            let is_changed = |line: &&mut String| line.starts_with("0x00000001 ECX: ");
-            let line = lines.iter_mut().find(is_changed).unwrap();
-            let bits = u32::from_str_radix(&line[line.len() - 8..], 16).unwrap();
-            line.replace_range(line.len() - 8.., &format!("{:08x}", change(bits)));
+            let mut lines = lines.iter_mut();
+            let line = lines.find(|line| line.starts_with(register)).unwrap();
+            let bits = parse_cpuid(std::slice::from_ref(line))[register].bits;
+            let [old, new] = [bits, change(bits)].map(|bits| format!(": {bits:#010x},"));
+            *line = line.replace(&old, &new);
         })
     };
-    assert_eq!(change_bits(&|bits| bits | 1 << 2), [""; 0]);
-    let expected = "[CPUID] hides what guests have:\n  - 0x00000001 ECX: 0x00000001";
-    assert_eq!(change_bits(&|bits| bits & !1), [expected]);
+    let conflict = |line: &str| [format!("[CPUID] has changed for guests:\n  - {line}")];
+    let features = "Intel 0x00000001 ECX";
+    assert_eq!(set_bits(features, &|bits| bits | 1 << 2), [""; 0]);
+    assert_eq!(
+        set_bits(features, &|bits| bits & !1),
+        conflict("Intel 0x00000001 ECX: 0x00000001 is hidden now")
+    );
+    // The last two registers of this leaf have no rule.
+    assert_eq!(
+        set_bits("AMD 0x80000008 EDX", &|bits| bits | 1 << 8),
+        conflict("AMD 0x80000008 EDX: 0x00000100 is new, but has to be equal")
+    );
+    let add_leaf = |line: &str| with(CPUID, &|_, lines| lines.push(line.into()));
+    let leaf = "Intel 0x00000005 EAX: 0xffffffff, more in";
+    assert_eq!(add_leaf(&format!("{leaf} 0x00000000")).len(), 1);
+    assert_eq!(add_leaf(&format!("{leaf} 0x00000000, or none")), [""; 0]);
+    assert_eq!(add_leaf(&format!("{leaf} 0xffffffff")), [""; 0]);
+    let stricter = |lines: &mut Vec<String>| {
+        for line in lines {
+            *line = line.replace("more in 0xffffffff", "more in 0x7fffffff");
+        }
+    };
+    let found = with(CPUID, &|_, lines| stricter(lines));
+    assert!(found[0].contains("has to be equal now"), "{found:?}");
+    let found = with(CPUID, &|_, lines| {
+        for line in lines {
+            *line = line.replace(", or none", "");
+        }
+    });
+    assert!(found[0].contains("is not optional any more"), "{found:?}");
     assert_eq!(with(CPUID, &|_, lines| lines.clear()).len(), 1);
+
+    let change_line = |title: &str, start: &str, change: &dyn Fn(&str) -> String| {
+        with(title, &|version, lines| {
+            // Another version is no excuse for a lower limit.
+            *version = version.map(|version| version + 1);
+            let line = lines.iter_mut().find(|line| line.starts_with(start));
+            let line = line.unwrap();
+            *line = change(line);
+        })
+    };
+    let virtio = format!("virtio-rng{FEATURES}");
+    let set_features =
+        |features: u64| change_line(DEVICES, &virtio, &|_| format!("{virtio}{features:#018x}"));
+    assert_eq!(set_features(u64::MAX), [""; 0]);
+    assert_eq!(set_features(0).len(), 1);
+    for title in ["format", RECORD_TITLE] {
+        let set_limit =
+            |limit: u64| change_line(title, LONGEST, &|_| format!("{LONGEST}: {limit} bytes"));
+        assert_eq!(set_limit(1 << 40), [""; 0]);
+        let expected = format!("[{title}] has a lower limit for the length");
+        assert_eq!(set_limit(10), [expected]);
+    }
 
     let add = |lines: &[&str]| {
         let new = lines.iter().map(|line| String::from(*line));
@@ -598,4 +911,73 @@ fn conflicts_with_a_release_are_found() {
     assert_eq!(conflicts(&old, &new), [""; 0]);
     new.get_mut("format").unwrap().1[0] = "section 1: other".into();
     assert_eq!(conflicts(&old, &new).len(), 1);
+}
+
+/// Two bytes in another order, which no description shows.
+#[test]
+fn other_bytes_of_the_same_version_are_found() {
+    let [(name, state), _] = examples();
+    let old = state.to_bytes().unwrap();
+    assert_eq!(conflicts_of_bytes(name, &old, &old), [""; 0]);
+    let mut at = HEADER_LEN;
+    let mut number = 0;
+    while at + 4 < old.len() {
+        number += 1;
+        let len = u32::from_le_bytes(old[at + 4..at + 8].try_into().unwrap()) as usize;
+        let kind = old[at];
+        let mut new = old.clone();
+        new[at + 8 + len - 1] ^= 1;
+        let found = conflicts_of_bytes(name, &old, &new);
+        let start = format!("[section {kind}] of direct.state is still version");
+        assert!(
+            found.len() == 1 && found[0].starts_with(&start),
+            "{found:?}"
+        );
+        // With another version, the bytes can be other ones.
+        new[at + 2] += 1;
+        assert_eq!(conflicts_of_bytes(name, &old, &new), [""; 0]);
+        at += 8 + len;
+    }
+    assert_eq!(number, Contents::TYPES.len());
+    let mut new = old.clone();
+    new[16] ^= 1;
+    assert_eq!(conflicts_of_bytes(name, &old, &new).len(), 1);
+    let record = ownership::tests::example_record();
+    let mut new = record.clone();
+    new[20] ^= 1;
+    assert_eq!(conflicts_of_bytes(RECORD, &record, &new).len(), 1);
+    new[8] += 1;
+    assert_eq!(conflicts_of_bytes(RECORD, &record, &new), [""; 0]);
+}
+
+#[test]
+fn only_whole_names_are_replaced() {
+    let names = [("id", "number"), ("Old", "New")];
+    let text = "Old #1 id: u8\nOldest #2 the_id: list of Old\n[Old]\n\nid";
+    let expected = "New #1 number: u8\nOldest #2 the_id: list of New\n[New]\n\nnumber";
+    assert_eq!(rename(text, &names), expected);
+    assert_eq!(rename(text, &[]), text);
+}
+
+/// `scripts/release-compat.sh` tries the programs of the same releases. Only the last one can be missing
+/// there, because its archive has a checksum only after its commit.
+#[test]
+fn the_script_has_the_same_releases() {
+    let script = include_str!("../../../../../scripts/release-compat.sh");
+    let (_, table) = script.split_once("\nreleases='\n").unwrap();
+    let (table, _) = table.split_once('\'').unwrap();
+    let mut in_script: Vec<_> = table
+        .lines()
+        .map(|line| line.split(' ').next().unwrap().to_string())
+        .collect();
+    let paths = releases().into_iter().map(|(path, _)| path);
+    let stored: Vec<_> = paths
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
+        .collect();
+    let this = env!("CARGO_PKG_VERSION").to_string();
+    if stored.contains(&this) && !in_script.contains(&this) {
+        in_script.push(this);
+    }
+    in_script.sort();
+    assert_eq!(in_script, stored, "see docs/releasing.md");
 }

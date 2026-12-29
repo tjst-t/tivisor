@@ -98,6 +98,17 @@ fn data(contents: &[Vec<u8>]) -> Vec<u8> {
     data
 }
 
+/// The data of a record with a value in every item. After a release, nobody may change it.
+#[cfg(not(miri))]
+pub(crate) fn example_record() -> Vec<u8> {
+    let contents = Contents {
+        generation_id: std::array::from_fn(|i| 0x31 + i as u8),
+        ..full()
+    };
+    let record = Record::from_bytes(&data(&full_bytes())).unwrap();
+    record.with_contents(contents).to_bytes().unwrap()
+}
+
 #[test]
 fn the_bytes_are_as_documented() {
     let empty_bytes = [

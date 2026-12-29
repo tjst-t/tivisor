@@ -120,8 +120,8 @@ use crate::power::{PowerManagement, PowerState};
 use crate::rtc::{Rtc, RtcState};
 use crate::save::{SerialPort, Source};
 use crate::saved::{
-    Configuration, Contents, DeviceSlot, MachineVersion, RamFileError, SavedId, SavedState,
-    read_ram,
+    Configuration, Contents, DeviceSlot, MachineVersion, RamFileError, SavedBy, SavedId,
+    SavedState, read_ram,
 };
 use crate::serial::{self, Serial, SerialState};
 use crate::stop_time::StopTime;
@@ -546,6 +546,8 @@ impl PreparedVm {
             machine,
             contents:
                 Contents {
+                    // Only for people.
+                    saved_by: _,
                     configuration,
                     vcpus,
                     clocks,
@@ -1010,6 +1012,7 @@ impl CommittedVm {
         let states = states.collect::<Result<Vec<_>, _>>()?;
         let (ioapic, _) = common.interrupts.state(&moment, &states)?;
         Ok(Contents {
+            saved_by: SavedBy::this_program(),
             configuration: common.configuration.clone(),
             vcpus: states.into_iter().map(StateAtClocks::into_state).collect(),
             clocks,

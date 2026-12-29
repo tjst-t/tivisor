@@ -602,6 +602,8 @@ NO_RECORD = "no ownership record protects the VM"
 FROM_DISK = "tivisor-vm start-from-disk"
 RETRY = "--retry-disks"
 UDEV = "udevadm trigger"
+KEEP_OLD = "mkdir -m 755 /usr/local/lib/tivisor-before-update"
+OLD_BACK = "old=/usr/local/lib/tivisor-before-update"
 
 # The blocks that documented() has returned.
 used_blocks = STATE / "used"
@@ -1474,6 +1476,29 @@ def console(name):
     return process.returncode, b"".join(parts).decode(errors="replace")
 
 
+def update(vm, shell, good):
+    """Another version refuses the saved VM, and the documented way back."""
+    good(SAVE, "the VM vm1 is saved, and its service has ended")
+    good(KEEP_OLD)
+    old = Path(TIVISOR).read_bytes()
+    os.unlink(TIVISOR)
+    Path(TIVISOR).write_text("#!/bin/sh\necho 'error: this version cannot use it' >&2\nexit 1\n")
+    os.chmod(TIVISOR, 0o755)
+    code, seen = shell.run(documented(CONTINUE))
+    check("another version refuses the saved VM", code == 1 and "this version cannot use it" in seen
+          and "has not run" in seen and '"Updating TiVisor"' in seen and "saved" in places(vm), seen)
+    code, seen = shell.run(documented(KEEP_OLD))
+    check("the copy of the old version is not replaced", code != 0 and "File exists" in seen
+          and Path("/usr/local/lib/tivisor-before-update/tivisor").read_bytes() == old, seen)
+    good(OLD_BACK)
+    check("the old version is back", Path(TIVISOR).read_bytes() == old)
+    good(CONTINUE, "the saved VM is back")
+    # As at the end of the update.
+    shutil.rmtree("/usr/local/lib/tivisor-before-update")
+    for path in vm.directory.glob("old-*-restored"):
+        path.rename(STATE / f"update-{path.name}")
+
+
 def guide():
     say("== the commands of docs/systemd.md")
     # Space for another disk.
@@ -1597,6 +1622,8 @@ def guide():
     good(SAVE, "the VM vm1 is saved, and its service has ended")
     good(CONTINUE, "the saved VM is back")
     check("no data was deleted", places(vm) == ["old-TIME-restored"] * 2, places(vm))
+    time.sleep(5)
+    update(vm, shell, good)
     time.sleep(5)
     result = vm.command("power-button")
     check("tivisor power-button", result.returncode == 0, result.stderr)

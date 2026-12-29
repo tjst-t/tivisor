@@ -39,8 +39,8 @@ pub fn parse(arguments: &[OsString]) -> Result<PathBuf, String> {
 /// This opens nothing but the two files, changes nothing and takes no lock. Afterwards, the process can
 /// only print and end.
 ///
-/// The files can come from anybody, so the text only has words from here, numbers and hexadecimal
-/// digits.
+/// The files can come from anybody, so the text only has words from here, numbers, hexadecimal digits,
+/// and a short name of the program that has no special characters.
 pub fn show(directory: &Path) -> Result<String, String> {
     let failed = |e: io::Error| format!("cannot use the saved VM in {directory:?}: {e}");
     let files = SavedFiles::open(&ArgumentFile::find(directory).map_err(failed)?)?;
@@ -63,6 +63,7 @@ fn describe(state: &SavedState) -> String {
     [
         ("Saved VM:", state.id.to_string()),
         ("Saved at:", state.contents.clocks.utc()),
+        ("Saved by:", state.contents.saved_by.to_string()),
         ("Start:", start.into()),
         ("RAM:", format!("{} MiB", ram >> 20)),
         (

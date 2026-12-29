@@ -18,16 +18,16 @@ use super::{MachineVersion, SavedId};
 use crate::device_state::InvalidState;
 use crate::interrupts::IoapicStateError;
 
-const MAGIC: [u8; 8] = *b"TVSTATE\0";
+pub(super) const MAGIC: [u8; 8] = *b"TVSTATE\0";
 /// Changes whenever something changes that is not inside of a section.
 ///
 /// A test has the history of it.
-pub(super) const VERSION: u32 = 3;
+pub(super) const VERSION: u32 = 4;
 /// Magic number, version, machine, ID and length.
 pub(super) const HEADER_LEN: usize = 40;
 const CHECKSUM_LEN: usize = 4;
 /// Type, version and length.
-const SECTION_HEADER_LEN: usize = 8;
+pub(super) const SECTION_HEADER_LEN: usize = 8;
 /// No VM needs so much. 255 vCPUs need about 4 MiB, the image of the firmware 4 MiB, and the finished
 /// requests of all queues at most 24 MiB.
 pub(crate) const MAX_LEN: usize = 64 << 20;

@@ -7,7 +7,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::codec::{Error, Item, LIST_MIN_LEN, Reader, read_list, write_list};
+use crate::codec::{Error, Item, LIST_MIN_LEN, Layout, Reader, list, read_list, write_list};
 use crate::{codes, random};
 
 const MAX_HASH_LEN: usize = 64;
@@ -69,6 +69,10 @@ impl<E: From<Error>> Item<E> for StoreId {
 
     fn read(input: &mut Reader<'_>) -> Result<Self, E> {
         <[u8; 16] as Item<E>>::read(input).map(Self::from_bytes)
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        <[u8; 16] as Item<E>>::layout(layout)
     }
 }
 
@@ -139,6 +143,15 @@ impl<E: From<Error>> Item<E> for Generation {
         };
         generation.check()?;
         Ok(generation)
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        let fields = [
+            ("store", <StoreId as Item<E>>::layout(layout)),
+            ("number", <GenerationNumber as Item<E>>::layout(layout)),
+            ("hash", list(&<u8 as Item<E>>::layout(layout), MAX_HASH_LEN)),
+        ];
+        layout.record("Generation", &fields)
     }
 }
 
@@ -259,6 +272,11 @@ impl<E: From<Error>> Item<E> for GenerationNumber {
         };
         number.check()?;
         Ok(number)
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        let fields = ["owner", "sequence"].map(|name| (name, <u64 as Item<E>>::layout(layout)));
+        layout.record("GenerationNumber", &fields)
     }
 }
 

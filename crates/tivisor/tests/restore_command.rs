@@ -673,9 +673,11 @@ fn saved_data_can_be_shown_without_a_restore() {
         let expected = format!(
             "Saved VM:       {id}\n\
              Saved at:       2000-02-29T23:59:59Z\n\
+             Saved by:       {}\n\
              Start:          {start}\n\
              RAM:            {ram} MiB\n\
-             Files:          belong together (the content of the RAM was not checked)\n"
+             Files:          belong together (the content of the RAM was not checked)\n",
+            concat!("tivisor ", env!("CARGO_PKG_VERSION")),
         );
         for _ in 0..2 {
             assert_eq!(saved.show(), (Some(0), expected.clone(), String::new()));
@@ -1389,7 +1391,10 @@ fn the_user_sees_which_disk_is_in_which_slot() {
     assert!(before.contains(&expected), "{errors}");
     // Also which data these are.
     let (path, id) = (saved.path(), saved.state().id);
-    let line = format!("tivisor: the saved VM in {path:?} has the ID {id}\n");
+    let version = env!("CARGO_PKG_VERSION");
+    let line = format!(
+        "tivisor: the saved VM in {path:?} has the ID {id}, and was saved by tivisor {version}\n"
+    );
     assert!(before.contains(&line), "{errors}");
 }
 

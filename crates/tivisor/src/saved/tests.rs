@@ -141,7 +141,7 @@ fn file(sections: &[Vec<u8>]) -> Vec<u8> {
     let len = content.len() as u64 + 44;
     let mut file = [
         &b"TVSTATE\0"[..],
-        &[3, 0, 0, 0, 1, 0, 3, 0],
+        &[4, 0, 0, 0, 1, 0, 3, 0],
         &[9; 16],
         &len.to_le_bytes(),
         &content,
@@ -467,6 +467,7 @@ fn another_list_of_sections_has_another_version() {
         (1, &[1]),
         (2, &[1, 2, 3, 4, 5, 6, 7, 8]),
         (3, &[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        (4, &[10, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
     ];
     for (line, (version, _)) in (1..).zip(HISTORY) {
         assert_eq!(*version, line);
@@ -658,6 +659,7 @@ fn real_vms_can_be_saved() {
             id: HEADER.id,
             machine: HEADER.machine,
             contents: Contents {
+                saved_by: SavedBy::this_program(),
                 configuration,
                 vcpus: states.into_iter().map(|s| s.into_state()).collect(),
                 clocks,

@@ -240,6 +240,12 @@ pub struct ConfigSpace {
 }
 
 impl ConfigSpace {
+    /// Which bits the guest can write, and which it can clear.
+    #[cfg(test)]
+    pub(crate) fn masks(&self) -> (&[u8], &[u8]) {
+        (&self.writable, &self.cleared_by_ones)
+    }
+
     /// A conventional function with a header of type 0. It has no BARs, capabilities or
     /// interrupt pin (S-X5). Only the interrupt line and three bits of the command
     /// register are writable. The guest can always read those bits back, because

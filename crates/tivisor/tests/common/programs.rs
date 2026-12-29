@@ -18,11 +18,18 @@ pub fn of_move(number: u32) -> PathBuf {
     env::var_os(variable).map_or_else(default, PathBuf::from)
 }
 
-/// The version and the path of [`of_move`].
+/// What [`of_move`] prints as its version.
 pub fn version(number: u32) -> String {
-    let program = of_move(number);
-    let output = Command::new(&program).arg("--version").output().unwrap();
+    let output = Command::new(of_move(number))
+        .arg("--version")
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     let version = String::from_utf8(output.stdout).unwrap();
-    format!("{} ({})", version.trim_end(), program.display())
+    version.trim_end().into()
+}
+
+/// The version and the path of [`of_move`].
+pub fn describe(number: u32) -> String {
+    format!("{} ({})", version(number), of_move(number).display())
 }

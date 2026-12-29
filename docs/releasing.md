@@ -6,7 +6,7 @@ This page is for maintainers.
 
 - The version is in `Cargo.toml`, and `tivisor --version` shows it.
 - Before 1.0, each release is `0.N.0` if something changes for users, and `0.N.M` if it only corrects defects. [The changelog](../CHANGELOG.md) names every change for which users have to do something.
-- **Saved VMs:** every version 0.(N+1) can restore what any version 0.N has saved, and so can every later version 0.N. [Chapter 1.3 of the format](spec/01-vm-execution/04-saved-state.md) (Japanese) has the whole promise and what follows from it.
+- **Saved VMs:** every version 0.N and 0.(N+1) can restore what a version 0.N has saved that was released before it. The dates in the changelog show the order, so each section needs its date. [Chapter 1.3 of the format](spec/01-vm-execution/04-saved-state.md) (Japanese) has the whole promise and what follows from it.
 - A release `0.N.M` keeps the formats and the types of machines as they are. If that is not possible, for example to correct a security defect, the changelog says so at the top of its section. The promise still holds.
 - Before a type of machine is removed, the changelog of the series before announces it.
 
@@ -33,10 +33,10 @@ This creates two files in `.tmp/release/VERSION/`, and publishes nothing:
 ## Steps
 
 1. Set the version in `Cargo.toml`, run `cargo build` so that `Cargo.lock` has it too, and write its section in the changelog, with the date instead of `not released yet`. Before the first release, also correct the status at the top of the README. Compare what the README says about tested systems with the results.
-2. Copy the description of what this version saves, and commit it: `cp -r crates/tivisor/tests/saved_formats/current crates/tivisor/tests/saved_formats/VERSION`. From then on, `cargo test` fails if a later change would make these saved VMs unreadable. Never change this copy after the release.
+2. Copy the description of what this version saves, and commit it: `cp -r crates/tivisor/tests/saved_formats/current crates/tivisor/tests/saved_formats/VERSION`. From then on, `cargo test` fails if a later change would make these saved VMs unreadable. Never change or remove this copy after the release: `scripts/build-release.sh` compares the copies of earlier releases with their tags, so it needs all tags (`git fetch --tags`).
 3. Run [all tests](testing.md#before-a-release) with this commit. From the second release on, this includes `scripts/release-compat.sh`.
 4. Extract the archive on a fresh host without the repository, and follow the README and [Try TiVisor with Ubuntu](try-ubuntu.md) with it.
 5. Push the commit and the tag `vVERSION`, and create the release on GitHub with both files and the section of the changelog.
 6. Download both files from there, and run `sha256sum --check SHA256SUMS`.
-7. Add the version and the checksum of the archive to the table `releases` in `scripts/release-compat.sh`, and run it. It downloads the release, saves VMs with it, and continues them with the current source.
+7. Add the version and the checksum of the archive to the table `releases` in `scripts/release-compat.sh`, and run it. `cargo test` fails if this was forgotten when the version in `Cargo.toml` changes. It downloads the release, saves VMs with it, and continues them with the current source.
 8. **When the next series begins** (`Cargo.toml` changes from 0.N to 0.(N+1)), remove the versions of 0.(N-1) from that table and from `crates/tivisor/tests/saved_formats/`, and the code that only reads these.

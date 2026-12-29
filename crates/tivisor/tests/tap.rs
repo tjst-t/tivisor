@@ -601,7 +601,7 @@ fn move_often(with_firmware: bool) {
     });
     let count = server.count();
     println!("firmware: {with_firmware}, {moves} moves, {during} during one of {count} exchanges");
-    let [old, new] = [0, 1].map(programs::version);
+    let [old, new] = [0, 1].map(programs::describe);
     println!("saved by {old}, continued by {new}");
     assert!(4 * during >= moves, "{during}");
 }

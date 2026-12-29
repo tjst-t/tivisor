@@ -96,10 +96,17 @@ const LEAVES: &[(u32, Option<u32>, [u32; 4])] = &[
     (0x8000_0022, None, [1 << 0, bits(0, 3), 0, 0]),
 ];
 
-/// [`LEAVES`], for a comparison with older versions.
+/// [`LEAVES`] on a CPU of Intel or AMD, for a comparison with older versions.
 #[cfg(test)]
-pub(crate) fn shown() -> &'static [(u32, Option<u32>, [u32; 4])] {
-    LEAVES
+pub(crate) fn shown(on_amd: bool) -> Vec<(u32, Option<u32>, [u32; 4])> {
+    let mut leaves = LEAVES.to_vec();
+    for (function, index, registers) in &mut leaves {
+        if on_amd {
+            let hidden = hidden_on_amd(*function, index.unwrap_or(0));
+            *registers = std::array::from_fn(|i| registers[i] & !hidden[i]);
+        }
+    }
+    leaves
 }
 
 /// SSE3, PCLMULQDQ, MONITOR, SSSE3, FMA, CMPXCHG16B, PCID, then without a gap: SSE4.1,

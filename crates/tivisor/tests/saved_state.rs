@@ -8,12 +8,12 @@ use std::io::{self, Read, Seek};
 use std::os::fd::FromRawFd;
 
 use tivisor::address_map::{AddressMap, Region, RegionKind};
-use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState, PciSlot};
+use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciSlot};
 use tivisor::range_map::AddressRange;
 use tivisor::rtc::Time;
 use tivisor::saved::{
     Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareState, FormatError,
-    ItemChecksum, ItemError, MachineVersion, SavedId, SavedState, SavedStateError,
+    ItemChecksum, ItemError, MachineVersion, SavedBy, SavedId, SavedState, SavedStateError,
 };
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr};
@@ -82,7 +82,7 @@ fn read(data: &[u8]) -> Result<SavedState, FormatError> {
     let limit = 3 * data.len() + (1 << 20);
     assert!(peak <= limit, "{peak} bytes for {} bytes", data.len());
     result.map_err(|e| match e {
-        SavedStateError::Format(e) => e,
+        SavedStateError::Format { error, .. } => error,
         SavedStateError::Io(e) => panic!("{e}"),
     })
 }
@@ -255,10 +255,13 @@ fn the_configuration_has_the_documented_bytes() {
     content.extend(b"S/N 1");
 
     let mut data = b"TVSTATE\0".to_vec();
-    data.extend([3, 0, 0, 0, 1, 0, 3, 0]);
+    data.extend([4, 0, 0, 0, 1, 0, 3, 0]);
     let id = state.id.to_string();
     data.extend((0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
     data.extend([0; 8]);
+    data.extend([10, 0, 1, 0]);
+    u32s(&mut data, &[4 + 13, 13]);
+    data.extend(b"tivisor 1.2.3");
     data.extend([1, 0, 4, 0]);
     u32s(&mut data, &[content.len() as u32]);
     data.extend(content);
@@ -267,50 +270,10 @@ fn the_configuration_has_the_documented_bytes() {
     assert_eq!(written[40..data.len()], data[40..]);
 }
 
-/// A VM without root ports has the same data as before there were any, byte for byte, so that both
-/// versions of TiVisor can read the data of the other. The checksums are from the version before.
-#[test]
-fn without_root_ports_nothing_has_changed() {
-    let mut uefi = state(3, 4, 8 << 30);
-    uefi.machine = MachineVersion::Uefi1;
-    uefi.contents = uefi_contents(3, 4, 8 << 30);
-    for (state, expected) in [(state(3, 4, 8 << 30), 0x1187_5a72), (uefi, 0x8f4d_4c5d)] {
-        let mut data = state.to_bytes().unwrap();
-        // The random ID, and the checksum that depends on it.
-        data[16..32].fill(0);
-        data.truncate(data.len() - 4);
-        let actual = checksum(&data);
-        assert_eq!(actual, expected, "{:?}: {actual:#x}", state.machine);
-    }
-}
-
 /// The example, with a root port in slot 5 and two functions behind it.
 fn with_root_port() -> SavedState {
     let mut state = state(1, 1, 2 << 20);
-    let contents = &mut state.contents;
-    let port = PciFunctionState {
-        slot: 5.into(),
-        registers: vec![0xb1; 4096],
-        bars: [None; 6],
-        device: DeviceState::Empty,
-    };
-    let mut functions = vec![port];
-    let mut devices = vec![DeviceSlot {
-        slot: 5.into(),
-        kind: DeviceKind::RootPort,
-    }];
-    // Slot 1 stays, and the other two get behind the port.
-    let behind = contents.pci.functions.drain(2..);
-    for (number, mut function) in (0..).zip(behind) {
-        function.slot = PciSlot::behind_port(5, number);
-        functions.push(function);
-    }
-    for (number, mut device) in (0..).zip(contents.configuration.devices.drain(1..)) {
-        device.slot = PciSlot::behind_port(5, number);
-        devices.push(device);
-    }
-    contents.pci.functions.extend(functions);
-    contents.configuration.devices.extend(devices);
+    example::add_root_port(&mut state.contents);
     state
 }
 
@@ -918,9 +881,12 @@ fn the_document_lists_the_sections() {
         let name = cells.next()?.strip_prefix('`')?.strip_suffix('`')?;
         Some((kind, version, name))
     });
-    let mut rows = rows.collect::<Vec<_>>().into_iter();
+    let mut rows: Vec<_> = rows.collect();
 
-    // The numbers and versions are in the data, and the names are in the errors.
+    // The numbers and versions are in the data, and the names are in the errors. The table has the
+    // order of the numbers, but the last section is the first one in the data.
+    rows.rotate_right(1);
+    let mut rows = rows.into_iter();
     let data = small();
     let mut at = 40;
     while at < data.len() - 4 {
@@ -943,6 +909,80 @@ fn the_document_lists_the_sections() {
     assert!(text.contains(&version), "{version}");
 }
 
+/// Data of a later version show which one it was, whatever that version has changed after it.
+#[test]
+fn data_that_are_refused_show_who_saved_them() {
+    let message = |data: &[u8]| SavedState::read_from(data).unwrap_err().to_string();
+    let end = ". The VM was saved by tivisor 1.2.3";
+    let small = small();
+    // This place, and these bytes, never change.
+    assert_eq!(small[40..52], [10, 0, 1, 0, 17, 0, 0, 0, 13, 0, 0, 0]);
+    assert_eq!(&small[52..65], b"tivisor 1.2.3");
+
+    let configuration = section(&small, 1).start;
+    for (at, value) in [
+        // The version of the format, the machine, the first section and its version, and an item.
+        (8, 5),
+        (12, 9),
+        (14, 9),
+        (configuration - 8, 99),
+        (configuration - 6, 99),
+        (section(&small, 7).start + 3, 99),
+    ] {
+        let mut data = small.clone();
+        data[at] = value;
+        repair(&mut data);
+        let error = message(&data);
+        assert!(error.ends_with(end), "{at}: {error}");
+    }
+    // A later version of the format can have its length anywhere, and anything after the text.
+    let mut later = small[..65].to_vec();
+    later[8] = 5;
+    later[32..40].fill(0xff);
+    assert!(message(&later).ends_with(end));
+
+    // Nothing is said about the program if the data are damaged or no saved state.
+    let mut damaged = small.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let mut other = later.clone();
+    other[0] = 0;
+    for data in [&damaged, &other, &small[..60].to_vec()] {
+        let error = message(data);
+        assert!(!error.contains("saved by"), "{error}");
+    }
+    // The text could change what a terminal shows, or is not there.
+    for (at, value) in [
+        (40, 1),
+        (42, 2),
+        (48, 0),
+        (48, 14),
+        (48, 200),
+        (51, 255),
+        (52, 27),
+        (52, 10),
+    ] {
+        let mut data = later.clone();
+        data[at] = value;
+        let error = message(&data);
+        assert!(
+            error.contains("version 5") && !error.contains("saved by"),
+            "{at}: {error}"
+        );
+        let mut data = small.clone();
+        data[at] = value;
+        repair(&mut data);
+        assert!(!message(&data).contains("saved by"), "{at}");
+    }
+
+    let longest = "9".repeat(SavedBy::MAX_LEN);
+    for text in [&*longest, "tivisor 0.3.0-rc.1+a_b~c"] {
+        assert_eq!(SavedBy::new(text).unwrap().to_string(), text);
+    }
+    for text in ["", &*format!("{longest}9"), "a\n", "a\u{1b}[2J", "\"", "é"] {
+        assert_eq!(SavedBy::new(text), None, "{text:?}");
+    }
+}
+
 #[test]
 fn other_versions_are_named() {
     let changed = |at: usize, value: u16| {
@@ -956,7 +996,7 @@ fn other_versions_are_named() {
         error,
         FormatError::Version {
             found: 1,
-            supported: 3
+            supported: 4
         }
     );
     assert!(error.to_string().contains("version 1"), "{error}");
@@ -967,7 +1007,7 @@ fn other_versions_are_named() {
         let version = format!("version {version} of machine type 1");
         assert!(error.to_string().contains(&version), "{error}");
     }
-    let error = changed(42, 5);
+    let error = changed(section(&small(), 1).start - 6, 5);
     assert_eq!(
         error,
         FormatError::SectionVersion {
@@ -980,7 +1020,7 @@ fn other_versions_are_named() {
 
     // Another version can have its checksum and its length anywhere.
     let mut data = small();
-    data[8] = 4;
+    data[8] = 5;
     data[32..40].fill(0xff);
     assert!(matches!(read(&data), Err(FormatError::Version { .. })));
     data[0] = 0;
@@ -1074,14 +1114,15 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         wrong(&|c| is(c, list), device);
     }
 
-    // Where the values are in the section, which begins at 48.
+    // Where the values are in the section.
     let data = state(1, 1, 2 << 20).to_bytes().unwrap();
-    let regions = 48 + 12 + 4 + 4 + 28 + 4;
+    let content = section(&data, 1);
+    let cores = content.start + 4;
+    let regions = content.start + 12 + 4 + 4 + 28 + 4;
     let count = usize::from(data[regions - 4]);
     let devices = regions + 17 * count + 4;
-    let content = section(&data, 1);
     let identity = devices + 9;
-    assert_eq!(content, 48..identity + 1 + 16 + 1 + 4 + 5);
+    assert_eq!(content.end, identity + 1 + 16 + 1 + 4 + 5);
     let read_with = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut data = data.clone();
         change(&mut data);
@@ -1094,14 +1135,16 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     let value = |item| ItemError::Value(item);
     // 256 vCPUs, and a number of them that overflows.
     assert_eq!(
-        read_with(&|d| d[52..56].copy_from_slice(&256_u32.to_le_bytes())),
+        read_with(&|d| d[cores..cores + 4].copy_from_slice(&256_u32.to_le_bytes())),
         value("the topology of the vCPUs")
     );
     assert_eq!(
-        read_with(&|d| d[48..60].copy_from_slice(&[0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0])),
+        read_with(
+            &|d| d[content.start..][..12].copy_from_slice(&[0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0])
+        ),
         value("the topology of the vCPUs")
     );
-    assert_eq!(read_with(&|d| d[52] = 2), value("the number of vCPUs"));
+    assert_eq!(read_with(&|d| d[cores] = 2), value("the number of vCPUs"));
     let ranges = value("the address ranges");
     // Overlap, not aligned, no length, end after 2^64.
     assert_eq!(read_with(&|d| d[regions + 17] = 1), ranges);
@@ -1343,7 +1386,7 @@ fn read_damaged(valid: &[u8], total: usize) {
             }
             // One section has random data instead, and the others are correct.
             3 => {
-                let content = section(valid, 1 + random.below(8) as u16);
+                let content = section(valid, [1, 2, 3, 4, 5, 6, 7, 8, 10][random.below(9)]);
                 let keep = random.below(content.len() + 1);
                 let mut data = valid[..content.start + keep].to_vec();
                 for _ in 0..random.below(300) {
@@ -1356,14 +1399,15 @@ fn read_damaged(valid: &[u8], total: usize) {
             }
             // Random data after a correct header, partly with a correct section header.
             _ => {
-                let start = [0, 40, 48, 60][random.below(4)];
+                let content = section(valid, 1).start;
+                let start = [0, 40, content - 8, content, content + 12][random.below(5)];
                 let mut data = valid[..start].to_vec();
                 for _ in 0..random.below(300) {
                     data.push(random.next() as u8 & [0xff, 1][random.below(2)]);
                 }
-                if start >= 48 {
-                    let len = data.len().saturating_sub(48 + 4) as u32;
-                    data[44..48].copy_from_slice(&len.to_le_bytes());
+                if start >= content {
+                    let len = data.len().saturating_sub(content + 4) as u32;
+                    data[content - 4..content].copy_from_slice(&len.to_le_bytes());
                 }
                 data
             }

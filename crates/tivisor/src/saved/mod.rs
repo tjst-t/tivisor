@@ -21,6 +21,7 @@ mod ram;
 #[cfg(miri)]
 #[path = "no_ram.rs"]
 mod ram;
+mod saved_by;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,7 @@ pub use configuration::{Configuration, CpuidEntry, DeviceKind, DeviceSlot, VcpuC
 pub use firmware::{FirmwareImage, FirmwareState};
 pub use format::{FormatError, ItemError};
 pub use ram::RamFileError;
+pub use saved_by::SavedBy;
 
 pub use crate::fw_cfg::{FwCfgState, ItemChecksum};
 pub(crate) use ram::{read_ram, write_ram};
@@ -170,6 +172,8 @@ pub struct SavedState {
 /// The parts of a [`SavedState`]. Each is one section in the data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contents {
+    /// The program that has saved the VM. Only for people.
+    pub saved_by: SavedBy,
     /// What never changes while the VM exists.
     pub configuration: Configuration,
     /// Each vCPU, in the order of the APIC IDs.
@@ -192,7 +196,9 @@ pub struct Contents {
 
 // The document has the same list, and says what to do when it changes. Numbers of types are never
 // used again for something else.
+// The first one stays the first one, with this number and this version (`SavedBy`).
 sections!(Contents {
+    saved_by: SavedBy = 10, version 1;
     configuration: Configuration = 1, version 4;
     vcpus: Vec<VcpuState> [MAX_VCPUS] = 2, version 1;
     clocks: ClockState = 3, version 2;
@@ -210,14 +216,24 @@ pub enum SavedStateError {
     /// The file could not be read or written.
     Io(io::Error),
     /// The data are wrong.
-    Format(FormatError),
+    Format {
+        /// What is wrong.
+        error: FormatError,
+        /// The program that has saved the VM, if the reason can be that it is another version. The
+        /// data can be damaged, so this is not certain.
+        saved_by: Option<SavedBy>,
+    },
 }
 
 impl fmt::Display for SavedStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "cannot access the saved state: {e}"),
-            Self::Format(e) => e.fmt(f),
+            Self::Format {
+                error,
+                saved_by: Some(saved_by),
+            } => write!(f, "{error}. The VM was saved by {saved_by}"),
+            Self::Format { error, .. } => error.fmt(f),
         }
     }
 }
@@ -231,8 +247,37 @@ impl From<io::Error> for SavedStateError {
 }
 
 impl From<FormatError> for SavedStateError {
-    fn from(e: FormatError) -> Self {
-        Self::Format(e)
+    fn from(error: FormatError) -> Self {
+        Self::Format {
+            error,
+            saved_by: None,
+        }
+    }
+}
+
+impl SavedStateError {
+    /// The error for data that begin with `start`.
+    fn with_program(error: FormatError, start: &[u8]) -> Self {
+        let can_be_another_version = match error {
+            FormatError::Version { .. }
+            | FormatError::Machine { .. }
+            | FormatError::UnknownSection(_)
+            | FormatError::MissingSection(_)
+            | FormatError::SectionVersion { .. }
+            // For example a kind of device that this version does not know.
+            | FormatError::Section { .. } => true,
+            FormatError::NotSavedState
+            | FormatError::Length(_)
+            | FormatError::Truncated
+            | FormatError::ExtraData
+            | FormatError::Checksum
+            | FormatError::DuplicateSection(_) => false,
+        };
+        let saved_by = can_be_another_version.then(|| SavedBy::find(start));
+        Self::Format {
+            error,
+            saved_by: saved_by.flatten(),
+        }
     }
 }
 
@@ -274,6 +319,8 @@ impl SavedState {
             result.map_err(wrong(section))
         };
         let Contents {
+            // Nothing depends on the version, on purpose.
+            saved_by: _,
             configuration,
             vcpus,
             clocks,
@@ -351,7 +398,15 @@ impl SavedState {
             _ => SavedStateError::Io(e),
         })?;
         let start = data.first_chunk().ok_or(FormatError::Truncated)?;
-        let (_, len) = Header::read(start)?;
+        let (_, len) = match Header::read(start) {
+            Ok(header) => header,
+            Err(error) => {
+                // This is only for the message, so a failure to read more does not matter.
+                let more = (SavedBy::MAX_END - HEADER_LEN) as u64;
+                let _ = input.take(more).read_to_end(&mut data);
+                return Err(SavedStateError::with_program(error, &data));
+            }
+        };
         while data.len() < len {
             let step = STEP.min(len - data.len());
             data.reserve_exact(step);
@@ -362,6 +417,6 @@ impl SavedState {
         if input.take(1).read_to_end(&mut Vec::new())? != 0 {
             return Err(FormatError::ExtraData.into());
         }
-        Ok(Self::from_bytes(&data)?)
+        Self::from_bytes(&data).map_err(|error| SavedStateError::with_program(error, &data))
     }
 }

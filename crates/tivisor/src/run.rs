@@ -1233,7 +1233,11 @@ fn create(
             let state = saved::read_state(files, limit, &arguments.boot, &disk_slots, &nic_slots)?;
             // Before the record can refuse them. So the user can compare the ID with another message.
             let (directory, id) = (&saved.directory, state.id);
-            messages.message(&format!("the saved VM in {directory:?} has the ID {id}"));
+            // The version helps if anything after this refuses the VM.
+            let saved_by = &state.contents.saved_by;
+            messages.message(&format!(
+                "the saved VM in {directory:?} has the ID {id}, and was saved by {saved_by}"
+            ));
             let restored = RestoredFrom {
                 id: state.id,
                 keeps_generation_id: saved.keeps_generation_id,
