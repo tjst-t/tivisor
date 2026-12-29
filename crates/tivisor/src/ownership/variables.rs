@@ -68,12 +68,18 @@ impl VariableStore {
         self
     }
 
-    pub(super) fn prepared(&self) -> &[Generation] {
+    /// See [`Self::new`].
+    pub fn prepared(&self) -> &[Generation] {
         &self.prepared
     }
 
-    #[cfg(not(miri))]
-    pub(super) fn saved(&self) -> Option<&Generation> {
+    /// See [`Self::with_newest`].
+    pub fn newest(&self) -> Option<&Generation> {
+        self.newest.as_ref()
+    }
+
+    /// See [`Self::with_saved`].
+    pub fn saved(&self) -> Option<&Generation> {
         self.saved.as_ref()
     }
 

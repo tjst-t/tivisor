@@ -197,38 +197,18 @@ pub struct OtherStore {
     pub owner: u64,
 }
 
-/// For a text about a generation that may not exist.
-struct OrNone<'a>(&'a Option<Generation>);
-
-impl fmt::Display for OrNone<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Some(generation) => generation.fmt(f),
-            None => write!(f, "none"),
-        }
-    }
-}
-
-fn write_unused(f: &mut fmt::Formatter<'_>, prepared: &[Generation]) -> fmt::Result {
-    for generation in prepared {
-        write!(f, "; no VM has used {generation} yet")?;
-    }
-    Ok(())
-}
-
-/// All of them, so that whoever has to choose sees what gets lost.
+/// How the UEFI variables that were found differ from those of the record.
 impl fmt::Display for UnclearVariables {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let recorded = OrNone(&self.recorded);
-        let found = OrNone(&self.found);
-        write!(
-            f,
-            "The ownership record has {recorded}. The store reports {found} for this start"
-        )?;
-        if let Some(newest) = &self.newest {
-            write!(f, "; its newest complete one is {newest}")?;
-        }
-        write_unused(f, &self.prepared)
+        let number = |generation: &Option<Generation>| generation.as_ref().map(|g| g.number);
+        let how = match number(&self.found).cmp(&number(&self.recorded)) {
+            Ordering::Less => "are older than those of the ownership record",
+            Ordering::Equal => {
+                "have the same number as those of the ownership record, but another content"
+            }
+            Ordering::Greater => "are newer than those of the ownership record",
+        };
+        write!(f, "the UEFI variables in the store {how}")
     }
 }
 
@@ -325,19 +305,7 @@ impl fmt::Display for Refusal {
                  prepared for it"
             ),
             Self::OtherStore(other) => {
-                let OtherStore {
-                    kind,
-                    recorded,
-                    found,
-                    prepared,
-                    ..
-                } = &**other;
-                write!(
-                    f,
-                    "this is not the store of the VM for {kind}: the ownership record has the \
-                     generation {recorded}, but the store reports {found}"
-                )?;
-                write_unused(f, prepared)
+                write!(f, "this is not the store of the VM for {}", other.kind)
             }
             Self::ForeignGeneration {
                 kind, generation, ..
@@ -376,31 +344,23 @@ impl fmt::Display for Refusal {
                 "a saved VM can only be given up without a rollback if the VM keeps its UEFI variables \
                  and starts without saved data"
             ),
-            Self::NoVariables(unclear) => write!(
+            Self::NoVariables(_) => write!(
                 f,
                 "the store has no UEFI variables that the VM could use, and without them, it would \
-                 lose its keys. {unclear}"
+                 lose its keys"
             ),
             Self::OtherVariables { saved: None, .. } => write!(
                 f,
                 "the saved data have no UEFI variables, but the VM keeps its own"
             ),
-            Self::OtherVariables {
-                saved: Some(saved),
-                found,
-            } => write!(
+            Self::OtherVariables { .. } => write!(
                 f,
-                "the UEFI variables in the store are not those of the saved data: the saved data have \
-                 {saved}, and the store reports {}",
-                OrNone(found)
+                "the UEFI variables in the store are not those of the saved data"
             ),
-            Self::ChooseVariables(unclear) => {
-                let start = match unclear.is_chosen {
-                    true => "the store does not have the UEFI variables that somebody has chosen",
-                    false => "it is not certain which UEFI variables are right",
-                };
-                write!(f, "{start}. {unclear}")
-            }
+            Self::ChooseVariables(unclear) => f.write_str(match unclear.is_chosen {
+                true => "the store does not have the UEFI variables that somebody has chosen",
+                false => "it is not certain which UEFI variables are right",
+            }),
             Self::VariablesNotPrepared => {
                 write!(f, "the UEFI variables of the VM were not prepared")
             }
@@ -408,13 +368,17 @@ impl fmt::Display for Refusal {
                 f,
                 "the generation {prepared} is not one that the VM may use for its UEFI variables"
             ),
-            Self::Problems(report, unclear) if report.problems.any() => {
-                report.problems.fmt(f)?;
-                match unclear {
-                    Some(unclear) => write!(f, ". {unclear}"),
-                    None => Ok(()),
+            Self::Problems(report, Some(unclear)) => {
+                let others = Problems {
+                    mismatch: false,
+                    ..report.problems
+                };
+                match others.any() {
+                    true => write!(f, "{unclear}; {others}"),
+                    false => unclear.fmt(f),
                 }
             }
+            Self::Problems(report, None) if report.problems.any() => report.problems.fmt(f),
             Self::Problems(..) => write!(f, "the accepted problems do not exist any more"),
             Self::RolledBackAtEnd => write!(
                 f,

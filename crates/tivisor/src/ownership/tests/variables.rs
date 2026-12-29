@@ -479,10 +479,6 @@ impl Case<'_> {
                     prepared: Vec::from_iter(self.has_unused.then_some(unused)),
                     owner: OWNER,
                 };
-                let recorded = row.recorded.as_ref().map(|recorded| recorded.number);
-                let shown = unclear.found.as_ref().or(unclear.newest.as_ref());
-                let is_newer = shown.is_some_and(|shown| Some(shown.number) > recorded);
-                assert_eq!(unclear.has_newer(), is_newer && recorded.is_some());
                 match refusal {
                     Refusal::Problems(report, shown) => {
                         assert_eq!(report.problems, problems, "{self:?}");
@@ -706,6 +702,32 @@ fn request(
     }
 }
 
+/// "Create a new record" in `docs/uefi-variables.md`: it only works with the variables of saved data.
+#[test]
+fn a_new_record_accepts_only_a_new_store() {
+    let saved = generation(OWNER, 16, b"x");
+    let record = Record::new(Contents::of_new_vm(host("here"), OLD_ID, None)).unwrap();
+    let everything = Claim::RolledBack(Rollback::ALL);
+    let restore = |found, store: VariableStore| {
+        let request = StartRequest {
+            restored: Some(RestoredFrom {
+                id: SavedId([1; 16]),
+                keeps_generation_id: false,
+            }),
+            ..request(everything, found, Some(store.with_saved(saved.clone())))
+        };
+        decide(Some(&record), &request)
+    };
+    let start = restore(None, VariableStore::empty()).unwrap();
+    assert_eq!(start.variables, VariablesAtStart::New);
+    let refused = restore(Some(saved.clone()), VariableStore::default());
+    assert!(refused.is_err());
+    for store in [VariableStore::empty(), VariableStore::default()] {
+        let run = request(everything, None, Some(store));
+        assert!(decide(Some(&record), &run).is_err());
+    }
+}
+
 #[test]
 fn the_number_of_prepared_generations_is_limited() {
     let many = |count| vec![generation(1, 1, b"x"); count];
@@ -860,10 +882,17 @@ mod with_files {
             for claim in [Claim::Continues, Claim::Unknown, Claim::DiscardsSaved] {
                 assert!(self.start(claim).is_err(), "{claim:?}");
             }
-            let text = self.start(Claim::RolledBack(Rollback::ALL)).unwrap_err();
-            for shown in self.files.valid.iter().last().into_iter().chain([prepared]) {
-                assert!(text.contains(&shown.to_string()), "{shown} {text}");
-            }
+            let everything = Claim::RolledBack(Rollback::ALL);
+            assert!(self.start(everything).is_err());
+            let (found, variables) = self.files.open(before.contents()).unwrap();
+            let request = request(everything, found, Some(variables));
+            let shown = match decide(Some(&before), &request) {
+                Err(Refusal::ChooseVariables(shown) | Refusal::NoVariables(shown)) => shown,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(shown.prepared, std::slice::from_ref(prepared));
+            let newest = shown.found.as_ref().or(shown.newest.as_ref());
+            assert_eq!(newest, self.files.valid.last());
             assert_eq!(self.record(), before);
         }
     }

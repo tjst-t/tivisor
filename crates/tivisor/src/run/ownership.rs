@@ -18,8 +18,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tivisor::ownership::{
-    self, Cause, Claim, FileStore, Generations, HostId, OwnershipError, Prepared, RestoredFrom,
-    Rollback, RunLock, StartRequest, Started, StoreError, Unverified,
+    self, Cause, Claim, FileStore, Generations, HostId, OwnershipError, Prepared, Record,
+    RestoredFrom, Rollback, RunLock, StartRequest, Started, StoreError, Unverified,
 };
 use tivisor::saved::SavedId;
 use tivisor::vmgenid::{GenerationId, OnRestore};
@@ -346,8 +346,17 @@ impl Opened {
             unverified: Unverified::Start,
             new_generation_id: new.to_bytes(),
         };
-        let prepared = ownership::prepare(&store, lock, &request)
-            .map_err(|e| format!("--ownership {path:?}: {}", hints::describe(&e, &request)))?;
+        let refused = |e, record: Option<&Record>| {
+            format!(
+                "--ownership {path:?}: {}",
+                hints::describe(&e, &request, record)
+            )
+        };
+        let current = ownership::read(&store, lock).map_err(|e| refused(e, None))?;
+        let record = current.record().cloned();
+        let prepared = current
+            .prepare(&request)
+            .map_err(|e| refused(e, record.as_ref()))?;
         // Nobody knows whether there are any (5.1).
         let loses_saved_data = prepared.start().problems.unverified && restored.is_none();
         let given = restored.map(|restored| restored.id);

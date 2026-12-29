@@ -19,6 +19,7 @@ use std::fmt;
 use std::io;
 
 pub mod conformance;
+mod evidence;
 #[cfg(not(miri))]
 mod file;
 mod host;
@@ -29,6 +30,7 @@ mod steps;
 mod tests;
 mod variables;
 
+pub use evidence::{Evidence, evidence};
 #[cfg(not(miri))]
 pub use file::{FileStore, LockError, RunLock};
 pub use host::HostIdError;

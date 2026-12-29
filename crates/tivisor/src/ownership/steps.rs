@@ -13,7 +13,8 @@ use crate::saved::SavedId;
 /// **A person has to find out whether it is.** Neither the record nor the stores can tell from which
 /// moment the disks are, or whether the VM runs on another host. No program may do one of these by
 /// itself, or try one after the other: the wrong one destroys the file systems of the guest, or gives
-/// up its keys. They are here so that each refusal has a hint, and so that the tests can follow them.
+/// up its keys. For the same reason, no message names them: `docs/uefi-variables.md` tells what to find
+/// out first. They are here so that the tests can make sure that each refusal has a way out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Start or restore the VM in the same way with this claim, if it is true.
@@ -131,17 +132,6 @@ impl Refusal {
 }
 
 impl UnclearVariables {
-    /// Whether the store has newer variables than the record. Then the record can be an older copy, or
-    /// a former owner has gone on after it had lost the VM: the VM can have run on another host, and its
-    /// disks can have changed there. Whoever chooses something has to know that first.
-    pub fn has_newer(&self) -> bool {
-        let shown = self.found.iter().chain(&self.newest);
-        let mut numbers = shown.map(|generation| generation.number);
-        self.recorded
-            .as_ref()
-            .is_some_and(|recorded| numbers.any(|number| number > recorded.number))
-    }
-
     /// The steps for all of them.
     fn choices(&self) -> Vec<Step> {
         let shown = self.found.iter().chain(&self.newest);

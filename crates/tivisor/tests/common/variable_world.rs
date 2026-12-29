@@ -202,15 +202,37 @@ fn this_host() -> HostId {
 const ID: [u8; 16] = [1; 16];
 const EVERYTHING: Claim = Claim::RolledBack(Rollback::ALL);
 
-/// One VM with its record, its store, a copy of the store, and its last saved data.
+/// Everything of a VM from one moment.
+#[derive(Debug, Clone)]
+struct Backup<S> {
+    record: Contents,
+    files: S,
+    content: u8,
+    disk: u8,
+}
+
+/// What the VM has saved last.
+#[derive(Debug, Clone)]
+struct Saved {
+    id: SavedId,
+    variables: Generation,
+    /// The disks from the moment of the save.
+    disk: u8,
+}
+
+/// One VM with its record, its store, a copy of both, and its last saved data.
 #[derive(Debug, Clone)]
 struct World<S> {
     record: Contents,
+    /// Whether the VM has not run elsewhere since the record was written.
+    is_record_last: bool,
     files: S,
-    backup: S,
-    saved: Option<(SavedId, Generation)>,
+    backup: Backup<S>,
+    saved: Option<Saved>,
     /// The content that the variables of the VM really have.
     content: u8,
+    /// What is on its disks, which are always the last ones. TiVisor cannot know that.
+    disk: u8,
     /// So that each store, save and content is another one.
     last_name: u8,
 }
@@ -273,12 +295,20 @@ impl<S: Store> World<S> {
         let empty = Contents::of_new_vm(this_host(), ID, None);
         let first = files.prepare(&empty, Some(1)).unwrap();
         assert_eq!(first, generation(store, 1, 1, 1));
+        let record = Contents::of_new_vm(this_host(), ID, Some(first));
         Self {
-            record: Contents::of_new_vm(this_host(), ID, Some(first)),
-            backup: files.clone(),
+            backup: Backup {
+                record: record.clone(),
+                files: files.clone(),
+                content: 1,
+                disk: 1,
+            },
+            record,
+            is_record_last: true,
             files,
             saved: None,
             content: 1,
+            disk: 1,
             last_name: 1,
         }
     }
@@ -305,15 +335,18 @@ impl<S: Store> World<S> {
         if from == Source::SavedWithNewStore {
             let name = new.name();
             new.files = S::new(StoreId::from_bytes([name; 16]));
+        } else if new.files.valid().is_empty() && new.files.prepared().is_empty() {
+            // An empty directory is only a new store if somebody says so.
+            return Err(Refused::Store("there are no variables"));
         }
         let (found, mut variables) = new.files.open(&self.record).map_err(Refused::Store)?;
         let restored = match (from, &self.saved) {
             (Source::Store, _) => None,
-            (_, Some((id, generation))) => {
-                variables = variables.with_saved(generation.clone());
+            (_, Some(saved)) => {
+                variables = variables.with_saved(saved.variables.clone());
                 let keeps_generation_id = false;
                 Some(RestoredFrom {
-                    id: *id,
+                    id: saved.id,
                     keeps_generation_id,
                 })
             }
@@ -345,11 +378,14 @@ impl<S: Store> World<S> {
 
         let source = match (from, claim, &self.saved) {
             (Source::Store, ..) | (_, Claim::Continues, _) => found.clone().unwrap(),
-            (_, _, Some((_, saved))) => saved.clone(),
+            (_, _, Some(saved)) => saved.variables.clone(),
             (_, _, None) => unreachable!(),
         };
         let content = source.hash[1];
-        self.check_start(&source, from, prepared.start());
+        // With an older copy of the record and of the store, nobody can find out what is missing.
+        if self.is_record_last {
+            self.check_start(&source, from, prepared.start());
+        }
         let used = match prepared.start().variables {
             VariablesAtStart::AsFound => new.files.prepare(&self.record, None),
             VariablesAtStart::New => new.files.prepare(&self.record, Some(content)),
@@ -379,6 +415,7 @@ impl<S: Store> World<S> {
             End::Killed | End::Stopped => {
                 new.files.activate(&used);
                 let name = new.name();
+                new.disk = name;
                 new.files.change(&used, name)
             }
         };
@@ -386,7 +423,11 @@ impl<S: Store> World<S> {
         let is_saved = matches!(end, End::Saved | End::SavedEarly);
         let id = is_saved.then(|| saved_id(new.name()));
         if let Some(id) = id {
-            new.saved = Some((id, last.clone()));
+            new.saved = Some(Saved {
+                id,
+                variables: last.clone(),
+                disk: new.disk,
+            });
         }
         if is_saved || end == End::Stopped {
             let last = Generations {
@@ -398,6 +439,7 @@ impl<S: Store> World<S> {
             drop(started);
         }
         new.record = store.contents();
+        new.is_record_last = true;
         assert_eq!(new.recorded().store, new.files.id());
         Ok(Allowed { after: new, start })
     }
@@ -457,22 +499,50 @@ impl<S: Store> World<S> {
         let mut changed = self.clone();
         changed.files.activate(&last);
         let names = [changed.name(), changed.name()];
+        [_, changed.content] = names;
+        changed.disk = changed.content;
+        changed.is_record_last = false;
         names
             .iter()
             .fold(last, |last, name| changed.files.change(&last, *name));
         Some(changed)
     }
 
-    /// Whoever has to choose gets a warning if the VM may have run elsewhere.
-    fn check_warning(&self, refusal: &Refusal) {
-        let unclear = match refusal {
-            Refusal::NoVariables(unclear) | Refusal::ChooseVariables(unclear) => unclear,
-            Refusal::Problems(_, Some(unclear)) => unclear,
-            _ => return,
-        };
-        let newest = self.files.valid().iter().map(|valid| valid.number).max();
-        let is_newer = newest > Some(self.recorded().number);
-        assert_eq!(unclear.has_newer(), is_newer, "{self:?}");
+    /// Whoever is refused gets a warning if the record can be an older copy, or if the store was used
+    /// twice, whatever the reason is.
+    fn check_warning(&self, request: &StartRequest) {
+        let recorded = self.recorded();
+        let owner = self.record.owner.number;
+        let newest = self.files.valid().iter().max_by_key(|valid| valid.number);
+        let known = [newest, request.variables.as_ref().unwrap().saved()];
+        let known = known.into_iter().flatten();
+        let prepared = self.files.prepared().iter();
+        let all = known.clone().chain(prepared);
+        let mut all = all.filter(|known| known.store == recorded.store);
+        let is_other = self.files.id() != recorded.store
+            && !(self.files.valid().is_empty() && self.files.prepared().is_empty());
+
+        // Only what the VM has done since a start that this record knows is usual.
+        let was_killed = self.record.usage == Usage::InUse && recorded.number.owner == owner;
+        let is_newer = all.clone().any(|known| known.number.owner > owner)
+            || known
+                .filter(|known| known.store == recorded.store && known.number > recorded.number)
+                .any(|known| !was_killed || known.number.owner != owner);
+        let is_fork = all.any(|known| known.number == recorded.number && known != recorded);
+        let mut expected = Vec::new();
+        expected.extend(is_other.then_some(Evidence::OtherStore));
+        expected.extend(is_newer.then_some(Evidence::OldRecord));
+        expected.extend(is_fork.then_some(Evidence::TwoHistories));
+        assert_eq!(evidence(&self.record, request), expected, "{self:?}");
+    }
+
+    /// All generations that a message about this start has.
+    fn shown(&self, request: &StartRequest) -> String {
+        let store = request.variables.as_ref().unwrap();
+        let found = request.found.variables.as_ref().or(store.newest());
+        let all = found.into_iter().chain(store.prepared());
+        let all = all.chain(store.saved()).chain([self.recorded()]);
+        all.map(|shown| format!("{shown}\n")).collect()
     }
 
     fn choose(&self, directory: &Path, to: &Generation) -> Self {
@@ -541,12 +611,17 @@ impl<S: Store> World<S> {
             all.push(moved);
         }
         all.extend(self.go_on_as_former_owner());
-        let backup = self.files.clone();
+        let backup = Backup {
+            record: self.record.clone(),
+            files: self.files.clone(),
+            content: self.content,
+            disk: self.disk,
+        };
         all.push(Self {
             backup,
             ..self.clone()
         });
-        let files = self.backup.clone();
+        let files = self.backup.files.clone();
         all.push(Self {
             files,
             ..self.clone()
@@ -584,15 +659,15 @@ impl<S: Store> World<S> {
             }
         };
         if from != Source::SavedWithNewStore {
-            self.check_warning(&refusal);
+            self.check_warning(&request);
         }
-        let shown = format!("{shown}\n{refusal}");
+        let shown = format!("{shown}\n{}", self.shown(&request));
         let mut can_go_on = false;
         for step in refusal.steps(&request) {
             let (next, claim, from) = match step {
                 Step::Claim(claim) => (self.clone(), claim, from),
                 Step::Restore(id) => {
-                    assert_eq!(self.saved.as_ref().map(|(saved, _)| *saved), Some(id));
+                    assert_eq!(self.saved.as_ref().map(|saved| saved.id), Some(id));
                     (self.clone(), Claim::Continues, Source::Saved)
                 }
                 Step::Choose(to) => {
@@ -650,6 +725,35 @@ impl<S: Store> World<S> {
         }
     }
 
+    /// The record is an older copy, and the store is the last one. Each refusal has the warning that the
+    /// store proves.
+    fn check_old_record(&self, directory: &Path) {
+        let old = Self {
+            record: self.backup.record.clone(),
+            is_record_last: false,
+            ..self.clone()
+        };
+        if old.record == self.record {
+            return;
+        }
+        for claim in [
+            Claim::Continues,
+            Claim::Unknown,
+            Claim::DiscardsSaved,
+            EVERYTHING,
+        ] {
+            for from in [Source::Store, Source::Saved] {
+                if from == Source::Saved && self.saved.is_none() {
+                    continue;
+                }
+                let start = old.start(directory, claim, from, End::KilledEarly);
+                if let Err(Refused::Record(refused)) = start {
+                    old.check_warning(&refused.1);
+                }
+            }
+        }
+    }
+
     /// Whatever has happened, the user can go on, with the variables that they want.
     fn check_ways_out(&self, directory: &Path) {
         let claims = [
@@ -666,7 +770,7 @@ impl<S: Store> World<S> {
                 self.follow(directory, claim, from, 0, "");
             }
         }
-        let Some((_, saved)) = &self.saved else {
+        let Some(saved) = &self.saved else {
             return;
         };
         let from = Source::SavedWithNewStore;
@@ -678,7 +782,7 @@ impl<S: Store> World<S> {
             }
             assert_ne!(after.recorded().store, self.recorded().store);
             if matches!(end, End::KilledEarly | End::Saved | End::SavedEarly) {
-                assert_eq!(after.content, saved.hash[1]);
+                assert_eq!(after.content, saved.variables.hash[1]);
             }
             // The old store is wrong now, and the new one is right.
             let claim = match end {
@@ -697,6 +801,207 @@ impl<S: Store> World<S> {
     }
 }
 
+/// What somebody has who reads "If TiVisor refuses to start a VM" in `docs/uefi-variables.md`.
+#[derive(Debug, Clone)]
+struct Situation<'a, S> {
+    /// With the record, the store and the disks that the command has used.
+    used: World<S>,
+    /// What is really the last state, and the older copies.
+    real: &'a World<S>,
+    /// The newest record and store still exist somewhere. If not, those that were used are the only ones.
+    has_last: bool,
+    /// The user wants what was in the memory of the guest, if that is possible.
+    wants_memory: bool,
+}
+
+/// The lines of the table in step 3 of the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Line {
+    /// Not refused.
+    Runs,
+    RightOnes,
+    HasRun,
+    Restore,
+    FromDisks,
+    Nothing,
+}
+
+impl<S: Store> Situation<'_, S> {
+    /// The user has set the disks back on purpose, and gives up everything since then.
+    fn is_set_back(&self) -> bool {
+        self.used.disk != self.real.disk
+    }
+
+    /// The record that was used is the last one.
+    fn has_last_record(&self) -> bool {
+        self.used.is_record_last && self.used.record == self.real.record
+    }
+
+    /// The content of the variables that belong to the disks. `None` if the user cannot know it.
+    fn right_content(&self) -> Option<u8> {
+        let Self { used, real, .. } = self;
+        match used.disk {
+            disk if disk == real.disk => Some(real.content),
+            disk if disk == real.backup.disk => Some(real.backup.content),
+            _ => None,
+        }
+    }
+
+    fn has_right_store(&self) -> bool {
+        let files = &self.used.files;
+        let mut all = files.valid().iter().chain(files.prepared());
+        all.any(|generation| Some(generation.hash[1]) == self.right_content())
+    }
+
+    /// Step 2: whether the saved data fit to the disks, as far as the user can know it. The last record
+    /// has the ID of those that fit to the newest disks. For others, the disks were set back to the save.
+    fn saved_data_fit(&self) -> bool {
+        self.used
+            .saved
+            .as_ref()
+            .is_some_and(|saved| match self.is_set_back() {
+                true => saved.disk == self.used.disk,
+                false => self.has_last_record() && self.used.record.saved_state == Some(saved.id),
+            })
+    }
+
+    /// Reads the table from the top, and does what the first line says that is true.
+    fn go_on(mut self, directory: &Path, claim: Claim, from: Source, is_again: bool) -> Line {
+        match self.used.start(directory, claim, from, End::KilledEarly) {
+            // It was not refused, so nobody reads the document.
+            Ok(_) if !is_again => return Line::Runs,
+            Ok(allowed) => {
+                self.check(&allowed, from);
+                return Line::RightOnes;
+            }
+            Err(_) => {}
+        }
+        if self.has_last && !is_again {
+            let has_right_record = self.has_last_record() || !self.real.is_record_last;
+            if !has_right_record {
+                self.used.record = self.real.record.clone();
+                self.used.is_record_last = true;
+            }
+            let has_right_store = self.has_right_store();
+            let all = [&self.real.files, &self.real.backup.files];
+            for files in all {
+                if !self.has_right_store() {
+                    self.used.files = S::clone(files);
+                }
+            }
+            let is_changed = !has_right_record || (!has_right_store && self.has_right_store());
+            if is_changed && !self.is_set_back() {
+                return self.go_on(directory, Claim::Continues, from, true);
+            }
+        }
+        if !self.has_last_record() && !self.is_set_back() {
+            return Line::HasRun;
+        }
+        if self.wants_memory && self.saved_data_fit() {
+            let used = &self.used;
+            let has_store = used.files.id() == used.recorded().store
+                && !(used.files.valid().is_empty() && used.files.prepared().is_empty());
+            let from = match has_store {
+                true => Source::Saved,
+                false => Source::SavedWithNewStore,
+            };
+            return self.last_command(directory, from, Line::Restore);
+        }
+        self.last_command(directory, Source::Store, Line::FromDisks)
+    }
+
+    /// The command of the section to which the table points. If it is refused too, the user stops.
+    fn last_command(&self, directory: &Path, from: Source, line: Line) -> Line {
+        match self
+            .used
+            .start(directory, EVERYTHING, from, End::KilledEarly)
+        {
+            Ok(allowed) => {
+                self.check(&allowed, from);
+                line
+            }
+            Err(_) => Line::Nothing,
+        }
+    }
+
+    /// What must never happen to whoever has answered correctly.
+    fn check(&self, allowed: &Allowed<S>, from: Source) {
+        let Allowed { after, start } = allowed;
+        let saved = self.used.saved.as_ref();
+        if from != Source::Store {
+            // An old memory never gets newer disks, and the reverse.
+            assert_eq!(saved.unwrap().disk, self.used.disk, "{self:?}");
+        }
+        // Whoever gets older keys knows it.
+        let is_warned = start.problems.mismatch
+            || start.problems.unverified
+            || start.replaced.is_some_and(|replaced| replaced.loses_changes)
+            // The document says it, and there is no store any more that could prove it.
+            || from == Source::SavedWithNewStore;
+        let is_right = Some(after.content) == self.right_content();
+        assert!(is_right || is_warned || self.is_set_back(), "{self:?}");
+    }
+}
+
+impl<S: Store> World<S> {
+    /// Whoever follows the document, and answers its questions correctly, never uses what does not fit
+    /// together. Everything that was used can be older than the rest. Returns the lines that were used.
+    fn check_document(&self, directory: &Path) -> HashSet<Line> {
+        let mut lines = HashSet::new();
+        let empty = || S::new(self.files.id());
+        let mut disks = vec![self.disk, self.backup.disk];
+        disks.extend(self.saved.as_ref().map(|saved| saved.disk));
+        disks.sort();
+        disks.dedup();
+        let mut records = vec![(&self.record, self.is_record_last)];
+        if self.backup.record != self.record {
+            records.push((&self.backup.record, false));
+        }
+        let mut stores = vec![self.files.clone(), empty()];
+        let old = &self.backup.files;
+        if old.valid() != self.files.valid() || old.prepared() != self.files.prepared() {
+            stores.push(old.clone());
+        }
+        for disk in disks {
+            for &(record, is_record_last) in &records {
+                for files in &stores {
+                    for (has_last, wants_memory) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        let situation = Situation {
+                            used: Self {
+                                record: record.clone(),
+                                is_record_last,
+                                files: files.clone(),
+                                disk,
+                                ..self.clone()
+                            },
+                            real: self,
+                            has_last,
+                            wants_memory,
+                        };
+                        let starts = [
+                            (Claim::Continues, Source::Store),
+                            (EVERYTHING, Source::Store),
+                            (Claim::DiscardsSaved, Source::Store),
+                            (Claim::Continues, Source::Saved),
+                            (EVERYTHING, Source::Saved),
+                        ];
+                        for (claim, from) in starts {
+                            if from == Source::Saved && self.saved.is_none() {
+                                continue;
+                            }
+                            let situation = situation.clone();
+                            lines.insert(situation.go_on(directory, claim, from, false));
+                        }
+                    }
+                }
+            }
+        }
+        lines
+    }
+}
+
 /// Everything that can happen in a few steps, each combination once. Returns their number.
 pub fn there_is_always_a_way_to_go_on_with_the_right_variables<S: Store>(
     steps: usize,
@@ -704,6 +1009,7 @@ pub fn there_is_always_a_way_to_go_on_with_the_right_variables<S: Store>(
 ) -> usize {
     let mut worlds = vec![World::<S>::new()];
     let mut known = HashSet::new();
+    let mut lines = HashSet::new();
     for step in 0..=steps {
         let mut next = Vec::new();
         for world in worlds {
@@ -711,12 +1017,17 @@ pub fn there_is_always_a_way_to_go_on_with_the_right_variables<S: Store>(
                 continue;
             }
             world.check_ways_out(directory);
+            world.check_old_record(directory);
+            // This has many combinations for each world.
             if step < steps {
+                lines.extend(world.check_document(directory));
                 next.extend(world.next(directory));
             }
         }
         worlds = next;
         println!("{} worlds after {step} steps", known.len());
     }
+    // Each line of the document has a case.
+    assert_eq!(lines.len(), 6, "{lines:?}");
     known.len()
 }
