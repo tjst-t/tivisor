@@ -306,9 +306,9 @@ fn the_bytes_of_all_messages_are_known() {
         ),
         (
             Kind::Finish,
-            Reply::Finished(Some(generation(1))),
+            Reply::Finished(Some(generation(2))),
             0x800a,
-            [&[1][..], &g(1)].concat(),
+            [&[1][..], &g(2)].concat(),
         ),
         (
             Kind::Activate,
@@ -580,7 +580,114 @@ fn a_packet_can_have_nothing_but_its_data() {
     assert_eq!(std::io::read_to_string(reader).unwrap(), "");
 }
 
+/// The kernel closes them in the thread that receives them, and that can take as long as the other side
+/// wants.
+#[test]
+fn a_descriptor_cannot_make_anyone_wait() {
+    for is_server in [false, true] {
+        let (ours, theirs) = pair();
+        let slow = slow_to_close();
+        let limit = Instant::now() + SHORT;
+        let (mut client, mut server) = (None, None);
+        match is_server {
+            false => client = Some(Client::new(ours, TIMEOUTS).unwrap()),
+            true => server = Some(Server::new(ours, false).unwrap()),
+        }
+        if let Some(client) = &mut client {
+            client.start(of_kind(Kind::Hello), Some(limit)).unwrap();
+        }
+        let sent = try_with_descriptor(&theirs, &[0; 24], slow.as_raw_fd());
+        if !can_refuse_descriptors(&theirs) {
+            // Linux before 6.16. The connection works, see the other tests.
+            assert!(sent.is_ok());
+            println!("NOT TESTED: this kernel has no SO_PASSRIGHTS");
+            // Now nothing is slow any more.
+            set_linger(&slow, 0);
+            continue;
+        }
+        assert_eq!(sent.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        let start = Instant::now();
+        let fault = match (&mut client, &mut server) {
+            (Some(client), _) => loop {
+                match client.proceed() {
+                    Ok(_) => thread::sleep(Duration::from_millis(1)),
+                    Err(fault) => break fault,
+                }
+            },
+            (_, Some(server)) => {
+                drop(theirs);
+                server.greet().unwrap_err()
+            }
+            _ => unreachable!(),
+        };
+        drop((client, server));
+        let expected = [Fault::TimedOut, Fault::Closed][usize::from(is_server)];
+        assert_eq!(fault, expected);
+        assert!(start.elapsed() < SLOW / 2, "{:?}", start.elapsed());
+        set_linger(&slow, 0);
+    }
+}
+
+/// How long it takes to close [`slow_to_close`].
+const SLOW: Duration = Duration::from_secs(10);
+
+/// A connection whose other side reads nothing, and which waits for that at its end.
+fn slow_to_close() -> std::net::TcpStream {
+    use std::io::Write;
+    use std::sync::{Mutex, PoisonError};
+    // The other ends stay until the tests are over.
+    static OTHERS: Mutex<Vec<std::net::TcpStream>> = Mutex::new(Vec::new());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let other = listener.accept().unwrap().0;
+    let mut others = OTHERS.lock().unwrap_or_else(PoisonError::into_inner);
+    others.push(other);
+    stream.set_nonblocking(true).unwrap();
+    while stream.write(&[0; 1 << 16]).is_ok() {}
+    stream.set_nonblocking(false).unwrap();
+    set_linger(&stream, SLOW.as_secs() as libc::c_int);
+    stream
+}
+
+fn set_linger(socket: &impl AsRawFd, seconds: libc::c_int) {
+    let value = libc::linger {
+        l_onoff: 1,
+        l_linger: seconds,
+    };
+    // SAFETY: the value is valid for the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const value).cast(),
+            size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0);
+}
+
+fn can_refuse_descriptors(socket: &OwnedFd) -> bool {
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the value and its length are valid for the call.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            socket::SO_PASSRIGHTS,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    result == 0
+}
+
 fn send_with_descriptor(socket: &OwnedFd, data: &[u8], file: i32) {
+    try_with_descriptor(socket, data, file).unwrap();
+}
+
+fn try_with_descriptor(socket: &OwnedFd, data: &[u8], file: i32) -> std::io::Result<()> {
     #[repr(C)]
     struct Control {
         header: libc::cmsghdr,
@@ -609,7 +716,11 @@ fn send_with_descriptor(socket: &OwnedFd, data: &[u8], file: i32) {
     assert_eq!(space as usize, size_of::<Control>());
     // SAFETY: the message points to buffers with their lengths.
     let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const message, 0) };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     assert_eq!(sent, data.len() as isize);
+    Ok(())
 }
 
 #[test]
@@ -942,6 +1053,12 @@ fn wrong_contents_of_replies_are_faults() {
             value("a new store has generations"),
         ),
         (
+            Kind::Open,
+            0x8002,
+            vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            value("a new store has no identity"),
+        ),
+        (
             Kind::Load,
             0x8003,
             vec![3],
@@ -1251,6 +1368,67 @@ fn only_the_prepared_generation_is_used() {
     assert_eq!(service.end().0, fault);
 }
 
+/// The record gets the last generation, so an older one could later look like the newest.
+#[test]
+fn the_last_generation_is_not_older_than_the_prepared_one() {
+    let text = "the last generation is neither the prepared one nor a newer one";
+    let other_hash = Generation {
+        hash: generation(1).hash,
+        ..generation(2)
+    };
+    for (last, is_possible) in [
+        (None, false),
+        (Some(generation(1)), false),
+        (Some(generation(2)), true),
+        (Some(other_hash), false),
+        (Some(generation(3)), true),
+    ] {
+        // Also if nothing has run: the record can name the prepared one already.
+        for kind in [Kind::Activate, Kind::Guest] {
+            let reply = Reply::Finished(last.clone());
+            let (mut client, raw) = client_before(kind, TIMEOUTS);
+            client.start(Request::Finish, None).unwrap();
+            raw.receive_message().unwrap();
+            let asked = messages::Asked {
+                kind: Kind::Finish,
+                len: 0,
+            };
+            let (number, content) = reply.clone().into_message(asked).unwrap();
+            raw.send_message(number, number_of(kind), &content).unwrap();
+            let expected = match is_possible {
+                true => Ok(Progress::Reply(reply.clone())),
+                false => Err(invalid(text)),
+            };
+            assert_eq!(client.proceed(), expected, "{kind:?} {last:?}");
+
+            // The other process does not send it.
+            let (ours, theirs) = pair();
+            let mut usual = Usual::default();
+            let service = Service::start(theirs, false, move |request, _| {
+                vec![Step::Reply(match request {
+                    Request::Finish => reply.clone(),
+                    request => usual.answer(request),
+                })]
+            });
+            let mut client = Client::new(ours, TIMEOUTS).unwrap();
+            for request in before(kind) {
+                client.call(request, None).unwrap();
+            }
+            let result = client.call(Request::Finish, None);
+            assert_eq!(result.is_ok(), is_possible);
+            drop(client);
+            let fault = service.end().0;
+            assert_eq!(fault == invalid(text), !is_possible, "{fault:?}");
+        }
+    }
+    // Before that, the store can have none.
+    let (mut client, raw) = client_before(Kind::Load, TIMEOUTS);
+    client.start(Request::Finish, None).unwrap();
+    raw.receive_message().unwrap();
+    raw.send_message(0x800a, 3, &[0]).unwrap();
+    assert_eq!(client.proceed(), Ok(Progress::Reply(Reply::Finished(None))));
+}
+
 #[test]
 fn a_refusal_ends_the_connection() {
     for kind in [Kind::Open, Kind::Load, Kind::Prepare, Kind::Activate] {
@@ -1479,7 +1657,6 @@ fn a_wrong_request_is_not_sent() {
     assert_eq!(raw.receive(), None);
 }
 
-/// They are longer than what the kernel keeps for a socket, so both sides have to wait for each other.
 /// Otherwise the settings of the host decide how much fits.
 fn set_send_buffer(socket: &OwnedFd, len: libc::c_int) {
     // SAFETY: the value is valid for the call.
@@ -1495,6 +1672,7 @@ fn set_send_buffer(socket: &OwnedFd, len: libc::c_int) {
     assert_eq!(result, 0);
 }
 
+/// They are longer than what the kernel keeps for a socket, so both sides have to wait for each other.
 #[test]
 fn the_longest_messages_arrive() {
     let rest = saved(Phase::Start, vec![]).generation;
@@ -1626,6 +1804,61 @@ fn a_change_has_its_own_time_to_be_stored() {
 }
 
 /// For a VM that has to end while its guest waits for a reply.
+/// The end looks different if the other process has not read everything.
+#[test]
+fn an_end_with_unread_packets_is_the_usual_end() {
+    let (mut client, raw) = client_before(Kind::Reset, TIMEOUTS);
+    client.start(Request::Reset, None).unwrap();
+    drop(raw);
+    assert_eq!(client.proceed(), Err(Fault::Closed));
+}
+
+/// A signal for the VMM is no fault of the connection.
+#[test]
+fn a_signal_does_not_end_the_connection() {
+    // SAFETY: the thread has its own number for the last error.
+    unsafe { *libc::__errno_location() = libc::EINTR };
+    assert_eq!(socket::is_ready(-1), Ok(None));
+
+    extern "C" fn nothing(_: libc::c_int) {}
+    // SAFETY: the function does nothing, and no other test uses this signal.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+        assert_eq!(
+            libc::sigaction(libc::SIGUSR2, &raw const action, std::ptr::null_mut()),
+            0
+        );
+    }
+    let (mut client, raw) = client_before(Kind::Reset, TIMEOUTS);
+    let waiting = thread::spawn(move || client.call(Request::Reset, None));
+    raw.receive_message().unwrap();
+    use std::os::unix::thread::JoinHandleExt;
+    for _ in 0..30 {
+        // SAFETY: the thread still waits for the reply, or was not joined yet.
+        unsafe { libc::pthread_kill(waiting.as_pthread_t(), libc::SIGUSR2) };
+        thread::sleep(SHORT / 30);
+    }
+    raw.send_message(0x8008, 5, &[]).unwrap();
+    assert_eq!(waiting.join().unwrap(), Ok(Reply::Reset));
+}
+
+/// Without that, `poll` would return at once in the last millisecond, again and again.
+#[test]
+fn the_time_to_wait_is_never_shorter_than_what_is_left() {
+    for (left, expected) in [
+        (Duration::ZERO, 1),
+        (Duration::from_micros(1), 1),
+        (Duration::from_micros(1999), 2),
+        (Duration::from_secs(5), 5001),
+        (Duration::MAX, i32::MAX),
+    ] {
+        let time = socket::milliseconds(left);
+        assert_eq!(time, expected);
+        assert!(time == i32::MAX || Duration::from_millis(time as u64) > left);
+    }
+}
+
 #[test]
 fn the_time_of_a_request_can_become_shorter() {
     let (mut client, raw) = client_before(Kind::Guest, TIMEOUTS);
@@ -1772,7 +2005,7 @@ fn the_process_waits_for_the_next_request_but_not_for_the_rest() {
     let (ours, theirs) = pair();
     let raw = Raw::new(ours);
     let mut server = Server::new(theirs, true).unwrap();
-    server.set_transfer(SHORT);
+    assert_eq!(server.set_transfer(SHORT), Duration::from_secs(30));
     let sender = thread::spawn(move || {
         thread::sleep(2 * SHORT);
         raw.send_message(1, 1, &hello_bytes()).unwrap();

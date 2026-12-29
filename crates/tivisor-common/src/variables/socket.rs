@@ -1,7 +1,7 @@
 //! The system calls for a connection. None of them waits, except [`wait`].
 
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{io, mem};
 
 use super::Fault;
@@ -10,6 +10,8 @@ use crate::seccomp::{Allowed, Argument};
 
 const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
 const RECEIVE_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
+/// Since Linux 6.16. The crate `libc` does not have it yet.
+pub(super) const SO_PASSRIGHTS: libc::c_int = 83;
 
 /// A connected socket of the right type.
 #[derive(Debug)]
@@ -50,6 +52,7 @@ impl Socket {
             libc::getpeername(file.as_raw_fd(), address.as_mut_ptr().cast(), &raw mut len)
         };
         crate::check(result.into())?;
+        refuse_descriptors(&file)?;
         Ok(Self {
             file,
             buffer: vec![0; MAX_PACKET].into(),
@@ -83,7 +86,8 @@ impl Socket {
         let mut message: libc::msghdr = unsafe { mem::zeroed() };
         message.msg_iov = &raw mut data;
         message.msg_iovlen = 1;
-        // Without a buffer for them, the kernel closes descriptors that come with the packet.
+        // Without a buffer for them, the kernel closes descriptors that come with the packet. That
+        // happens in this thread, and can take long. See `refuse_descriptors`.
         // SAFETY: the message points to a buffer of this length, which outlives the call.
         let received =
             unsafe { libc::recvmsg(self.file.as_raw_fd(), &raw mut message, RECEIVE_FLAGS) };
@@ -105,6 +109,32 @@ impl Socket {
     }
 }
 
+/// From now on, the other process gets an error if it sends descriptors.
+///
+/// Otherwise, the kernel closes them in the thread that receives the packet, also without a buffer for
+/// them. To close some files takes as long as the other process wants, so it could make this one wait
+/// longer than any time limit. **Without this option of the kernel, the limits only hold because the
+/// other process cannot send descriptors**: [`add_calls`] does not allow `sendmsg`. They also hold only
+/// for what is sent after this.
+fn refuse_descriptors(file: &OwnedFd) -> io::Result<()> {
+    let value: libc::c_int = 0;
+    // SAFETY: the value is valid for the call.
+    let result = unsafe {
+        libc::setsockopt(
+            file.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PASSRIGHTS,
+            (&raw const value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    match crate::check(result.into()) {
+        // The host has an older kernel.
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
+        result => result,
+    }
+}
+
 impl AsRawFd for Socket {
     fn as_raw_fd(&self) -> i32 {
         self.file.as_raw_fd()
@@ -112,7 +142,7 @@ impl AsRawFd for Socket {
 }
 
 /// `None` if the call has to be made again later.
-fn is_ready(result: isize) -> Result<Option<usize>, Fault> {
+pub(super) fn is_ready(result: isize) -> Result<Option<usize>, Fault> {
     if let Ok(len) = usize::try_from(result) {
         return Ok(Some(len));
     }
@@ -121,6 +151,12 @@ fn is_ready(result: isize) -> Result<Option<usize>, Fault> {
         Some(libc::EAGAIN | libc::EINTR) => Ok(None),
         _ => Err(error.into()),
     }
+}
+
+/// The time for `poll`. Never less than what is left, or `poll` would be called again and again in the
+/// last millisecond.
+pub(super) fn milliseconds(left: Duration) -> libc::c_int {
+    libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX)
 }
 
 /// Waits for one of the events, an error or the end of the connection. It can return earlier. Without
@@ -136,9 +172,7 @@ pub(super) fn wait(
         revents: 0,
     };
     let timeout = deadline.map_or(-1, |deadline| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        // Not less, or this would be called again and again in the last millisecond.
-        i32::try_from(left.as_millis() + 1).unwrap_or(i32::MAX)
+        milliseconds(deadline.saturating_duration_since(Instant::now()))
     });
     // SAFETY: there is one entry, which is valid for the call.
     if unsafe { libc::poll(&raw mut entry, 1, timeout) } < 0 {
@@ -153,6 +187,9 @@ pub(super) fn wait(
 /// Adds the system calls of a connection to the list of a thread. `files` is how many descriptors the
 /// thread itself waits for at once. [`Client::call`](super::Client::call) and the
 /// [`Server`](super::Server) wait only for the socket, which is always possible.
+///
+/// No call here can send descriptors, and nobody may add one, such as `sendmsg`, `sendmmsg` or those of
+/// `io_uring`: the time limits of the other side depend on it (4.1).
 pub fn add_calls(allowed: &mut Allowed, files: u32) {
     let without_address = [Argument::Is(3, SEND_FLAGS as u32), Argument::LongIs(4, 0)];
     allowed.add(libc::SYS_sendto, without_address);

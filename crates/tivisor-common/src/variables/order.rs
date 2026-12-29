@@ -105,11 +105,19 @@ impl Order {
             Reply::Finished(generation) => generation.as_ref(),
             _ => None,
         };
-        match generation {
-            Some(generation) if Some(generation.store) != self.store => {
-                Err("a generation belongs to another store")
-            }
-            _ => Ok(()),
+        if generation.is_some_and(|generation| Some(generation.store) != self.store) {
+            return Err("a generation belongs to another store");
         }
+        // The record gets this one. The prepared one is never replaced by an older one.
+        if let (Reply::Finished(last), Some(prepared)) = (reply, &self.prepared) {
+            let is_possible = |last: &Generation| match last.number == prepared.number {
+                true => last == prepared,
+                false => last.number > prepared.number,
+            };
+            if !last.as_ref().is_some_and(is_possible) {
+                return Err("the last generation is neither the prepared one nor a newer one");
+            }
+        }
+        Ok(())
     }
 }

@@ -47,10 +47,10 @@ impl Server {
         })
     }
 
-    /// Tests do not wait that long.
+    /// Tests do not wait that long. Returns the last value.
     #[cfg(test)]
-    pub(super) fn set_transfer(&mut self, transfer: Duration) {
-        self.transfer = transfer;
+    pub(super) fn set_transfer(&mut self, transfer: Duration) -> Duration {
+        mem::replace(&mut self.transfer, transfer)
     }
 
     /// Waits for the first request, compares the versions and answers. If they do not fit, the VMM

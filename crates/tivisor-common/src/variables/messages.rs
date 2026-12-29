@@ -569,7 +569,8 @@ record!(Error; Candidate {
 pub struct Opened {
     /// The store is empty and gets the variables of the saved data (7.6).
     pub is_new: bool,
-    /// Which store it is. `None` if nothing is known, for example because it is new.
+    /// Which store it is. `None` if no file tells it, because all of them are damaged. A new store has
+    /// one already.
     pub store: Option<StoreId>,
     /// The generation that a start would use. If the store is not that of the record, it is only for
     /// messages.
@@ -599,6 +600,9 @@ impl Opened {
         let in_store: Vec<_> = in_store.chain(&self.newest).chain(&self.unused).collect();
         if self.is_new && !in_store.is_empty() {
             return Err("a new store has generations");
+        }
+        if self.is_new && self.store.is_none() {
+            return Err("a new store has no identity");
         }
         if in_store.iter().any(|g| Some(g.store) != self.store) {
             return Err("a generation does not belong to its store");
