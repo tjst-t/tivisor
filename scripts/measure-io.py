@@ -9,6 +9,7 @@ Then:
     scripts/measure-io.py disk DIRECTORY [options]   the disks are files in there
     scripts/measure-io.py host DIRECTORY [options]   the same loads without a VM
     scripts/measure-io.py nic                        needs tap0, see tests/tap.rs
+    scripts/tap-tests.sh --measure ...               a VM with two interfaces
 
 Each measurement adds one line of JSON to the file of `--output`: the numbers of the load, the CPU
 time and the context switches of each kind of thread, and how busy the host was with other things.
@@ -50,6 +51,15 @@ NET_LOADS = [
     ("tcp-down", 65536, 4),
     ("udp-up", 64, 1),
     ("udp-down", 64, 1),
+]
+# Of a VM with two interfaces: the number of those in use, kind, size, streams.
+TWO_NICS_LOADS = [
+    (1, "tcp-up", 65536, 2),
+    (1, "tcp-down", 65536, 2),
+    (2, "tcp-up", 65536, 2),
+    (2, "tcp-down", 65536, 2),
+    (2, "tcp-up", 65536, 8),
+    (2, "tcp-down", 65536, 8),
 ]
 
 
@@ -274,6 +284,17 @@ def measure_disks(arguments, results):
                 options = f"io-threads={arguments.io_threads}"
                 devices = [f"--disk-with={options},file={path}" for path in paths]
             names = [f"/dev/vd{chr(ord('a') + index)}" for index in range(len(paths))]
+            if arguments.beside:
+                *others, last = names
+                other = arguments.beside.split(",")
+                other = disk_command(other, others, arguments.seconds + 3, engine)
+                plan = [
+                    prefix + disk_command(load, [last], arguments.seconds, engine)
+                    for load in loads(arguments)
+                    for prefix in ("", f"beside {other} -- ")
+                ]
+                run_vm(arguments, results, plan * arguments.repeat, devices)
+                return
             plan = [
                 disk_command(load, names, arguments.seconds, engine)
                 for _ in range(arguments.repeat)
@@ -291,6 +312,8 @@ def measure_disks(arguments, results):
 
 
 def measure_nic(arguments, results):
+    if arguments.nics == 2:
+        return measure_two_nics(arguments, results)
     address = "10.0.0.1:5001"
     server = subprocess.Popen(
         [LOAD, "serve", address], stdout=subprocess.PIPE, preexec_fn=on_cpus(arguments)
@@ -317,6 +340,29 @@ def measure_nic(arguments, results):
         server.wait()
 
 
+def measure_two_nics(arguments, results):
+    addresses = ["10.0.0.1:5001", "10.0.1.1:5001"]
+    server = subprocess.Popen(
+        [LOAD, "serve", "0.0.0.0:5001"], stdout=subprocess.PIPE, preexec_fn=on_cpus(arguments)
+    )
+    try:
+        if server.stdout.readline() != b"SERVING\n":
+            sys.exit("error: the server has not started")
+        seconds = arguments.seconds
+        plan = [
+            f"net {','.join(addresses[:count])} {kind} {size} {streams} {seconds}"
+            for count, kind, size, streams in TWO_NICS_LOADS
+        ]
+        # How long the other interface has to wait.
+        rtt = f"net {addresses[1]} rtt 1 1 {seconds}"
+        plan += [rtt, f"beside net {addresses[0]} tcp-down 65536 1 {seconds + 3} -- {rtt}"]
+        devices = ["--nic", "tap0,52:54:00:01:02:03", "--nic", "tap5,52:54:00:01:02:04"]
+        run_vm(arguments, results, plan * arguments.repeat, devices, server)
+    finally:
+        server.kill()
+        server.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("kind", choices=["disk", "host", "nic"])
@@ -328,6 +374,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--disks", type=int, default=1)
+    parser.add_argument("--nics", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--beside", help="read,random,4096,128,4 on all disks but the last, and `--only` there")
     parser.add_argument("--io-threads", type=int, help="for each disk, 8 without this")
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--vcpus", type=int, default=4)

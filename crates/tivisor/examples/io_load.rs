@@ -14,12 +14,16 @@
 //! io_load disk PATH read|write random|sequential BLOCK DEPTH JOBS SECONDS aio|sync
 //!                             `write` overwrites PATH
 //! io_load check PATH          tests the program itself, and overwrites PATH
+//! io_load beside LOAD -- LOAD  measures the second one while the first one runs, which has to be
+//!                             at least 2 seconds longer. Each is `disk ...` or `net ...`
 //! io_load serve ADDRESS:PORT  the other side of the next one
 //! io_load net ADDRESS:PORT tcp-up|tcp-down|udp-up|udp-down|rtt SIZE STREAMS SECONDS
+//!                             several addresses with commas share the streams
 //! io_load                     as the first process of a guest: runs the lines of /plan
 //! ```
 
 use std::alloc::{Layout, alloc_zeroed};
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,6 +33,13 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+thread_local! {
+    /// What runs at the same time as the loads of this thread.
+    static BESIDE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// This thread only disturbs another one, and prints nothing.
+    static IS_QUIET: Cell<bool> = const { Cell::new(false) };
+}
 
 /// What happens before this does not count.
 const WARM_UP: Duration = Duration::from_millis(500);
@@ -468,7 +479,38 @@ fn load_disk(mut load: DiskLoad<'_>) -> DiskResult {
 
 /// One write, so that the messages of the kernel cannot be in the middle.
 fn print(line: &str) {
+    if IS_QUIET.get() {
+        return;
+    }
     let _ = io::stdout().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Prints the line of a load that has ended.
+fn print_result(arguments: &[&str], text: &str) {
+    let load = arguments.join(" ");
+    let beside = BESIDE.with_borrow(|beside| match beside {
+        Some(other) => format!(" beside {other}"),
+        None => String::new(),
+    });
+    print(&format!("RESULT {load}{beside} {text}"));
+}
+
+fn beside(arguments: &[&str]) {
+    let middle = arguments.iter().position(|word| *word == "--");
+    let (first, second) = arguments.split_at(middle.expect("two loads with -- between them"));
+    thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            IS_QUIET.set(true);
+            run(first);
+        });
+        // It has begun to count by then.
+        thread::sleep(WARM_UP * 2);
+        BESIDE.set(Some(first.join(" ")));
+        run(&second[1..]);
+        BESIDE.set(None);
+        assert!(!other.is_finished(), "the first load was too short");
+        other.join().unwrap();
+    });
 }
 
 fn disk(arguments: &[&str]) {
@@ -502,8 +544,7 @@ fn disk(arguments: &[&str]) {
     // The mean number of requests in flight, from the times of the requests (Little's law).
     let depth = rate * result.histogram.mean() / 1e6;
     let mut line = format!(
-        "RESULT {} iops={rate:.0} mb_s={megabytes:.1} {} own_depth={depth:.2} submitting={:.3}",
-        arguments.join(" "),
+        "iops={rate:.0} mb_s={megabytes:.1} {} own_depth={depth:.2} submitting={:.3}",
         result.histogram.text(),
         result.submitting
     );
@@ -515,7 +556,7 @@ fn disk(arguments: &[&str]) {
             bytes as f64 / 1e6 / seconds
         );
     }
-    print(&line);
+    print_result(arguments, &line);
 }
 
 /// Tests this program with a file or a disk of at least 16 MiB, which it overwrites.
@@ -837,7 +878,15 @@ fn run_stream(
     Ok((count, seconds, histogram, datagrams))
 }
 
-/// The bytes and frames that the interface of the guest has received and sent.
+/// The network interfaces of the guest, except for the loopback one.
+fn interfaces() -> impl Iterator<Item = String> {
+    ["eth0", "eth1"]
+        .into_iter()
+        .filter(|name| fs::exists(format!("/sys/class/net/{name}")).unwrap())
+        .map(str::to_owned)
+}
+
+/// The bytes and frames that the interfaces of the guest have received and sent.
 fn interface_counters() -> Option<[u64; 4]> {
     // On the host, this name can be that of any interface.
     if std::process::id() != 1 {
@@ -845,9 +894,12 @@ fn interface_counters() -> Option<[u64; 4]> {
     }
     let mut values = [0; 4];
     let names = ["rx_bytes", "rx_packets", "tx_bytes", "tx_packets"];
-    for (value, name) in values.iter_mut().zip(names) {
-        let path = format!("/sys/class/net/eth0/statistics/{name}");
-        *value = fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    for interface in interfaces() {
+        for (value, name) in values.iter_mut().zip(names) {
+            let path = format!("/sys/class/net/{interface}/statistics/{name}");
+            let count: u64 = fs::read_to_string(path).ok()?.trim().parse().ok()?;
+            *value += count;
+        }
     }
     Some(values)
 }
@@ -858,11 +910,14 @@ fn net(arguments: &[&str]) {
     };
     let size: usize = size.parse().unwrap();
     let streams: usize = streams.parse().unwrap();
+    let addresses: Vec<_> = address.split(',').collect();
     let duration = Duration::from_secs_f64(seconds.parse().unwrap());
     let barrier = Barrier::new(streams + 1);
     let results: Vec<_> = thread::scope(|scope| {
+        let barrier = &barrier;
         let threads: Vec<_> = (0..streams)
-            .map(|_| scope.spawn(|| run_stream(address, kind, size, duration, &barrier)))
+            .map(|stream| addresses[stream % addresses.len()])
+            .map(|address| scope.spawn(move || run_stream(address, kind, size, duration, barrier)))
             .collect();
         barrier.wait();
         thread::sleep(WARM_UP);
@@ -905,7 +960,7 @@ fn net(arguments: &[&str]) {
             format!("datagrams_s={rate:.0} sent_s={sent:.0} dropped_by_receiver_s={dropped:.0}")
         }
     };
-    print(&format!("RESULT {} {line}", arguments.join(" ")));
+    print_result(arguments, &line);
 }
 
 fn mount(kind: &str, place: &str) {
@@ -927,7 +982,7 @@ fn mount(kind: &str, place: &str) {
     }
 }
 
-/// Gives the interface the address 10.0.0.2/24, and starts it.
+/// Gives the interfaces the addresses 10.0.0.2/24 and 10.0.1.2/24, and starts them.
 fn set_up_network() {
     let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     let request = |name: &str| {
@@ -943,37 +998,40 @@ fn set_up_network() {
         let result = unsafe { libc::ioctl(file, number, &raw const *request) };
         check(result.into(), "network");
     };
-    let up = |name| {
+    let up = |name: &str| {
         let mut request = request(name);
         request.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
         call(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &request);
     };
     up("lo");
-    if !fs::exists("/sys/class/net/eth0").unwrap() {
-        return;
+    for name in interfaces() {
+        // The order of the names is not the one of the arguments. The last byte of the first
+        // interface is 3.
+        let mac = fs::read_to_string(format!("/sys/class/net/{name}/address")).unwrap();
+        let network = u8::from(!mac.trim().ends_with("03"));
+        for (number, address) in [
+            (libc::SIOCSIFADDR, [10, 0, network, 2]),
+            (libc::SIOCSIFNETMASK, [255, 255, 255, 0]),
+        ] {
+            let mut request = request(&name);
+            let address = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(address),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: an address of this kind fits.
+            unsafe {
+                (&raw mut request.ifr_ifru)
+                    .cast::<libc::sockaddr_in>()
+                    .write(address)
+            };
+            call(socket.as_raw_fd(), number, &request);
+        }
+        up(&name);
     }
-    for (number, address) in [
-        (libc::SIOCSIFADDR, [10, 0, 0, 2]),
-        (libc::SIOCSIFNETMASK, [255, 255, 255, 0]),
-    ] {
-        let mut request = request("eth0");
-        let address = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: 0,
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes(address),
-            },
-            sin_zero: [0; 8],
-        };
-        // SAFETY: an address of this kind fits.
-        unsafe {
-            (&raw mut request.ifr_ifru)
-                .cast::<libc::sockaddr_in>()
-                .write(address)
-        };
-        call(socket.as_raw_fd(), number, &request);
-    }
-    up("eth0");
 }
 
 /// The first process of a guest.
@@ -1007,6 +1065,7 @@ fn init() {
 fn run(arguments: &[&str]) {
     match arguments {
         ["disk", rest @ ..] => disk(rest),
+        ["beside", rest @ ..] => beside(rest),
         ["check", path] => check_self(path),
         ["serve", address] => serve(address),
         ["net", rest @ ..] => net(rest),

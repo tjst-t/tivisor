@@ -9,6 +9,11 @@
 #
 # They need what `cargo test` needs, and also the commands ip, tc, unshare and setpriv. The exit
 # code is 0 only if tests have run and all of them have succeeded.
+#
+# `scripts/tap-tests.sh --measure ROUNDS NAME=PROGRAM...` runs no tests. It measures a VM with two
+# interfaces instead, with each of these programs `tivisor` in turn, which takes about a minute for
+# each program and round. Build the load first, see `scripts/measure-io.py`. The results are added to
+# `.tmp/measure-two-nics.jsonl`.
 set -eu
 
 fail() {
@@ -33,6 +38,12 @@ if [ "${1-}" = --in-namespace ]; then
     # The host itself is the other side.
     ip address add 10.0.0.1/24 dev tap0
     ip link set tap0 up
+    if [ "$1" = --measure ]; then
+        ip tuntap add tap5 mode tap user "$user" vnet_hdr
+        ip link set tap5 addrgenmode none
+        ip address add 10.0.1.1/24 dev tap5
+        ip link set tap5 up
+    fi
     # The test has both sides of these.
     connect() {
         ip link add "$1" type bridge stp_state 0 forward_delay 0 mcast_snooping 0
@@ -64,6 +75,19 @@ if [ "${1-}" = --user-of-tests ]; then
     [ "$(id -u)" -ne 0 ] || fail "the tests must not run as root"
     grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status || fail "there are capabilities left"
     ! ip link add dummy0 type dummy 2>/dev/null || fail "the network can still be changed"
+    if [ "$1" = --measure ]; then
+        rounds=$2
+        shift 2
+        cd "$(dirname "$0")/.."
+        while [ "$rounds" -gt 0 ]; do
+            for program in "$@"; do
+                scripts/measure-io.py nic --nics 2 --label "${program%%=*}" --repeat 1 --seconds 5 \
+                    --program "${program#*=}" --output .tmp/measure-two-nics.jsonl
+            done
+            rounds=$((rounds - 1))
+        done
+        exit 0
+    fi
     failed=0
     for program in "$@"; do
         output=$(mktemp)
@@ -78,7 +102,19 @@ if [ "${1-}" = --user-of-tests ]; then
     exit $failed
 fi
 
-[ $# -eq 0 ] || fail "there are no arguments"
+usage="the only arguments are --measure ROUNDS NAME=PROGRAM..."
+if [ $# -ne 0 ]; then
+    [ "$1" = --measure ] && [ $# -ge 3 ] && [ "$2" -gt 0 ] || fail "$usage"
+    programs=0
+    for argument in "$@"; do
+        programs=$((programs + 1))
+        [ "$programs" -gt 2 ] || continue
+        case $argument in
+        ?*=/*) [ -x "${argument#*=}" ] || fail "there is no program ${argument#*=}" ;;
+        *) fail "$usage, with the whole path" ;;
+        esac
+    done
+fi
 script=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 cd "$(dirname "$script")/../crates/tivisor"
 [ "$(id -u)" -ne 0 ] || fail "run this as a normal user"
@@ -92,18 +128,20 @@ programs() {
         sed -n 's/^ *Executable .*(\(.*\))$/\1/p'
 }
 root=$(cd ../.. && pwd)
-paths=$(programs)
-# The library and the file `tests/tap.rs`.
-[ "$(printf '%s\n' "$paths" | grep -c .)" -eq 2 ] || fail "the tests cannot be built"
-set --
-for path in $paths; do
-    case $path in
-    /*) ;;
-    *) path=$root/$path ;;
-    esac
-    [ -x "$path" ] || fail "there is no program $path"
-    set -- "$@" "$path"
-done
+if [ $# -eq 0 ]; then
+    paths=$(programs)
+    # The library and the file `tests/tap.rs`.
+    [ "$(printf '%s\n' "$paths" | grep -c .)" -eq 2 ] || fail "the tests cannot be built"
+    set --
+    for path in $paths; do
+        case $path in
+        /*) ;;
+        *) path=$root/$path ;;
+        esac
+        [ -x "$path" ] || fail "there is no program $path"
+        set -- "$@" "$path"
+    done
+fi
 
 if unshare --user --map-current-user --keep-caps --net true 2>/dev/null; then
     exec unshare --user --map-current-user --keep-caps --net \
