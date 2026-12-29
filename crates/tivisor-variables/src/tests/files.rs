@@ -602,8 +602,11 @@ fn only_the_store_can_be_used_after_the_restrictions() {
         let restrictions = crate::process::Restrictions::new(&directory, calls).unwrap();
         restrictions.apply().unwrap();
         fs::write(inside.join("new"), "text").unwrap();
+        assert_eq!(fs::read_dir(&inside).unwrap().count(), 1);
         fs::remove_file(inside.join("new")).unwrap();
         [
+            fs::read_dir(&outside).err(),
+            fs::read_dir("/").err(),
             fs::read(outside.join("file")).err(),
             fs::write(outside.join("file"), "text").err(),
             fs::write(outside.join("new"), "text").err(),
@@ -615,7 +618,7 @@ fn only_the_store_can_be_used_after_the_restrictions() {
         .map(|error| error.map(|e| e.kind()))
     });
     let results = thread.join().unwrap();
-    assert_eq!(results, [Some(std::io::ErrorKind::PermissionDenied); 6]);
+    assert_eq!(results, [Some(std::io::ErrorKind::PermissionDenied); 8]);
 }
 
 /// Descriptors that cannot be written to a disk show that errors are not lost.
@@ -650,4 +653,18 @@ fn a_vm_uses_real_files() {
     }
     assert_eq!(truth, Truth::of(6));
     assert_eq!(test.names().len(), 2);
+}
+
+/// A test with another user would need root.
+#[test]
+fn only_connections_of_the_same_user_need_a_warning() {
+    let warning = |maker| crate::process::warning_about(maker, 1000);
+    assert!(
+        warning(Some(1000))
+            .unwrap()
+            .contains("the VMM has this user")
+    );
+    for maker in [Some(0), Some(999), Some(1001), Some(u32::MAX), None] {
+        assert_eq!(warning(maker), None, "{maker:?}");
+    }
 }

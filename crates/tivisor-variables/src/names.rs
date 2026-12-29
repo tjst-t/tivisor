@@ -7,6 +7,10 @@ use crate::content::MAX_VARIABLE;
 
 pub(crate) type Guid = [u8; 16];
 
+/// The longest name of a variable, without the zero at its end. With that and the shortest value of one
+/// byte, one byte of [`MAX_VARIABLE`] is left, which is too little for another character.
+pub(crate) const MAX_NAME: usize = (MAX_VARIABLE - 1) / 2 - 1;
+
 /// The bytes in memory of a GUID that is usually written with these numbers.
 const fn guid(first: u32, second: u16, third: u16, rest: [u8; 8]) -> Guid {
     let [a, b, c, d] = first.to_le_bytes();
@@ -69,7 +73,7 @@ pub(crate) struct Id {
 
 record!(Error; Id {
     guid: Guid,
-    name: Vec<u16> [MAX_VARIABLE / 2],
+    name: Vec<u16> [MAX_NAME],
 } check |id: &Id| match id.name.contains(&0) {
     true => Err("the name of a variable"),
     false => Ok(()),
@@ -85,6 +89,11 @@ impl Id {
 
     pub(crate) fn is(&self, guid: Guid, name: &str) -> bool {
         self.guid == guid && is(&self.name, name)
+    }
+
+    /// No variable can have this name, and it cannot be saved. The guest can still send it.
+    pub(crate) fn is_too_long(&self) -> bool {
+        self.name.len() > MAX_NAME
     }
 
     /// How many bytes it needs in saved data.

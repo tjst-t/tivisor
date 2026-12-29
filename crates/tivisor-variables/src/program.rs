@@ -1,7 +1,10 @@
 //! What `main` does: arguments, output and exit codes.
 
 use std::panic::{self, AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::process::ExitCode;
+
+use tivisor_common::generation::Generation;
 
 use crate::arguments::{Command, USAGE, parse};
 use crate::log::Log;
@@ -27,7 +30,7 @@ pub fn main() -> ExitCode {
             env!("CARGO_PKG_VERSION"),
             "\n"
         ))),
-        Ok(Command::Create { store }) => match process::create(&store) {
+        Ok(Command::Create { store }) => match create(&store) {
             Ok(generation) => {
                 if show(&format!("{generation}\n")) {
                     ExitCode::SUCCESS
@@ -71,6 +74,14 @@ pub fn main() -> ExitCode {
             ExitCode::from(WRONG_ARGUMENTS)
         }
     }
+}
+
+fn create(store: &Path) -> Result<Generation, String> {
+    // Afterwards it would be too late: nobody can use a store without the name of its generation.
+    process::check_output().map_err(|e| {
+        format!("the standard output cannot show the name of the UEFI variables: {e}. Nothing was created")
+    })?;
+    process::create(store)
 }
 
 fn code(succeeded: bool) -> ExitCode {

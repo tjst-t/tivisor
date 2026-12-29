@@ -19,7 +19,8 @@ user of its own for each VM, and another one for the VMM. Otherwise a VMM that t
 over can change the variables.
 
 create       Fills an empty directory with the first UEFI variables, and shows their name for the
-             ownership record of the VM.
+             ownership record of the VM. If the standard output is closed or is /dev/null, it creates
+             nothing.
   --template none     There are no keys, so Secure Boot is not active. There is no other template
                       yet.
 

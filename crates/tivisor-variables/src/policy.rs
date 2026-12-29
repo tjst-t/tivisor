@@ -75,10 +75,13 @@ record!(Error; Policy {
 impl Policy {
     fn is_possible(&self) -> bool {
         let has_state = match &self.lock {
-            Lock::State(state) => !state.id.name.is_empty(),
+            Lock::State(state) => !state.id.name.is_empty() && !state.id.is_too_long(),
             _ => true,
         };
-        (self.max == 0 || self.min <= self.max) && self.required & self.forbidden == 0 && has_state
+        !self.id.is_too_long()
+            && (self.max == 0 || self.min <= self.max)
+            && self.required & self.forbidden == 0
+            && has_state
     }
 
     /// Reads a policy of the guest. Whatever comes after its size is not looked at.
@@ -247,6 +250,9 @@ impl Policies {
         if self.is_closed {
             return Err(Refused::LocksClosed);
         }
+        if id.is_too_long() {
+            return Err(Refused::VariableSize);
+        }
         if !self.locks.contains(&id) {
             self.check_room(id.stored_len())?;
             self.locks.push(id);
@@ -263,13 +269,13 @@ impl Policies {
             .map(|(_, policy)| policy)
     }
 
-    /// `value` gives the value of a variable, if it exists.
-    pub(crate) fn is_locked<'a>(&self, id: &Id, value: impl Fn(&Id) -> Option<&'a [u8]>) -> bool {
+    /// `value` gives the value of any variable that exists, as the guest reads it.
+    pub(crate) fn is_locked(&self, id: &Id, value: impl Fn(&Id) -> Option<Vec<u8>>) -> bool {
         let by_policy = |policy: &Policy| match &policy.lock {
             Lock::Never => false,
             Lock::Always => true,
             Lock::Created => value(id).is_some(),
-            Lock::State(state) => value(&state.id) == Some(&[state.value]),
+            Lock::State(state) => value(&state.id).as_deref() == Some(&[state.value]),
         };
         self.locks.contains(id) || self.find(id).is_some_and(by_policy)
     }

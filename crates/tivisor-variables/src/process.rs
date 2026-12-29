@@ -3,9 +3,9 @@
 //!
 //! It has one thread. Nothing of the VMM, the guest or the store is read before the restrictions.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{fs, io, mem, thread};
@@ -49,6 +49,26 @@ fn take(number: RawFd) -> Result<OwnedFd, String> {
 fn prepare(kept: &[OwnedFd]) -> Result<(), String> {
     close_other_descriptors(kept).map_err(|e| format!("cannot close other files: {e}"))?;
     protect_memory().map_err(|e| e.to_string())
+}
+
+/// Whether anybody can get what this process shows.
+///
+/// If the standard output is closed, the standard library opens `/dev/null` instead before `main`. So
+/// that is refused too, also if whoever has started this process has chosen it.
+pub(crate) fn check_output() -> Result<(), &'static str> {
+    // SAFETY: the call has no memory operand.
+    let flags = check(unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) });
+    let is_writable = flags.is_ok_and(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY);
+    if !is_writable {
+        return Err("it is closed, or cannot be written");
+    }
+    let copy = io::stdout().as_fd().try_clone_to_owned();
+    let status = copy.and_then(|copy| fs::File::from(copy).metadata());
+    let status = status.map_err(|_| "it cannot be used")?;
+    match status.file_type().is_char_device() && status.rdev() == libc::makedev(1, 3) {
+        true => Err("it is closed, or is /dev/null"),
+        false => Ok(()),
+    }
 }
 
 /// What the process can do with files and the host after this.
@@ -201,7 +221,12 @@ fn connect(
             check_listener(&listener)?;
             wait(&listener, user)?
         }
-        (_, Some(socket)) => socket,
+        (_, Some(socket)) => {
+            if let Some(text) = warning_about(user_of(&socket).ok(), own_user()) {
+                log.write(text);
+            }
+            socket
+        }
         (_, None) => return Err("there is no connection".into()),
     };
     drop(signals);
@@ -348,14 +373,27 @@ fn check_user(user: u32, log: &mut Log) -> Result<(), String> {
             "--peer-user cannot be {user}, which can be anybody"
         ));
     }
-    // SAFETY: the call has no operands.
-    if unsafe { libc::geteuid() } == user {
+    if own_user() == user {
         log.write(
             "the VMM has the same user as this process. Whoever takes the VMM over can then change \
              the UEFI variables",
         );
     }
     Ok(())
+}
+
+/// What to say about a connection that was made before. The kernel only knows who has made it, which is
+/// often neither of the two processes that use it.
+pub(crate) fn warning_about(maker: Option<u32>, own: u32) -> Option<&'static str> {
+    (maker == Some(own)).then_some(
+        "the connection was made by the user of this process. If the VMM has this user too, whoever \
+         takes it over can change the UEFI variables",
+    )
+}
+
+fn own_user() -> u32 {
+    // SAFETY: the call has no operands.
+    unsafe { libc::geteuid() }
 }
 
 /// Closes the connections of others, which do not change the deadline.

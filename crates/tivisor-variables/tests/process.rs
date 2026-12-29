@@ -133,6 +133,10 @@ fn status_of(process: &str, name: &str) -> String {
     line.unwrap().trim().into()
 }
 
+/// The first message for a connection that this user has made.
+const OWN_CONNECTION: &str = "tivisor-variables: the connection was made by the user of this process. \
+    If the VMM has this user too, whoever takes it over can change the UEFI variables\n";
+
 /// A running `serve`.
 struct Process(Child);
 
@@ -194,6 +198,13 @@ impl Process {
             stderr.read_to_string(&mut text).unwrap();
         }
         text
+    }
+
+    /// As [`Self::end`], for a connection that the test has made. Returns only the other messages.
+    fn end_connected(self) -> (i32, String) {
+        let (code, text) = self.end();
+        let rest = text.strip_prefix(OWN_CONNECTION);
+        (code, rest.unwrap_or_else(|| panic!("{text}")).into())
     }
 
     /// Waits for the end. Returns the exit code and the messages.
@@ -340,7 +351,7 @@ fn a_vm_keeps_its_variables_over_its_whole_life() {
     let saved = vmm.save();
     assert_eq!(vmm.result(set("kept", 7, b"later")), 0);
     let last = vmm.finish();
-    assert_eq!(process.end(), (0, String::new()));
+    assert_eq!(process.end_connected(), (0, String::new()));
 
     // The next start.
     let (process, socket) = Process::connected(&place.store(), &[]);
@@ -353,7 +364,7 @@ fn a_vm_keeps_its_variables_over_its_whole_life() {
     // A usual start has no way to replace the variables.
     let last = vmm.finish();
     assert_eq!(last, second);
-    assert_eq!(process.end(), (0, String::new()));
+    assert_eq!(process.end_connected(), (0, String::new()));
 
     // The snapshot, first in the same store, then in a new one.
     let new = place.private("new");
@@ -376,7 +387,7 @@ fn a_vm_keeps_its_variables_over_its_whole_life() {
         assert!(vmm.guest(get("volatile", 3)).ends_with(b"two"));
         assert_eq!(vmm.save().phase, Phase::Runtime);
         vmm.finish();
-        assert_eq!(process.end(), (0, String::new()));
+        assert_eq!(process.end_connected(), (0, String::new()));
     }
 }
 
@@ -440,9 +451,44 @@ fn listener(path: &Path) -> OwnedFd {
     }
 }
 
+/// The filter for system calls, and what the process has given up for ever.
+#[track_caller]
+fn check_restrictions(process: &Process) {
+    assert_eq!(process.status("Seccomp"), "2");
+    // The tests themselves can already run with a filter, for example in a container.
+    let own = status_of("self", "Seccomp_filters");
+    let filters: u32 = process.status("Seccomp_filters").parse().unwrap();
+    assert_eq!(filters, own.parse::<u32>().unwrap() + 1);
+    assert_eq!(process.status("NoNewPrivs"), "1");
+    assert_eq!(process.status("Threads"), "1");
+    for name in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        assert_eq!(process.status(name), "0000000000000000");
+    }
+    if user() != 0 {
+        let files = format!("/proc/{}/fd", process.0.id());
+        let result = fs::read_dir(files);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
 /// What the process has given up before it reads anything.
 #[test]
 fn the_process_has_restrictions() {
+    // `create` waits for the lock after it has restricted itself.
+    let place = Place::new();
+    let directory = File::open(place.store()).unwrap();
+    directory.lock().unwrap();
+    let mut command = program();
+    command.arg("create").arg(place.store());
+    command.args(["--template", "none"]).stdout(Stdio::piped());
+    let process = Process::start(&mut command);
+    wait_until("the filter for system calls", || {
+        process.status("Seccomp_filters") != status_of("self", "Seccomp_filters")
+    });
+    check_restrictions(&process);
+    directory.unlock().unwrap();
+    assert_eq!(process.end(), (0, String::new()));
+
     let (place, first) = Place::with_store();
     // Something that whoever starts it has left open.
     let (reader, writer): (PipeReader, PipeWriter) = io::pipe().unwrap();
@@ -468,28 +514,14 @@ fn the_process_has_restrictions() {
 
     let mut vmm = Vmm::new(own);
     vmm.ask(Request::Hello(Hello::new(Image::Variables)));
-    assert_eq!(process.status("Seccomp"), "2");
-    // The tests themselves can already run with a filter, for example in a container.
-    let own = status_of("self", "Seccomp_filters");
-    let filters: u32 = process.status("Seccomp_filters").parse().unwrap();
-    assert_eq!(filters, own.parse::<u32>().unwrap() + 1);
-    assert_eq!(process.status("NoNewPrivs"), "1");
-    assert_eq!(process.status("Threads"), "1");
-    for name in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
-        assert_eq!(process.status(name), "0000000000000000");
-    }
-    if user() != 0 {
-        let files = format!("/proc/{}/fd", process.0.id());
-        let result = fs::read_dir(files);
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    }
+    check_restrictions(&process);
     let reply = vmm.ask(Request::Open(Recorded {
         owner: 1,
         generation: Some(first),
     }));
     assert!(matches!(reply, Reply::Opened(_)));
     vmm.finish();
-    assert_eq!(process.end(), (0, String::new()));
+    assert_eq!(process.end_connected(), (0, String::new()));
 }
 
 /// The end of the VMM is the end of this process, and the exit code tells whether the VM can have run.
@@ -515,7 +547,7 @@ fn the_process_ends_with_its_vmm() {
             assert_eq!(place.names(), before);
         }
         drop(vmm);
-        let (code, text) = process.end();
+        let (code, text) = process.end_connected();
         assert_eq!(code, if steps < 4 { 1 } else { 3 }, "{steps}: {text}");
         assert!(
             text.contains("the connection to the VMM has ended"),
@@ -681,7 +713,7 @@ fn a_restore_locks_the_store_and_has_a_deadline() {
 #[test]
 fn messages_that_nobody_reads_do_not_stop_the_guest() {
     let (place, first) = Place::with_store();
-    // Each of them is a message.
+    // Each of them is a message, after the one about the connection.
     for i in 0..200 {
         fs::write(place.store().join(format!("unknown {i}")), "").unwrap();
     }
@@ -733,7 +765,7 @@ fn messages_that_nobody_reads_do_not_stop_the_guest() {
     reader.read_to_end(&mut text).unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(
-        text.contains("200 messages were dropped"),
+        text.contains("201 messages were dropped"),
         "{}",
         text.trim_matches('x')
     );
@@ -773,7 +805,7 @@ fn a_hostile_guest_does_not_end_the_process() {
     assert!(results.iter().all(|count| *count > 3_000));
     let saved = vmm.save();
     assert_eq!(saved.generation, vmm.finish());
-    let (code, text) = process.end();
+    let (code, text) = process.end_connected();
     assert_eq!((code, text.as_str()), (0, ""));
 }
 
@@ -845,6 +877,84 @@ fn only_new_and_private_directories_get_a_store() {
     assert_ne!(one.store, two.store);
 }
 
+/// Nobody can use a store without the name of its generation, so there is none if it cannot be shown.
+#[test]
+fn nothing_is_created_if_nobody_can_get_its_name() {
+    let place = Place::new();
+    let command = || {
+        let mut command = program();
+        command.arg("create").arg(place.store());
+        command.args(["--template", "none"]);
+        command
+    };
+    fs::write(place.0.join("file"), "").unwrap();
+    let mut closed = command();
+    // SAFETY: the closure only makes one system call.
+    unsafe {
+        closed.pre_exec(|| {
+            libc::close(libc::STDOUT_FILENO);
+            Ok(())
+        })
+    };
+    let mut only_read = command();
+    only_read.stdout(File::open(place.0.join("file")).unwrap());
+    let mut null = command();
+    null.stdout(Stdio::null());
+    for (mut command, expected) in [
+        (closed, "it is closed, or is /dev/null"),
+        (only_read, "cannot be written"),
+        (null, "it is closed, or is /dev/null"),
+    ] {
+        let child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("Nothing was created"), "{text}");
+        assert!(place.names().is_empty());
+    }
+    // The same directory works afterwards, also with a file.
+    let output = place.0.join("file");
+    let file = File::options().write(true).open(&output).unwrap();
+    assert!(command().stdout(file).status().unwrap().success());
+    let text = fs::read_to_string(output).unwrap();
+    text.trim_end().parse::<Generation>().unwrap();
+}
+
+/// The log is the only place that keeps this if nobody looks at what the VMM has shown.
+#[test]
+fn the_log_says_what_happened_to_other_files() {
+    let (place, first) = Place::with_store();
+    let (process, socket) = Process::connected(&place.store(), &[]);
+    let mut vmm = Vmm::new(socket);
+    vmm.open(&first);
+    vmm.activate(true);
+    let last = vmm.finish();
+    assert_eq!(process.end_connected(), (0, String::new()));
+
+    let name = |sequence, end| format!("0000000000000001-{sequence:016x}.{end}");
+    assert_eq!(place.names(), [name(2, "valid")]);
+    // The older one cannot be renamed, because the new name exists.
+    for name in [name(1, "valid"), name(1, "broken"), name(3, "prepared")] {
+        let path = place.store().join(name);
+        fs::write(&path, "bad").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (process, socket) = Process::connected(&place.store(), &[]);
+    let mut vmm = Vmm::new(socket);
+    vmm.open(&last);
+    vmm.activate(false);
+    vmm.finish();
+    let (code, text) = process.end_connected();
+    assert_eq!(code, 0, "{text}");
+    for expected in [
+        name(3, "prepared") + " was removed. It was never used, and damaged",
+        name(1, "valid") + " is damaged, and cannot be renamed",
+    ] {
+        assert_eq!(text.matches(&expected).count(), 1, "{expected}: {text}");
+    }
+}
+
 /// Reasons that an administrator has to understand arrive in the VMM and in the log.
 #[test]
 fn stores_that_cannot_be_used_are_refused() {
@@ -888,7 +998,9 @@ fn stores_that_cannot_be_used_are_refused() {
         "{note}, {text}"
     );
     assert!(
-        text.trim_end().bytes().all(|b| (0x20..0x7f).contains(&b)),
+        text.lines()
+            .flat_map(str::bytes)
+            .all(|b| (0x20..0x7f).contains(&b)),
         "{text}"
     );
     fs::remove_file(place.store().join(strange)).unwrap();

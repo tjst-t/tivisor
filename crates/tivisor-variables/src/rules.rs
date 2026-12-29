@@ -51,6 +51,14 @@ impl Variable {
             || self.signer.is_some()
             || self.id().is_always_signed()
     }
+
+    /// Whether [`Variables::set`] accepts these attributes and this value, as far as they do not depend
+    /// on anything else. Without [`BOOT`] it removes the variable, so none can exist without.
+    fn has_possible_form(&self) -> bool {
+        self.has(BOOT)
+            && check_attributes(self.attributes).is_ok()
+            && standard::is_possible(&self.id(), self.attributes, &self.value)
+    }
 }
 
 /// Whether this version can use a store or saved data with these variables.
@@ -70,6 +78,16 @@ pub(crate) fn check_names(content: &Content) -> Result<(), &'static str> {
     match content.variables.iter().any(|v| v.id().is_reserved()) {
         true => Err("there is a variable that can never be stored"),
         false => Ok(()),
+    }
+}
+
+/// Whether the guest could have written these attributes and values.
+///
+/// **A stricter check refuses stores that were written before it** (6.1).
+pub(crate) fn check_form(content: &Content) -> Result<(), &'static str> {
+    match content.variables.iter().all(Variable::has_possible_form) {
+        true => Ok(()),
+        false => Err("there is a variable with attributes or a value that UEFI does not allow"),
     }
 }
 
@@ -151,7 +169,8 @@ impl Volatile {
             let has_access = matches!(variable.attributes, a if a == BOOT || a == BOOT | RUNTIME);
             let len = 2 * (id.name.len() + 1) + variable.value.len();
             let fits = !variable.value.is_empty() && len <= MAX_VARIABLE;
-            is_name && has_access && fits && !variable.is_signed()
+            let has_form = has_access && variable.has_possible_form();
+            is_name && has_form && fits && !variable.is_signed()
         };
         if !self.0.iter().all(is_possible) {
             return Err("a volatile variable that is not possible");
@@ -358,9 +377,14 @@ impl Variables {
         found.next()
     }
 
-    pub(crate) fn get(&self, id: &Id) -> Result<Variable, Refused> {
+    /// Any variable, whether the guest can see it now or not.
+    fn find(&self, id: &Id) -> Option<Variable> {
         let derived = self.derived().into_iter().find(|v| v.id() == *id);
-        let found = derived.or_else(|| self.stored(id).cloned());
+        derived.or_else(|| self.stored(id).cloned())
+    }
+
+    pub(crate) fn get(&self, id: &Id) -> Result<Variable, Refused> {
+        let found = self.find(id);
         let visible = found.filter(|variable| variable.is_visible(self.phase));
         visible.ok_or(Refused::NotFound)
     }
@@ -449,7 +473,9 @@ impl Variables {
 
         // The firmware has registered them for what comes after the end of DXE.
         let counts = self.phase >= Phase::EndOfDxe;
-        let value = |id: &Id| self.value(id);
+        // Also of those that only the firmware can see. Otherwise the start of the operating system would
+        // end a lock.
+        let value = |id: &Id| self.find(id).map(|variable| variable.value);
         if counts && self.policies.is_locked(id, value) {
             return Err(Refused::Locked);
         }
@@ -517,10 +543,6 @@ impl Variables {
         };
         self.check_room(existing, &new)?;
         Ok(self.change(&new.clone(), Some(new)))
-    }
-
-    fn value(&self, id: &Id) -> Option<&[u8]> {
-        self.stored(id).map(|variable| &*variable.value)
     }
 
     fn check_room(&self, old: Option<&Variable>, new: &Variable) -> Result<(), Refused> {

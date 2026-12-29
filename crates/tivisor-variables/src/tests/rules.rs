@@ -64,6 +64,18 @@ fn counted(id: &Id, value: &[u8]) -> usize {
     16 + 4 + 2 * id.name.len() + 4 + 4 + value.len() + 1 + 1
 }
 
+/// What the table in 07-variable-interface.md (5) says about a VM without a PK.
+fn derived(id: &Id) -> Option<Vec<u8>> {
+    let is = |guid, name: &str| *id == Id::new(guid, name);
+    if is(GLOBAL, "SetupMode") {
+        return Some(vec![1]);
+    }
+    let is_zero = is(GLOBAL, "SecureBoot")
+        || is(GLOBAL, "VendorKeys")
+        || is(crate::names::CUSTOM_MODE, "CustomMode");
+    is_zero.then(|| vec![0])
+}
+
 impl Model {
     fn new(limits: Limits) -> Self {
         Self {
@@ -134,7 +146,8 @@ impl Model {
             Lock::Created => old.is_some(),
             Lock::State(state) => {
                 let other = self.variables.get(&state.id);
-                other.is_some_and(|(_, value)| *value == [state.value])
+                let other = other.map(|(_, value)| value.clone());
+                other.or_else(|| derived(&state.id)) == Some(vec![state.value])
             }
         });
         let is_locked = is_locked || self.phase != Phase::Start && self.locks.contains(id);
@@ -312,8 +325,12 @@ fn policies() -> Vec<Option<Policy>> {
             value,
         }))
     };
+    let setup_mode = Lock::State(Box::new(State {
+        id: Id::new(GLOBAL, "SetupMode"),
+        value: 1,
+    }));
     let mut all = vec![None, Some(usual.clone())];
-    for lock in [Lock::Always, Lock::Created, state(7), state(8)] {
+    for lock in [Lock::Always, Lock::Created, state(7), state(8), setup_mode] {
         all.push(Some(Policy {
             lock,
             ..usual.clone()
@@ -779,6 +796,93 @@ fn standard_variables_have_their_attributes_and_form() {
     );
 }
 
+/// A lock that depends on another variable has an effect exactly if the guest reads this value there. A
+/// lock that was accepted, but never has an effect, would only look like protection.
+#[test]
+fn locks_look_at_the_values_that_the_guest_reads() {
+    use crate::names::{CUSTOM_MODE, SECURE_BOOT_ENABLE};
+    let with_owner = |secure_boot| {
+        let mut content = empty();
+        content.settings.secure_boot = secure_boot;
+        content.variables.push(Variable {
+            guid: GLOBAL,
+            name: "PK".encode_utf16().collect(),
+            attributes: NV | BS | RT | AT,
+            value: vec![1],
+            time: None,
+            signer: None,
+        });
+        content
+    };
+    let conditions = [
+        Id::new(GLOBAL, "SetupMode"),
+        Id::new(GLOBAL, "SecureBoot"),
+        Id::new(GLOBAL, "VendorKeys"),
+        Id::new(GLOBAL, "SignatureSupport"),
+        // It never exists.
+        Id::new(GLOBAL, "AuditMode"),
+        Id::new(CUSTOM_MODE, "CustomMode"),
+        Id::new(SECURE_BOOT_ENABLE, "SecureBootEnable"),
+        id("Missing"),
+        id("One"),
+        id("Two"),
+        id("TwoSame"),
+        id("Volatile"),
+    ];
+    let mut locked = BTreeSet::new();
+    for content in [empty(), with_owner(false), with_owner(true)] {
+        for condition in &conditions {
+            for value in [0, 1, 7, 0x26] {
+                let mut variables = Variables::new(content.clone());
+                for (name, attributes, value) in [
+                    ("One", NV | BS, &[7][..]),
+                    ("Two", NV | BS | RT, &[7, 0]),
+                    ("TwoSame", BS, &[7, 7]),
+                    ("Volatile", BS, &[1]),
+                ] {
+                    set(&mut variables, &id(name), attributes, value).unwrap();
+                }
+                let policy = Policy {
+                    id: id("A1"),
+                    min: 0,
+                    max: 0,
+                    required: 0,
+                    forbidden: 0,
+                    lock: Lock::State(Box::new(State {
+                        id: condition.clone(),
+                        value,
+                    })),
+                };
+                variables.policies().add(policy).unwrap();
+                let read = variables.get(condition).map(|found| found.value);
+                let expected = match read == Ok(vec![value]) {
+                    true => Err(Refused::Locked),
+                    false => Ok(()),
+                };
+                // The operating system does not see all of them, but its start does not end a lock.
+                for phase in [Phase::EndOfDxe, Phase::ReadyToBoot, Phase::Runtime] {
+                    variables.set_phase(phase);
+                    let mut variables = variables.clone();
+                    let result = set(&mut variables, &id("A1"), NV | BS | RT, &[1]);
+                    assert_eq!(result, expected, "{condition:?} {value} {phase:?}");
+                }
+                if expected.is_err() {
+                    locked.insert((condition.clone(), value));
+                }
+            }
+        }
+    }
+    let found = |guid, name, value| locked.contains(&(Id::new(guid, name), value));
+    for value in [0, 1] {
+        assert!(found(GLOBAL, "SetupMode", value));
+        assert!(found(GLOBAL, "SecureBoot", value));
+        assert!(found(SECURE_BOOT_ENABLE, "SecureBootEnable", value));
+    }
+    assert!(found(GLOBAL, "VendorKeys", 0) && found(CUSTOM_MODE, "CustomMode", 0));
+    assert!(found(VENDOR, "One", 7) && found(VENDOR, "Volatile", 1));
+    assert_eq!(locked.len(), 10);
+}
+
 /// The most exact policy counts, and a lock counts whatever the policies say.
 #[test]
 fn one_policy_counts_and_locks_always_do() {
@@ -826,7 +930,8 @@ fn one_policy_counts_and_locks_always_do() {
 
 #[test]
 fn policies_and_locks_have_limits_together() {
-    use crate::policy::{MAX_BYTES, MAX_COUNT};
+    use crate::names::MAX_NAME;
+    use crate::policy::MAX_COUNT;
     let policy = |name: &str| Policy {
         id: id(name),
         min: 0,
@@ -849,13 +954,10 @@ fn policies_and_locks_have_limits_together() {
 
     let mut variables = Variables::new(empty());
     let policies = variables.policies();
-    // The GUID and the length of the name.
-    let longest = (MAX_BYTES - 20) / 2;
     let long = |len| id(&"x".repeat(len));
-    assert_eq!(
-        policies.lock(long(longest + 1)),
-        Err(Refused::PolicyCapacity)
-    );
-    policies.lock(long(longest)).unwrap();
-    assert_eq!(policies.lock(id("")), Err(Refused::PolicyCapacity));
+    policies.lock(long(MAX_NAME)).unwrap();
+    // Each has 20 bytes for the GUID and the length of the name. 60 of the 64 KiB are left.
+    assert_eq!(policies.lock(long(21)), Err(Refused::PolicyCapacity));
+    policies.lock(long(20)).unwrap();
+    assert_eq!(policies.lock(id("x")), Err(Refused::PolicyCapacity));
 }

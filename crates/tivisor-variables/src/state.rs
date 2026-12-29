@@ -11,7 +11,7 @@ use tivisor_common::variables::{MAX_SAVED, Saved};
 use crate::content::{About, Content, FormatError, MAX_LEN, Problem, Stored};
 use crate::names::Id;
 use crate::policy::{self, Policy};
-use crate::rules::{self, Changing, Variables, check_names, check_supported};
+use crate::rules::{self, Changing, Variables, check_form, check_names, check_supported};
 
 /// Changes whenever anything in the format changes.
 const VERSION: u32 = 1;
@@ -107,5 +107,6 @@ pub(crate) fn load(saved: &Saved) -> Result<Loaded, String> {
 /// What the format of a file does not check.
 pub(crate) fn check_content(content: &Content) -> Result<(), &'static str> {
     check_names(content)?;
-    check_supported(content)
+    check_supported(content)?;
+    check_form(content)
 }

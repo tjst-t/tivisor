@@ -480,6 +480,77 @@ fn a_restored_vm_has_its_variables_again() {
     assert_eq!(service.end().0, End::Finished);
 }
 
+/// A restored VM that is reset while it waits starts its firmware again, and must not be in the phase of
+/// the save.
+#[test]
+fn a_reset_before_the_activation_begins_again() {
+    let (setup, last, saved) = saved(|vmm| {
+        assert_eq!(vmm.guest(set("kept", 7, b"1")), 0);
+        assert_eq!(vmm.guest(set("volatile", 6, b"2")), 0);
+        vmm.ask(Request::Phase(Phase::Runtime));
+    });
+    let (mut vmm, service) = setup.start();
+    vmm.open(Some(last.clone()));
+    assert!(load(&mut vmm, &saved));
+    vmm.prepare(false);
+    assert_eq!(vmm.save(), saved);
+    assert!(matches!(vmm.ask(Request::Reset), Reply::Reset));
+    assert_eq!(vmm.save().phase, Phase::Start);
+    vmm.ask(Request::Activate(last));
+    assert_eq!(vmm.guest(get("kept", 1)), 0);
+    assert_eq!(vmm.guest(get("volatile", 1)), error(14));
+    assert_eq!(vmm.guest(set("volatile", 6, b"3")), 0);
+    vmm.finish();
+    assert_eq!(service.end().0, End::Finished);
+}
+
+/// Somebody may have changed the keys in a file that is removed, and has to look at one that keeps its
+/// name.
+#[test]
+fn the_vmm_learns_what_happened_to_other_files() {
+    let (mut setup, first) = Setup::at(number(1, 3), &empty());
+    let good = |sequence| file(number(1, sequence), 1).1;
+    for (name, data) in [
+        // An error, because the new name exists.
+        ("0000000000000001-0000000000000001.valid", b"bad".to_vec()),
+        ("0000000000000001-0000000000000001.broken", b"old".to_vec()),
+        // This one gets its new name.
+        ("0000000000000001-0000000000000002.valid", b"bad".to_vec()),
+        ("0000000000000001-0000000000000004.prepared", good(4)),
+        (
+            "0000000000000001-0000000000000005.prepared",
+            b"bad".to_vec(),
+        ),
+    ] {
+        setup.files.insert(name.into(), data);
+    }
+    let (mut vmm, service) = setup.start();
+    vmm.open(Some(first));
+    let reply = vmm.ask(Request::Prepare { creates: false });
+    let Reply::Prepared { generation, note } = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(
+        note.text(),
+        "0000000000000001-0000000000000004.prepared was removed. It was never used. \
+         0000000000000001-0000000000000005.prepared was removed. It was never used, and damaged: it has \
+         no UEFI variables of TiVisor"
+    );
+    let reply = vmm.ask(Request::Activate(generation));
+    let Reply::Activated { note } = reply else {
+        panic!("{reply:?}");
+    };
+    let text = note.text();
+    let start = "0000000000000001-0000000000000001.valid is damaged, and cannot be renamed: ";
+    assert!(text.starts_with(start), "{text}");
+    assert_eq!(text.matches(".valid").count(), 1, "{text}");
+    vmm.finish();
+    let (end, files) = service.end();
+    assert_eq!(end, End::Finished);
+    let names: Vec<_> = files.keys().map(|name| &name[31..]).collect();
+    assert_eq!(names, ["01.broken", "01.valid", "02.broken", "03.valid"]);
+}
+
 /// The administrator has changed the settings, or somebody the saved data.
 #[test]
 fn saved_variables_that_do_not_fit_are_refused() {
@@ -513,9 +584,9 @@ fn saved_variables_that_do_not_fit_are_refused() {
     assert!(text.contains("saved UEFI variables"), "{text}");
 }
 
-/// Nothing checks the form of keys yet.
+/// Nothing checks the form of keys yet, and nobody could have stored the others.
 #[test]
-fn stores_with_signed_variables_are_refused() {
+fn stores_with_impossible_variables_are_refused() {
     let variable = |guid, name: &str, attributes, signer| Variable {
         guid,
         name: name.encode_utf16().collect(),
@@ -525,13 +596,23 @@ fn stores_with_signed_variables_are_refused() {
         signer,
     };
     let global = crate::names::GLOBAL;
-    for variable in [
-        variable(global, "PK", 7, None),
-        variable(global, "KEK", 0x27, None),
-        variable(SECURITY, "db", 0x27, None),
-        variable(SECURITY, "dbt", 7, None),
-        variable([1; 16], "x", 0x27, None),
-        variable([1; 16], "x", 0x27, Some([1; 32])),
+    let signed = "signed variables";
+    let reserved = "can never be stored";
+    let form = "UEFI does not allow";
+    for (expected, variable) in [
+        (signed, variable(global, "PK", 7, None)),
+        (signed, variable(global, "KEK", 0x27, None)),
+        (signed, variable(SECURITY, "db", 0x27, None)),
+        (signed, variable(SECURITY, "dbt", 7, None)),
+        (signed, variable([1; 16], "x", 0x27, None)),
+        (signed, variable([1; 16], "x", 0x27, Some([1; 32]))),
+        (reserved, variable(global, "SetupMode", 7, None)),
+        // A list of numbers with two bytes each, and an error record that not everybody can read.
+        (form, variable(global, "BootOrder", 7, None)),
+        (form, variable([1; 16], "x", 0xb, None)),
+        // Nobody can access them. The guest would remove the variable with these attributes.
+        (form, variable([1; 16], "x", 1, None)),
+        (form, variable([1; 16], "x", 9, None)),
     ] {
         let mut content = empty();
         content.variables.push(variable);
@@ -546,7 +627,8 @@ fn stores_with_signed_variables_are_refused() {
         let Reply::Refused(refusal) = reply else {
             panic!("{reply:?}");
         };
-        assert!(refusal.note.text().contains("signed variables"));
+        let text = refusal.note.text();
+        assert!(text.contains(expected), "{text}");
         assert!(matches!(service.end().0, End::NotActivated(_)));
     }
 }

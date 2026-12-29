@@ -418,6 +418,10 @@ fn send_random_requests(seed: u64, count: usize) {
     let mut variables = Variables::new(empty());
     for i in 0..count {
         if i % 97 == 0 {
+            // Whatever a guest does, the VM can be saved, and the saved data are accepted.
+            let loaded = super::state::saved(&variables);
+            let loaded = crate::state::load(&loaded).unwrap();
+            assert_eq!(loaded.variables, variables);
             variables.reset();
             variables.set_phase(random.one(&Phase::ALL));
         }

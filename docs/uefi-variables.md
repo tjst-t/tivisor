@@ -24,6 +24,8 @@ generation=$(tivisor-variables create store --template none)
 tivisor ownership create record --variables "$generation"
 ```
 
+`tivisor-variables create` writes the name of the first generation to its standard output. The store cannot be used without it, so `create` refuses to make a store if the output is closed or is `/dev/null`.
+
 For each start, first start the process with the variables. It waits for the VM, serves only this one, and ends with it:
 
 ```sh
@@ -37,7 +39,7 @@ tivisor run \
 
 - **Use two users for a VM that you do not trust:** one for `tivisor`, and another one for `tivisor-variables` and the store. `--peer-user` is the number of the first one. With the same user, as above, TiVisor warns: a guest that has taken over `tivisor` can then also change the store.
 - `tivisor` waits up to 5 seconds for the socket. If `tivisor-variables` was killed, it leaves the file of the socket, and the next `serve` refuses to start. Remove the file then.
-- A program that starts both can also connect them itself: `--fd N` of `tivisor-variables` and `--variables-with fd=N` are the two ends of one socket pair (`SOCK_SEQPACKET`).
+- A program that starts both can also connect them itself: `--fd N` of `tivisor-variables` and `--variables-with fd=N` are the two ends of one socket pair (`SOCK_SEQPACKET`). `tivisor-variables` then warns if its own user has made the socket pair. It cannot find out who uses the other end: the warning also appears if `tivisor` has another user, and it is missing if, for example, root has made the pair and both programs have the same user.
 - **If `tivisor-variables` ends or does not answer while the VM runs, the VM ends at once**, as after a power cut, with the exit code 3. A reset is not possible. Start both again. A change of a variable that the guest was told to be stored is still there.
 - Every change is written to the disk before the guest continues. So the store needs a file system that keeps its promise after `fsync`, and a slow one makes the guest wait. After 15 seconds, the VM ends.
 - **`BootOrder`:** a new order that the guest sets stays, but the firmware sorts it at each start: the disks of the command line come first, in that order. TiVisor cannot turn this off yet.
