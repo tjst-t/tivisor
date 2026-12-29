@@ -12,7 +12,7 @@ pub mod info;
 use std::sync::Arc;
 
 use crate::acpi;
-use crate::address_map::{self, AddressMap};
+use crate::address_map::{self, AddressMap, PciWindows};
 use crate::bus::{BusEditor, BusError};
 use crate::fw_cfg::{self, FwCfg, Items};
 use crate::host::Host;
@@ -20,6 +20,7 @@ use crate::lpc;
 use crate::machine::MachineError;
 use crate::pci::{PciRoot, PciSlot};
 use crate::pci_slot::FUNCTIONS;
+use crate::range_map::AddressRange;
 use crate::restore::VmNotRestored;
 use crate::saved::{FirmwareImage, FirmwareState, MAX_VCPUS};
 use crate::smbios::{self, Hardware, SystemIdentity};
@@ -105,6 +106,15 @@ impl Firmware {
     /// The layout with [`Self::variables`] has another region, but the same ones for RAM and BARs.
     pub fn address_map(host: &Host, ram: u64) -> Result<AddressMap, MachineError> {
         Ok(AddressMap::uefi(ram, host.uefi_address_bits()?)?)
+    }
+
+    /// Where the firmware places BARs in a VM with this layout (S-F4). It uses fewer I/O ports than
+    /// [`AddressMap::pci_windows`] has. The guest may use all of those later.
+    pub(crate) fn windows_for_bars(map: &AddressMap) -> PciWindows {
+        PciWindows {
+            ports: AddressRange::constant(0x6000, 0xa000),
+            ..map.pci_windows()
+        }
     }
 }
 

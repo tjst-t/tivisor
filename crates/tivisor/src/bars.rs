@@ -272,7 +272,8 @@ impl Window {
 /// possible (S-F4). There are no I/O ports behind a root port.
 ///
 /// UEFI firmware chooses the addresses itself. For such a VM, only the question whether there is a
-/// result counts, and the firmware must find one too then. An error never has
+/// result counts, and the firmware must find one too then. `windows` are those that it uses, see
+/// `Firmware::windows_for_bars`. An error never has
 /// [`BarsDoNotFit::most_ram`].
 ///
 /// Each kind of BAR has its own window. What has the largest alignment comes first, and of those with

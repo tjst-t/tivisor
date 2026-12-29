@@ -1063,7 +1063,9 @@ impl Linux {
     /// a save needs about 50 us until it begins to stop the vCPUs, and then only 18 % of the saves had
     /// an interrupt on its way. If the VM `is_paused_first`, this begins after about 20 us, and
     /// 52 % had one. In an optimized build, it was 73 % and 82 %.
-    fn move_to_new(&mut self, files: &Files, is_paused_first: bool) {
+    ///
+    /// Returns whether the save has hit that interrupt.
+    fn move_to_new(&mut self, files: &Files, is_paused_first: bool) -> bool {
         if is_paused_first {
             self.vm.pause();
         }
@@ -1075,9 +1077,13 @@ impl Linux {
         let result = self.record.clocks.borrow_mut().saved(clocks, began, now);
         result.unwrap_or_else(|e| self.fail(&e));
         self.record.in_flight.borrow_mut().add(&state);
+        // The other interrupts of Linux are edge-triggered.
+        let mut pins = state.contents.ioapic.pins.iter();
+        let has_hit = pins.any(|pin| pin.remote_irr);
         let config = stress_linux::config(LINUX_RAM, self.parameters, &self.output, &self.listener);
         let new = Running::new(config, Some((state, files)), false, &self.record, None);
         std::mem::replace(&mut self.vm, new).end();
+        has_hit
     }
 
     fn fail(&self, what: &str) -> ! {
@@ -1123,8 +1129,8 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
     let mut linux = Linux::new(parameters);
     let mut told = linux.listener.told();
     let start = Instant::now();
-    // Those that were paused first, and the others.
-    let mut ways = [0; 2];
+    // Those that were paused first, and the others: how many, and how many have hit the interrupt.
+    let mut ways = [[0; 2]; 2];
     // With few moves, all of them can miss the interrupt by chance.
     let is_enough = |linux: &Linux| linux.record.in_flight.borrow().has_enough_hits_of_linux();
     for number in 1..=10 * times {
@@ -1146,11 +1152,19 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
                 linux.vm.resume();
             }
             Step::Move => {
-                ways[usize::from(!is_paused_first)] += 1;
-                linux.move_to_new(&files, is_paused_first);
+                let has_hit = linux.move_to_new(&files, is_paused_first);
+                let way = &mut ways[usize::from(!is_paused_first)];
+                way[0] += 1;
+                way[1] += u32::from(has_hit);
             }
         }
         told = linux.wait_for_progress(&told, 1, TIMEOUT);
+        if step == Step::Move {
+            // If the end of the interrupt gets lost after a restore, the next one does not arrive. The
+            // next save would hide that, because it sets Remote IRR back.
+            linux.press();
+            told = linux.wait_for_progress(&told, 0, TIMEOUT);
+        }
         if number % 500 == 0 {
             assert_no_problems(&text(&linux.output, 0));
             println!("{number} after {:?}: {told}", start.elapsed());
@@ -1158,7 +1172,7 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
     }
     println!(
         "{step:?}, Linux with {parameters:?}, seed {seed}: {times} times in {:?}\n{told}\n\
-         saved after a pause and without one: {ways:?}\n{:?}",
+         saved after a pause and without one, and how many hit the power button: {ways:?}\n{:?}",
         start.elapsed(),
         linux.record
     );
@@ -1170,6 +1184,12 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
             "no save hit the power button: {in_flight:?}"
         );
         drop(in_flight);
+        let [_, [saves, hits]] = ways;
+        // In a short test, all of these few can miss it.
+        assert!(
+            saves < 100 || hits > 0,
+            "no save without a pause hit the power button: {ways:?}"
+        );
         linux.record.clocks.borrow().check(1);
     }
     linux.end();

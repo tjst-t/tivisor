@@ -17,7 +17,7 @@ use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 use tivisor_common::generation::Generation;
 use tivisor_common::variables::{Fault, Reply, Request};
 
-use crate::address_map::{AddressMap, LayoutError, ram_before_changes};
+use crate::address_map::{AddressMap, LayoutError, PciWindows, ram_before_changes};
 use crate::bars::{self, BarId, BarsDoNotFit};
 use crate::blockers::{Blocker, Facts};
 use crate::bus::{BusEditor, BusError, DeviceBus};
@@ -229,19 +229,27 @@ impl Start {
             Self::Kernel(_) => root.configure(map),
             // It chooses all addresses itself and expects the bus as after a reset (S-K3). Here is
             // only the check that it can (S-F4).
-            Self::Firmware(_) => bars::assign(&root.bars(), &map.pci_windows()).map(drop),
+            Self::Firmware(_) => bars::assign(&root.bars(), &self.windows_for_bars(map)).map(drop),
+        }
+    }
+
+    /// Where the BARs have to fit at the start.
+    fn windows_for_bars(&self, map: &AddressMap) -> PciWindows {
+        match self {
+            Self::Kernel(_) => map.pci_windows(),
+            Self::Firmware(_) => Firmware::windows_for_bars(map),
         }
     }
 
     /// The most RAM, but less than in `map`, with which these BARs fit on this host.
     fn most_ram(&self, host: &Host, map: &AddressMap, bars: &[(BarId, Bar)]) -> Option<u64> {
         let bits = self.address_bits(host).ok()?;
-        let mut last = map.pci_windows();
+        let mut last = self.windows_for_bars(map);
         ram_before_changes(map.ram_size()).find(|&ram| {
             let Ok(map) = self.address_map_with(ram, bits) else {
                 return false;
             };
-            let windows = map.pci_windows();
+            let windows = self.windows_for_bars(&map);
             // Many sizes have the same ones.
             let is_new = windows != std::mem::replace(&mut last, windows);
             is_new && bars::assign(bars, &windows).is_ok()

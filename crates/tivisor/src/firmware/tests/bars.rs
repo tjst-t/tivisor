@@ -5,11 +5,17 @@
 //! only because a difference shows that the two do not calculate the same. What the product needs is
 //! that everything it accepts gets an address.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::bars::{self, BarId, BarsDoNotFit};
-use crate::config_space::{Bar, BarKind};
+use crate::bus::ConfigChange;
+use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::device_state::random_numbers;
-use crate::pci::PciSlot;
+use crate::machine::MachineHandle;
+use crate::pci::{IoCompletion, PciSlot, SlowOperations, StopCompletion};
+use crate::pci_state::{DeviceNotRestored, DeviceNotSaved, DeviceState, Saveable};
+use crate::saved::DeviceKind;
 use crate::test_device::TestDevice;
 
 const LOW: BarKind = BarKind::Memory32;
@@ -47,7 +53,10 @@ fn devices(
     kind: BarKind,
     sizes: impl IntoIterator<Item = u64>,
 ) -> Vec<Device> {
-    let step = if kind == LOW { 1 } else { 2 };
+    let step = match kind {
+        BarKind::Memory64 { .. } => 2,
+        BarKind::Memory32 | BarKind::Ports => 1,
+    };
     let sizes: Vec<_> = sizes.into_iter().collect();
     let mut places = places.into_iter();
     let parts = sizes.chunks(6 / step);
@@ -112,7 +121,8 @@ fn address(device: &dyn PciFunction, index: u8, bar: Bar) -> u64 {
     device.config_read(0x10 + usize::from(index) * 4, &mut value);
     match bar.kind {
         BarKind::Memory64 { .. } => u64::from_le_bytes(value) & !0xf,
-        _ => u64::from(u32::from_le_bytes(value[..4].try_into().unwrap()) & !0xf),
+        BarKind::Ports => u64::from(u32::from_le_bytes(value[..4].try_into().unwrap()) & !0b11),
+        BarKind::Memory32 => u64::from(u32::from_le_bytes(value[..4].try_into().unwrap()) & !0xf),
     }
 }
 
@@ -193,14 +203,18 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
     };
     if found == Found::Fits {
         // Those that take equally many addresses can be in another order. The smallest take a page.
-        let taken_by = |bar: Bar| bar.size.max(4096);
+        let taken_by = |bar: Bar| match bar.kind {
+            BarKind::Ports => bar.size,
+            _ => bar.size.max(4096),
+        };
         let functions = functions.recv().unwrap();
         let mut placed = Vec::new();
         for &(id, bar) in &bars {
             let (_, function) = functions.iter().find(|(slot, _)| *slot == id.slot).unwrap();
             placed.push((taken_by(bar), address(&**function, id.bar, bar)));
         }
-        let calculated = bars::assign(&bars, &map.pci_windows()).unwrap().bars;
+        let windows = Firmware::windows_for_bars(&map);
+        let calculated = bars::assign(&bars, &windows).unwrap().bars;
         let size_of = |id| taken_by(bars.iter().find(|(other, _)| *other == id).unwrap().1);
         let calculated = calculated.into_iter();
         let mut calculated: Vec<_> = calculated.map(|(id, a)| (size_of(id), a)).collect();
@@ -266,6 +280,39 @@ fn firmware_can_fill_the_windows_exactly() {
             assert_eq!(error.missing, PAGE.into());
         }
     }
+}
+
+/// The firmware has fewer I/O ports for BARs than a VM without firmware.
+#[test]
+fn firmware_can_fill_its_ports_exactly() {
+    let slots = || (3..lpc::SLOT).map(PciSlot::on_bus_0);
+    let count = |number| devices(slots(), BarKind::Ports, std::iter::repeat_n(0x100, number));
+    // Other sizes that take all ports too, in an order that would leave gaps.
+    let sizes = [&[0x10; 2][..], &[0x80; 9], &[0x100; 155], &[0x20], &[0x40]];
+    let sizes = sizes.concat();
+    let mixed = devices(slots(), BarKind::Ports, sizes);
+    for (all, missing) in [(count(160), None), (count(161), Some(0x100)), (mixed, None)] {
+        let found = compare(host, 256 * MIB, &all);
+        match (found, missing) {
+            (Found::Fits, None) => {}
+            (Found::DoesNotFit(error), Some(missing)) => {
+                let expected = (BarKind::Ports, missing, None);
+                assert_eq!((error.kind, error.missing, error.most_ram), expected);
+            }
+            _ => panic!("{} devices: {found:?}", all.len()),
+        }
+    }
+    // Without firmware, there are more.
+    let map = AddressMap::direct_boot(256 * MIB, 46).unwrap();
+    let bars = |number| {
+        let all = count(number).into_iter();
+        let all = all.flat_map(|(slot, bars)| {
+            bars.into_iter()
+                .map(move |(bar, b)| (BarId { slot, bar }, b))
+        });
+        all.collect::<Vec<_>>()
+    };
+    assert!(bars::assign(&bars(161), &map.pci_windows()).is_ok());
 }
 
 /// A BAR of 512 GiB, and 768 GiB in total. That needs 42 bits, because a quarter of the addresses is
@@ -560,6 +607,174 @@ fn a_restored_vm_can_be_reset_on_a_host_with_more_bits() {
     guest.end();
 }
 
+/// A device with one BAR that can be saved, and can hide the BAR from the VMM.
+struct HidingDevice {
+    space: Mutex<ConfigSpace>,
+    is_bar_hidden: AtomicBool,
+}
+
+impl HidingDevice {
+    fn new(bar: Bar) -> Self {
+        let mut space = ConfigSpace::new(&Identity {
+            vendor: 0x1234,
+            device: 0x5678,
+            class: [0xff, 0, 0],
+            ..Identity::default()
+        });
+        space.add_bar(0, bar);
+        Self {
+            space: Mutex::new(space),
+            is_bar_hidden: AtomicBool::new(true),
+        }
+    }
+}
+
+impl PciFunction for HidingDevice {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.space.lock().unwrap().read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.space.lock().unwrap().write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        let mut decoding = self.space.lock().unwrap().decoding();
+        if self.is_bar_hidden.load(Ordering::SeqCst) {
+            decoding.bars = Default::default();
+        }
+        decoding
+    }
+    fn bar_read(&self, _: u8, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        data.fill(0);
+        None
+    }
+    fn bar_write(&self, _: u8, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        Some(self)
+    }
+}
+
+impl Saveable for HidingDevice {
+    fn config_space(&self) -> &Mutex<ConfigSpace> {
+        &self.space
+    }
+    // It has the state of no other device.
+    fn kind(&self) -> Option<DeviceKind> {
+        Some(DeviceKind::VirtioRng)
+    }
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
+        Ok(DeviceState::Empty)
+    }
+    fn set_state(&self, _: &DeviceState) -> Result<(), DeviceNotRestored> {
+        Ok(())
+    }
+}
+
+/// The same VM with a BAR that only fits on the new host. Its reset still calculates with the addresses
+/// that it has, and less RAM is no advice for it.
+#[test]
+fn the_reset_of_a_restored_vm_does_not_use_the_addresses_of_the_host() {
+    let _alone = alone();
+    let narrow = || host_with(39);
+    if narrow().is_none() || host().uefi_address_bits().unwrap() < 42 {
+        println!("NOT TESTED: this host has too few physical address bits for UEFI");
+        return;
+    }
+    let ram = 3 * GIB;
+    let bar = Bar {
+        kind: HIGH,
+        size: 256 * GIB,
+    };
+    let place = PciSlot::on_bus_0(4);
+    let bars = [(
+        BarId {
+            slot: place,
+            bar: 0,
+        },
+        bar,
+    )];
+    let fits = |host: &Host, ram| {
+        let map = Firmware::address_map(host, ram).unwrap();
+        bars::assign(&bars, &map.pci_windows()).is_ok()
+    };
+    assert!(!fits(&narrow().unwrap(), ram) && fits(&host(), ram));
+    // So there would be an advice on this host.
+    assert!(address_map::ram_before_changes(ram).any(|ram| fits(&host(), ram)));
+
+    let device = Arc::new(HidingDevice::new(bar));
+    let config = |boot| {
+        let mut config = config(Vec::new(), 2);
+        config.ram = ram;
+        config.boot = boot;
+        let device = Arc::clone(&device);
+        config.add_devices = Box::new(move |_, root, _| {
+            root.add(4, Arc::<HidingDevice>::clone(&device))?;
+            Ok(())
+        });
+        config
+    };
+    let first = config(BootSource::Firmware(Firmware::new(firmware())));
+    let guest = Running::new(first, move |config| {
+        Machine::new(narrow().unwrap(), config).unwrap()
+    });
+    // Not until the end of the firmware: it finds the hidden BAR and has no address for it.
+    let wait_until_it_runs = |handle: &MachineHandle| {
+        let start = Instant::now();
+        while handle.state() != VmState::Running {
+            assert!(start.elapsed() < LIMIT, "the VM does not run");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_until_it_runs(&guest.handle);
+    let (state, saved_ram) = (empty_file(), empty_file());
+    let files = SaveFiles {
+        state: &state,
+        ram: &saved_ram,
+    };
+    guest.handle.save(&files, LIMIT, &|| false).unwrap();
+    guest.end().wait_until_unused(LIMIT).unwrap();
+    let saved = SavedVm {
+        state: SavedState::read_from_file(&state).unwrap(),
+        ram: &saved_ram,
+        generation_id: OnRestore::New,
+        waits: false,
+        time: GuestTime::Saved,
+    };
+    let mut machine =
+        Machine::restore(host(), config(BootSource::SavedFirmware), saved, &|| false).unwrap();
+    let handle = machine.handle();
+    std::thread::scope(|scope| {
+        let guest = scope.spawn(|| machine.run());
+        wait_until_it_runs(&handle);
+        device.is_bar_hidden.store(false, Ordering::SeqCst);
+        handle.reset().unwrap();
+        let start = Instant::now();
+        while !guest.is_finished() {
+            if start.elapsed() >= LIMIT {
+                handle.end();
+                panic!("the VM goes on after the reset");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let error = guest.join().unwrap().unwrap_err();
+        let MachineError::Bars(error) = error else {
+            panic!("{error}");
+        };
+        assert_eq!((error.slot, error.most_ram), (place, None));
+    });
+}
+
 /// Many VMs whose BARs just fit, or just do not. `TIVISOR_BAR_CASES` is their number, and
 /// `TIVISOR_BAR_SEED` chooses them.
 #[test]
@@ -579,7 +794,7 @@ fn firmware_agrees_about_random_bars() {
         let Some(host) = host_with(bits) else {
             continue;
         };
-        let windows = Firmware::address_map(&host, ram).unwrap().pci_windows();
+        let windows = Firmware::windows_for_bars(&Firmware::address_map(&host, ram).unwrap());
         let len = |window: Option<AddressRange>| window.unwrap().len().next_power_of_two();
         let (low, high) = (len(windows.memory_32), len(windows.memory_64));
         let disk = BarId {
