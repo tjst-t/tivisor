@@ -13,7 +13,7 @@
 # commit and the same tools always result in the same files, also in another directory. The archive
 # says which tools these were, in BUILD-INFO. No path of this host is in the program.
 #
-# Needs git, python3, a C compiler and Rust, whose version is in rust-toolchain.toml. `--test` also
+# Needs git, python3, diff, a C compiler and Rust, whose version is in rust-toolchain.toml. `--test` also
 # needs what `cargo test` needs.
 set -eu
 unset CDPATH
@@ -36,7 +36,7 @@ case "$*" in
 esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-for tool in git python3 cc cargo rustc tar gzip sha256sum objdump; do
+for tool in git python3 cc cargo rustc diff tar gzip sha256sum objdump; do
     command -v "$tool" >/dev/null || fail "there is no $tool"
 done
 [ "$(uname -m)" = x86_64 ] || fail "this only works on x86-64"
@@ -55,6 +55,10 @@ Correct this first, see docs/releasing.md. To try this script, use --draft"
 elif [ -n "$draft" ]; then
     fail "README.md and CHANGELOG.md say that $version is released, so this is not a draft"
 fi
+# Later versions must be able to restore the VMs that this one saves. Their tests need these files.
+formats=crates/tivisor/tests/saved_formats
+[ -n "$draft" ] || diff -r "$formats/current" "$formats/$version" >&2 ||
+    fail "$formats/$version is not a copy of $formats/current, see docs/releasing.md"
 commit=$(git rev-parse HEAD)
 time=$(git log -1 --format=%ct)
 

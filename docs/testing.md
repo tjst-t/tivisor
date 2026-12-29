@@ -14,6 +14,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 2 hours | 16 GiB of memory, and `scripts/build-firmware.sh variables` |
 | `TEST_AS_ROOT=1 TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power scripts/test-on-kernel.sh 6.12` | The files with UEFI variables after a simulated loss of power | 10 minutes | Nested virtualization, QEMU |
 | `scripts/tap-tests.sh` | Network interfaces of the host | some minutes | User namespaces, or `sudo` |
+| `scripts/release-compat.sh --new PROGRAM`, with the program of the archive | VMs that the earlier releases have saved continue in this one. Not for the first release, because the table in the script is empty | 1 minute for each release | User namespaces for the network interfaces, and curl |
 | `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
 | `scripts/uapi-tests.sh` | The definitions for device assignment, which no VM uses yet | 1 minute | A C compiler, and the headers of Linux (package `linux-libc-dev`) |
 | `scripts/console-tests.py` | Ubuntu at the serial console | 7 minutes | tmux |
@@ -71,6 +72,13 @@ scripts/tap-tests.sh           # needs ip, tc, unshare and setpriv
 The script creates the interfaces in a new network namespace, which ends with it, so the network of the host does not change. If the host does not allow user namespaces, the script says so and uses `sudo` for that step. The tests themselves run without privileges. `cargo test` never uses `sudo`. It covers most of the same code with sockets instead of a tap.
 
 `scripts/tap-tests.sh --measure ROUNDS NAME=PROGRAM...` runs no tests. In the same kind of namespace, it measures the speed of one and two interfaces with each of the programs, for example with a `tivisor` from before and after a change. This takes about a minute for each program and round, or a few seconds with one of the loads (`--only`).
+
+After a change to what a VM saves, or to what a guest finds, `cargo test` can fail with a list of the differences. The message says what to do. [Chapter 1.4 of the format](spec/01-vm-execution/04-saved-state.md) (Japanese) says what this test cannot find. To see whether the VMs of an older version still continue, use two programs:
+
+```sh
+scripts/release-compat.sh --old PROGRAM                     # continues with the current source
+scripts/release-compat.sh --old PROGRAM --new PROGRAM --without-network
+```
 
 One test uses the management API with `varlinkctl` (systemd 255 or newer), which not every host has:
 

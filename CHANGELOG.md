@@ -1,6 +1,6 @@
 # Changelog
 
-Before version 1.0, every version can change the arguments, the management API and the format of saved VMs. The section of a version says what you have to change.
+Before version 1.0, every version can change the arguments and the management API. The section of a version says what you have to change. Saved VMs of a version 0.N can be restored by all later versions 0.N and by all versions 0.(N+1), as [this page](docs/save-restore.md#updating-tivisor) explains. That begins with 0.1.0.
 
 ## 0.1.0 (not released yet)
 
@@ -26,7 +26,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 **What you have to know:**
 
 - UEFI variables are lost at every restart, except with the experimental `--variables-with`. Secure Boot does not protect the VM.
-- A saved VM can only be restored by a version of TiVisor with the same format. Before you install another version, restore each saved VM.
+- Before you install a later version, save the VMs or turn them off. That version can [restore the saved VMs](docs/save-restore.md#updating-tivisor).
 - If you limit the number of threads yourself, for example in a container, compare the limit with [what a VM needs](docs/running.md#threads). If you have copied an older version of the examples for systemd, change `TasksMax=600` to `TasksMax=1024`.
 - The firmware is not in the archive. `scripts/build-firmware.sh` builds it.
 - The [README](README.md) says what is missing and what was tested.

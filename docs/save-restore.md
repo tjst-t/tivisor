@@ -73,7 +73,8 @@ The number of vCPUs, the size of the RAM, the UUID and the serial number come fr
 
 - **Only one VM may continue from the same saved data.** An [ownership record](#preventing-that-a-vm-runs-twice) prevents most mistakes. Two of them would write to the same disks, and use the same address in the network and the same keys. If you want copies, each needs its own copy of the disks and another place in the network, and programs in the guest still have the same secrets. Without the driver `vmgenid` (see below), the kernels of the copies can even produce the same random numbers, for example for new keys.
 - **The saved data contain everything that the guest had in its memory, also its keys and passwords.** Keep the directory so that no other user can read it, and delete it when you do not need it any more.
-- **So far, only a version of TiVisor that uses the same format can restore the saved data.** So before you update TiVisor, restore each saved VM that has not continued yet. A VM that was started or restored before the update keeps running with the old version, and is saved in its format, even if the command `tivisor save` is new. To move it to the new version, turn the guest off, and start it again with `tivisor run`. Keep the old version until no saved VM needs it. Never use the data again from which a VM has already continued.
+- **After an update of TiVisor, you can restore your saved VMs, but not after going back to an older version.** See [Updating TiVisor](#updating-tivisor).
+- **Never use the data again from which a VM has already continued.**
 - **Do not change the files before the VM runs.** `tivisor` finds many kinds of damage, but not all, because the content of the RAM has no checksum. When the message `restored the saved VM` has appeared, the files are not used any more.
 - The RAM has a limit, so that damaged files or a mistake do not fill the memory of the host: what the host has available, or `--max-memory-mib`. This does not promise that the memory is enough. For example, the limit of a container is not seen.
 - By default, the VM gets a new VM Generation ID, which tells the guest that it may be a copy. Linux then creates new random seeds, but only with the driver `vmgenid`. In Ubuntu it is in the package `linux-modules-extra`, which the cloud image does not contain. `modinfo vmgenid` in the guest shows whether it is there. Even with it, a copy is not safe by itself: programs keep what they already had in memory. `--generation-id keep` keeps the old one. This is only right if nothing else ever continues from the same data.
@@ -94,6 +95,23 @@ The number of vCPUs, the size of the RAM, the UUID and the serial number come fr
 All others are the same as for `tivisor run`. **If it ends with anything but 1 or 2, do not use the data again.** This includes an end without a message, for example when the host has too little memory and kills the process (a shell shows 137). It stays so if a later attempt with the same data ends with 1, because that is only about the later attempt.
 
 **Do not let anything start `tivisor restore` again automatically,** for example `Restart=on-failure` or `Restart=always` of systemd, or the restart policy of a container. The second start would continue from the same data with disks that the first one has changed, and destroy the file systems of the guest. The same happens if a service for `tivisor restore` starts with the host, for example after `systemctl enable`: even with `Restart=no`, every start of the host would restore the same data again.
+
+## Updating TiVisor
+
+To move a running VM to a new version of TiVisor, save it with the old version, install the new one, and restore it. The guest does not restart.
+
+| The VM was saved by | It can be restored by |
+|---|---|
+| any version 0.N.x, for example 0.1.0 | every later version 0.N.x, and every version of the next series, for example 0.1.2, 0.2.0 and 0.2.3 |
+| 0.1.x | not directly by 0.3.x. Restore it with a version 0.2.x, save it again, and use that data |
+| a newer version than the one that shall restore it | not promised, even if it sometimes works |
+| a build from before the release of 0.1.0 | not promised |
+
+- **Save the VM before you replace the program.** The management API has no such promise yet, so a new `tivisor save` may not work with a VM that the old version still runs. If you have already replaced it, use the `tivisor` of the old version for that VM, for example from its archive.
+- **Keep the old version until the VM runs.** If the new one refuses the saved VM (exit code 1), restore it with the old one.
+- The VM keeps the hardware that it has seen from the start, also when it restarts or is saved again. To get what a new version has added, turn the guest off, and start it with `tivisor run`. A later version can drop very old hardware, and refuse these VMs. The [changelog](../CHANGELOG.md) of the series before will tell you which VMs you have to start again.
+- **This is only about the version of TiVisor.** The CPU has to be the same model as before, and other settings of the host can prevent a restore too. `tivisor restore` says so and changes nothing.
+- An [ownership record](#preventing-that-a-vm-runs-twice) can be used by the same versions as the saved VM.
 
 ## Preventing that a VM runs twice
 

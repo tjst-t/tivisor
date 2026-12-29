@@ -37,7 +37,7 @@ cargo build --release
 scripts/build-firmware.sh
 ```
 
-Install them. **If there are saved VMs from another version of TiVisor, [continue them first](#rules).**
+Install them. **To install a new version while VMs exist, [read this first](#rules).**
 
 ```sh
 sudo install -m 755 target/release/tivisor /usr/local/bin/tivisor
@@ -173,7 +173,7 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
 - **Never start or enable `tivisor-restore@` yourself, and do not change its `Restart=no`.** `systemctl restart` turns the VM off and does not start it again. The service first renames `saved` to `restored`, and each service refuses to start while `restored` exists. So the same data is never used twice, also if the host crashes.
 - **Do not add `ExecStartPost=`, `ExecStop=` or `ExecStopPost=` to `tivisor-restore@`,** also not through `vm.conf`, which both services use. `restored` only becomes `saved` again if the result of the service proves that the guest has not run: TiVisor has refused to restore the VM (exit codes 1 and 2), or systemd could not start it. An error in such a command looks the same.
-- **Before you install another version of TiVisor, continue the saved VMs.** If the format has changed, the new version refuses `saved`, and you need the version that has saved it. Also stop each VM that still runs with the old version, and start it again. Do not save it instead: it would be saved in the old format. [This page](save-restore.md#restoring-a-saved-vm) tells more about updates.
+- **To install a new version of TiVisor, first save or stop all VMs** with `tivisor-vm save` or `systemctl stop`. Install the new files, and then continue or start the VMs. The new version can continue VMs that the version before it has saved, but an older one may not. [This page](save-restore.md#updating-tivisor) tells which versions fit together. Keep a copy of the old program until all VMs run.
 - **Do not replace `saved` or `restored` by links.** The services refuse to start then.
 - Do not save to a `tmpfs` such as `/dev/shm`. Its content counts for `MemoryMax=` until you delete it, and the host kills the VM during the save.
 

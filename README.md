@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM. One process runs one virtual machine, like QEMU does, but with far fewer devices and features. It is written in Rust.
 
-> **TiVisor is new. Use it to try it, not for guests that you do not trust or for data that you cannot lose.** There is no release yet, so you build it yourself. Everything can still change: arguments, the management API, and the format of saved VMs.
+> **TiVisor is new. Use it to try it, not for guests that you do not trust or for data that you cannot lose.** There is no release yet, so you build it yourself. Everything can still change: arguments, the management API, and until the first release also the format of saved VMs. After it, [a new version can restore what the version before it has saved](docs/save-restore.md#updating-tivisor).
 
 ## What works, and what does not
 
