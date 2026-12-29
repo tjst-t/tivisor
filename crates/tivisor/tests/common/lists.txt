@@ -144,6 +144,10 @@ ioctl(Is(1, 0x4080aea2))
 ioctl(Is(1, 0x5000aea5))
 ioctl(Is(1, 0x4188aea7))
 ioctl(Is(1, 0x4140aecd))
+sendto(Is(3, 0x4040), LongIs(4, 0x0))
+recvmsg(Is(2, 0x40))
+poll(LongIs(1, 0x1))
+poll(LongIs(1, 0x2))
 accept4(Is(3, 0x80800))
 getsockopt(Is(1, 0x1), Is(2, 0x11))
 recvmsg(Is(2, 0x40000040))
@@ -310,3 +314,10 @@ ioctl(Is(1, 0x4008ae6a))
 [signal check]
 
 [ram]
+
+[variables]
+sendto(Is(3, 0x4040), LongIs(4, 0x0))
+recvmsg(Is(2, 0x40))
+poll(LongIs(1, 0x1))
+poll(LongIs(1, 0x2))
+read(Is(0, WAKE), LongIs(2, 0x8))

@@ -546,7 +546,8 @@ fn e820(map: &AddressMap) -> Result<Vec<[u8; E820_ENTRY_SIZE]>, BootError> {
             | RegionKind::IdentityMap
             | RegionKind::Tss
             | RegionKind::HostReserved
-            | RegionKind::Firmware => RESERVED,
+            | RegionKind::Firmware
+            | RegionKind::UefiVariables => RESERVED,
         };
         let (start, end) = (region.range.start(), region.range.end());
         match ranges.last_mut() {

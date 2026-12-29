@@ -205,7 +205,7 @@ fn the_list_of_each_thread_is_compared() {
         );
     }
     // Fewer would mean that this no longer finds them.
-    assert_eq!(names.len(), 15, "{names:?}");
+    assert_eq!(names.len(), 16, "{names:?}");
 }
 
 /// The mistakes that [`the_list_of_each_thread_is_compared`] has to find.

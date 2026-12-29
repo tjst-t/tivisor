@@ -1264,6 +1264,8 @@ fn begin_isolation(
         disks: !arguments.disks.is_empty(),
         nics: !arguments.nics.is_empty(),
         restore: arguments.saved().is_some(),
+        // No argument has the connection yet (#344).
+        variables: false,
         ownership: ownership.map(ownership::Opened::store),
     })
 }

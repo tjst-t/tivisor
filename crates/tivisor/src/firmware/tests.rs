@@ -551,7 +551,17 @@ fn empty_file() -> File {
 /// The keys and the order of the files belong to the machine (S-G5).
 #[test]
 fn the_firmware_can_read_the_configuration() {
-    let map = AddressMap::uefi(5 * GIB, 46).unwrap();
+    check_configuration(&AddressMap::uefi(5 * GIB, 46).unwrap(), None);
+    // The kind of the entry, its length and the address, and nothing after them.
+    let hardware = [2, 8, 0xfef1_0000_u64].map(u64::to_le_bytes).concat();
+    assert_eq!(hardware.len(), 24);
+    check_configuration(
+        &AddressMap::uefi_with_variables(5 * GIB, 46).unwrap(),
+        Some(("etc/hardware-info", hardware)),
+    );
+}
+
+fn check_configuration(map: &AddressMap, last: Option<(&str, Vec<u8>)>) {
     let ram = crate::memory::GuestMemory::new(&map.ram_ranges()).unwrap();
     let apic_ids: Vec<_> = (0..3).collect();
     let (_bus, mut editor) = DeviceBus::new(map.clone());
@@ -562,7 +572,7 @@ fn the_firmware_can_read_the_configuration() {
         },
         topology: &Topology::one_package(3),
         processor: [1, 2],
-        map: &map,
+        map,
     };
     let device = FwCfg::attach(
         &mut editor,
@@ -580,13 +590,13 @@ fn the_firmware_can_read_the_configuration() {
     };
     assert_eq!(read(0x05, 3), [3, 0, 0]);
     assert_eq!(read(0x0f, 3), [3, 0, 0]);
-    let [(tables_name, tables), (loader_name, loader)] = acpi::firmware_files(&apic_ids, &map);
+    let [(tables_name, tables), (loader_name, loader)] = acpi::firmware_files(&apic_ids, map);
     let [
         (entry_point_name, entry_point),
         (structures_name, structures),
     ] = smbios::firmware_files(&hardware);
-    let files = [
-        ("etc/e820", fw_cfg::e820(&map)),
+    let mut files = vec![
+        ("etc/e820", fw_cfg::e820(map)),
         (tables_name, tables),
         (loader_name, loader),
         ("opt/org.tianocore/IPv4PXESupport", b"no".to_vec()),
@@ -599,6 +609,7 @@ fn the_firmware_can_read_the_configuration() {
         (entry_point_name, entry_point),
         (structures_name, structures),
     ];
+    files.extend(last);
     let directory = read(0x19, 4 + 64 * files.len());
     assert_eq!(directory[..4], [0, 0, 0, files.len() as u8]);
     for ((key, (name, content)), entry) in

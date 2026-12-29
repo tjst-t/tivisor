@@ -185,7 +185,8 @@ pub(crate) fn e820(map: &AddressMap) -> Vec<u8> {
             | RegionKind::IoApic
             | RegionKind::LocalApic
             | RegionKind::Tpm
-            | RegionKind::Firmware => continue,
+            | RegionKind::Firmware
+            | RegionKind::UefiVariables => continue,
         };
         let (start, end) = (region.range.start(), region.range.end());
         match entries.last_mut() {

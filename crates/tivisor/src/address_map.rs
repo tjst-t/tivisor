@@ -77,6 +77,10 @@ const HIGH_RAM_START: u64 = 4 * GIB;
 /// End of low RAM for UEFI and direct boot (D-13, D-17).
 const LOW_RAM_END: u64 = 3 * GIB;
 
+/// The registers of the device for the UEFI variables ([`crate::uefi_variables`]), and the rest of
+/// their page. The firmware expects them here if it finds them in the configuration device (S-S2).
+pub(crate) const UEFI_VARIABLES: AddressRange = AddressRange::constant(0xfef1_0000, PAGE_SIZE);
+
 /// UEFI firmware puts 32-bit BARs here if low RAM does not go further (S-F4).
 const LOW_PCI_WINDOW_START: u64 = 2 * GIB;
 /// The smallest VM that UEFI firmware was tested with.
@@ -114,6 +118,9 @@ pub enum RegionKind {
     HostReserved,
     /// The image of the firmware. The guest can read and execute it, but not change it.
     Firmware,
+    /// The registers of the device for the UEFI variables. The firmware tells the operating system about
+    /// them.
+    UefiVariables,
 }
 
 codes!(RegionKind: u8 as "the use of an address range" {
@@ -128,6 +135,7 @@ codes!(RegionKind: u8 as "the use of an address range" {
     Tss = 9,
     HostReserved = 10,
     Firmware = 11,
+    UefiVariables = 12,
 });
 
 impl RegionKind {
@@ -139,7 +147,7 @@ impl RegionKind {
     /// Whether the region is for devices that never move.
     fn holds_fixed_devices(self) -> bool {
         match self {
-            Self::IoApic | Self::Tpm => true,
+            Self::IoApic | Self::Tpm | Self::UefiVariables => true,
             Self::Ram
             | Self::LegacyRam
             | Self::PciWindow
@@ -331,7 +339,7 @@ impl AddressMap {
         if ram_size <= MIB || !ram_size.is_multiple_of(PAGE_SIZE) {
             return Err(LayoutError::RamSize(ram_size));
         }
-        Self::for_pc(ram_size, address_bits, LOW_RAM_END, None)
+        Self::for_pc(ram_size, address_bits, LOW_RAM_END, [])
     }
 
     /// The layout for a VM that starts from UEFI firmware, with `ram_size` bytes of RAM.
@@ -345,6 +353,20 @@ impl AddressMap {
     ///
     /// [`MachineVersion::Uefi1`]: crate::saved::MachineVersion::Uefi1
     pub fn uefi(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
+        Self::for_uefi(ram_size, address_bits, false)
+    }
+
+    /// As [`Self::uefi`], with the device for the UEFI variables. This is another machine, which cannot
+    /// be saved yet.
+    pub fn uefi_with_variables(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
+        Self::for_uefi(ram_size, address_bits, true)
+    }
+
+    fn for_uefi(
+        ram_size: u64,
+        address_bits: u32,
+        has_variables: bool,
+    ) -> Result<Self, LayoutError> {
         if ram_size < MIN_UEFI_RAM || !ram_size.is_multiple_of(PAGE_SIZE) {
             return Err(LayoutError::UefiRamSize(ram_size));
         }
@@ -357,15 +379,21 @@ impl AddressMap {
             range: FIRMWARE,
             kind: RegionKind::Firmware,
         };
-        Self::for_pc(ram_size, address_bits, window_32, Some(firmware))
+        let variables = has_variables.then_some(Region {
+            range: UEFI_VARIABLES,
+            kind: RegionKind::UefiVariables,
+        });
+        let regions = [firmware].into_iter().chain(variables);
+        Self::for_pc(ram_size, address_bits, window_32, regions)
     }
 
-    /// The common part of the layouts. The window for 32-bit BARs begins at `window_32`.
+    /// The common part of the layouts, with `others`. The window for 32-bit BARs begins at
+    /// `window_32`.
     fn for_pc(
         ram_size: u64,
         address_bits: u32,
         window_32: u64,
-        firmware: Option<Region>,
+        others: impl IntoIterator<Item = Region>,
     ) -> Result<Self, LayoutError> {
         let low = ram_size.min(LOW_RAM_END);
         let below_hole = (ram_size - low).min(AMD_IOMMU_HOLE.start() - HIGH_RAM_START);
@@ -401,7 +429,7 @@ impl AddressMap {
             range: window,
             kind: RegionKind::PciWindow,
         });
-        regions.extend(firmware);
+        regions.extend(others);
         Self::new(regions)
     }
 
@@ -462,6 +490,11 @@ impl AddressMap {
     pub(crate) fn has_pci_config(&self) -> bool {
         let mut regions = self.regions();
         regions.any(|r| r.kind == RegionKind::PciConfig && r.range == PCI_CONFIG)
+    }
+
+    /// Whether the VM has the device for the UEFI variables.
+    pub(crate) fn has_uefi_variables(&self) -> bool {
+        self.regions().any(|r| r.kind == RegionKind::UefiVariables)
     }
 
     /// Where the image of the firmware is, if the VM starts from firmware.
@@ -726,6 +759,16 @@ mod tests {
         image.push(11);
         assert_eq!(data[4..].chunks(17).filter(|r| *r == image).count(), 1);
         assert_eq!(read_all(&data, 1 << 20), Ok(map));
+
+        let map = AddressMap::uefi_with_variables(4 * GIB, 46).unwrap();
+        let mut data = Vec::new();
+        map.write(&mut data).unwrap();
+        let mut device = Vec::new();
+        device.extend(0xfef1_0000_u64.to_le_bytes());
+        device.extend(PAGE_SIZE.to_le_bytes());
+        device.push(12);
+        assert_eq!(data[4..].chunks(17).filter(|r| *r == device).count(), 1);
+        assert_eq!(read_all(&data, 1 << 20), Ok(map));
     }
 
     #[test]
@@ -883,6 +926,28 @@ mod tests {
         let map = AddressMap::uefi(256 * MIB, 39).unwrap();
         assert!(!map.accepts_fixed_device(AddressRange::constant(0xffc0_0000, PAGE_SIZE)));
         assert!(map.accepts_fixed_device(IOAPIC));
+    }
+
+    /// S-S2. The other machine must stay as it is, because saved VMs have it.
+    #[test]
+    fn only_the_machine_with_variables_has_their_device() {
+        for size in [256 * MIB, 4 * GIB, 2 * TIB] {
+            let without = AddressMap::uefi(size, 46).unwrap();
+            let with = AddressMap::uefi_with_variables(size, 46).unwrap();
+            let device = region(0xfef1_0000, 0x1000, RegionKind::UefiVariables);
+            let others: Vec<_> = with.regions().filter(|r| *r != device).collect();
+            assert_eq!(others, without.regions().collect::<Vec<_>>());
+            assert_eq!(with.regions().count(), others.len() + 1);
+            assert!(with.has_uefi_variables() && !without.has_uefi_variables());
+            let registers = AddressRange::constant(0xfef1_0000, 0x20);
+            assert!(with.accepts_fixed_device(registers));
+            assert!(!without.accepts_fixed_device(registers));
+            // So it cannot be saved as another machine.
+            assert!(!with.is_uefi(46) && !with.is_direct_boot());
+            assert!(without.is_uefi(46));
+        }
+        let error = AddressMap::uefi_with_variables(MIB, 46).unwrap_err();
+        assert_eq!(error, LayoutError::UefiRamSize(MIB));
     }
 
     /// Step 6 of S-F4.

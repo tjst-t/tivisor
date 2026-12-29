@@ -39,6 +39,25 @@ const PXE: (&str, &[u8]) = ("opt/org.tianocore/IPv4PXESupport", b"no");
 /// From which devices the firmware boots.
 const BOOT_ORDER: &str = "bootorder";
 
+/// Tells the firmware where devices are that it cannot find otherwise.
+const HARDWARE_INFO: &str = "etc/hardware-info";
+
+/// The content of [`HARDWARE_INFO`]: the kind and the length of an entry, and the address of the
+/// registers. The numbers are those of the firmware.
+fn hardware_info() -> Vec<u8> {
+    const UEFI_VARIABLES: u64 = 2;
+    const ENTRY_LEN: u64 = 8;
+    let entry = [
+        UEFI_VARIABLES,
+        ENTRY_LEN,
+        address_map::UEFI_VARIABLES.start(),
+    ];
+    entry
+        .iter()
+        .flat_map(|number| number.to_le_bytes())
+        .collect()
+}
+
 /// UEFI firmware from which a VM starts. It is kept to start with the same after each reset.
 #[derive(Clone)]
 pub struct Firmware {
@@ -172,6 +191,10 @@ fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[PciSlot]) -> Items
     }
     for (name, content) in smbios::firmware_files(hardware) {
         items.add_file(name, &content);
+    }
+    // The last one, so the keys of the others are the same for both machines.
+    if map.has_uefi_variables() {
+        items.add_file(HARDWARE_INFO, &hardware_info());
     }
     items
 }

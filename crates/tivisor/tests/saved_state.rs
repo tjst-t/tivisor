@@ -1196,10 +1196,13 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
             value(layout)
         );
     }
-    // The image of firmware, which this type of machine does not have, and an unknown use.
-    assert_eq!(read_with(&|d| d[regions + 16] = 11), value(layout));
+    // The image of firmware and the device for the UEFI variables, which this type of machine does not
+    // have, and an unknown use.
+    for kind in [11, 12] {
+        assert_eq!(read_with(&|d| d[regions + 16] = kind), value(layout));
+    }
     assert_eq!(
-        read_with(&|d| d[regions + 16] = 12),
+        read_with(&|d| d[regions + 16] = 13),
         value("the use of an address range")
     );
     assert_eq!(read_with(&|d| d[devices + 3] = 1), value(device));
