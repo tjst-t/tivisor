@@ -582,13 +582,17 @@ impl InUse {
         let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
         let was_told = std::mem::replace(&mut *is_told, true);
         let Err(e) = result else {
-            if let Some(text) = if_not_run.filter(|_| end == End::NotRun) {
-                match was_told {
-                    // The user knows which saved data may not fit, but not that the record could be
-                    // set back after the warning.
-                    true => messages.message(STILL_USABLE),
-                    false => text.tell(messages),
+            match (was_told, end) {
+                // The user knows which saved data fit or not, but not that the record could be written
+                // after the warning.
+                (true, End::NotRun) => messages.message(STILL_USABLE),
+                (true, _) => messages.message(&stopped_after_all(&path, saved)),
+                (false, End::NotRun) => {
+                    if let Some(text) = if_not_run {
+                        text.tell(messages);
+                    }
                 }
+                (false, _) => {}
             }
             return None;
         };
@@ -600,6 +604,15 @@ impl InUse {
         not_ended(&path, &e.error, last_state, others, messages);
         e.started.map(|started| *started)
     }
+}
+
+/// Takes back [`IN_USE`], after the thread for signals has warned.
+fn stopped_after_all(path: &Path, saved: Option<SavedId>) -> String {
+    let saved = match saved {
+        Some(id) => format!(", and that the saved data with the ID {id} have its last state"),
+        None => String::new(),
+    };
+    format!("--ownership {path:?}: the record says after all that the VM was stopped{saved}")
 }
 
 /// Tells what the user has to know if [`InUse::end`] cannot write the record. `last_state` tells for
@@ -751,14 +764,17 @@ impl Ownership {
     /// after the last VM has ended.
     ///
     /// The lock stays until the process ends if the VM has failed, if something of it is left, or if
-    /// any of this panics: another VM with the same disks could otherwise start too early.
+    /// any of this panics: another VM with the same disks could otherwise start too early. If only
+    /// something is left, the user learns which saved data the disks still fit to, as from
+    /// [`Self::warn_in_use`]: whatever is left has not changed the disks since a save, or since the
+    /// start of a VM that has done nothing.
     pub(super) fn end(
         &self,
         wait: impl FnOnce(Duration) -> Result<(), String>,
         end: impl FnOnce() -> End,
         messages: &Output,
     ) {
-        let path = {
+        let (path, is_restore, if_not_run) = {
             let mut stage = self.lock();
             let in_use = match std::mem::take(&mut *stage) {
                 Stage::Running(in_use) => in_use,
@@ -767,9 +783,9 @@ impl Ownership {
                     return;
                 }
             };
-            let path = in_use.path.clone();
+            let start = (in_use.path.clone(), in_use.is_restore, in_use.if_not_run);
             *stage = Stage::Ending(Some(in_use));
-            path
+            start
         };
         let deadline = Instant::now() + patience();
         let end = end();
@@ -783,7 +799,18 @@ impl Ownership {
             _ => wait(deadline.saturating_duration_since(Instant::now())),
         };
         if let Err(reason) = left {
-            warn(&path, &reason, messages);
+            let is_told = &self.0.is_told;
+            let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
+            if std::mem::replace(&mut *is_told, true) {
+                messages.message(&format!(
+                    "--ownership {path:?}: {reason}, so the record still says that the VM is in use"
+                ));
+            } else {
+                warn(&path, &reason, messages);
+                let (last_state, others) = end.data_for_disks(is_restore, if_not_run);
+                advise(last_state, others, messages);
+            }
+            drop(is_told);
             self.give_up();
             return;
         }
@@ -1334,8 +1361,8 @@ mod tests {
             // Each thread tells what it knows about the record itself.
             let warnings = usize::from(is_late) + usize::from(is_blocked);
             assert_eq!(count(IN_USE), warnings, "{name}: {text}");
-            let is_set_back = !is_blocked && others != Some(false);
-            let is_usable = is_set_back && (is_late || !is_other);
+            // After a warning, always. Otherwise only if there was one at the start.
+            let is_usable = !is_blocked && (is_late || others.is_none());
             assert_eq!(
                 count(STILL_USABLE),
                 usize::from(is_usable),
@@ -1345,6 +1372,97 @@ mod tests {
                 && is_late
             {
                 assert!(text.find(IN_USE).unwrap() < position, "{name}: {text}");
+            }
+        }
+    }
+
+    /// The same for a VM that has run or was saved. Without this, the user would only know that the
+    /// record can say that the VM is in use.
+    #[test]
+    fn a_record_that_is_written_too_late_is_told() {
+        let id = SavedId::random().unwrap();
+        for end in [
+            End::OnlySaved(id),
+            End::Stopped(Some(id)),
+            End::Stopped(None),
+        ] {
+            for (is_late, is_blocked) in [(false, false), (true, false), (true, true)] {
+                let name = format!("stopped-late-{end:?}-{is_late}-{is_blocked}").replace(' ', "");
+                let (vm, ready, reader) = Vm::prepared_after(&name, Usage::Stopped);
+                vm.begin(ready);
+                let (last_state, others) = end.data_for_disks(false, None);
+                let wait = |_| {
+                    if is_late {
+                        vm.1.warn_in_use(last_state, others, &vm.2);
+                    }
+                    if is_blocked {
+                        vm.block();
+                    }
+                    Ok(())
+                };
+                vm.1.end(wait, || end, &vm.2);
+                vm.2.message("the end");
+                let text = vm.messages(reader);
+                let stopped = "the record says after all that the VM was stopped";
+                let count = text.matches(stopped).count();
+                assert_eq!(count, usize::from(is_late && !is_blocked), "{text}");
+                let saved =
+                    format!("{stopped}, and that the saved data with the ID {id} have its last");
+                let has_saved = is_late && !is_blocked && last_state.is_some();
+                assert_eq!(text.contains(&saved), has_saved, "{text}");
+                let expected = last_state.filter(|_| is_late);
+                assert!(is_advised(&text, expected, false), "{text}");
+                let warnings = usize::from(is_late) + usize::from(is_blocked);
+                assert_eq!(text.matches(IN_USE).count(), warnings, "{text}");
+            }
+        }
+    }
+
+    /// Something of the VM is left, so nobody writes the record. Whichever thread is first, there is one
+    /// warning, and the user learns once which saved data fit to the disks.
+    #[test]
+    fn what_is_left_does_not_hide_which_saved_data_fit() {
+        let id = SavedId::random().unwrap();
+        let other = SavedId::random().unwrap();
+        for (end, last_state) in [
+            (End::NotRun, Some(LastState::Given)),
+            (End::OnlySaved(id), Some(LastState::Saved(id))),
+            (End::Stopped(Some(id)), Some(LastState::Saved(id))),
+            (End::Stopped(None), None),
+            (End::Incomplete, None),
+            (End::Failed, None),
+        ] {
+            for is_late in [false, true] {
+                let name = format!("left-{end:?}-{is_late}").replace(' ', "");
+                let (vm, ready, reader) = Vm::prepared_with(
+                    &name,
+                    Usage::Stopped,
+                    Claim::RolledBack(Rollback::ALL),
+                    Some(other),
+                    Some(SavedId::random().unwrap()),
+                );
+                let (_, others) = end.data_for_disks(true, ready.if_not_run);
+                vm.begin(ready);
+                let warn = || vm.1.warn_in_use(last_state, others, &vm.2);
+                let ends = || {
+                    if is_late {
+                        warn();
+                    }
+                    end
+                };
+                vm.1.end(|_| Err("I/O".into()), ends, &vm.2);
+                // The other thread was waiting, and has not seen yet that this is over.
+                warn();
+                vm.2.message("the end");
+                let text = vm.messages(reader);
+                vm.is(Usage::InUse, true);
+                assert_eq!(text.matches(IN_USE).count(), 1, "{text}");
+                let still = "so the record still says that the VM is in use";
+                assert_eq!(text.contains(still), is_late, "{text}");
+                let has_others = matches!(end, End::NotRun | End::OnlySaved(_));
+                assert!(is_advised(&text, last_state, has_others), "{text}");
+                let count = text.matches(&if_set_back(other, true)).count();
+                assert_eq!(count, usize::from(has_others), "{text}");
             }
         }
     }

@@ -2646,6 +2646,11 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         is_given
     });
     if has_record {
+        // The main thread tells what became of the record if the other one has warned first.
+        let is_late = |line: &&str| line.contains("so the record still says that the VM is in use");
+        let late = left.iter().filter(|line| is_late(line)).count();
+        assert!(late <= usize::from(is_warned), "{name}: {errors}");
+        left.retain(|line| !is_late(line));
         left.retain(|line| !line.contains("warning: --ownership") && !line.contains(fits));
         // After the other advice, and only if the record can still have it.
         let is_other = |line: &&str| line.contains("warning: If the disks are from");
