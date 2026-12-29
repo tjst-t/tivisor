@@ -516,6 +516,15 @@ impl<S: Store> World<S> {
         Some(changed)
     }
 
+    /// Somebody starts the VM without `--ownership`, and so without its store. Only the disks can show it.
+    fn run_without_record(&self) -> Option<Self> {
+        let mut changed = self.clone();
+        changed.disk = changed.name();
+        changed.is_record_last = false;
+        // A second time changes nothing that matters.
+        self.is_record_last.then_some(changed)
+    }
+
     /// Whoever is refused gets a warning if the record can be an older copy, or if the store was used
     /// twice, whatever the reason is.
     fn check_warning(&self, request: &StartRequest) {
@@ -619,6 +628,7 @@ impl<S: Store> World<S> {
             all.push(moved);
         }
         all.extend(self.go_on_as_former_owner());
+        all.extend(self.run_without_record());
         let backup = Backup {
             record: self.record.clone(),
             files: self.files.clone(),
@@ -826,8 +836,9 @@ struct Situation<'a, S> {
 enum Line {
     /// Not refused.
     Runs,
-    RightOnes,
     HasRun,
+    RightOnes,
+    NewRecord,
     Restore,
     NewStore,
     FromDisks,
@@ -899,11 +910,21 @@ impl<S: Store> Situation<'_, S> {
             }
             Err(_) => {}
         }
+        // Before the others, because nothing refuses the saved data of this record.
+        let is_newest_last = match self.has_last {
+            true => self.real.is_record_last,
+            false => self.has_last_record(),
+        };
+        if !is_newest_last && !self.is_set_back() {
+            return Line::HasRun;
+        }
         if self.has_last && !is_again {
-            let has_right_record = self.has_last_record() || !self.real.is_record_last;
+            // After a start without a record, it is not the last one, but it is still newer than the copy.
+            let has_right_record = self.used.record == self.real.record
+                && self.used.is_record_last == self.real.is_record_last;
             if !has_right_record {
                 self.used.record = self.real.record.clone();
-                self.used.is_record_last = true;
+                self.used.is_record_last = self.real.is_record_last;
             }
             let has_right_store = self.has_right_store();
             let all = [&self.real.files, &self.real.backup.files];
@@ -916,9 +937,6 @@ impl<S: Store> Situation<'_, S> {
             if is_changed && !self.is_set_back() {
                 return self.go_on(directory, Claim::Continues, from, true);
             }
-        }
-        if !self.has_last_record() && !self.is_set_back() {
-            return Line::HasRun;
         }
         if self.wants_memory && self.saved_data_fit() {
             let used = &self.used;
@@ -1055,7 +1073,28 @@ impl<S: Store> World<S> {
                 }
             }
         }
+        lines.extend(self.go_on_with_new_record(directory));
         lines
+    }
+
+    /// No record of the VM is left, and the disks are from the moment of its saved data. Without these, the
+    /// document has no steps.
+    fn go_on_with_new_record(&self, directory: &Path) -> Option<Line> {
+        let saved = self.saved.as_ref()?;
+        let new = Self {
+            record: Contents::of_new_vm(this_host(), ID, None),
+            is_record_last: false,
+            disk: saved.disk,
+            ..self.clone()
+        };
+        let from = Source::SavedWithNewStore;
+        let start = |claim| new.start(directory, claim, from, End::KilledEarly);
+        // The document tells to use this first. The new record knows no saved data.
+        assert!(start(Claim::Continues).is_err(), "{new:?}");
+        let after = start(EVERYTHING).unwrap().after;
+        assert_eq!(after.content, saved.variables.hash[1]);
+        assert_eq!(after.disk, saved.disk);
+        Some(Line::NewRecord)
     }
 }
 
@@ -1085,6 +1124,6 @@ pub fn there_is_always_a_way_to_go_on_with_the_right_variables<S: Store>(
         println!("{} worlds after {step} steps", known.len());
     }
     // Each line of the document has a case.
-    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert_eq!(lines.len(), 8, "{lines:?}");
     known.len()
 }

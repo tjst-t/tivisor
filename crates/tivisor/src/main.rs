@@ -172,7 +172,9 @@ Arguments of run:
                       causes a warning. See the exit code 159.
   --ownership DIR     The ownership record of the VM (optional). It refuses to run the same VM
                       twice at the same time on this host, and to use the same saved VM twice.
-                      ownership create creates it, once for each VM. Only what uses this argument
+                      ownership create creates it, once for each VM, before its first start.
+                      Never create it again only because it is not found: it may be on a file
+                      system that is not mounted, or on another host. Only what uses this argument
                       is protected, so give it to every run and restore of the VM. The host must
                       support Landlock. Put nothing else in DIR: the process can change and delete
                       everything below it, also after a guest has taken it over.

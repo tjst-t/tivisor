@@ -105,7 +105,7 @@ look_for_record() {
 # After each success, because only the user can create a new record, and only when the VM is stopped.
 # Without the name that was found: the user of the VM could have chosen it to imitate a message.
 tell_missing_record() {
-    [ "$record" != unused ] || say "warning: no ownership record protects the VM $name, but $files has one that is not used (ownership, or old-ownership*). When the VM is stopped, and not saved, create a new one: \"A new record\" in docs/systemd.md tells how. If you do not want one, give the old one another name"
+    [ "$record" != unused ] || say "warning: no ownership record protects the VM $name, but $files has one that is not used (ownership, or old-ownership*). When the VM is stopped, not saved, and cannot run on another host, create a new one: \"A new record\" in docs/systemd.md tells how. If you do not want one, give the old one another name"
 }
 
 # What the service with this ID has said, and systemd about it.

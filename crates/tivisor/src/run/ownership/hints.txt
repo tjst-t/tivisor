@@ -280,7 +280,7 @@ note: do not start or restore this VM before you know which of its disks, store,
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## run, older variables, killed
-the UEFI variables in the store are older than those of the ownership record; the VM was not stopped properly, so its state cannot be verified
+the UEFI variables in the store are older than those of the ownership record; the ownership record says that the VM was not stopped properly, so its state cannot be verified
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was not stopped properly after its last start; no saved data
 store: variables abababababababababababababababab:0000000000000005-000000000000000c:0c0c
 connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
@@ -288,7 +288,7 @@ note: do not start or restore this VM before you know which of its disks, store,
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## another host
-the VM belongs to another host, or the machine ID of this host has changed
+the ownership record says that the VM belongs to another host. It also says this if the machine ID of this host has changed
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
@@ -305,7 +305,7 @@ note: do not start or restore this VM before you know which of its disks, store,
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## only a part was set back, run
-only a part of the disks, the UEFI variables and the TPM was rolled back
+the ownership record says that only a part of the disks, the UEFI variables and the TPM was rolled back
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data; set back since then: disks
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
@@ -313,7 +313,7 @@ note: do not start or restore this VM before you know which of its disks, store,
 hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
 
 ## only a part was set back, restore
-only a part of the disks, the UEFI variables and the TPM was rolled back
+the ownership record says that only a part of the disks, the UEFI variables and the TPM was rolled back
 ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM was stopped; no saved data
 store: variables abababababababababababababababab:0000000000000005-0000000000000010:1010
 connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
@@ -408,7 +408,7 @@ hint: use --ownership-claim continues. If the record then names saved data, and 
 note: use --ownership-claim rolled-back for one start only, and never write it into anything that starts the VM by itself, because it turns the protection off. If the VM is started by the example for systemd, follow docs/systemd.md instead of using tivisor directly
 
 ## without variables, another host
-the VM belongs to another host, or the machine ID of this host has changed
+the ownership record says that the VM belongs to another host. It also says this if the machine ID of this host has changed
 hint: never start it here if it can still run on the other host. If it is certain that it cannot, create a new record in another directory. The new record knows nothing about saved data. If the VM was saved when it ended last, restore it before any tivisor run, or what was in its memory is lost. That needs --ownership-claim rolled-back, which is only right if the disks are still as they were at the save, or were set back to it
 
 ## without the connection

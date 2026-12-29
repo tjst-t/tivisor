@@ -139,6 +139,12 @@ Files:          belong together (the content of the RAM was not checked)
 - The exit code is 1 if a file is missing, damaged or incomplete, or if the two files are from different saves. The command does not find a change in the content of the RAM.
 - It only reads the two files. So it does not tell whether a VM has run since the save, whether the disks fit to the data, or whether this host can restore them.
 
+**If the record is not found,** do not simply create a new one. A new record knows nothing about the VM: `tivisor` could not notice then that the VM runs on another host, or that it was saved. Two VMs with the same disks destroy them.
+
+1. Check the path, and whether the file system with the record is mounted. If it is not, the directory can exist and be empty.
+2. If the VM has moved to this host, look for the record on the host where it ran last. The one from there refuses the VM here, and the message tells what to do.
+3. Only a VM that has never run gets a new record at once. If yours has run before, and its record is lost or it never had one, create a record only if you are certain that the VM does not run anywhere, and that no other host can start it. If it was saved when it ended last, restore it before any `tivisor run`. The conditions for that are the same as after a change of the machine ID, see below. A VM with `--variables-with` needs [other steps](uefi-variables.md#if-tivisor-refuses-to-start-a-vm).
+
 `--ownership-claim` is what you know about the disks. `tivisor` cannot find this out, and there is no default:
 
 | Value | Meaning | VM Generation ID |

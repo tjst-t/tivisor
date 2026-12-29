@@ -124,11 +124,13 @@ impl fmt::Display for Problems {
             ),
             (
                 self.incomplete_rollback,
-                "only a part of the disks, the UEFI variables and the TPM was rolled back",
+                "the ownership record says that only a part of the disks, the UEFI variables and the TPM \
+                 was rolled back",
             ),
             (
                 self.unverified,
-                "the VM was not stopped properly, so its state cannot be verified",
+                "the ownership record says that the VM was not stopped properly, so its state cannot be \
+                 verified",
             ),
         ];
         let mut separator = "";

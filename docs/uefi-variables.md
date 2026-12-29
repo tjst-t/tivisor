@@ -82,10 +82,10 @@ Read from the top, and take the first line that is certainly true. **If you are 
 
 | | What is true | What to do |
 |---|---|---|
-| **a** | The path of the store or of the record is wrong, its file system is not mounted, or it belongs to another VM | Use the right path. Start with `--ownership-claim continues` if the disks are the newest ones. If they were set back, go on with the next line |
-| **b** | Somewhere there is the last record, or the newest store, but the command has not used it | Use these from now on, and leave the disks as they are. Start with `--ownership-claim continues` if the disks are the newest ones. If they were set back, go on with the next line |
-| **c** | The message says that the VM belongs to another host, or the record is lost | If the other host still works, start the VM there. You have found the right one if `tivisor ownership show` with this record prints `Host: this` on it. Otherwise, [create a new record](#create-a-new-record), if the conditions there are true. If they are not, the last line |
-| **d** | The disks are the newest ones, but the record is an older copy: after it was written, the VM was started with another record, or with another copy of this one | The last line. Do not use any saved data that this record knows: the disks are newer than those |
+| **a** | The disks are the newest ones, but the VM has run after the newest record that you have was written: it was started with another record, with another copy of this one, or without any record | The last line. Do not use any saved data that this record knows: the disks are newer than those |
+| **b** | The path of the store or of the record is wrong, its file system is not mounted, or it belongs to another VM | Use the right path. Start with `--ownership-claim continues` if the disks are the newest ones. If they were set back, go on with the next line |
+| **c** | Somewhere there is a newer record, or a newer store, than the command has used | Use the newest ones from now on, and leave the disks as they are. Start with `--ownership-claim continues` if the disks are the newest ones. If they were set back, go on with the next line |
+| **d** | The message says that the VM belongs to another host, or no record of this VM is left, not even an older copy | If the other host still works, start the VM there. You have found the right one if `tivisor ownership show` with this record prints `Host: this` on it. Otherwise, [create a new record](#create-a-new-record), if the conditions there are true. If they are not, the last line |
 | **e** | You want to continue a saved VM, and its saved data fit to the disks | [Restore it](#restore-with-the-variables-of-the-save) |
 | **f** | No store of this VM is left, not even an older copy, or all of them are damaged. And there are no saved data that fit to the disks, or you give up what was in the memory of the guest | [Give the VM a new store](#give-the-vm-a-new-store). It loses its UEFI variables |
 | **g** | There are no saved data that fit to the disks, or you give up what was in the memory of the guest | [Start it from its disks](#start-from-the-disks) |
@@ -114,7 +114,7 @@ The guest starts as after a power failure. What was in its memory at a save is l
 **Otherwise,** use `tivisor run` with `--ownership-claim rolled-back`:
 
 - **Use the newest store, also with older disks.** It has the last keys and the last revocation list (dbx). Do not set it back together with the disks.
-- Only if the newest store is lost, use the newest copy of it that is left. TiVisor accepts an older one with this claim, if it is from the same store and the same owner number. The keys and the revocation list are then old too: install the updates of the dbx again. Do not set the disks back for that.
+- Only if the newest store is lost, use the newest copy of it that is left. TiVisor accepts an older one with this claim, if it is from the same store and the same owner number, and if the VM had already been started with this store when the copy was made. The keys and the revocation list are then old too: install the updates of the dbx again. Do not set the disks back for that.
 - **If the store and the record are both older copies, nothing refuses and nothing warns,** for example after a snapshot of the whole host was set back. The keys and the revocation list are old then too. Install the updates of the dbx again.
 - If the last record is lost, a choice of `tivisor ownership set-variables` that was made after your copy of it is lost too. Look at the keys in the guest, and make the change again.
 - Never use the stores and the copies that you have not chosen again.
@@ -137,7 +137,7 @@ The guest starts as after a power failure. What was in its memory at a save is l
 
 - The host that the record names, and each other host that has ever run the VM, can never start it again. It is not enough that you cannot reach a host: switch it off, or take its access to the disks away.
 - These are the newest disks, or all of them were set back on purpose.
-- There are saved data that fit to the disks. The new record does not know any, so you have to be certain that the VM has not run after that save, on any host. Without such saved data, take the last line of the table: a new record cannot use the old store yet.
+- There are saved data that fit to the disks. The new record does not know any, so you have to be certain that the VM has not run after that save, on any host. Without such saved data, take the last line of the table: this page has no steps yet for a new record with the old store.
 
 Then:
 

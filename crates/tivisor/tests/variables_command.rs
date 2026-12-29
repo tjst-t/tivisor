@@ -904,6 +904,36 @@ fn a_refusal_has_the_warnings_and_the_facts() {
     );
 }
 
+/// Its file system is not mounted, for example. Nobody has looked at the store then, so nobody may say that
+/// it has no variables.
+#[test]
+fn without_a_record_the_message_does_not_say_that_the_store_is_empty() {
+    let vm = Vm::new();
+    let refused = |expected: &[&str]| {
+        let process = vm.start(vm.command("continues"), opens(|_| {}));
+        let (code, output, errors, requests) = process.wait();
+        assert_eq!((code, &*output), (1, ""), "{errors}");
+        let always = [
+            "hint: first check the path, and whether its file system is mounted",
+            "If this VM has run before, do not create one",
+            "docs/uefi-variables.md has the steps",
+        ];
+        for part in always.iter().chain(expected) {
+            assert!(errors.contains(part), "{part:?}: {errors}");
+        }
+        assert!(!errors.contains("no variables"), "{errors}");
+        let has_opened = |request: &Request| matches!(request, Request::Open { .. });
+        assert!(!requests.iter().any(has_opened), "{requests:?}");
+    };
+    fs::remove_file(vm.path("record").join("record")).unwrap();
+    refused(&[
+        "store: not examined, because there is no ownership record",
+        "connection: --variables-with fd=",
+    ]);
+    fs::remove_dir_all(vm.path("record")).unwrap();
+    refused(&[]);
+}
+
 /// What the user has to know if the VM starts all the same.
 #[test]
 fn a_start_with_other_variables_has_warnings() {

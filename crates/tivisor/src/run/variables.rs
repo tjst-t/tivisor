@@ -360,7 +360,7 @@ impl Service {
     }
 }
 
-/// For a VM without a record, which is refused.
+/// For a VM without a record, which is refused. The message says that nobody has looked at the store.
 pub(super) fn nothing_found(service: &Service) -> FoundVariables {
     FoundVariables {
         candidate: None,
@@ -417,6 +417,16 @@ mod tests {
         }
         assert_eq!(parse("fd=7").unwrap().descriptor(), Some(7));
         assert_eq!(parse("socket=a").unwrap().descriptor(), None);
+    }
+
+    /// The path comes from the command line, but whoever has made that can have got it from somebody else.
+    #[test]
+    fn a_message_has_no_control_characters_of_the_path() {
+        let value = Arguments::parse(OsStr::new("socket=a\u{1b}[2J\nb")).unwrap();
+        assert_eq!(
+            value.to_string(),
+            r#"--variables-with socket="a\u{1b}[2J\nb""#
+        );
     }
 
     /// Whoever ends the start does not wait for a process that never comes.

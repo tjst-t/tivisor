@@ -226,6 +226,7 @@ pub(super) const STILL_USABLE: &str = "this attempt has not run the guest, and h
 pub(super) struct Arguments {
     pub(super) directory: PathBuf,
     claim: Claim,
+    keeps_variables: bool,
 }
 
 impl Arguments {
@@ -287,6 +288,7 @@ impl Arguments {
         Ok(Some(Self {
             directory: directory.into(),
             claim,
+            keeps_variables,
         }))
     }
 
@@ -299,6 +301,7 @@ impl Arguments {
                 false => Claim::Continues,
                 true => Claim::RolledBack(Rollback::ALL),
             },
+            keeps_variables: false,
         })
     }
 
@@ -309,10 +312,8 @@ impl Arguments {
         let host = HostId::of_this_host().map_err(|e| e.to_string())?;
         let store = FileStore::open(path).map_err(|e| {
             let advice = match e.kind() {
-                io::ErrorKind::NotFound => {
-                    "\nhint: tivisor ownership create creates it, once for each VM"
-                }
-                _ => "",
+                io::ErrorKind::NotFound => format!("\n{}", hints::missing(self.keeps_variables)),
+                _ => String::new(),
             };
             format!("cannot open --ownership {path:?}: {e}{advice}")
         })?;
@@ -501,8 +502,8 @@ impl Ready {
         let start = self.prepared.start();
         if start.problems.unverified {
             messages.message(
-                "warning: the VM was not stopped properly after its last start, so its state cannot \
-                 be verified; the guest may have to repair its file systems",
+                "warning: the ownership record says that the VM was not stopped properly after its last \
+                 start, so its state cannot be verified; the guest may have to repair its file systems",
             );
         }
         if self.if_not_run == Some(IfNotRun::StillUsable) {
@@ -1262,6 +1263,7 @@ mod tests {
             let (reader, writer) = io::pipe().unwrap();
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
             let arguments = Arguments {
+                keeps_variables: false,
                 directory: path.clone(),
                 claim,
             };

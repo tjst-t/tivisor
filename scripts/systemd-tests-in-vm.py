@@ -1100,7 +1100,8 @@ def other_machine_id():
     check("and so does the command that shows both journals", "GUEST" in text and ended in text, text[-2000:])
     small.record(f"StandardOutput=append:{small.log}")
     continue_without_record(small, "another machine ID",
-                            "the VM belongs to another host, or the machine ID of this host has changed")
+                            "the ownership record says that the VM belongs to another host. It also says this if the "
+                            "machine ID of this host has changed")
     must("systemctl", "stop", small.unit)
     use_record(small, False)
     shutil.rmtree(small.directory / "ownership")

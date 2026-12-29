@@ -147,6 +147,30 @@ impl Values {
     }
 }
 
+/// For whoever finds no record where it should be. A new one would hide that the VM runs on another host.
+/// An empty directory can be the place for a file system that is not mounted.
+pub const MISSING: &str = "hint: first check the path, and whether its file system is mounted. Only a VM \
+    that has never run gets a new record (tivisor ownership create). If this VM has run before, do not \
+    create one: look for its record, also on the host where it ran last. With a new record, TiVisor cannot \
+    notice that the VM runs on another host, and two VMs with the same disks destroy them. \"If the record \
+    is not found\" in docs/save-restore.md tells more";
+
+/// In addition for a VM with `--variables-with`.
+pub const MISSING_WITH_VARIABLES: &str = "If the VM keeps its UEFI variables, \"If TiVisor refuses to start \
+    a VM\" in docs/uefi-variables.md has the steps";
+
+/// Opens the record for a command. `failed` makes the message for the user.
+fn open(directory: &Path, failed: &dyn Fn(&dyn Display) -> String) -> Result<FileStore, String> {
+    FileStore::open(directory).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => is_missing(&failed(&e)),
+        _ => failed(&e),
+    })
+}
+
+fn is_missing(error: &str) -> String {
+    format!("{error}\n{MISSING}. {MISSING_WITH_VARIABLES}")
+}
+
 /// Describes the record for a user, and for scripts. The error is a message for the user.
 ///
 /// This neither changes anything nor takes a lock: a start at the same time would be refused.
@@ -157,9 +181,9 @@ pub fn show(directory: &Path) -> Result<String, String> {
     let failed = |e: &dyn std::fmt::Display| {
         format!("cannot read the ownership record in {directory:?}: {e}")
     };
-    let store = FileStore::open(directory).map_err(|e| failed(&e))?;
+    let store = open(directory, &failed)?;
     let record = store.read().map_err(|e| failed(&e))?;
-    let record = record.ok_or_else(|| failed(&"there is no file record in it"))?;
+    let record = record.ok_or_else(|| is_missing(&failed(&"there is no file record in it")))?;
     let host = HostId::of_this_host().ok();
     Ok(describe(&record, host.as_ref()))
 }
@@ -241,8 +265,9 @@ pub fn create(directory: &Path, variables: Option<Generation>) -> Result<(), Str
         .map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => format!(
                 "{}\nhint: each VM has one record for as long as it exists. If this is the one of \
-                 the VM, use it. If there is no file record in it, an earlier attempt did not \
-                 succeed: remove the directory, and create it again",
+                 the VM, use it. If there is no file record in it, perhaps its file system is not \
+                 mounted. Only if an earlier tivisor ownership create has failed, and the VM has \
+                 never run, remove the directory and create it again",
                 failed(&e)
             ),
             _ => failed(&e),
@@ -283,7 +308,7 @@ pub fn set_variables(
         to,
         discards_saved,
     };
-    let store = FileStore::open(directory).map_err(|e| failed(&e))?;
+    let store = open(directory, &failed)?;
     let lock = store.lock().map_err(|e| failed(&e))?;
     let hint = |e: &OwnershipError| match e {
         // The VM can have run in between, so nobody may only repeat the last step.
@@ -297,8 +322,10 @@ pub fn set_variables(
         }
         _ => "",
     };
-    let record = choose_variables(&store, lock, &choice)
-        .map_err(|e| format!("{}{}", failed(&e), hint(&e)))?;
+    let record = choose_variables(&store, lock, &choice).map_err(|e| match e {
+        OwnershipError::Refused(Refusal::NoRecord) => is_missing(&failed(&e)),
+        _ => format!("{}{}", failed(&e), hint(&e)),
+    })?;
     Ok(record.revision())
 }
 
@@ -447,6 +474,25 @@ mod tests {
         assert_eq!(contents.owner.number, 9);
         // Nothing has to be given up any more.
         set(new, false).unwrap();
+    }
+
+    /// The file system of the record is not mounted, for example.
+    #[test]
+    fn without_a_record_the_commands_do_not_tell_to_create_one_at_once() {
+        let directory = Directory::new("no-record");
+        create(&directory.0, None).unwrap();
+        let revision = directory.record().revision();
+        fs::remove_file(directory.0.join("record")).unwrap();
+        let check = || {
+            let set = set_variables(&directory.0, revision, variables(1), false);
+            for error in [set.unwrap_err(), show(&directory.0).unwrap_err()] {
+                let hint = format!("\n{MISSING}. {MISSING_WITH_VARIABLES}");
+                assert!(error.ends_with(&hint), "{error}");
+            }
+        };
+        check();
+        fs::remove_dir_all(&directory.0).unwrap();
+        check();
     }
 
     fn variables(owner: u64) -> Generation {

@@ -824,6 +824,8 @@ fn only_new_and_private_directories_get_a_store() {
     refuse(&place.store(), "needs an empty directory");
     assert_eq!(place.names(), before);
     refuse(&place.0.join("missing"), "No such file");
+    // The message shows this as text, so the user recognizes the path, and the terminal does nothing.
+    refuse(&place.0.join("a\u{1b}[2Jb"), "No such file");
     let open = place.private("open");
     fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
     refuse(&open, "chmod 700");
@@ -863,8 +865,8 @@ fn stores_that_cannot_be_used_are_refused() {
         (note, text)
     };
     let (place, first) = Place::with_store();
-    // Empty, although the record knows variables.
-    let empty = place.private("empty");
+    // Empty, although the record knows variables. The name is shown as in the test before.
+    let empty = place.private("empty\u{1b}[2J");
     let (note, _) = refused(&empty, &[], 1, Some(&first));
     assert!(note.contains("file system is mounted"), "{note}");
     // Not empty, although it should be new.

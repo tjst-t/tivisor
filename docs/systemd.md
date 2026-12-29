@@ -262,6 +262,7 @@ In `vm.conf`, remove the `#` before `Environment="TIVISOR_OWNERSHIP=` and `ReadW
 - **Always use `sudo tivisor-vm start-from-disk` to give up a saved VM.** `tivisor@vm1` refuses to start without it, also if you have moved `saved` yourself. This command gives the saved VM up in the record too, for this one start. Never write `rolled-back` into `vm.conf`: the record would not protect anything any more.
 - After a crash of the host or of TiVisor, `tivisor@vm1` starts with a warning in the journal. A saved VM from before the crash can perhaps not be continued any more, because nobody knows whether it has run after the save. `sudo tivisor-vm continue vm1` tells it. [This page](save-restore.md#preventing-that-a-vm-runs-twice) describes what is still possible.
 - Do not change the path of the record, because `start-from-disk` always uses this one. If the host gets another machine ID, both services refuse the VM. If it is saved, [read this first](#if-the-record-refuses-a-saved-vm). Otherwise, [make a new record](#a-new-record).
+- **If `/var/lib/tivisor/vm1/ownership` is missing or empty later, do not create it again at once.** Check first whether a file system is not mounted, or whether the VM has moved to another host and still runs there. A new record cannot notice that, and two VMs with the same disks destroy them. The conditions are in [a new record](#a-new-record).
 - **Do not use the commands and arguments that `tivisor` itself suggests in the output or the journal,** such as `--ownership-claim rolled-back` or a record in another directory. They are for a VM without these services.
 - The end of a VM can take 5 seconds longer. `TimeoutStopSec=90` is still enough.
 - **Do not let anything continue a saved VM automatically,** also not with a record.
@@ -303,7 +304,7 @@ If the VM has [a journal of its own](#the-output-of-the-guest), the messages of 
 
 **Case 2: the host has got another machine ID after the save.** All of this is true:
 
-- `sudo tivisor-vm continue vm1` shows `the VM belongs to another host, or the machine ID of this host has changed`.
+- `sudo tivisor-vm continue vm1` shows `the ownership record says that the VM belongs to another host. It also says this if the machine ID of this host has changed`.
 - You know when and why the machine ID has changed.
 - The journal has `Deactivated successfully`, which is the end of the save, and no `warning: --ownership`.
 

@@ -342,7 +342,11 @@ impl Drop for Process {
     }
 }
 
-const NOT_VERIFIED: &str = "warning: the VM was not stopped properly after its last start";
+const NOT_VERIFIED: &str =
+    "warning: the ownership record says that the VM was not stopped properly after its last start";
+/// The rest is in the tests of the texts.
+const NOT_FOUND: &str = "\ntivisor: hint: first check the path, and whether its file system is mounted. Only a VM that \
+                         has never run gets a new record";
 const SAVED_LATER: &str =
     "warning: as soon as the guest runs, saved data of the VM from after its last";
 const STILL_USABLE: &str = "it has not made saved data of the VM unusable";
@@ -456,6 +460,8 @@ fn what_is_no_record_is_not_shown() {
     fails(&path, "longer than");
     fs::remove_file(&record).unwrap();
     fails(&path, "no file record");
+    fails(&path, NOT_FOUND);
+    fails(&vm.path("missing"), NOT_FOUND);
 
     let other = vm.path("other");
     fs::write(&other, &good).unwrap();
@@ -489,7 +495,10 @@ fn nothing_shows_the_machine_id() {
         .map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap())
         .collect();
     vm.change_record(|record| record.owner.host = HostId::new(b"elsewhere").unwrap());
-    let errors = vm.is_refused(vm.run("continues"), &["the VM belongs to another host"]);
+    let errors = vm.is_refused(
+        vm.run("continues"),
+        &["the ownership record says that the VM belongs to another host"],
+    );
     let record = fs::read(Vm::new().record_path().join("record"));
     let (_, output, _) = show(&vm.record_path());
     assert!(output.contains("Host:           other\n"), "{output}");
@@ -1333,11 +1342,11 @@ fn wrong_arguments_are_mistakes_of_the_user() {
     fs::remove_file(vm.record_path().join("record")).unwrap();
     let (code, output, errors) = Process::start(vm.run("continues")).wait();
     assert_eq!((code, &*output), (Some(1), ""), "{errors}");
-    assert!(errors.contains("tivisor ownership create"), "{errors}");
+    assert!(errors.contains(NOT_FOUND), "{errors}");
     fs::remove_dir_all(vm.record_path()).unwrap();
     let (code, _, errors) = Process::start(vm.run("continues")).wait();
     assert_eq!(code, Some(1));
-    assert!(errors.contains("tivisor ownership create"), "{errors}");
+    assert!(errors.contains(NOT_FOUND), "{errors}");
 }
 
 // Prints the same letter for ever, also when it continues after a save.

@@ -14,6 +14,7 @@ use tivisor::ownership::{
 };
 
 use super::SET_BACK;
+use crate::ownership_command::{MISSING, MISSING_WITH_VARIABLES};
 
 /// It is in all messages of a VM that keeps its variables, except if a program has made a mistake.
 const NOTE: &str = "do not start or restore this VM before you know which of its disks, store, ownership \
@@ -26,6 +27,14 @@ const STEPS: &str = "\"If TiVisor refuses to start a VM\" in docs/uefi-variables
 const MISTAKE: &str = "this is a mistake of tivisor-variables, or it has another version than tivisor. \
                        The VM and its ownership record are as before. Use the same version of both, and \
                        try the same again";
+
+/// The directory of the record, or the record in it, does not exist.
+pub(super) fn missing(keeps_variables: bool) -> String {
+    match keeps_variables {
+        true => format!("{MISSING}. {MISSING_WITH_VARIABLES}"),
+        false => MISSING.into(),
+    }
+}
 
 /// The message for the user. `record` is the one that was read for this start, and `source` is the
 /// argument for the process with the UEFI variables, if the VM keeps them.
@@ -74,6 +83,7 @@ fn without_connection(refusal: &Refusal, request: &StartRequest, recorded: &Gene
 fn headline(refusal: &Refusal) -> String {
     match refusal {
         Refusal::NotOwner(_) => OTHER_HOST.into(),
+        Refusal::NoRecord => format!("the directory has no ownership record\n{MISSING}"),
         _ => refusal.to_string(),
     }
 }
@@ -114,8 +124,10 @@ fn with_variables(
                 .map(|one| format!("warning: {}", warning(one))),
         );
         lines.push(format!("ownership record: {}", of_record(record)));
+        lines.push(format!("store: {}", of_store(request, store)));
+    } else {
+        lines.push("store: not examined, because there is no ownership record".into());
     }
-    lines.push(format!("store: {}", of_store(request, store)));
     lines.push(connection(source));
     if let Some(restored) = request.restored {
         let variables = variables(store.saved());
@@ -211,8 +223,8 @@ fn variables(generation: Option<&Generation>) -> String {
     }
 }
 
-const OTHER_HOST: &str =
-    "the VM belongs to another host, or the machine ID of this host has changed";
+const OTHER_HOST: &str = "the ownership record says that the VM belongs to another host. It also says this if \
+                          the machine ID of this host has changed";
 
 /// The VMs without `--variables-with`. These texts have the steps, because only the disks and the saved data have to fit.
 fn without_variables(refusal: &Refusal, request: &StartRequest) -> String {
@@ -228,11 +240,7 @@ fn without_variables(refusal: &Refusal, request: &StartRequest) -> String {
                  at the save, or were set back to it"
             );
         }
-        Refusal::NoRecord => {
-            return "the directory has no ownership record\nhint: tivisor ownership create creates a \
-                    new directory with a record"
-                .into();
-        }
+        Refusal::NoRecord => return headline(refusal),
         Refusal::HasSavedState(_) => {
             String::from(
                 "to continue the VM, use tivisor restore with the directory of these saved data and \
@@ -694,6 +702,41 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
             refused_by_store("the reason", &case.record, SOURCE),
             expected
         );
+    }
+
+    /// The file system is not mounted, for example. The store was not looked at, and nobody learns that it
+    /// has no variables.
+    #[test]
+    fn without_a_record_nobody_is_told_to_create_one_for_a_vm_that_has_run() {
+        const HINT: &str = "hint: first check the path, and whether its file system is mounted. Only a VM \
+that has never run gets a new record (tivisor ownership create). If this VM has run before, do not create \
+one: look for its record, also on the host where it ran last. With a new record, TiVisor cannot notice that \
+the VM runs on another host, and two VMs with the same disks destroy them. \"If the record is not found\" in \
+docs/save-restore.md tells more";
+        let id = SavedId::random().unwrap();
+        let text = |case: Case| {
+            let refusal = decide(None, &case.request).unwrap_err();
+            assert_eq!(refusal, Refusal::NoRecord);
+            let error = OwnershipError::Refused(refusal);
+            describe(&error, &case.request, None, SOURCE)
+        };
+        let expected = format!("the directory has no ownership record\n{HINT}");
+        for claim in [Claim::Continues, Claim::Unknown, EVERYTHING] {
+            let new = || Case::without_variables("no record", claim);
+            assert_eq!(text(new()), expected);
+            assert_eq!(text(new().restores(id, None)), expected);
+            let with_variables = text(Case::new("no record", claim, None, &[]));
+            let parts = "store: not examined, because there is no ownership record
+connection: --variables-with fd=3. The store is the directory that this tivisor-variables was started with
+note: do not start or restore this VM before you know which of its disks, store, ownership record and \
+saved data are the newest, and never set newer ones back so that they fit to older ones
+hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the steps";
+            assert_eq!(with_variables, format!("{expected}\n{parts}"));
+        }
+        assert_eq!(missing(false), HINT);
+        let steps = "If the VM keeps its UEFI variables, \"If TiVisor refuses to start a VM\" in \
+docs/uefi-variables.md has the steps";
+        assert_eq!(missing(true), format!("{HINT}. {steps}"));
     }
 
     fn all() -> Vec<(Case, String)> {
