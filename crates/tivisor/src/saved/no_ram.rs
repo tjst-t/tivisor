@@ -17,6 +17,20 @@ pub enum RamFileError {
     Io(io::Error),
     /// The operation was canceled.
     Canceled,
+    /// The file belongs to another saved state.
+    OtherState {
+        /// The ID in the file.
+        found: SavedId,
+        /// The ID in the state.
+        expected: SavedId,
+    },
+    /// The file has the wrong length.
+    Length {
+        /// Its length.
+        found: u64,
+        /// The length for the RAM of this VM.
+        expected: u64,
+    },
 }
 
 impl fmt::Display for RamFileError {
@@ -24,6 +38,7 @@ impl fmt::Display for RamFileError {
         match self {
             Self::Io(e) => write!(f, "cannot access the file with the RAM: {e}"),
             Self::Canceled => write!(f, "copying the RAM was canceled"),
+            Self::OtherState { .. } | Self::Length { .. } => write!(f, "this never happens"),
         }
     }
 }
@@ -49,6 +64,7 @@ pub(crate) fn write_ram(
     _: SavedId,
     _: &File,
     _: &dyn Fn() -> bool,
+    _: &dyn Fn(u64),
 ) -> Result<(), RamFileError> {
     Err(RamFileError::Io(io::ErrorKind::Unsupported.into()))
 }

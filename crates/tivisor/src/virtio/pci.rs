@@ -802,7 +802,7 @@ impl Core {
             let _ = contain(|| self.fail_reset(engine));
         } else if contain(|| self.fail(engine, fault)).is_err() {
             // The interrupt for the driver comes before the report.
-            self.failures.report(fault);
+            let _ = contain(|| self.failures.report(fault));
         }
         let _ = contain(|| self.finish_io(engine));
         let _ = contain(|| self.finish_stop(engine));

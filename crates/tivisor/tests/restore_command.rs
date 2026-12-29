@@ -733,6 +733,87 @@ fn the_process_that_shows_saved_data_has_restrictions() {
     assert!(process.0.wait().unwrap().success());
 }
 
+/// The number of each system call of a program, and its first argument.
+fn system_calls(command: &mut Command) -> Vec<(i64, u64)> {
+    const STOP: i32 = libc::SIGTRAP | 0x80;
+    // SAFETY: only `ptrace` is called, which has no memory operand here.
+    unsafe {
+        command.pre_exec(|| match libc::ptrace(libc::PTRACE_TRACEME) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    // `ptrace` only works in the thread that has started the process.
+    let process = Guard(command.spawn().unwrap());
+    let id = process.0.id() as i32;
+    let wait = || {
+        let mut status = 0;
+        // SAFETY: the status is a valid integer.
+        assert_eq!(unsafe { libc::waitpid(id, &mut status, 0) }, id);
+        status
+    };
+    assert!(
+        libc::WIFSTOPPED(wait()),
+        "it stops when it starts the program"
+    );
+    // So that system calls and signals can be told apart, and nothing stays after a failure.
+    let options = libc::PTRACE_O_TRACESYSGOOD | libc::PTRACE_O_EXITKILL;
+    // SAFETY: the options are no pointer.
+    let result = unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS, id, 0, options) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    let mut calls = Vec::new();
+    let mut is_entry = true;
+    loop {
+        // SAFETY: there is no memory operand.
+        let result = unsafe { libc::ptrace(libc::PTRACE_SYSCALL, id, 0, 0) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let status = wait();
+        if libc::WIFEXITED(status) {
+            assert_eq!(libc::WEXITSTATUS(status), 0);
+            return calls;
+        }
+        assert!(libc::WIFSTOPPED(status), "{status:#x}");
+        assert_eq!(libc::WSTOPSIG(status), STOP, "{calls:?}");
+        if is_entry {
+            // SAFETY: all of its fields are integers.
+            let mut registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+            // SAFETY: the kernel writes this structure.
+            let result = unsafe { libc::ptrace(libc::PTRACE_GETREGS, id, 0, &mut registers) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            calls.push((registers.orig_rax.cast_signed(), registers.rdi));
+        }
+        is_entry = !is_entry;
+    }
+}
+
+/// The files can come from anybody. So all restrictions are there before the first byte of them is read,
+/// and nothing is opened after that.
+#[test]
+fn saved_data_are_only_read_with_all_restrictions() {
+    let saved = Saved::new(&[]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.args(["saved", "show"]).arg(saved.path());
+    command.stdout(Stdio::null());
+    let calls = system_calls(&mut command);
+    let last = |expected: &[i64]| {
+        let found = calls.iter().rposition(|(call, _)| expected.contains(call));
+        found.unwrap_or_else(|| panic!("none of {expected:?}: {calls:?}"))
+    };
+    let opened = last(&[libc::SYS_open, libc::SYS_openat, libc::SYS_openat2]);
+    let restrictions = [
+        last(&[libc::SYS_capset]),
+        last(&[libc::SYS_landlock_restrict_self]),
+        last(&[libc::SYS_seccomp]),
+    ];
+    let reads = [libc::SYS_read, libc::SYS_pread64, libc::SYS_mmap];
+    let after = &calls[opened..];
+    let read = after.iter().position(|(call, _)| reads.contains(call));
+    let read = opened + read.expect("the files are read");
+    for restriction in restrictions {
+        assert!(opened < restriction && restriction < read, "{calls:?}");
+    }
+}
+
 /// Whatever is wrong with the files, the process ends soon, with a reason and without damage.
 #[test]
 fn unusable_saved_data_are_refused() {

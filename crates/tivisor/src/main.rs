@@ -354,6 +354,8 @@ Last saved VM of ownership show before you restore a VM. It does not tell whethe
 since that save, whether the disks fit to it, whether the content of the RAM is undamaged, or
 whether this host can restore it.
 It uses no disk, no network interface and no ownership record, and changes nothing.
+Exit codes: 0 if everything was printed, 1 if the saved VM is not usable or the output cannot be
+printed, 2 if the command line is wrong.
 
 Exit codes of run and restore:
   0      The guest turned the power off, also after a signal has asked it to do that, or the

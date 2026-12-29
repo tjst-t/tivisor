@@ -49,6 +49,13 @@ The tests that compare large PCI BARs with the firmware need a CPU with at least
 TIVISOR_BAR_CASES=400 cargo test --lib firmware::tests::bars -- --nocapture
 ```
 
+Some of the unit tests also run in Miri, which finds undefined behavior in `unsafe` code. It has no KVM and no shared memory, so the code for it (`cfg(miri)`) leaves some parts out. `cargo test` does not compile that code, so after a change to it, or to `memory`, `virtqueue`, `saved` or `ownership`, check that it still compiles:
+
+```sh
+scripts/miri.sh                # only compiles, less than a minute
+scripts/miri.sh dirty::        # runs the tests with this in their name, needs a nightly Rust with Miri
+```
+
 Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about two hours (more on a very busy host), and shows the exit code and the time of each part at the end:
 
 ```sh

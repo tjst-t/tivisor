@@ -30,11 +30,11 @@ mod mock_vfio;
 #[cfg(test)]
 #[path = "../tests/common/stuck.rs"]
 mod stuck;
-#[cfg(all(test, not(miri)))]
+#[cfg(test)]
 #[path = "../tests/common/pci.rs"]
 #[allow(dead_code, reason = "other tests use the rest")]
 mod test_device;
-#[cfg(all(test, not(miri)))]
+#[cfg(test)]
 #[path = "../tests/common/uefi.rs"]
 mod uefi;
 

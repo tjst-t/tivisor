@@ -710,6 +710,9 @@ enum Step {
     Move,
 }
 
+/// With at least so many saves without a pause, one of them has to hit the interrupt of the power button.
+const DIRECT_SAVES: u32 = 100;
+
 fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
     println!("{step:?}, xAPIC mode: {xapic}, {times} times, seed {seed}");
     let start = Instant::now();
@@ -1132,19 +1135,33 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
     // Those that were paused first, and the others: how many, and how many have hit the interrupt.
     let mut ways = [[0; 2]; 2];
     // With few moves, all of them can miss the interrupt by chance.
-    let is_enough = |linux: &Linux| linux.record.in_flight.borrow().has_enough_hits_of_linux();
-    for number in 1..=10 * times {
-        if number > times && (step != Step::Move || is_enough(&linux)) {
-            break;
+    // Then there are more, up to a limit: whether they are paused first, or `None` if there are enough.
+    let more = |linux: &Linux, ways: &[[u32; 2]; 2]| {
+        let [_, [saves, hits]] = *ways;
+        if step != Step::Move {
+            None
+        } else if !linux.record.in_flight.borrow().has_enough_hits_of_linux() {
+            // This way hits more.
+            Some(true)
+        } else {
+            // In a short test, all of these few can miss it.
+            (saves >= DIRECT_SAVES && hits == 0).then_some(false)
         }
+    };
+    for number in 1..=10 * times {
+        // Usually, both ways take turns.
+        let is_paused_first = if number <= times {
+            number % 2 == 0
+        } else if let Some(is_paused_first) = more(&linux, &ways) {
+            is_paused_first
+        } else {
+            break;
+        };
         wait_a_moment(&mut random);
         // Its interrupt is level-triggered. Linux needs some microseconds to handle it.
         linux.press();
         let most = 1 << random.below(18);
         wait_for(random.below(most));
-        // Usually, both ways take turns. More moves are only for the interrupts, so all of them use
-        // the way that hits more.
-        let is_paused_first = number % 2 == 0 || number > times;
         match step {
             Step::Nothing => {}
             Step::Pause => {
@@ -1185,9 +1202,8 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
         );
         drop(in_flight);
         let [_, [saves, hits]] = ways;
-        // In a short test, all of these few can miss it.
         assert!(
-            saves < 100 || hits > 0,
+            saves < DIRECT_SAVES || hits > 0,
             "no save without a pause hit the power button: {ways:?}"
         );
         linux.record.clocks.borrow().check(1);

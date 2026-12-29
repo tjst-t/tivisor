@@ -1,7 +1,5 @@
 //! The device and its thread with another process, which `variable_peer.rs` plays.
 
-#![cfg(not(miri))]
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Barrier, Mutex};

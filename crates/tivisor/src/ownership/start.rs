@@ -4,7 +4,6 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::io;
 
-#[cfg(not(miri))]
 use super::RunLock;
 use super::variables;
 use super::{
@@ -712,7 +711,6 @@ impl OwnershipError {
 }
 
 /// The error of a write that has expected another record. A store does not tell what is there instead.
-#[cfg(not(miri))]
 fn removed_or(store: &dyn RecordStore, e: OwnershipError) -> OwnershipError {
     match e {
         OwnershipError::Conflict if is_gone(store) => OwnershipError::Refused(Refusal::NoRecord),
@@ -721,7 +719,6 @@ fn removed_or(store: &dyn RecordStore, e: OwnershipError) -> OwnershipError {
 }
 
 /// Whether there is no record now.
-#[cfg(not(miri))]
 fn is_gone(store: &dyn RecordStore) -> bool {
     match store.read() {
         Ok(record) => record.is_none(),
@@ -836,7 +833,6 @@ pub fn register_rollback(
 /// ```
 ///
 /// A copy of a part does not keep the lock either, and the compiler cannot find that mistake.
-#[cfg(not(miri))]
 #[must_use = "the VM can start a second time as soon as this is dropped"]
 #[derive(Debug)]
 pub struct Started {
@@ -848,7 +844,6 @@ pub struct Started {
     lock: RunLock,
 }
 
-#[cfg(not(miri))]
 impl Started {
     /// What the record says now.
     ///
@@ -894,7 +889,6 @@ impl Started {
 }
 
 /// A VM that may start, although the record does not say so yet. It has the lock of the VM.
-#[cfg(not(miri))]
 #[derive(Debug)]
 pub struct Prepared {
     old: Option<Record>,
@@ -906,7 +900,6 @@ pub struct Prepared {
     lock: RunLock,
 }
 
-#[cfg(not(miri))]
 impl Prepared {
     /// What was decided. The VM Generation ID is the one that the VM has to get.
     pub fn start(&self) -> &Start {
@@ -996,7 +989,6 @@ impl Prepared {
 
 /// The record as it was read, with the lock of the VM. Whatever is decided with it only counts if the
 /// record is still the same at [`Prepared::begin`].
-#[cfg(not(miri))]
 #[derive(Debug)]
 pub struct Current {
     record: Option<Record>,
@@ -1007,14 +999,12 @@ pub struct Current {
 /// does this and [`Current::prepare`] in one step.
 ///
 /// The lock has to be that of the record. If this fails, it is free again.
-#[cfg(not(miri))]
 pub fn read(store: &dyn RecordStore, lock: RunLock) -> Result<Current, OwnershipError> {
     check_lock(store, &lock)?;
     let record = store.read()?;
     Ok(Current { record, lock })
 }
 
-#[cfg(not(miri))]
 impl Current {
     /// The record. `None` if there is none.
     pub fn record(&self) -> Option<&Record> {
@@ -1040,7 +1030,6 @@ impl Current {
 /// everything that can fail before the VM runs.
 ///
 /// The lock has to be that of the record. If this fails, it is free again.
-#[cfg(not(miri))]
 pub fn prepare(
     store: &dyn RecordStore,
     lock: RunLock,
@@ -1050,7 +1039,6 @@ pub fn prepare(
 }
 
 /// [`prepare`] and [`Prepared::begin`] in one step, for a VM that needs nothing in between.
-#[cfg(not(miri))]
 pub fn begin(
     store: &dyn RecordStore,
     lock: RunLock,
@@ -1068,7 +1056,6 @@ pub fn begin(
 /// that was not stopped. The same is true if this process ends before the record is written.
 ///
 /// The errors are those of [`finish`], but a conflict is final too.
-#[cfg(not(miri))]
 pub fn undo(store: &dyn RecordStore, started: Started) -> Result<Record, FinishError> {
     let undo = || {
         check_lock(store, &started.lock)?;
@@ -1097,7 +1084,6 @@ pub fn undo(store: &dyn RecordStore, started: Started) -> Result<Record, FinishE
 ///
 /// After an error, the record usually still says that the VM is in use, and the next start reports
 /// that.
-#[cfg(not(miri))]
 pub fn finish(
     store: &dyn RecordStore,
     started: Started,
@@ -1109,7 +1095,6 @@ pub fn finish(
 }
 
 /// Gives the lock back, unless another call could still write the record.
-#[cfg(not(miri))]
 fn end(
     started: Started,
     result: Result<Record, OwnershipError>,
@@ -1132,7 +1117,6 @@ fn end(
     Err(FinishError { error, started })
 }
 
-#[cfg(not(miri))]
 fn record_stop(
     store: &dyn RecordStore,
     started: &Started,
@@ -1168,7 +1152,6 @@ fn record_stop(
 }
 
 /// Why [`finish`] or [`undo`] did not write the record.
-#[cfg(not(miri))]
 #[derive(Debug)]
 pub struct FinishError {
     /// What went wrong.
@@ -1181,17 +1164,14 @@ pub struct FinishError {
     pub started: Option<Box<Started>>,
 }
 
-#[cfg(not(miri))]
 impl fmt::Display for FinishError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.error.fmt(f)
     }
 }
 
-#[cfg(not(miri))]
 impl std::error::Error for FinishError {}
 
-#[cfg(not(miri))]
 pub(super) fn check_lock(store: &dyn RecordStore, lock: &RunLock) -> Result<(), OwnershipError> {
     if store.accepts_lock(lock)? {
         Ok(())

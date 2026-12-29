@@ -186,6 +186,12 @@ pub(crate) fn unused_nic() -> Nic {
     nic().0
 }
 
+/// Two for the same VM.
+pub(crate) fn unused_nics() -> [Nic; 2] {
+    let limit = OffloadLimit::new();
+    [limit.clone(), limit].map(|limit| nic_with(limit).0)
+}
+
 fn nic() -> (Nic, Arc<FakeTap>) {
     nic_with(OffloadLimit::new())
 }

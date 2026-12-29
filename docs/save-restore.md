@@ -157,7 +157,7 @@ Files:          belong together (the content of the RAM was not checked)
 - `Saved at` is the time of the save in UTC, from the clock of the host that saved the VM. It only helps you to recognize the data. **It does not prove which of two saves is newer,** because the clock of a host can be wrong or can have been set back.
 - `Saved by` is the version of TiVisor that has saved the VM. [Updating TiVisor](#updating-tivisor) tells which versions can restore it.
 - `Start` is `kernel` if `tivisor restore` needs `--kernel`, and `uefi` if not.
-- The exit code is 1 if a file is missing, damaged or incomplete, or if the two files are from different saves. The command does not find a change in the content of the RAM.
+- The exit code is 0 if everything was printed. It is 1 if a file is missing, damaged or incomplete, if the two files are from different saves, or if the output cannot be printed, and 2 if the command line is wrong. The command does not find a change in the content of the RAM.
 - It only reads the two files. So it does not tell whether a VM has run since the save, whether the disks fit to the data, or whether this host can restore them.
 
 **If the record is not found,** do not simply create a new one. A new record knows nothing about the VM: `tivisor` could not notice then that the VM runs on another host, or that it was saved. Two VMs with the same disks destroy them.

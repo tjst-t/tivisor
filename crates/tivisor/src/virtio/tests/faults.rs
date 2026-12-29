@@ -226,6 +226,56 @@ fn a_bug_outside_of_the_backend_stops_only_this_device() {
     assert_eq!(failure(&machine), "a bug in the VMM");
 }
 
+/// Neither the interrupt nor the report of the failure can be sent. The thread of the device goes on all
+/// the same, because a vCPU waits for it at the next reset.
+#[test]
+fn a_bug_in_the_report_of_a_failure_does_not_end_the_thread() {
+    #[derive(Default)]
+    struct Panics(AtomicBool);
+    impl Wake for Panics {
+        fn wake(&self) {
+            self.0.store(true, Ordering::SeqCst);
+            panic!("asked to panic");
+        }
+    }
+    let control = Arc::new(Panics::default());
+    let failures = ReportedFailures::default();
+    let ((description, create), state) = Disk::device();
+    let build: Build = {
+        let nobody = Arc::downgrade(&control);
+        let reporter = failures.reporter(SLOT.into(), nobody);
+        Box::new(move |host| {
+            let device = VirtioPci::new(host, &description, create)?;
+            // The first one stays.
+            device.connect(reporter);
+            Ok(device)
+        })
+    };
+    let (machine, ..) = Machine::build_from([build], None).unwrap();
+    let device = machine.first();
+    let mut queue = device.start();
+    queue.offer_buffer(0, 64);
+    queue.offer_buffer(1, 64);
+    device.notify(0);
+    wait_until("the requests", || state.in_flight() == 2);
+    machine.logs[0].panic_in_send.store(true, Ordering::SeqCst);
+    state.finish_one();
+    wait_until("the report", || control.0.load(Ordering::SeqCst));
+    machine.logs[0].panic_in_send.store(false, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let reset = scope.spawn(|| machine.first().reset());
+        device.wait_for_reset_during_io();
+        state.finish_one();
+        reset.join().unwrap();
+    });
+    let mut queue = device.start();
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("the request", || state.in_flight() == 1);
+    state.finish_one();
+    queue.wait_for_used();
+}
+
 /// The thread of the device has to complete the reset, and a vCPU waits for that.
 #[test]
 fn a_bug_during_a_reset_does_not_keep_the_vcpu() {

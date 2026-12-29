@@ -14,12 +14,10 @@
 //! 5. [`Prepared::begin`](super::Prepared::begin) writes the record, if nobody has changed it since the
 //!    first step.
 
-#[cfg(not(miri))]
 use super::start::{check_lock, replace};
 use super::{
     Contents, Generation, HostId, Refusal, Revision, StartRequest, UnclearVariables, Usage,
 };
-#[cfg(not(miri))]
 use super::{OwnershipError, Record, RecordStore, RunLock, StoreKind};
 
 /// What is known about the store of the UEFI variables, besides the generation that a start would
@@ -281,7 +279,6 @@ pub struct VariablesChoice {
 /// is claimed. Only a restore that replaces all variables does not need them.
 ///
 /// The lock shows that the VM does not run on this host. It is free again after this.
-#[cfg(not(miri))]
 pub fn choose_variables(
     store: &dyn RecordStore,
     lock: RunLock,

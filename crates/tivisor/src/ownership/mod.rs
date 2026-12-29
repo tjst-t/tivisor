@@ -20,7 +20,6 @@ use std::io;
 
 pub mod conformance;
 mod evidence;
-#[cfg(not(miri))]
 mod file;
 mod host;
 mod record;
@@ -31,7 +30,6 @@ pub(crate) mod tests;
 mod variables;
 
 pub use evidence::{Evidence, evidence};
-#[cfg(not(miri))]
 pub use file::{FileStore, LockError, RunLock};
 pub use host::HostIdError;
 pub use record::{
@@ -41,11 +39,9 @@ pub use start::{
     Cause, Claim, OtherStore, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start,
     StartRequest, StoreKind, UnclearVariables, Unverified, decide, register_rollback,
 };
-#[cfg(not(miri))]
 pub use start::{Current, FinishError, Prepared, Started, begin, finish, prepare, read, undo};
 pub use steps::Step;
 pub use tivisor_common::generation::{Generation, GenerationNumber, StoreId, TextError};
-#[cfg(not(miri))]
 pub use variables::choose_variables;
 pub use variables::{ReplacedVariables, VariableStore, VariablesAtStart, VariablesChoice};
 
@@ -104,7 +100,6 @@ pub trait RecordStore {
     ///     }
     /// }
     /// ```
-    #[cfg(not(miri))]
     fn accepts_lock(&self, lock: &RunLock) -> Result<bool, StoreError>;
 }
 

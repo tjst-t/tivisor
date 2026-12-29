@@ -642,7 +642,8 @@ fn all_combinations_follow_the_rules_for_variables() {
     let states = (3 + 15 * 2) * 6 + (3 + 2 * 2) * 4;
     assert_eq!(combinations, states * 2 * 6 * (7 * 3 + 1) * 4 * 2);
     println!("{combinations} combinations, and the VM starts in {starts}");
-    assert!(starts > 100);
+    // Miri only gets a few of the combinations.
+    assert!(cfg!(miri) || starts > 100);
 }
 
 /// The VMs of today have no other claims than before.
