@@ -356,6 +356,10 @@ def measure_two_nics(arguments, results):
         # How long the other interface has to wait.
         rtt = f"net {addresses[1]} rtt 1 1 {seconds}"
         plan += [rtt, f"beside net {addresses[0]} tcp-down 65536 1 {seconds + 3} -- {rtt}"]
+        for only in arguments.only or []:
+            plan = [load for load in plan if only in load]
+        if not plan:
+            sys.exit("error: no load has the text of --only")
         devices = ["--nic", "tap0,52:54:00:01:02:03", "--nic", "tap5,52:54:00:01:02:04"]
         run_vm(arguments, results, plan * arguments.repeat, devices, server)
     finally:
@@ -381,7 +385,7 @@ def main():
     parser.add_argument("--vcpus", type=int, default=4)
     parser.add_argument("--cpus", help="such as 18-26: all threads run only there")
     parser.add_argument("--engine", choices=["aio", "sync"], default="aio")
-    parser.add_argument("--only", action="append", help="read,random,4096,32,4")
+    parser.add_argument("--only", action="append", help="read,random,4096,32,4; with two interfaces, a part of the load")
     arguments = parser.parse_args()
     results = Results(arguments.output, arguments.label, arguments.program)
     if arguments.kind == "nic":

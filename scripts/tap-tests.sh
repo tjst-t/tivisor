@@ -10,10 +10,11 @@
 # They need what `cargo test` needs, and also the commands ip, tc, unshare and setpriv. The exit
 # code is 0 only if tests have run and all of them have succeeded.
 #
-# `scripts/tap-tests.sh --measure ROUNDS NAME=PROGRAM...` runs no tests. It measures a VM with two
-# interfaces instead, with each of these programs `tivisor` in turn, which takes about a minute for
-# each program and round. Build the load first, see `scripts/measure-io.py`. The results are added to
-# `.tmp/measure-two-nics.jsonl`.
+# `scripts/tap-tests.sh --measure ROUNDS [--only LOAD] NAME=PROGRAM...` runs no tests. It measures a
+# VM with two interfaces instead, with each of these programs `tivisor` in turn, which takes about a
+# minute for each program and round. Build the load first, see `scripts/measure-io.py`. The results
+# are added to `.tmp/measure-two-nics.jsonl`. `--only` measures the loads with this text, for example
+# "net 10.0.0.1:5001 tcp-down 65536 2".
 set -eu
 
 fail() {
@@ -78,11 +79,17 @@ if [ "${1-}" = --user-of-tests ]; then
     if [ "$1" = --measure ]; then
         rounds=$2
         shift 2
+        only=
+        if [ "$1" = --only ]; then
+            only=$2
+            shift 2
+        fi
         cd "$(dirname "$0")/.."
         while [ "$rounds" -gt 0 ]; do
             for program in "$@"; do
                 scripts/measure-io.py nic --nics 2 --label "${program%%=*}" --repeat 1 --seconds 5 \
-                    --program "${program#*=}" --output .tmp/measure-two-nics.jsonl
+                    --program "${program#*=}" --output .tmp/measure-two-nics.jsonl \
+                    ${only:+--only "$only"}
             done
             rounds=$((rounds - 1))
         done
@@ -102,13 +109,18 @@ if [ "${1-}" = --user-of-tests ]; then
     exit $failed
 fi
 
-usage="the only arguments are --measure ROUNDS NAME=PROGRAM..."
+usage="the only arguments are --measure ROUNDS [--only LOAD] NAME=PROGRAM..."
 if [ $# -ne 0 ]; then
     [ "$1" = --measure ] && [ $# -ge 3 ] && [ "$2" -gt 0 ] || fail "$usage"
+    skip=2
+    if [ "$3" = --only ]; then
+        [ $# -ge 5 ] || fail "$usage"
+        skip=4
+    fi
     programs=0
     for argument in "$@"; do
         programs=$((programs + 1))
-        [ "$programs" -gt 2 ] || continue
+        [ "$programs" -gt "$skip" ] || continue
         case $argument in
         ?*=/*) [ -x "${argument#*=}" ] || fail "there is no program ${argument#*=}" ;;
         *) fail "$usage, with the whole path" ;;
