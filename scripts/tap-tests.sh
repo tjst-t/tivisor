@@ -70,7 +70,8 @@ if [ "${1-}" = --in-namespace ]; then
     exec setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs "$0" "$@"
 fi
 
-# The part without privileges. Arguments: the programs.
+# The part without privileges. Arguments: the programs. `scripts/release-compat.sh` runs only the tests
+# with the name $TAP_TEST.
 if [ "${1-}" = --user-of-tests ]; then
     shift
     [ "$(id -u)" -ne 0 ] || fail "the tests must not run as root"
@@ -99,7 +100,7 @@ if [ "${1-}" = --user-of-tests ]; then
     for program in "$@"; do
         output=$(mktemp)
         code=0
-        "$program" --ignored --nocapture --test-threads=1 host_tap >"$output" 2>&1 || code=$?
+        "$program" --ignored --nocapture --test-threads=1 "${TAP_TEST:-host_tap}" >"$output" 2>&1 || code=$?
         cat "$output"
         # With a wrong name, no test would run, and that would be a success.
         grep -q '^test result: ok\. [1-9][0-9]* passed' "$output" || failed=1

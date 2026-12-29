@@ -31,6 +31,8 @@ mod nic;
 mod only_descriptors;
 #[path = "common/pass.rs"]
 mod pass;
+#[path = "common/programs.rs"]
+mod programs;
 #[path = "common/refuse.rs"]
 mod refuse;
 #[path = "common/remote.rs"]
@@ -451,7 +453,8 @@ impl Drop for End<'_> {
 /// it (T9). Each VM gets a copy of the disk that was made after the save. Most saves wait for no
 /// certain moment, so the saves come during the boot, a new start of the driver and a restart too.
 ///
-/// `TIVISOR_STRESS_MOVES` is the number of the moves.
+/// `TIVISOR_STRESS_MOVES` is the number of the moves. The first one can be from an older version, see
+/// `common/programs.rs`.
 fn move_often(with_firmware: bool) {
     let moves = std::env::var("TIVISOR_STRESS_MOVES").map_or(10, |n| n.parse().unwrap());
     let listener = TcpListener::bind("10.0.0.1:5000").expect("use scripts/tap-tests.sh");
@@ -477,7 +480,7 @@ fn move_often(with_firmware: bool) {
         fs::write(place("initramfs"), initramfs).unwrap();
     }
     let start = |number: u32| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        let mut command = Command::new(programs::of_move(number));
         if number == 0 {
             command.args(["run", "--cpus=2", "--memory-mib=256"]);
         } else {
@@ -536,7 +539,7 @@ fn move_often(with_firmware: bool) {
             check(&mut program);
             during += u32::from(server.is_connected());
             let saved = place(&format!("saved-{number}"));
-            let mut save = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+            let mut save = Command::new(programs::of_move(number - 1));
             save.arg("save").arg("--api").arg(&socket).arg(&saved);
             // A slow host is no reason to fail.
             save.args(["--terminate", "--timeout-seconds=600"]);
@@ -598,6 +601,8 @@ fn move_often(with_firmware: bool) {
     });
     let count = server.count();
     println!("firmware: {with_firmware}, {moves} moves, {during} during one of {count} exchanges");
+    let [old, new] = [0, 1].map(programs::version);
+    println!("saved by {old}, continued by {new}");
     assert!(4 * during >= moves, "{during}");
 }
 
