@@ -2,6 +2,7 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1479,6 +1480,21 @@ fn a_wrong_request_is_not_sent() {
 }
 
 /// They are longer than what the kernel keeps for a socket, so both sides have to wait for each other.
+/// Otherwise the settings of the host decide how much fits.
+fn set_send_buffer(socket: &OwnedFd, len: libc::c_int) {
+    // SAFETY: the value is valid for the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const len).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0);
+}
+
 #[test]
 fn the_longest_messages_arrive() {
     let rest = saved(Phase::Start, vec![]).generation;
@@ -1490,14 +1506,19 @@ fn the_longest_messages_arrive() {
         state,
     };
     let (ours, theirs) = pair();
+    set_send_buffer(&ours, 128 << 10);
     let mut usual = Usual::default();
     let answer = longest.clone();
-    let service = Service::start(theirs, true, move |request, _| {
-        let reply = match request {
-            Request::Save => Reply::Saved(answer.clone()),
-            request => usual.answer(request),
-        };
-        vec![Step::Reply(reply)]
+    let (reads, signal) = channel();
+    let mut signal = Some(signal);
+    let service = Service::start(theirs, true, move |request, _| match request {
+        Request::Save => vec![Step::Reply(Reply::Saved(answer.clone()))],
+        // It could read `Load` while it is being sent. All of it would fit then.
+        Request::Open(_) => vec![
+            Step::Reply(usual.answer(request)),
+            Step::WaitFor(signal.take().unwrap()),
+        ],
+        request => vec![Step::Reply(usual.answer(request))],
     });
     let mut client = Client::new(ours, TIMEOUTS).unwrap();
     for request in before(Kind::Load) {
@@ -1506,6 +1527,7 @@ fn the_longest_messages_arrive() {
     let load = Request::Load(longest.clone());
     client.start(load.clone(), None).unwrap();
     assert_eq!(client.events(), libc::POLLOUT, "it does not fit at once");
+    reads.send(()).unwrap();
     let deadline = client.deadline();
     let mut progress = Progress::Waiting;
     while progress == Progress::Waiting {
@@ -1701,34 +1723,47 @@ fn small_parts_do_not_give_more_time() {
 /// `Hello`, `Open` and `Load` have one time together. What the VMM does between them does not count.
 #[test]
 fn the_requests_before_the_vm_share_their_time() {
-    // Long enough for a busy host.
-    let unit = 3 * SHORT;
-    let timeouts = Timeouts {
-        opening: 4 * unit,
-        ..TIMEOUTS
-    };
-    let (ours, theirs) = pair();
-    let mut usual = Usual::default();
-    let service = Service::start(theirs, true, move |request, _| {
-        // Each of them alone is in time.
-        vec![Step::Wait(5 * unit / 2), Step::Reply(usual.answer(request))]
-    });
-    let mut client = Client::new(ours, timeouts).unwrap();
-    client.call(of_kind(Kind::Hello), None).unwrap();
-    client.call(of_kind(Kind::Open), None).unwrap();
-    thread::sleep(2 * unit);
-    let start = Instant::now();
-    client.start(of_kind(Kind::Load), None).unwrap();
-    let left = client.deadline().unwrap() - start;
-    assert!(left > Duration::ZERO && left <= 3 * unit / 2, "{left:?}");
-    loop {
-        match client.proceed() {
-            Ok(Progress::Waiting) => thread::sleep(Duration::from_millis(1)),
-            result => break assert_eq!(result, Err(Fault::TimedOut)),
-        }
+    /// Sends the request, and answers it after `SHORT`.
+    fn answer_late(client: &mut Client, raw: &Raw, kind: Kind) {
+        client.start(of_kind(kind), None).unwrap();
+        raw.receive_message().unwrap();
+        thread::sleep(SHORT);
+        let (reply, content) = match kind {
+            Kind::Hello => (0x8001, vec![1, 0, 0, 0, 1, 0]),
+            _ => {
+                let len = 0;
+                let reply = Usual::default().answer(&of_kind(kind));
+                reply.into_message(messages::Asked { kind, len }).unwrap()
+            }
+        };
+        raw.send_message(reply, number_of(kind), &content).unwrap();
+        assert!(matches!(client.proceed(), Ok(Progress::Reply(_))));
     }
-    drop(client);
-    service.end();
+
+    let (mut client, raw) = client(TIMEOUTS);
+    let mut most = Duration::ZERO;
+    for kind in [Kind::Hello, Kind::Open] {
+        let start = Instant::now();
+        answer_late(&mut client, &raw, kind);
+        most += start.elapsed();
+        thread::sleep(SHORT);
+    }
+    // The times are compared from both sides, so it does not matter how busy the host is.
+    let before = Instant::now();
+    client.start(of_kind(Kind::Load), None).unwrap();
+    let after = Instant::now();
+    let deadline = client.deadline().unwrap();
+    assert!(deadline <= after + LONG - 2 * SHORT);
+    assert!(deadline >= before + LONG.saturating_sub(most));
+
+    // A late reply can use up everything. Nothing is left for the next request.
+    let (mut client, raw) = self::client(Timeouts {
+        opening: SHORT,
+        ..TIMEOUTS
+    });
+    answer_late(&mut client, &raw, Kind::Hello);
+    client.start(of_kind(Kind::Open), None).unwrap();
+    assert_eq!(client.proceed(), Err(Fault::TimedOut));
 }
 
 /// Only the rest of a message has a limit, because a guest can need no variables for years.
@@ -1780,7 +1815,8 @@ fn the_process_waits_for_the_next_request_but_not_for_the_rest() {
     let start = Instant::now();
     let reply = Reply::Saved(saved(Phase::Start, vec![0; 1_000_000]));
     assert_eq!(server.reply(reply), Err(Fault::TimedOut));
-    assert!(start.elapsed() >= SHORT && start.elapsed() < LONG);
+    let time = start.elapsed();
+    assert!(time >= SHORT && time < LONG, "{time:?}");
 }
 
 // The rest

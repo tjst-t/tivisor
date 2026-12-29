@@ -155,6 +155,8 @@ impl Raw {
 #[derive(Debug)]
 pub enum Step {
     Wait(Duration),
+    /// Reads and sends nothing until the test says so, or has dropped the other end.
+    WaitFor(Receiver<()>),
     /// The change is being stored, and whether it was delayed.
     Saving(bool),
     Reply(Reply),
@@ -295,6 +297,7 @@ fn serve(
             for step in script(&request, number) {
                 match step {
                     Step::Wait(time) => thread::sleep(time),
+                    Step::WaitFor(signal) => drop(signal.recv()),
                     Step::Saving(was_delayed) => server.saving(was_delayed)?,
                     Step::Reply(reply) => {
                         has_replied = true;
