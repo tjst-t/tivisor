@@ -184,13 +184,17 @@ If the command itself was killed, and the VM is still there, save it again too, 
 2. **Keep the old version.** You need it if the new one refuses a saved VM:
 
    ```sh
-   sudo mkdir -m 755 /usr/local/lib/tivisor-before-update &&
+   old=/usr/local/lib/tivisor-before-update
+   sudo mkdir -m 755 $old.part &&
        sudo cp -p /usr/local/bin/tivisor /usr/local/sbin/tivisor-vm \
            /etc/systemd/system/tivisor@.service /etc/systemd/system/tivisor-restore@.service \
-           /usr/local/lib/tivisor-before-update/
+           $old.part/ &&
+       sudo sync $old.part/* $old.part &&
+       sudo mv -T $old.part $old && sudo sync /usr/local/lib &&
+       echo "the old version is in $old"
    ```
 
-   If the directory exists already, it is from an earlier update. Delete it only if no saved VM needs that version any more.
+   **Only go on if the last line is `the old version is in …`.** After any error, correct the reason, and delete what is not complete with `sudo rm -r /usr/local/lib/tivisor-before-update.part`. Then run the commands again. If `mv` says that the directory is not empty, `tivisor-before-update` is from an earlier update. Delete it too, but only if no saved VM needs that version any more.
 3. [Install the new files](#set-up-a-vm), and continue or start the VMs.
 4. **If `continue` says that the guest has not run, and you cannot correct the reason, put the old version back.** Do not use `start-from-disk`, which gives the saved VM up:
 
@@ -202,7 +206,9 @@ If the command itself was killed, and the VM is still there, save it again too, 
        sudo systemctl daemon-reload
    ```
 
-   Then run `continue` again. VMs that the new version runs already go on. Before you save one of them, install the new version again.
+   Then run `continue` again. These commands do not put back `OVMF.fd` and the template `vm.conf` in `/usr/local/share/tivisor`: a saved VM contains its firmware, and existing VMs have their own settings.
+
+   **As soon as the VM runs, install the new version again.** VMs that the new version runs already go on in the meantime, but the old version may not be able to save them, or to continue what the new one has saved.
 5. When all VMs run, delete `/usr/local/lib/tivisor-before-update`.
 
 ## Limits

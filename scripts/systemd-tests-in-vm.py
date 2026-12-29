@@ -602,8 +602,8 @@ NO_RECORD = "no ownership record protects the VM"
 FROM_DISK = "tivisor-vm start-from-disk"
 RETRY = "--retry-disks"
 UDEV = "udevadm trigger"
-KEEP_OLD = "mkdir -m 755 /usr/local/lib/tivisor-before-update"
-OLD_BACK = "old=/usr/local/lib/tivisor-before-update"
+KEEP_OLD = "sudo mkdir -m 755 $old.part"
+OLD_BACK = "sudo install -m 755 $old/tivisor "
 
 # The blocks that documented() has returned.
 used_blocks = STATE / "used"
@@ -1479,8 +1479,25 @@ def console(name):
 def update(vm, shell, good):
     """Another version refuses the saved VM, and the documented way back."""
     good(SAVE, "the VM vm1 is saved, and its service has ended")
-    good(KEEP_OLD)
+    kept = Path("/usr/local/lib/tivisor-before-update")
+    part = Path(f"{kept}.part")
     old = Path(TIVISOR).read_bytes()
+    # One of the files cannot be copied.
+    unit, aside = UNITS / "tivisor-restore@.service", UNITS / "aside"
+    unit.rename(aside)
+    code, seen = shell.run(documented(KEEP_OLD))
+    check("a copy that is not complete has another name", code != 0 and part.is_dir()
+          and not kept.exists() and "the old version is in" not in seen, seen)
+    aside.rename(unit)
+    code, seen = shell.run(documented(KEEP_OLD))
+    check("it is not used later either", code != 0 and "File exists" in seen
+          and not kept.exists() and "the old version is in" not in seen, seen)
+    code, seen = shell.run("sudo rm -r /usr/local/lib/tivisor-before-update.part")
+    check("it can be deleted", code == 0 and not part.exists(), seen)
+    good(KEEP_OLD, f"the old version is in {kept}")
+    check("the copy is complete", not part.exists() and (kept / "tivisor").read_bytes() == old
+          and sorted(path.name for path in kept.iterdir()) == [
+              "tivisor", "tivisor-restore@.service", "tivisor-vm", "tivisor@.service"])
     os.unlink(TIVISOR)
     Path(TIVISOR).write_text("#!/bin/sh\necho 'error: this version cannot use it' >&2\nexit 1\n")
     os.chmod(TIVISOR, 0o755)
@@ -1488,13 +1505,15 @@ def update(vm, shell, good):
     check("another version refuses the saved VM", code == 1 and "this version cannot use it" in seen
           and "has not run" in seen and '"Updating TiVisor"' in seen and "saved" in places(vm), seen)
     code, seen = shell.run(documented(KEEP_OLD))
-    check("the copy of the old version is not replaced", code != 0 and "File exists" in seen
-          and Path("/usr/local/lib/tivisor-before-update/tivisor").read_bytes() == old, seen)
+    check("the copy of the old version is not replaced", code != 0 and "not empty" in seen
+          and "the old version is in" not in seen and (kept / "tivisor").read_bytes() == old
+          and len(list(kept.iterdir())) == 4, seen)
+    shutil.rmtree(part)
     good(OLD_BACK)
     check("the old version is back", Path(TIVISOR).read_bytes() == old)
     good(CONTINUE, "the saved VM is back")
     # As at the end of the update.
-    shutil.rmtree("/usr/local/lib/tivisor-before-update")
+    shutil.rmtree(kept)
     for path in vm.directory.glob("old-*-restored"):
         path.rename(STATE / f"update-{path.name}")
 
@@ -1524,7 +1543,7 @@ def guide():
 
     # A strict administrator. This must not close the directories for the user of the VM.
     shell.run("umask 077")
-    good("sudo install -m 755")
+    good("sudo install -m 755 target/release/tivisor")
     without_name()
     good(SETUP, "the VM vm1 is ready")
     setup = documented(SETUP)

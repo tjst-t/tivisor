@@ -63,7 +63,10 @@ formats=crates/tivisor/tests/saved_formats
 series() {
     echo "$1" | cut -d . -f 2
 }
-earlier=$(git tag --list 'v0.*' | sed 's/^v//')
+# Without release candidates, whose VMs no version has to restore.
+earlier=$(git tag --list 'v0.*' | sed -n 's/^v\(0\.[0-9]*\.[0-9]*\)$/\1/p' | grep -Fxv "$version" || true)
+[ -n "$earlier$draft" ] || [ "${version%%-*}" = 0.1.0 ] ||
+    fail "there is no tag of an earlier release, so nothing would be compared. Run git fetch --tags"
 for release in $([ -n "$draft" ] || { echo "$earlier" && ls "$formats"; } | sort -u); do
     case $release in
     current | "$version") continue ;;

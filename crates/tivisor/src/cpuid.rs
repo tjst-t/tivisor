@@ -260,47 +260,138 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// What TiVisor calculates, for hosts with fixed values. A restored VM has to have the same.
+    /// The CPUID of a host that has everything that a guest sees in version 0.1.0, besides the vendor
+    /// and the caches. The registers with features have the bits for exactly these.
     ///
-    /// The hosts have no features, so one that is shown later changes nothing here.
+    /// **After a release, nobody may change these values:** the results for them are compared with those
+    /// of the release. For what a later version shows, add a line, or replace a 0.
+    const HOST: &[(u32, u32, [u32; 4])] = &[
+        (0x1, 0, [0x000a_0f11, 0xffff_ffff, 0xfffa_320b, 0x1f8b_fbff]),
+        (0x2, 0, [0x00fe_ff01, 0xf0, 0x11, 0x22]),
+        (0x6, 0, [0x4, 0x0, 0x0, 0x0]),
+        (0x7, 0, [0x9, 0xfdbf_6ffb, 0x1b41_5f7f, 0xbc81_451c]),
+        (0x7, 1, [0x848c_1cff, 0x0, 0x20, 0x0008_4430]),
+        (0x7, 2, [0x0, 0x0, 0x0, 0xbf]),
+        (0xa, 0, [0x0830_0805, 0x40, 0xf, 0x8604]),
+        (0xb, 0, [0x55, 0x55, 0x0, 0x55]),
+        (0xb, 1, [0x55, 0x55, 0x1, 0x55]),
+        (0xb, 2, [0x55, 0x55, 0x2, 0x55]),
+        (0xd, 0, [0x2ff, 0x340, 0xfff, 0x0]),
+        (0xd, 1, [0xf, 0x240, 0x0, 0x0]),
+        (0xd, 2, [0x100, 0x240, 0x0, 0x0]),
+        (0xd, 3, [0x40, 0x3c0, 0x0, 0x0]),
+        (0xd, 4, [0x40, 0x400, 0x0, 0x0]),
+        (0xd, 5, [0x40, 0x440, 0x0, 0x0]),
+        (0xd, 6, [0x200, 0x480, 0x0, 0x0]),
+        (0xd, 7, [0x400, 0x680, 0x0, 0x0]),
+        (0xd, 9, [0x8, 0xa80, 0x0, 0x0]),
+        (0x15, 0, [0x2, 0xa8, 0x016e_3600, 0x1]),
+        (0x16, 0, [0xc80, 0xfa0, 0x64, 0x1]),
+        (0x24, 0, [0x0, 0x0007_0001, 0x0, 0x0]),
+        (
+            0x4000_0000,
+            0,
+            [0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d],
+        ),
+        (0x4000_0001, 0, [0x0100_7efb, 0x0, 0x0, 0x0]),
+        (0x8000_0000, 0, [0x8000_0022, 0x1, 0x2, 0x3]),
+        (
+            0x8000_0001,
+            0,
+            [0x00a2_0f12, 0x2000_0000, 0x00e3_09f3, 0xefd3_fbff],
+        ),
+        (
+            0x8000_0002,
+            0,
+            [0x2044_4d41, 0x202c_6e49, 0x205a_4853, 0x3230_3232],
+        ),
+        (
+            0x8000_0003,
+            0,
+            [0x3131_3131, 0x3232_3232, 0x3333_3333, 0x3434_3434],
+        ),
+        (
+            0x8000_0004,
+            0,
+            [0x4141_4141, 0x4242_4242, 0x4343_4343, 0x0044_4444],
+        ),
+        (
+            0x8000_0005,
+            0,
+            [0xff48_ff40, 0xff48_ff41, 0x2008_0140, 0x2008_0141],
+        ),
+        (
+            0x8000_0006,
+            0,
+            [0x5c00_2200, 0x6800_4200, 0x0200_6140, 0x0100_9140],
+        ),
+        (0x8000_0007, 0, [0x0, 0x1, 0x0, 0x100]),
+        (0x8000_0008, 0, [0x3034, 0x770f_d205, 0xffff_ffff, 0x0]),
+        (0x8000_0019, 0, [0xf048_f040, 0xf040_0000, 0x0, 0x0]),
+        (0x8000_001a, 0, [0x6, 0x0, 0x0, 0x0]),
+        (0x8000_001e, 0, [0x55, 0x55, 0x55, 0x55]),
+        (0x8000_0021, 0, [0x7898_cf67, 0x0, 0x6, 0x0]),
+        (0x8000_0022, 0, [0x1, 0xf, 0x0, 0x0]),
+    ];
+
+    fn host(vendor: &[u8; 12]) -> CpuId {
+        let entry = |function, index, [eax, ebx, ecx, edx]: [u32; 4]| {
+            let has_index = matches!(function, 0x4 | 0x7 | 0xb | 0xd | 0x24 | 0x8000_001d);
+            kvm_cpuid_entry2 {
+                function,
+                index,
+                flags: u32::from(has_index) * KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+                eax,
+                ebx,
+                ecx,
+                edx,
+                ..Default::default()
+            }
+        };
+        let mut leaves = vec![kvm_cpuid_entry2 {
+            eax: 0x24,
+            ..vendor_leaf(vendor)
+        }];
+        // Data, instructions, level 2, level 3, and the end.
+        for (index, kind) in (0..).zip([0x121, 0x122, 0x143, 0x163, 0]) {
+            let eax = if kind == 0 { 0 } else { 0xfc00_0000 | kind };
+            for leaf in [0x4, 0x8000_001d] {
+                leaves.push(entry(leaf, index, [eax, 0x01c0_003f, 0x3f + index, index]));
+            }
+        }
+        leaves.extend(
+            HOST.iter()
+                .map(|&(leaf, index, values)| entry(leaf, index, values)),
+        );
+        CpuId::from_entries(&leaves).unwrap()
+    }
+
+    /// Without this, nothing would notice that a restored VM finds another value.
+    #[test]
+    fn the_host_has_all_that_guests_see() {
+        let host = host(b"GenuineIntel");
+        for (function, index, shown) in shown(false) {
+            let mut found = [0; 4];
+            for e in host.as_slice() {
+                if e.function == function && index.is_none_or(|index| index == e.index) {
+                    let registers = [e.eax, e.ebx, e.ecx, e.edx];
+                    found = std::array::from_fn(|i| found[i] | registers[i]);
+                }
+            }
+            for i in 0..4 {
+                assert!(
+                    shown[i] == 0 || found[i] & shown[i] != 0,
+                    "add leaf {function:#x} {index:?}, register {i}, to HOST"
+                );
+            }
+        }
+    }
+
+    /// The CPUID that a guest gets on [`HOST`]. A restored VM has to have the same.
     pub(crate) fn calculated() -> Vec<String> {
         let mut lines = Vec::new();
         for vendor in [b"GenuineIntel", b"AuthenticAMD"] {
-            let mut leaves = vec![vendor_leaf(vendor)];
-            let mut add = |function, index, [eax, ebx, ecx, edx]: [u32; 4]| {
-                let has_index = matches!(function, 0x4 | 0x7 | 0xb | 0xd | 0x8000_001d);
-                leaves.push(kvm_cpuid_entry2 {
-                    function,
-                    index,
-                    flags: u32::from(has_index) * KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
-                    eax,
-                    ebx,
-                    ecx,
-                    edx,
-                    ..Default::default()
-                });
-            };
-            add(0x1, 0, [0x000a_0f11, 0xffff_ffff, 0, 0]);
-            // Data, instructions, level 2, level 3, and the end.
-            for (index, kind) in (0..).zip([0x121, 0x122, 0x143, 0x163, 0]) {
-                let eax = if kind == 0 { 0 } else { 0xfc00_0000 | kind };
-                for leaf in [0x4, 0x8000_001d] {
-                    add(leaf, index, [eax, 0x01c0_003f, 0x3f + index, 0]);
-                }
-            }
-            add(0x7, 0, [9, 0, 0, 0]);
-            for index in 0..3 {
-                add(0xb, index, [0x55, 0x55, index, 0x55]);
-            }
-            add(0xd, 0, [0x207, 0x340, 0xfff, 0]);
-            add(0xd, 1, [0, 0x240, 0, 0]);
-            add(0xd, 2, [0x100, 0x240, 0, 0]);
-            add(0xd, 9, [0x8, 0xa80, 0, 0]);
-            add(0x8000_0000, 0, [0x8000_0021, 0, 0, 0]);
-            add(0x8000_0001, 0, [0, 0, 0, 0]);
-            add(0x8000_0008, 0, [0x3034, 0, 0xffff_ffff, 0]);
-            add(0x8000_001e, 0, [0x55, 0x55, 0x55, 0]);
-            let supported = CpuId::from_entries(&leaves).unwrap();
+            let supported = host(vendor);
             for (topology, vcpu) in [
                 (Topology::one_package(1), 0),
                 (Topology::new(2, 3, 2), 11),

@@ -38,15 +38,38 @@ use crate::{acpi, linux, ownership, smbios};
 /// Setting this replaces the files in `current`.
 const STORE: &str = "TIVISOR_STORE_SAVED_FORMATS";
 const LAYOUT: &str = "layout.txt";
+const FORMAT: &str = "format";
 const RECORD: &str = "ownership.record";
 const RECORD_TITLE: &str = "ownership record";
 const CPUID: &str = "CPUID";
 const DEVICES: &str = "devices";
 const LONGEST: &str = "longest data";
 
-/// Names that are other ones now, as (old, new). Only the names of types and fields: what they mean
-/// has to be the same. The files of the releases keep the old ones, because nobody changes these files.
+const CALCULATED: &str = "CPUID that is calculated";
+
+/// Names that are other ones now, as (old, new). What they mean has to be the same. The files of the
+/// releases keep the old ones, because nobody changes these files. Both names of a field or a variant
+/// have their type:
+///
+/// - `("SavedBy", "Program")` for a type
+/// - `("SavedBy.text", "SavedBy.name")` for a field or a variant
+/// - `("section 10.saved_by", "section 10.program")` for a section
 const RENAMED: &[(&str, &str)] = &[];
+
+/// A type of machine that was removed, whose VMs of the series before cannot be restored any more.
+#[derive(Clone, Copy)]
+struct RemovedMachine {
+    /// Its title in the files of the releases, such as `machine 1 of version 3`.
+    title: &'static str,
+    /// The release whose changelog has announced this. It has to be of an earlier series than
+    /// `removed`, so that users can start their VMs again before they update.
+    announced: &'static str,
+    /// The first version without it.
+    removed: &'static str,
+}
+
+/// All of them, for as long as a release that knows one is in `tests/saved_formats/`.
+const REMOVED_MACHINES: &[RemovedMachine] = &[];
 
 /// The ID of the examples. All bytes are different, so that another order is noticed.
 const ID: SavedId = SavedId([
@@ -124,7 +147,7 @@ fn describe() -> Description {
     all.insert(DEVICES.into(), (None, describe_devices()));
     all.insert(CPUID.into(), (None, describe_cpuid()));
     let calculated = crate::cpuid::tests::calculated();
-    all.insert("CPUID that is calculated".into(), (None, calculated));
+    all.insert(CALCULATED.into(), (None, calculated));
     all
 }
 
@@ -473,16 +496,42 @@ fn files_now(description: &Description) -> Vec<(&'static str, Vec<u8>)> {
     files
 }
 
-/// Replaces whole words.
-fn rename(text: &str, names: &[(&str, &str)]) -> String {
-    let is_end = |c: char| !c.is_alphanumeric() && c != '_';
-    let parts = text.split_inclusive(is_end).map(|part| {
-        let word = part.trim_end_matches(is_end);
-        let new = names.iter().find(|(old, _)| *old == word);
-        let new = new.map_or(word, |(_, new)| new);
-        format!("{new}{}", &part[word.len()..])
-    });
-    parts.collect()
+/// Replaces the names of types, fields, variants and sections in a line of a description.
+fn rename(line: &str, names: &[(&str, &str)]) -> String {
+    let find = |name: &str| names.iter().find(|(old, _)| *old == name);
+    // Whole words.
+    let types = |text: &str| {
+        let is_end = |c: char| !c.is_alphanumeric() && c != '_';
+        let parts = text.split_inclusive(is_end).map(|part| {
+            let word = part.trim_end_matches(is_end);
+            let new = find(word).map_or(word, |(_, new)| new);
+            format!("{new}{}", &part[word.len()..])
+        });
+        parts.collect::<String>()
+    };
+    let member = |owner: &str, name: &str| {
+        let new = find(&format!("{owner}.{name}")).map(|(_, new)| new.split_once('.').unwrap().1);
+        String::from(new.unwrap_or(name))
+    };
+    if line.starts_with("section ") {
+        let (number, name) = line.split_once(": ").unwrap();
+        return format!("{number}: {}", member(number, name));
+    }
+    // `Type #1 field: type`
+    if let Some((owner, rest)) = line.split_once(" #") {
+        let (number, rest) = rest.split_once(' ').unwrap();
+        let (field, kind) = rest.split_once(": ").unwrap();
+        let field = member(owner, field);
+        return format!("{} #{number} {field}: {}", types(owner), types(kind));
+    }
+    // `Type = 1: Variant, then type`
+    if let Some((owner, rest)) = line.split_once(" = ") {
+        let (number, rest) = rest.split_once(": ").unwrap();
+        let (variant, data) = rest.split_at(rest.find(',').unwrap_or(rest.len()));
+        let variant = member(owner, variant);
+        return format!("{} = {number}: {variant}{}", types(owner), types(data));
+    }
+    types(line)
 }
 
 /// The directories of releases, with their descriptions.
@@ -493,7 +542,15 @@ fn releases() -> Vec<(PathBuf, Description)> {
     paths.sort();
     let read = |path: PathBuf| {
         let text = fs::read_to_string(path.join(LAYOUT)).unwrap();
-        (path, from_text(&rename(&text, RENAMED)))
+        let mut description = from_text(&text);
+        for (title, (_, lines)) in &mut description {
+            if title.starts_with("section ") || [FORMAT, RECORD_TITLE].contains(&title.as_str()) {
+                for line in lines {
+                    *line = rename(line, RENAMED);
+                }
+            }
+        }
+        (path, description)
     };
     paths.into_iter().map(read).collect()
 }
@@ -535,6 +592,53 @@ fn conflicts_of_bytes(name: &str, old: &[u8], new: &[u8]) -> Vec<String> {
     found
 }
 
+/// Why the VMs of the version `old` would be refused, from the lines of
+/// [`calculated`](crate::cpuid::tests::calculated). A register or a whole leaf can be new there, if a
+/// VM without it can still be restored.
+fn calculated_conflicts(old: &[String], new: &[String]) -> Vec<String> {
+    let parse = |lines: &[String]| -> BTreeMap<String, ([u32; 4], String)> {
+        let lines = lines.iter().map(|line| {
+            let (leaf, values) = line.split_once(": ").unwrap();
+            let (values, flags) = values.split_once(" (").unwrap();
+            let mut values = values.split(' ');
+            let registers = [(); 4].map(|()| values.next().unwrap());
+            let registers = registers.map(|value| u32::from_str_radix(value, 16).unwrap());
+            (leaf.into(), (registers, flags.into()))
+        });
+        lines.collect()
+    };
+    let (old, new) = (parse(old), parse(new));
+    let leaves: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    let is_harmless = |leaf: &str| {
+        let (before, now) = (old.get(leaf), new.get(leaf));
+        let Some((registers, flags)) = now else {
+            return false;
+        };
+        let (_, number) = leaf.rsplit_once(" 0x").unwrap();
+        let (function, index) = number.split_once('.').unwrap();
+        let function = u32::from_str_radix(function, 16).unwrap();
+        let (more, is_optional) = crate::cpuid::may_grow(function, index.parse().unwrap());
+        let Some((before, old_flags)) = before else {
+            return is_optional || (0..4).all(|i| registers[i] & !more[i] == 0);
+        };
+        let fits = |i: usize| {
+            before[i] == registers[i] || (before[i] == 0 && registers[i] & !more[i] == 0)
+        };
+        flags == old_flags && (0..4).all(fits)
+    };
+    let changed = leaves.into_iter().filter(|leaf| !is_harmless(leaf));
+    let text = |value: Option<&([u32; 4], String)>| match value {
+        Some((registers, flags)) => format!("{registers:08x?} ({flags}"),
+        None => "nothing".into(),
+    };
+    changed
+        .map(|leaf| {
+            let [old, new] = [&old, &new].map(|all| text(all.get(leaf)));
+            format!("  - {leaf}: {old} has become {new}")
+        })
+        .collect()
+}
+
 /// What a line is about: a type or a device.
 fn key<'a>(title: &str, line: &'a str) -> &'a str {
     let ends: &[char] = if title == DEVICES {
@@ -562,15 +666,15 @@ fn has_more_features(old: &str, new: &str) -> bool {
 }
 
 /// Why data with the description `old` could be misunderstood or refused by a version with the
-/// description `new`.
-fn conflicts(old: &Description, new: &Description) -> Vec<String> {
+/// description `new`, except for the machines that were removed on purpose.
+fn conflicts(old: &Description, new: &Description, removed: &[RemovedMachine]) -> Vec<String> {
     let mut found = Vec::new();
     let lines_of = |d: &Description, title: &str| d.get(title).map(|(_, l)| l.clone());
     for (title, (version, lines)) in old {
         let is_section = title.starts_with("section ");
         let Some((new_version, new_lines)) = new.get(title) else {
             // The list in "format" has its own version.
-            if !is_section {
+            if !is_section && !removed.iter().any(|machine| machine.title == title) {
                 found.push(format!("[{title}] is gone, but its VMs must be restorable"));
             }
             continue;
@@ -585,6 +689,13 @@ fn conflicts(old: &Description, new: &Description) -> Vec<String> {
             let conflicts = cpuid_conflicts(lines, new_lines).join("\n");
             if !conflicts.is_empty() {
                 found.push(format!("[{title}] has changed for guests:\n{conflicts}"));
+            }
+            continue;
+        }
+        if title == CALCULATED {
+            let conflicts = calculated_conflicts(lines, new_lines).join("\n");
+            if !conflicts.is_empty() {
+                found.push(format!("[{title}] has changed:\n{conflicts}"));
             }
             continue;
         }
@@ -655,7 +766,8 @@ Otherwise raise the version, and keep the code that reads the old one:
 - [CPUID] and [CPUID that is calculated]: there is no version. A restore refuses a VM that has a feature
   which is hidden now, and one that has another value where `rules` in src/cpuid/saved.rs wants the same
 Never change the files of a release. If only the name of a field or type is another one, and its meaning is
-the same, add both names to `RENAMED` in this file. If you have changed an example, undo that, and add
+the same, add both names to `RENAMED` in this file. If a type of machine was removed after an
+announcement, add it to `REMOVED_MACHINES`. If you have changed an example, undo that, and add
 another example.
 See chapter 1.3 of docs/spec/01-vm-execution/04-saved-state.md";
 
@@ -669,7 +781,7 @@ fn agrees_with_releases(description: &Description, files: &[(&'static str, Vec<u
         None => data,
     };
     for (path, old) in releases() {
-        let mut found = conflicts(&old, description);
+        let mut found = conflicts(&old, description, REMOVED_MACHINES);
         for (name, data) in files.iter().filter(|(name, _)| *name != LAYOUT) {
             // An older release does not have every example.
             if path.join(name).exists() {
@@ -782,6 +894,7 @@ fn the_data_of_each_release_can_be_read() {
 #[test]
 fn conflicts_with_a_release_are_found() {
     let old = describe();
+    let conflicts = |old: &Description, new: &Description| conflicts(old, new, &[]);
     assert_eq!(from_text(&to_text(&old)), old);
     assert_eq!(conflicts(&old, &old), [""; 0]);
     let with = |title: &str, change: &dyn Fn(&mut Option<u32>, &mut Vec<String>)| {
@@ -791,7 +904,10 @@ fn conflicts_with_a_release_are_found() {
         conflicts(&old, &new)
     };
     let raise = |version: &mut Option<u32>| *version = version.map(|v| v + 1);
-    for title in old.keys().filter(|title| *title != CPUID) {
+    for title in old
+        .keys()
+        .filter(|title| ![CPUID, CALCULATED].contains(&title.as_str()))
+    {
         let has_version = old[title].0.is_some();
         // A line that is gone, is another one, or is new at the end of a known type.
         for change in [
@@ -867,6 +983,33 @@ fn conflicts_with_a_release_are_found() {
     });
     assert!(found[0].contains("is not optional any more"), "{found:?}");
     assert_eq!(with(CPUID, &|_, lines| lines.clear()).len(), 1);
+    let found = with(CALCULATED, &|_, lines| drop(lines.pop()));
+    assert!(found[0].ends_with("has become nothing"), "{found:?}");
+
+    // One leaf before and after.
+    let calculated = |leaf: &str, old: &str, new: &str| {
+        let line = |values: &str| match values {
+            "" => Vec::new(),
+            _ => vec![format!("AuthenticAMD, vCPU 0 of 1, {leaf}: {values})")],
+        };
+        calculated_conflicts(&line(old), &line(new)).len()
+    };
+    let zero = "00000000 00000000 00000000 00000000 (flags 1";
+    let one = "00000000 00000000 00000001 00000000 (flags 1";
+    let two = "00000000 00000000 00000003 00000000 (flags 1";
+    let other_flags = "00000000 00000000 00000001 00000000 (flags 0";
+    // Features can be new, but no features may be replaced or lost.
+    let features = "0x00000007.1";
+    assert_eq!(calculated(features, "", one), 0);
+    assert_eq!(calculated(features, zero, one), 0);
+    for (old, new) in [(one, two), (one, zero), (one, ""), (one, other_flags)] {
+        assert_eq!(calculated(features, old, new), 1, "{old} {new}");
+    }
+    // A leaf that can be missing, but only as a whole. Then one that has to be equal.
+    assert_eq!(calculated("0x0000000d.10", "", one), 0);
+    assert_eq!(calculated("0x0000000d.10", zero, one), 1);
+    assert_eq!(calculated("0x0000001f.0", "", one), 1);
+    assert_eq!(calculated("0x80000006.0", one, zero), 1);
 
     let change_line = |title: &str, start: &str, change: &dyn Fn(&str) -> String| {
         with(title, &|version, lines| {
@@ -950,13 +1093,93 @@ fn other_bytes_of_the_same_version_are_found() {
     assert_eq!(conflicts_of_bytes(RECORD, &record, &new), [""; 0]);
 }
 
+/// A name in a type is another one than the same name in another type.
 #[test]
-fn only_whole_names_are_replaced() {
-    let names = [("id", "number"), ("Old", "New")];
-    let text = "Old #1 id: u8\nOldest #2 the_id: list of Old\n[Old]\n\nid";
-    let expected = "New #1 number: u8\nOldest #2 the_id: list of New\n[New]\n\nnumber";
-    assert_eq!(rename(text, &names), expected);
-    assert_eq!(rename(text, &[]), text);
+fn only_the_named_type_is_renamed() {
+    let names = [
+        ("SavedBy.text", "SavedBy.name"),
+        ("Usage.Stopped", "Usage.Ended"),
+        ("Usage", "Use"),
+        ("section 10.saved_by", "section 10.program"),
+    ];
+    for (old, new) in [
+        (
+            "SavedBy #1 text: up to 64 of u8",
+            "SavedBy #1 name: up to 64 of u8",
+        ),
+        ("SerialNumber #1 text: up to 255 of u8", ""),
+        ("Contents #4 Usage: Usage", "Contents #4 Usage: Use"),
+        ("Usage = 2: Stopped", "Use = 2: Ended"),
+        ("Usage: one of these u8", "Use: one of these u8"),
+        ("Other = 1: Usage, then Usage", "Other = 1: Usage, then Use"),
+        ("Time = 2: Stopped, then i64", ""),
+        ("content: up to 2 of Usage", "content: up to 2 of Use"),
+        ("Usages #1 x: list of my_Usage", ""),
+        ("section 10: saved_by", "section 10: program"),
+        ("section 1: saved_by", ""),
+    ] {
+        let new = if new.is_empty() { old } else { new };
+        assert_eq!(rename(old, &names), new);
+        assert_eq!(rename(old, &[]), old);
+    }
+}
+
+/// The number of the series of a version 0.N.M.
+fn series(version: &str) -> u32 {
+    let mut numbers = version.split('.');
+    assert_eq!(numbers.next(), Some("0"), "{version}");
+    numbers.next().unwrap().parse().unwrap()
+}
+
+/// Why this list of removed machines is not allowed in the version `this`.
+fn wrong_removals(removed: &[RemovedMachine], now: &Description, this: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for machine in removed {
+        let title = machine.title;
+        if !title.starts_with("machine ") || now.contains_key(title) {
+            found.push(format!("[{title}] is not a machine that was removed"));
+        }
+        if series(machine.announced) >= series(machine.removed) {
+            found.push(format!(
+                "the removal of [{title}] was not announced in the series before"
+            ));
+        }
+        if series(machine.removed) > series(this) {
+            found.push(format!("[{title}] is removed too early"));
+        }
+    }
+    found
+}
+
+/// The only exception of the promise in chapter 1.3 of the document.
+#[test]
+fn removed_machines_were_announced() {
+    let now = describe();
+    let this = env!("CARGO_PKG_VERSION");
+    assert_eq!(wrong_removals(REMOVED_MACHINES, &now, this), [""; 0]);
+
+    let title = "machine 1 of version 3";
+    let machine = |announced, removed| RemovedMachine {
+        title,
+        announced,
+        removed,
+    };
+    let mut without = now.clone();
+    without.remove(title).unwrap();
+    assert_eq!(conflicts(&now, &without, &[]).len(), 1);
+    let right = [machine("0.2.3", "0.3.0")];
+    assert_eq!(conflicts(&now, &without, &right), [""; 0]);
+    assert_eq!(wrong_removals(&right, &without, "0.3.0"), [""; 0]);
+    assert_eq!(wrong_removals(&right, &without, "0.4.1"), [""; 0]);
+    for (machine, description, this) in [
+        // It is still there, no announcement in time, and too early.
+        (right[0], &now, "0.3.0"),
+        (machine("0.3.0", "0.3.1"), &without, "0.3.1"),
+        (machine("0.4.0", "0.3.0"), &without, "0.4.0"),
+        (right[0], &without, "0.2.9"),
+    ] {
+        assert_eq!(wrong_removals(&[machine], description, this).len(), 1);
+    }
 }
 
 /// `scripts/release-compat.sh` tries the programs of the same releases. Only the last one can be missing
