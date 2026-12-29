@@ -220,7 +220,9 @@ cp -r .tmp/test-kernel "$image$root/.tmp/"
 cp -r docs examples "$image$root/"
 # One compares the source with its own lists.
 cp -r crates/tivisor/src "$image$root/crates/tivisor/"
-# The formats of the saved data, and saved data of the releases.
+# The formats of the saved data, and saved data of the releases. One test looks for the announcements
+# of the changes.
+cp CHANGELOG.md "$image$root/"
 mkdir "$image$root/crates/tivisor/tests"
 cp -r crates/tivisor/tests/saved_formats "$image$root/crates/tivisor/tests/"
 # From scripts/build-firmware.sh. Without it, the tests that need it fail and say so.
@@ -446,7 +448,8 @@ while read -r name count _; do
         while read -r test; do
             if grep -aqx "    $test" "$work/failures"; then
                 echo "         failed: $test"
-            elif ! grep -aq "^test $test \.\.\. \(ok\|ignored\)" "$logs/$name.log"; then
+            elif ! grep -aq "^test $test\( - should panic\)\{0,1\} \.\.\. \(ok\|ignored\)" \
+                "$logs/$name.log"; then
                 echo "         see $name.log: $test"
             fi
         done <"$logs/$name.list" | head -n 40
