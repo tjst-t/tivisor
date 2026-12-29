@@ -30,7 +30,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::{self, IfNotRun, LastState, Left, Others, Ownership, Ready};
+use super::ownership::{self, IfNotRun, LastState, Left, NotBegun, Others, Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -603,17 +603,28 @@ impl Interruption {
     /// The main thread could not write that the VM is in use. If the record is as before, whoever decides
     /// how the process ends from now on tells what that means: the error of the main thread has it, and a
     /// signal does. If that is decided already, nobody reports the error, so this tells it.
-    pub(super) fn not_begun(&mut self, record: Left, messages: &Output) {
-        match record {
+    ///
+    /// If [`warn_about_record`] was faster, the user believes that the record can say that the VM is in use,
+    /// and knows which saved data fit to the disks. This then tells what is not so.
+    pub(super) fn not_begun(&mut self, failure: &NotBegun, messages: &Output) {
+        let was_told = self.ownership.is_told();
+        match failure.record {
+            Left::AsBefore if was_told => messages.message(ownership::STILL_USABLE),
             Left::AsBefore if self.is_over() => self.tell_if_not_run(messages),
             Left::AsBefore => {}
             Left::Unknown => {
+                failure.warn(was_told, messages);
                 // The record can also be as before, and then accept the others.
                 if let Some(others) = self.if_not_run.take().and_then(IfNotRun::others) {
                     others.warn(messages);
                 }
             }
-            Left::ByOthers => self.if_not_run = None,
+            Left::ByOthers => {
+                self.if_not_run = None;
+                if was_told || failure.is_unknown() {
+                    failure.warn(was_told, messages);
+                }
+            }
         }
     }
 
@@ -869,12 +880,12 @@ pub(super) fn begin_record(
     };
     #[cfg(test)]
     super::defects::before_record(interruption);
-    let fails = |record| {
+    let fails = |failure: &NotBegun| {
         let mut interruption = lock(interruption);
-        interruption.not_begun(record, messages);
+        interruption.not_begun(failure, messages);
         interruption
     };
-    ownership.begin(ready, fails, messages)
+    ownership.begin(ready, fails)
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients
@@ -923,17 +934,16 @@ pub(super) fn finish(
 /// The thread for signals ends the process now, and has waited for the main thread. Warns if that has
 /// not written how the VM has ended.
 pub(super) fn warn_about_record(interruption: &Mutex<Interruption>, messages: &Output) {
-    let (ownership, (last_state, others)) = {
-        let mut interruption = lock(interruption);
-        // With the lock, because the main thread can fail to write at this moment.
-        if !interruption.ownership.is_in_use() {
-            return;
-        }
-        let data = interruption.data_for_disks();
-        // The user learns it now, and not from the main thread again.
-        interruption.if_not_run = None;
-        (interruption.ownership.clone(), data)
-    };
+    // Until the user knows it: the main thread can fail to write at this moment, and then has to see
+    // whether there was a warning.
+    let mut interruption = lock(interruption);
+    if !interruption.ownership.is_in_use() {
+        return;
+    }
+    let (last_state, others) = interruption.data_for_disks();
+    // The user learns it now, and not from the main thread again.
+    interruption.if_not_run = None;
+    let ownership = &interruption.ownership;
     ownership.warn_in_use(last_state, others, messages);
 }
 

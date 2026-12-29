@@ -128,8 +128,12 @@ fn refuse_descriptors(file: &OwnedFd) -> io::Result<()> {
             size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
-    match crate::check(result.into()) {
-        // The host has an older kernel.
+    unless_missing(crate::check(result.into()))
+}
+
+/// Accepts the error of an older kernel, which does not have the option.
+pub(super) fn unless_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
         Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(()),
         result => result,
     }

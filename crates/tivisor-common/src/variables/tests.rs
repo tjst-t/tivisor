@@ -69,6 +69,14 @@ fn saved(phase: Phase, state: Vec<u8>) -> Saved {
     }
 }
 
+/// What the VM has after [`requests`].
+fn saved_now(phase: Phase, state: Vec<u8>) -> Saved {
+    Saved {
+        generation: generation(2),
+        ..saved(phase, state)
+    }
+}
+
 fn guest(len: usize) -> GuestRequest {
     GuestRequest::new((0..len).map(|i| (i % 251) as u8).collect()).unwrap()
 }
@@ -300,9 +308,9 @@ fn the_bytes_of_all_messages_are_known() {
         (Kind::Reset, Reply::Reset, 0x8008, vec![]),
         (
             Kind::Save,
-            Reply::Saved(saved(Phase::Start, vec![5])),
+            Reply::Saved(saved_now(Phase::Start, vec![5])),
             0x8009,
-            [&g(1)[..], &[0, 1, 0, 0, 0, 5]].concat(),
+            [&g(2)[..], &[0, 1, 0, 0, 0, 5]].concat(),
         ),
         (
             Kind::Finish,
@@ -532,7 +540,7 @@ fn wrong_parts_of_a_message_end_the_connection() {
         kind: Kind::Save,
         len: 0,
     };
-    let reply = Reply::Saved(saved(Phase::Start, state));
+    let reply = Reply::Saved(saved_now(Phase::Start, state));
     let (_, save) = reply.clone().into_message(asked).unwrap();
     let right = Packet::split(0x8009, 5, &save);
     assert_eq!(
@@ -1321,7 +1329,7 @@ fn the_phase_only_goes_on() {
             // A save does not change it, and a reset begins again.
             order.accept(&Request::Save).unwrap();
             for phase in Phase::ALL {
-                let result = order.answer(&Reply::Saved(saved(phase, vec![])));
+                let result = order.answer(&Reply::Saved(saved_now(phase, vec![])));
                 assert_eq!(result.is_ok(), phase == now);
             }
             assert_eq!(order.accept(&Request::Phase(now)), back);
@@ -1368,57 +1376,128 @@ fn only_the_prepared_generation_is_used() {
     assert_eq!(service.end().0, fault);
 }
 
-/// The record gets the last generation, so an older one could later look like the newest.
+/// The record gets the last generation, so an older one could later look like the newest. Each change
+/// gets the next number, and nothing can change before a guest runs.
 #[test]
-fn the_last_generation_is_not_older_than_the_prepared_one() {
-    let text = "the last generation is neither the prepared one nor a newer one";
-    let other_hash = Generation {
+fn the_generation_never_goes_back() {
+    let other_hash = |sequence| Generation {
         hash: generation(1).hash,
-        ..generation(2)
+        ..generation(sequence)
     };
-    for (last, is_possible) in [
-        (None, false),
-        (Some(generation(1)), false),
-        (Some(generation(2)), true),
-        (Some(other_hash), false),
-        (Some(generation(3)), true),
-    ] {
-        // Also if nothing has run: the record can name the prepared one already.
-        for kind in [Kind::Activate, Kind::Guest] {
-            let reply = Reply::Finished(last.clone());
-            let (mut client, raw) = client_before(kind, TIMEOUTS);
-            client.start(Request::Finish, None).unwrap();
+    let save = |generation| {
+        Reply::Saved(Saved {
+            generation,
+            phase: Phase::Start,
+            state: vec![1],
+        })
+    };
+    let finish = |generation| Reply::Finished(Some(generation));
+    let not_run = Err("the generation is not the prepared one, although no guest has run");
+    let back = Err("a generation is neither the last one nor a newer one");
+    let none = Reply::Finished(None);
+    // The replies after the generation 2 was prepared. Only the last one can be wrong.
+    let cases = [
+        (Kind::Activate, vec![finish(generation(2))], Ok(())),
+        (Kind::Activate, vec![save(generation(2)); 2], Ok(())),
+        (Kind::Activate, vec![none.clone()], not_run),
+        (Kind::Activate, vec![finish(generation(1))], not_run),
+        (Kind::Activate, vec![finish(generation(3))], not_run),
+        (Kind::Activate, vec![finish(other_hash(2))], not_run),
+        (Kind::Activate, vec![save(generation(1))], not_run),
+        (Kind::Activate, vec![save(generation(3))], not_run),
+        (Kind::Activate, vec![save(other_hash(2))], not_run),
+        (Kind::Guest, vec![finish(generation(2))], Ok(())),
+        (Kind::Guest, vec![finish(generation(9))], Ok(())),
+        (Kind::Guest, vec![none.clone()], back),
+        (Kind::Guest, vec![finish(generation(1))], back),
+        (Kind::Guest, vec![finish(other_hash(2))], back),
+        (Kind::Guest, vec![save(generation(1))], back),
+        (Kind::Guest, vec![save(other_hash(2))], back),
+        // It has told a newer one before.
+        (
+            Kind::Guest,
+            vec![
+                save(generation(5)),
+                save(generation(5)),
+                finish(generation(5)),
+            ],
+            Ok(()),
+        ),
+        (
+            Kind::Guest,
+            vec![
+                save(generation(5)),
+                save(generation(6)),
+                finish(generation(7)),
+            ],
+            Ok(()),
+        ),
+        (
+            Kind::Guest,
+            vec![save(generation(5)), save(generation(4))],
+            back,
+        ),
+        (
+            Kind::Guest,
+            vec![save(generation(5)), finish(generation(4))],
+            back,
+        ),
+        (
+            Kind::Guest,
+            vec![save(generation(5)), finish(other_hash(5))],
+            back,
+        ),
+        (Kind::Guest, vec![save(generation(5)), none.clone()], back),
+    ];
+    let kind = |reply: &Reply| match reply {
+        Reply::Saved(_) => Kind::Save,
+        _ => Kind::Finish,
+    };
+    for (stage, replies, expected) in cases {
+        let expected = expected.map_err(invalid);
+        let what = format!("{stage:?} {replies:?}");
+        let last = replies.len() - 1;
+        let (mut client, raw) = client_before(stage, TIMEOUTS);
+        for (index, reply) in replies.iter().enumerate() {
+            let kind = kind(reply);
+            client.start(of_kind(kind), None).unwrap();
             raw.receive_message().unwrap();
-            let asked = messages::Asked {
-                kind: Kind::Finish,
-                len: 0,
+            let asked = messages::Asked { kind, len: 0 };
+            let (message, content) = reply.clone().into_message(asked).unwrap();
+            let number = number_of(stage) + index as u64;
+            raw.send_message(message, number, &content).unwrap();
+            let expected = match index == last {
+                true => expected,
+                false => Ok(()),
             };
-            let (number, content) = reply.clone().into_message(asked).unwrap();
-            raw.send_message(number, number_of(kind), &content).unwrap();
-            let expected = match is_possible {
-                true => Ok(Progress::Reply(reply.clone())),
-                false => Err(invalid(text)),
-            };
-            assert_eq!(client.proceed(), expected, "{kind:?} {last:?}");
+            let expected = expected.map(|()| Progress::Reply(reply.clone()));
+            assert_eq!(client.proceed(), expected, "{what}");
+        }
 
-            // The other process does not send it.
-            let (ours, theirs) = pair();
-            let mut usual = Usual::default();
-            let service = Service::start(theirs, false, move |request, _| {
-                vec![Step::Reply(match request {
-                    Request::Finish => reply.clone(),
-                    request => usual.answer(request),
-                })]
-            });
-            let mut client = Client::new(ours, TIMEOUTS).unwrap();
-            for request in before(kind) {
-                client.call(request, None).unwrap();
-            }
-            let result = client.call(Request::Finish, None);
-            assert_eq!(result.is_ok(), is_possible);
-            drop(client);
-            let fault = service.end().0;
-            assert_eq!(fault == invalid(text), !is_possible, "{fault:?}");
+        // The other process does not send it.
+        let (ours, theirs) = pair();
+        let mut usual = Usual::default();
+        let mut answers = replies.clone().into_iter();
+        let service = Service::start(theirs, false, move |request, _| {
+            vec![Step::Reply(match request {
+                Request::Save | Request::Finish => answers.next().unwrap(),
+                request => usual.answer(request),
+            })]
+        });
+        let mut client = Client::new(ours, TIMEOUTS).unwrap();
+        for request in before(stage) {
+            client.call(request, None).unwrap();
+        }
+        for (index, reply) in replies.iter().enumerate() {
+            let result = client.call(of_kind(kind(reply)), None);
+            let is_right = index < last || expected.is_ok();
+            assert_eq!(result.is_ok(), is_right, "{what}");
+        }
+        drop(client);
+        let fault = service.end().0;
+        match &expected {
+            Ok(()) => assert!(!matches!(fault, Fault::Invalid(_)), "{what}: {fault:?}"),
+            Err(expected) => assert_eq!(fault, *expected, "{what}"),
         }
     }
     // Before that, the store can have none.
@@ -1803,7 +1882,6 @@ fn a_change_has_its_own_time_to_be_stored() {
     assert_eq!(client.proceed(), Ok(saving));
 }
 
-/// For a VM that has to end while its guest waits for a reply.
 /// The end looks different if the other process has not read everything.
 #[test]
 fn an_end_with_unread_packets_is_the_usual_end() {
@@ -1843,6 +1921,19 @@ fn a_signal_does_not_end_the_connection() {
     assert_eq!(waiting.join().unwrap(), Ok(Reply::Reset));
 }
 
+/// A host with an older kernel can run VMs too. Every other error means that nobody knows whether the
+/// other process can still send descriptors.
+#[test]
+fn only_a_kernel_without_the_option_can_go_on_without_it() {
+    let error = |number| Err(io::Error::from_raw_os_error(number));
+    assert!(socket::unless_missing(Ok(())).is_ok());
+    assert!(socket::unless_missing(error(libc::ENOPROTOOPT)).is_ok());
+    for number in [libc::EPERM, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOMEM] {
+        let result = socket::unless_missing(error(number));
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(number));
+    }
+}
+
 /// Without that, `poll` would return at once in the last millisecond, again and again.
 #[test]
 fn the_time_to_wait_is_never_shorter_than_what_is_left() {
@@ -1859,6 +1950,7 @@ fn the_time_to_wait_is_never_shorter_than_what_is_left() {
     }
 }
 
+/// For a VM that has to end while its guest waits for a reply.
 #[test]
 fn the_time_of_a_request_can_become_shorter() {
     let (mut client, raw) = client_before(Kind::Guest, TIMEOUTS);
@@ -2046,7 +2138,7 @@ fn the_process_waits_for_the_next_request_but_not_for_the_rest() {
     raw.send_message(9, 5, &[]).unwrap();
     server.receive_request().unwrap();
     let start = Instant::now();
-    let reply = Reply::Saved(saved(Phase::Start, vec![0; 1_000_000]));
+    let reply = Reply::Saved(saved_now(Phase::Start, vec![0; 1_000_000]));
     assert_eq!(server.reply(reply), Err(Fault::TimedOut));
     let time = start.elapsed();
     assert!(time >= SHORT && time < LONG, "{time:?}");

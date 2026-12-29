@@ -25,8 +25,10 @@ pub(super) struct Order {
     accepts_load: bool,
     /// What the store is, according to [`Reply::Opened`].
     store: Option<StoreId>,
-    /// The last [`Reply::Prepared`].
-    prepared: Option<Generation>,
+    /// The last one that the process with the variables has told, from [`Reply::Prepared`] on.
+    generation: Option<Generation>,
+    /// Whether [`Request::Activate`] was sent. Nothing changes before.
+    was_activated: bool,
 }
 
 impl Order {
@@ -36,7 +38,8 @@ impl Order {
             phase: Phase::Start,
             accepts_load,
             store: None,
-            prepared: None,
+            generation: None,
+            was_activated: false,
         }
     }
 
@@ -71,10 +74,13 @@ impl Order {
             }
             Request::Prepare { .. } => self.stage = Stage::Prepared,
             // Otherwise the record would name another generation than the one that is used.
-            Request::Activate(generation) if self.prepared.as_ref() != Some(generation) => {
+            Request::Activate(generation) if self.generation.as_ref() != Some(generation) => {
                 return Err("another generation is used than the prepared one");
             }
-            Request::Activate(_) => self.stage = Stage::Active,
+            Request::Activate(_) => {
+                self.stage = Stage::Active;
+                self.was_activated = true;
+            }
             Request::Phase(phase) if *phase <= self.phase => {
                 return Err("the guest cannot go back to an earlier phase");
             }
@@ -94,10 +100,7 @@ impl Order {
                 self.store = opened.store;
                 None
             }
-            Reply::Prepared { generation, .. } => {
-                self.prepared = Some(generation.clone());
-                Some(generation)
-            }
+            Reply::Prepared { generation, .. } => Some(generation),
             Reply::Saved(Saved { phase, .. }) if *phase != self.phase => {
                 return Err("the guest is in another phase");
             }
@@ -108,15 +111,21 @@ impl Order {
         if generation.is_some_and(|generation| Some(generation.store) != self.store) {
             return Err("a generation belongs to another store");
         }
-        // The record gets this one. The prepared one is never replaced by an older one.
-        if let (Reply::Finished(last), Some(prepared)) = (reply, &self.prepared) {
-            let is_possible = |last: &Generation| match last.number == prepared.number {
-                true => last == prepared,
-                false => last.number > prepared.number,
+        // The record gets the last one, so it must never go back. Each change gets the next number.
+        if let (Reply::Saved(_) | Reply::Finished(_), Some(last)) = (reply, &self.generation) {
+            let is_possible = |told: &Generation| match told.number == last.number {
+                true => told == last,
+                false => self.was_activated && told.number > last.number,
             };
-            if !last.as_ref().is_some_and(is_possible) {
-                return Err("the last generation is neither the prepared one nor a newer one");
+            if !generation.is_some_and(is_possible) {
+                return Err(match self.was_activated {
+                    true => "a generation is neither the last one nor a newer one",
+                    false => "the generation is not the prepared one, although no guest has run",
+                });
             }
+        }
+        if let (Reply::Prepared { .. } | Reply::Saved(_), Some(generation)) = (reply, generation) {
+            self.generation = Some(generation.clone());
         }
         Ok(())
     }

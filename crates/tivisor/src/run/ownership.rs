@@ -51,6 +51,12 @@ const REMOVED: &str = "somebody has removed the record, and may have started the
                        create a new one, make sure that the VM does not run anywhere. The new record knows \
                        nothing about saved data";
 
+/// What follows if somebody else has changed the record, after the thread for signals has warned. That
+/// warning can have said which saved data fit to the disks.
+const CHANGED: &str = "whoever has changed the record can have run the VM. So what was said before \
+                       about saved data and these disks can be wrong. Make sure that the VM does not run \
+                       anywhere";
+
 /// Which saved data have the last state of the VM, so that its disks still fit to them. There can be
 /// others, also newer ones, and with those, the disks would be destroyed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,7 +423,7 @@ impl Ready {
     }
 
     /// Writes that the VM is in use.
-    fn begin(self, messages: &Output) -> Result<InUse, NotBegun> {
+    fn begin(self) -> Result<InUse, Box<NotBegun>> {
         let Self {
             path,
             store,
@@ -433,16 +439,55 @@ impl Ready {
                 if_not_run,
                 started,
             }),
-            Err(e) => Err(not_begun(&path, &e, if_not_run, messages)),
+            Err(e) => Err(Box::new(NotBegun::new(path, e, if_not_run))),
         }
     }
 }
 
-/// Why [`Ready::begin`] has failed.
-struct NotBegun {
+/// Why [`Ready::begin`] has failed. `Interruption::not_begun` tells what the user has to know in addition.
+pub(super) struct NotBegun {
+    path: PathBuf,
+    reason: OwnershipError,
     /// The message for the user.
     error: String,
-    record: Left,
+    pub(super) record: Left,
+}
+
+impl NotBegun {
+    fn new(path: PathBuf, reason: OwnershipError, if_not_run: Option<IfNotRun>) -> Self {
+        let is_unknown = matches!(reason, OwnershipError::Unknown(_));
+        let record = match is_change_by_others(&reason) {
+            true => Left::ByOthers,
+            false if is_unknown => Left::Unknown,
+            false => Left::AsBefore,
+        };
+        let error = format!("--ownership {path:?}: {reason}");
+        let error = if is_unknown {
+            // `Interruption::not_begun` tells the rest at once.
+            error
+        } else if reason.is_removed() {
+            format!("{error}\nhint: {REMOVED}")
+        } else {
+            as_before(if_not_run.filter(|_| record == Left::AsBefore), error)
+        };
+        Self {
+            path,
+            reason,
+            error,
+            record,
+        }
+    }
+
+    /// Whether the new record can have been written. Then the user has to learn it at once, because
+    /// nobody reports the error if a signal ends the process now.
+    pub(super) fn is_unknown(&self) -> bool {
+        matches!(self.reason, OwnershipError::Unknown(_))
+    }
+
+    /// What follows for the record. `was_told` is [`Ownership::is_told`].
+    pub(super) fn warn(&self, was_told: bool, messages: &Output) {
+        warn_of_error(&self.path, &self.reason, was_told, messages);
+    }
 }
 
 /// What is known about the record after [`Ready::begin`] has failed.
@@ -454,33 +499,6 @@ pub(super) enum Left {
     Unknown,
     /// Somebody else has changed or removed it.
     ByOthers,
-}
-
-/// What the user has to know if [`Ready::begin`] fails. `Interruption::not_begun` tells what follows if
-/// the record is not certain.
-fn not_begun(
-    path: &Path,
-    e: &OwnershipError,
-    if_not_run: Option<IfNotRun>,
-    messages: &Output,
-) -> NotBegun {
-    let is_unknown = matches!(e, OwnershipError::Unknown(_));
-    let record = match is_change_by_others(e) {
-        true => Left::ByOthers,
-        false if is_unknown => Left::Unknown,
-        false => Left::AsBefore,
-    };
-    let error = format!("--ownership {path:?}: {e}");
-    let error = if is_unknown {
-        // At once, because nobody reports the error if a signal ends the process now.
-        warn_of_error(path, e, messages);
-        error
-    } else if e.is_removed() {
-        format!("{error}\nhint: {REMOVED}")
-    } else {
-        as_before(if_not_run.filter(|_| record == Left::AsBefore), error)
-    };
-    NotBegun { error, record }
 }
 
 /// This is no part of the error, as every other advice.
@@ -597,11 +615,8 @@ impl InUse {
             return None;
         };
         // The record can be as before nevertheless.
-        let (last_state, others) = match was_told {
-            true => (None, None),
-            false => end.data_for_disks(is_restore, if_not_run),
-        };
-        not_ended(&path, &e.error, last_state, others, messages);
+        let data = end.data_for_disks(is_restore, if_not_run);
+        not_ended(&path, &e.error, was_told, data, messages);
         e.started.map(|started| *started)
     }
 }
@@ -615,22 +630,23 @@ fn stopped_after_all(path: &Path, saved: Option<SavedId>) -> String {
     format!("--ownership {path:?}: the record says after all that the VM was stopped{saved}")
 }
 
-/// Tells what the user has to know if [`InUse::end`] cannot write the record. `last_state` tells for
-/// which saved data this process has left the disks as they need them. `others` are those that the
-/// record can still have if the VM has not run.
+/// Tells what the user has to know if [`InUse::end`] cannot write the record. `data` are from
+/// [`End::data_for_disks`].
 fn not_ended(
     path: &Path,
     e: &OwnershipError,
-    last_state: Option<LastState>,
-    others: Option<Others>,
+    was_told: bool,
+    data: (Option<LastState>, Option<Others>),
     messages: &Output,
 ) {
-    warn_of_error(path, e, messages);
-    if !is_change_by_others(e) {
-        advise(last_state, others, messages);
+    warn_of_error(path, e, was_told, messages);
+    if !was_told && !is_change_by_others(e) {
+        advise(data.0, data.1, messages);
     }
 }
 
+/// Tells for which saved data this process has left the disks as they need them, and which others the
+/// record can still have if the VM has not run.
 fn advise(last_state: Option<LastState>, others: Option<Others>, messages: &Output) {
     if let Some(last_state) = last_state {
         messages.message(&last_state.advice(others.is_some()));
@@ -659,10 +675,20 @@ fn warn(path: &Path, reason: &dyn std::fmt::Display, messages: &Output) {
     warn_with(path, reason, IN_USE, messages);
 }
 
-/// The record could not be written, for this reason.
-fn warn_of_error(path: &Path, e: &OwnershipError, messages: &Output) {
-    let follows = if e.is_removed() { REMOVED } else { IN_USE };
-    warn_with(path, e, follows, messages);
+/// The record could not be written, for this reason. `was_told` means that the thread for signals has
+/// warned before. The user then only learns what is new: a second long text looks like a second
+/// problem.
+fn warn_of_error(path: &Path, e: &OwnershipError, was_told: bool, messages: &Output) {
+    let is_change = is_change_by_others(e);
+    match (was_told, e.is_removed()) {
+        (false, false) => warn_with(path, e, IN_USE, messages),
+        (false, true) => warn_with(path, e, REMOVED, messages),
+        (true, false) if is_change => warn_with(path, e, CHANGED, messages),
+        (true, true) => warn_with(path, e, &format!("{REMOVED}. {CHANGED}"), messages),
+        (true, false) => messages.message(&format!(
+            "--ownership {path:?}: {e}, so the record can still say that the VM is in use"
+        )),
+    }
 }
 
 fn warn_with(path: &Path, reason: &dyn std::fmt::Display, follows: &str, messages: &Output) {
@@ -729,32 +755,31 @@ impl Ownership {
 
     /// See [`Ready::begin`]. [`Self::announce`] comes first.
     ///
-    /// After an error, `fails` learns what is known about the record. What it returns is kept until
+    /// After an error, `fails` tells what follows. What it returns is kept until
     /// [`Self::is_in_use`] is false. With the lock of whoever ends the process, nobody can act between
     /// the two.
     pub(super) fn begin<T>(
         &self,
         ready: Ready,
-        fails: impl FnOnce(Left) -> T,
-        messages: &Output,
+        fails: impl FnOnce(&NotBegun) -> T,
     ) -> Result<(), String> {
         assert!(self.is_in_use(), "it was not announced");
         #[cfg(test)]
         tests::reach(tests::Moment::Begins);
-        match ready.begin(messages) {
+        match ready.begin() {
             Ok(in_use) => {
                 self.set(Stage::Running(in_use));
                 Ok(())
             }
-            Err(NotBegun { error, record }) => {
-                let kept = fails(record);
+            Err(failure) => {
+                let kept = fails(&failure);
                 #[cfg(test)]
                 tests::reach(tests::Moment::Fails);
                 self.set(Stage::Unused);
                 drop(kept);
                 #[cfg(test)]
                 tests::reach(tests::Moment::HasFailed);
-                Err(error)
+                Err(failure.error)
             }
         }
     }
@@ -851,6 +876,12 @@ impl Ownership {
         is_in_use(&self.lock())
     }
 
+    /// Whether one of the two threads has told what the end of the VM means.
+    pub(super) fn is_told(&self) -> bool {
+        let is_told = &self.0.is_told;
+        *is_told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Waits until the main thread has written how the VM has ended, but only as long as that may
     /// take.
     pub(super) fn wait(&self) {
@@ -873,6 +904,8 @@ impl Ownership {
         let Some(path) = self.0.path.get() else {
             return;
         };
+        #[cfg(test)]
+        tests::reach(tests::Moment::Warns);
         let is_told = &self.0.is_told;
         let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
         if std::mem::replace(&mut *is_told, true) {
@@ -940,6 +973,8 @@ mod tests {
         Fails,
         /// The stage tells it.
         HasFailed,
+        /// The thread for signals is about to warn.
+        Warns,
     }
 
     thread_local! {
@@ -975,7 +1010,7 @@ mod tests {
             assert!(!self.1.is_in_use());
             self.1.announce(&ready);
             assert!(self.1.is_in_use());
-            self.1.begin(ready, |_| (), &self.2).unwrap();
+            self.1.begin(ready, |_| ()).unwrap();
             self.is(Usage::InUse, true);
         }
 
@@ -1276,9 +1311,102 @@ mod tests {
                     let text = vm.messages(reader);
                     let count = text.matches(&if_set_back(other, true)).count();
                     assert_eq!(count, 1, "{name}: {text}");
+                    // The record is as before, so a warning that says something else is taken back.
+                    let was_wrong = is_decided.get() && is_late && moment == Moment::Begins;
+                    let count = text.matches(IN_USE).count();
+                    assert_eq!(count, usize::from(was_wrong), "{name}: {text}");
+                    if was_wrong {
+                        let (_, after) = text.split_once(IN_USE).unwrap();
+                        assert_eq!(after.matches(STILL_USABLE).count(), 1, "{name}: {text}");
+                        assert!(!after.contains("warning: --ownership"), "{name}: {text}");
+                    }
                 }
             }
         }
+    }
+
+    /// The thread for signals has warned, and told for which saved data the disks are right. Then the
+    /// main thread learns that somebody else has changed the record: they can have run the VM.
+    #[test]
+    fn a_change_by_others_takes_the_advice_before_back() {
+        let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        for is_ending in [false, true] {
+            for is_removed in [false, true] {
+                let name = format!("others-late-{is_ending}-{is_removed}");
+                let given = SavedId::random().unwrap();
+                let (vm, ready, reader) = Vm::prepared_with(
+                    &name,
+                    Usage::Stopped,
+                    Claim::Continues,
+                    Some(given),
+                    Some(given),
+                );
+                let mut interruption = Interruption::default();
+                interruption.ownership = vm.1.clone();
+                interruption.machine = Some(machine.handle());
+                interruption.if_not_run = ready.if_not_run;
+                interruption.is_restored = true;
+                let interruption = Arc::new(Mutex::new(interruption));
+                let path = vm.0.join("record");
+                let change = |vm: &Vm| match is_removed {
+                    true => fs::remove_file(&path).unwrap(),
+                    false => vm.change(|contents| contents.generation_id = [8; 16]),
+                };
+                let (shared, messages) = (Arc::clone(&interruption), vm.2.clone());
+                let ends_now = move || {
+                    let mut interruption = shared.lock().unwrap();
+                    interruption.cause = Some(Cause::Signal(libc::SIGTERM));
+                    assert!(interruption.signal(libc::SIGINT, &messages));
+                    drop(interruption);
+                    end::warn_about_record(&shared, &messages);
+                };
+                let ready = Mutex::new(Some(ready));
+                if is_ending {
+                    end::begin_record(&interruption, &ready, &vm.2).unwrap();
+                    change(&vm);
+                    let wait = |_| {
+                        ends_now();
+                        Ok(())
+                    };
+                    vm.1.end(wait, || End::NotRun, &vm.2);
+                } else {
+                    change(&vm);
+                    HOOK.set(Some((Moment::Begins, Box::new(ends_now))));
+                    end::begin_record(&interruption, &ready, &vm.2).unwrap_err();
+                }
+                vm.2.message("the end");
+                let text = vm.messages(reader);
+                let (before, after) = text
+                    .split_once("whoever has changed the record")
+                    .expect(&text);
+                assert!(is_advised(before, Some(LastState::Given), false), "{text}");
+                let expected = " can have run the VM. So what was said before about saved data and \
+                                these disks can be wrong. Make sure that the VM does not run anywhere";
+                assert!(after.starts_with(expected), "{text}");
+                assert_eq!(text.contains(REMOVED), is_removed, "{text}");
+                assert_eq!(text.matches(IN_USE).count(), 1, "{text}");
+                for wrong in [STILL_USABLE, DISKS_FIT, "rolled-back"] {
+                    assert!(!after.contains(wrong), "{text}");
+                }
+            }
+        }
+    }
+
+    /// Otherwise the main thread could fail in between, and would not know that it has to take something
+    /// back.
+    #[test]
+    fn nothing_happens_between_the_decision_to_warn_and_the_warning() {
+        let vm = Vm::new("warns");
+        let mut interruption = Interruption::default();
+        interruption.ownership = vm.1.clone();
+        let interruption = Arc::new(Mutex::new(interruption));
+        let is_locked = Rc::new(Cell::new(false));
+        let (shared, for_hook) = (Arc::clone(&interruption), Rc::clone(&is_locked));
+        let act = move || for_hook.set(shared.try_lock().is_err());
+        HOOK.set(Some((Moment::Warns, Box::new(act))));
+        end::warn_about_record(&interruption, &vm.2);
+        assert!(is_locked.get());
+        assert!(vm.1.is_told());
     }
 
     /// The thread for signals has waited long enough and has warned, and then the main thread can write
@@ -1358,9 +1486,11 @@ mod tests {
             let fits = is_restore && (is_late || is_blocked);
             let expected = fits.then_some(LastState::Given);
             assert!(is_advised(&text, expected, is_other), "{name}: {text}");
-            // Each thread tells what it knows about the record itself.
-            let warnings = usize::from(is_late) + usize::from(is_blocked);
+            // The second thread only tells what is new.
+            let warnings = usize::from(is_late || is_blocked);
             assert_eq!(count(IN_USE), warnings, "{name}: {text}");
+            let still = usize::from(is_late && is_blocked);
+            assert_eq!(count(STILL_IN_USE), still, "{name}: {text}");
             // After a warning, always. Otherwise only if there was one at the start.
             let is_usable = !is_blocked && (is_late || others.is_none());
             assert_eq!(
@@ -1412,8 +1542,9 @@ mod tests {
                 assert_eq!(text.contains(&saved), has_saved, "{text}");
                 let expected = last_state.filter(|_| is_late);
                 assert!(is_advised(&text, expected, false), "{text}");
-                let warnings = usize::from(is_late) + usize::from(is_blocked);
-                assert_eq!(text.matches(IN_USE).count(), warnings, "{text}");
+                assert_eq!(text.matches(IN_USE).count(), usize::from(is_late), "{text}");
+                let still = usize::from(is_late && is_blocked);
+                assert_eq!(text.matches(STILL_IN_USE).count(), still, "{text}");
             }
         }
     }
@@ -1480,7 +1611,7 @@ mod tests {
                 _ => vm.block(),
             }
             vm.1.announce(&ready);
-            let error = vm.1.begin(ready, |_| (), &vm.2).unwrap_err();
+            let error = vm.1.begin(ready, |_| ()).unwrap_err();
             assert_eq!(error.contains(STILL_USABLE), !is_changed, "{error}");
         }
     }
@@ -1546,10 +1677,13 @@ mod tests {
             let (reader, writer) = io::pipe().unwrap();
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
             let last = Some(IfNotRun::StillUsable);
-            let text = not_begun(Path::new("d"), &error, last, &messages).error;
+            let is_removed = error.is_removed();
+            let failure = NotBegun::new("d".into(), error, last);
+            let mut interruption = Interruption::default();
+            interruption.not_begun(&failure, &messages);
             messages.message("the end");
             let told = read(&messages, reader);
-            let is_removed = error.is_removed();
+            let text = &failure.error;
             assert_eq!(told.contains(IN_USE), is_unknown && !is_removed, "{told}");
             assert_eq!(told.contains(REMOVED), is_unknown && is_removed, "{told}");
             assert_eq!(text.contains(REMOVED), !is_unknown && is_removed, "{text}");
@@ -1557,14 +1691,12 @@ mod tests {
 
             // Others may only be used with the disks if they fit, also if nobody knows whether the
             // record accepts them.
-            let (reader, writer) = io::pipe().unwrap();
-            let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
             let others = Others {
                 id: SavedId::random().unwrap(),
                 is_restore: true,
             };
             let last = Some(IfNotRun::OthersAreLast(others));
-            let failure = not_begun(Path::new("d"), &error, last, &messages);
+            let failure = NotBegun::new("d".into(), failure.reason, last);
             let text = |is_over: bool| {
                 let (reader, writer) = io::pipe().unwrap();
                 let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
@@ -1573,7 +1705,7 @@ mod tests {
                 if is_over {
                     interruption.decide(Outcome::not_created("a test"));
                 }
-                interruption.not_begun(failure.record, &messages);
+                interruption.not_begun(&failure, &messages);
                 if !is_over {
                     messages.message(&failure.error);
                 }
@@ -1584,9 +1716,6 @@ mod tests {
                 messages.message("the end");
                 read(&messages, reader)
             };
-            messages.message("the end");
-            let at_once = read(&messages, reader);
-            assert!(!at_once.contains("If the disks are from"), "{at_once}");
             // Also if the end is decided, and nobody reports the error.
             for told in [false, true].map(text) {
                 let count = told.matches(&if_set_back(others.id, true)).count();
@@ -1618,7 +1747,8 @@ mod tests {
                     id,
                     is_restore: true,
                 });
-                not_ended(Path::new("d"), &error, last_state, others, &messages);
+                let path = Path::new("d");
+                not_ended(path, &error, false, (last_state, others), &messages);
                 let text = read(&messages, reader);
                 let is_told = text.contains(&format!("warning: {}", if_set_back(id, true)));
                 assert_eq!(is_told, has_others && !is_change, "{text}");
@@ -1634,6 +1764,7 @@ mod tests {
 
     // Not the constants, so that nobody changes them without a reason. With other advice, users could
     // destroy the file systems.
+    const STILL_IN_USE: &str = ", so the record can still say that the VM is in use";
     const IN_USE: &str = "The next tivisor run then warns, and tivisor restore refuses saved data of \
                           this VM with --ownership-claim continues";
     const REMOVED: &str = "somebody has removed the record, and may have started the VM without it. \
@@ -1718,7 +1849,7 @@ mod tests {
                     "not begun" => {
                         vm.block();
                         vm.1.announce(&ready);
-                        vm.2.message(&vm.1.begin(ready, |_| (), &vm.2).unwrap_err());
+                        vm.2.message(&vm.1.begin(ready, |_| ()).unwrap_err());
                     }
                     _ => {
                         vm.begin(ready);
