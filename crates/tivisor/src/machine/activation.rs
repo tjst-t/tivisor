@@ -1,7 +1,10 @@
 //! The moment when the process that keeps the UEFI variables begins to use the generation of this start
 //! (7.2 in `06-variable-service.md`).
 //!
-//! It is just before the first device or vCPU runs, and there is one place for all ways to get there.
+//! It is just before the first vCPU runs, and [`State::run_vcpus`] is the one place for all ways to get
+//! there. The devices of a restored VM begin earlier and elsewhere (`Machine::run_threads`), so such a
+//! VM is refused if it has variables: this does not work for it yet (#345).
+//!
 //! That process can need long, so nobody waits for it with a lock: the thread `variables` lets the
 //! vCPUs run when the answer is there. Until then, they are paused, and everything else works as usual.
 
@@ -41,18 +44,20 @@ impl State {
     /// Whether the vCPUs may run. Otherwise this asks the other process, but only once, and
     /// [`Self::variables_have_begun`] continues.
     pub(super) fn variables_are_active(&mut self, vcpus: &ThreadsHandle) -> bool {
-        // A VM that ends does not need them, and another one can follow. After a cancellation, somebody
-        // relies on the guest not running.
+        // After a cancellation, somebody relies on the guest not running.
         if let Activation::Prepared(generation) = &self.activation
-            && !vcpus.is_ending()
             && !self.cancels_operations
         {
-            let generation = generation.clone();
-            // Before the request, because the other process may change something whatever it answers.
-            self.has_continued = true;
-            self.activation = Activation::Asked;
-            if let Err(fault) = vcpus.activate_variables(generation) {
-                self.variables_have_failed(fault);
+            match vcpus.activate_variables(generation.clone()) {
+                // The other process may change something whatever it answers. Nobody sees the state
+                // before this.
+                Ok(true) => {
+                    self.has_continued = true;
+                    self.activation = Activation::Asked;
+                }
+                // This VM ends, so it does not need them, but another one can follow.
+                Ok(false) => {}
+                Err(fault) => self.variables_have_failed(fault),
             }
         }
         !self.waits_for_variables()

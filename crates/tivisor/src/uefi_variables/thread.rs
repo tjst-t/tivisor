@@ -464,4 +464,109 @@ mod tests {
     fn the_list_is_known() {
         lists::check("variables", &allowed(7), &[(7, "WAKE")]);
     }
+
+    /// The peer needs a socket, which Miri does not have.
+    #[cfg(not(miri))]
+    mod activation {
+        use std::sync::mpsc::channel;
+
+        use tivisor_common::variables::{Outcome, Refusal, Timeouts};
+
+        use super::*;
+        use crate::uefi_variables::tests::peer::{Service, Step, Usual, pair};
+        use crate::uefi_variables::tests::prepare;
+
+        const LONG: Duration = Duration::from_secs(60);
+
+        fn started(
+            activate: impl Fn(Reply) -> Vec<Step> + Send + 'static,
+        ) -> (Variables, Generation, Receiver<Notice>, Service) {
+            let (ours, theirs) = pair();
+            let mut usual = Usual::default();
+            let service = Service::start(theirs, false, move |request, _| {
+                let reply = usual.answer(request);
+                match request {
+                    Request::Activate(_) => activate(reply),
+                    _ => vec![Step::Reply(reply)],
+                }
+            });
+            let variables = Variables::start(Client::new(ours, Timeouts::USUAL).unwrap()).unwrap();
+            let generation = prepare(&variables);
+            let (sender, notices) = channel();
+            variables.on_notice(move |notice| {
+                let _ = sender.send(notice);
+            });
+            (variables, generation, notices, service)
+        }
+
+        #[test]
+        fn the_note_comes_before_what_it_is_about() {
+            for is_refused in [false, true] {
+                let (variables, generation, notices, service) = started(move |_| {
+                    let note = Note::new("text");
+                    let outcome = Outcome::Unknown;
+                    vec![Step::Reply(match is_refused {
+                        true => Reply::Refused(Refusal { outcome, note }),
+                        false => Reply::Activated { note },
+                    })]
+                });
+                variables.activate(generation).unwrap();
+                let next = || notices.recv_timeout(LONG).unwrap();
+                assert_eq!(next(), Notice::Note(Note::new("text")));
+                let expected = match is_refused {
+                    true => Notice::Failed(VariablesFault::Refused),
+                    false => Notice::Activated,
+                };
+                assert_eq!(next(), expected);
+                drop(variables);
+                service.end();
+            }
+        }
+
+        /// The thread finds both at the same time. The limit of the later one also counts for the first.
+        #[test]
+        fn a_call_waits_for_the_activation_and_limits_it() {
+            for is_answered in [true, false] {
+                let (variables, generation, notices, service) = started(move |reply| {
+                    is_answered
+                        .then_some(Step::Reply(reply))
+                        .into_iter()
+                        .collect()
+                });
+                let limit = Duration::from_secs(if is_answered { 60 } else { 1 });
+                let start = Instant::now();
+                let (sender, reply) = sync_channel(1);
+                {
+                    let mut state = variables.shared().lock();
+                    state.activate = Some(generation);
+                    state.limit = Some(start + limit);
+                    state.call = Some(Job {
+                        number: u64::MAX,
+                        request: Request::Finish,
+                        limit: Some(start + limit),
+                        reply: sender,
+                    });
+                }
+                variables.shared().wake.send();
+                let notice = notices.recv_timeout(LONG).unwrap();
+                if is_answered {
+                    assert_eq!(notice, Notice::Activated);
+                    let reply = reply.recv_timeout(LONG).unwrap();
+                    assert!(matches!(reply, Reply::Finished(_)));
+                } else {
+                    let fault = VariablesFault::Connection(Fault::TimedOut);
+                    assert_eq!(notice, Notice::Failed(fault));
+                    // Without the limit, it has 15 seconds.
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    assert!(reply.recv_timeout(LONG).is_err());
+                }
+                drop(variables);
+                let requests = service.end().1;
+                assert!(matches!(
+                    requests[2..],
+                    [Request::Activate(_), Request::Finish] | [Request::Activate(_)]
+                ));
+            }
+        }
+    }
 }

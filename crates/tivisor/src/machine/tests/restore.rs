@@ -11,6 +11,7 @@ use crate::clock::{ClockError, ERROR_OF_READINGS, GuestTime, LATER, LONG_STOP};
 use crate::restore::Restored;
 use crate::save::SaveFiles;
 use crate::saved::SavedState;
+use crate::uefi_variables::tests::peer::generation;
 use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -207,6 +208,31 @@ fn an_end_during_the_start_lets_no_guest_run() {
         assert!(matches!(error, MachineError::SavedVmIsGone), "{error}");
         assert_eq!(text.len(), 0);
     }
+}
+
+/// Its devices would continue before the process that keeps the UEFI variables is asked.
+#[test]
+fn a_restored_vm_with_uefi_variables_is_refused() {
+    let Restoring {
+        machine,
+        text,
+        events,
+        ..
+    } = restoring(false);
+    let handle = machine.handle();
+    handle.0.lock().activation = Activation::NotPrepared;
+    machine.use_variables(generation(2));
+    let error = run(machine).recv_timeout(TIMEOUT).unwrap().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MachineError::VariablesFailed(VariablesFault::NotPrepared)
+        ),
+        "{error}"
+    );
+    assert!(!handle.has_continued());
+    assert_eq!(text.len(), 0);
+    assert!(!events.try_iter().any(|(_, e)| e == Event::Resumed));
 }
 
 /// Runs a VM that waits, and resumes it. At the point, `act` is called.

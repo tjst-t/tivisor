@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 use tivisor_common::generation::Generation;
-use tivisor_common::variables::{Fault, Note, Reply, Request};
+use tivisor_common::variables::{Fault, Reply, Request};
 
 use crate::address_map::{AddressMap, LayoutError, ram_before_changes};
 use crate::bars::{self, BarId, BarsDoNotFit};
@@ -24,7 +24,7 @@ use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::{ClockError, ClockStatus};
 use crate::config_space::Bar;
 use crate::control::{
-    Control, ControlEnd, DelayStatistics, Event, Limits, ResetReason, VcpuThread,
+    Control, ControlEnd, DelayStatistics, Event, Limits, NoteSlot, ResetReason, VcpuThread,
 };
 use crate::devices::{Devices, Health};
 use crate::ending::{END_TIMEOUT, Ending};
@@ -896,8 +896,8 @@ struct State {
     has_variables: bool,
     /// Whether that process uses the generation of this start. Before that, nothing of a VM may run.
     activation: Activation,
-    /// From that process, for the user. Nobody has told it yet, because there was no VM.
-    variables_note: Option<Note>,
+    /// What that process wants to tell the user. It is the one of [`Limits::variables_note`].
+    variables_note: NoteSlot,
     /// Why nobody can use them any more. No vCPU may begin to run after that, and there is never
     /// another VM.
     variables_fault: Option<VariablesFault>,
@@ -1179,7 +1179,7 @@ impl Shared {
                 // `Machine::with_stage` sets it.
                 has_variables: false,
                 activation: Activation::NotNeeded,
-                variables_note: None,
+                variables_note: NoteSlot::default(),
                 variables_fault: None,
                 ends_by_variables: false,
                 failures_are_final: false,
@@ -1269,11 +1269,14 @@ impl Shared {
                     vcpus.send_event(Event::VariablesDelayed);
                 }
             }
-            Notice::Note(note) => match state.announced_vcpus() {
-                Some(vcpus) => vcpus.send_event(Event::VariablesNote(note)),
-                // `Machine::run_threads` or `Machine::run` tells it.
-                None => state.variables_note = Some(note),
-            },
+            Notice::Note(note) => {
+                *state.variables_note.lock() = Some(note);
+                // Otherwise, or if that VM ends first, `Machine::run_threads`, `Machine::run` or
+                // `Machine::report_variables_note` tells it.
+                if let Some(vcpus) = state.announced_vcpus() {
+                    vcpus.report_variables_note();
+                }
+            }
             Notice::Activated => state.variables_have_begun(),
             Notice::Failed(fault) => state.variables_have_failed(fault),
         }
@@ -2625,6 +2628,7 @@ impl Machine {
             if plan.boot.variables().is_some() {
                 state.has_variables = true;
                 state.activation = Activation::NotPrepared;
+                state.variables_note = kept.limits.variables_note();
             }
         }
         if let Some(variables) = plan.boot.variables() {
@@ -2657,6 +2661,15 @@ impl Machine {
         let mut state = self.shared.lock();
         if let Activation::NotPrepared = state.activation {
             state.activation = Activation::Prepared(generation);
+        }
+    }
+
+    /// Sends [`Event::VariablesNote`] if the process that keeps the UEFI variables has said something that
+    /// nobody was told. [`Self::run`] does this too, but the answer to [`Request::Activate`] can be
+    /// later than its end. So this is for whoever has then got the reply to [`Request::Finish`].
+    pub fn report_variables_note(&mut self) {
+        if let Some(limits) = self.stage.limits() {
+            limits.report_variables_note();
         }
     }
 
@@ -2716,7 +2729,7 @@ impl Machine {
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Over);
         self.stage.drop_remains();
-        let (fault, note) = {
+        let fault = {
             let mut state = self.shared.lock();
             // From now on, `progress` does not tell this any more.
             state.over = true;
@@ -2731,13 +2744,12 @@ impl Machine {
                 Err(e) => Err(e.to_string()),
             });
             state.progress = None;
-            (state.variables_fault, state.variables_note.take())
+            state.variables_fault
         };
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Forgotten);
-        if let (Some(note), Some(limits)) = (note, self.stage.limits()) {
-            limits.report_variables_note(note);
-        }
+        // Before the failure, because it can tell why.
+        self.report_variables_note();
         if let (Some(fault), Some(limits)) = (fault, self.stage.limits()) {
             limits.report_variables(fault);
         }
@@ -3180,6 +3192,11 @@ impl Machine {
         // VM that has to end or to be reset at once does not need them.
         if let Some(waiting) = waiting {
             let mut state = self.shared.lock();
+            // Its devices would continue without the generation. No saved VM has variables yet, so this
+            // is a defect, but it must not go unnoticed.
+            if state.waits_for_variables() {
+                state.variables_have_failed(VariablesFault::NotPrepared);
+            }
             let continues = !state.ends_before_its_start(is_restored);
             // Whoever wants the end from now on has to ask the guest, or what the devices have not
             // written yet would be lost. They have used up the saved data.
@@ -3210,9 +3227,8 @@ impl Machine {
                 }
             }
             state.started = true;
-            if let Some(note) = state.variables_note.take() {
-                threads.handle().send_event(Event::VariablesNote(note));
-            }
+            // The answer can have come before this VM was announced.
+            threads.handle().report_variables_note();
             if ends {
                 threads.handle().end();
             } else if state.may_run() {

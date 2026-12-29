@@ -657,6 +657,12 @@ impl ThreadsHandle {
         self.0.lock().goal == Goal::End
     }
 
+    /// Whether the vCPUs were asked to pause.
+    #[cfg(test)]
+    pub(crate) fn has_to_pause(&self) -> bool {
+        self.0.lock().goal == Goal::Pause
+    }
+
     /// Asks all vCPUs to pause.
     pub(crate) fn pause(&self) {
         self.0.set_goal(Goal::Pause);
@@ -755,12 +761,22 @@ impl ThreadsHandle {
         }
     }
 
+    /// See [`ControlHandle::report_variables_note`].
+    pub(crate) fn report_variables_note(&self) {
+        if let Some(control) = &self.0.lock().control {
+            control.report_variables_note();
+        }
+    }
+
     /// Asks the process that keeps the UEFI variables to use this generation. The answer is a notice for
-    /// the machine. Nothing happens if the vCPUs have to end.
-    pub(crate) fn activate_variables(&self, generation: Generation) -> Result<(), VariablesFault> {
+    /// the machine. If the vCPUs have to end, nobody is asked, and the result is false.
+    pub(crate) fn activate_variables(
+        &self,
+        generation: Generation,
+    ) -> Result<bool, VariablesFault> {
         match &self.0.lock().control {
-            Some(control) => control.activate_variables(generation),
-            None => Ok(()),
+            Some(control) => control.activate_variables(generation).map(|()| true),
+            None => Ok(false),
         }
     }
 

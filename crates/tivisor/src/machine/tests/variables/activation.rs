@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tivisor_common::variables::{Note, Outcome, Refusal};
 
 use super::*;
+use crate::uefi_variables::tests::peer::generation;
 
 /// Long enough for a guest that wrongly runs to do something.
 const MOMENT: Duration = Duration::from_millis(100);
@@ -361,6 +362,178 @@ fn a_note_with_the_answer_is_told() {
         assert_eq!(others, usize::from(!can_be_built));
         guest.end();
     }
+}
+
+/// The note is told once, whatever else ends at that moment, and before what it is about.
+#[test]
+fn a_note_is_not_lost_with_a_vm_that_ends() {
+    let rounds = std::env::var("TIVISOR_STRESS_ROUNDS").map_or(150, |n| n.parse().unwrap());
+    // The number of notes that the machine has told only after its end.
+    let mut late = 0;
+    for round in 0..rounds {
+        let mut random = random_numbers(round + 3441);
+        let (is_refused, resets) = (round % 2 == 0, random().is_multiple_of(2));
+        let (activate, held) = held(move |_| {
+            let note = Note::new("the disk is full");
+            let outcome = Outcome::Unknown;
+            match is_refused {
+                true => Reply::Refused(Refusal { outcome, note }),
+                false => Reply::Activated { note },
+            }
+        });
+        let (is_finished, finished) = channel::<()>();
+        let guest = Options {
+            activate,
+            ..Options::default()
+        }
+        .start_with(|mut machine, sender| {
+            thread::spawn(move || {
+                sender.send(machine.run()).unwrap();
+                let _ = finished.recv();
+                machine.report_variables_note();
+                drop((machine, sender));
+            });
+        });
+        held.wait_until_asked();
+        let act = || match resets {
+            true => drop(guest.handle.reset()),
+            false => drop(guest.handle.end()),
+        };
+        let order = random() % 5;
+        if order < 2 {
+            held.answer();
+            thread::sleep(Duration::from_micros(random() % 300));
+            act();
+        } else {
+            act();
+            thread::sleep(Duration::from_micros(random() % 300));
+            // Sometimes, the machine has ended before there is an answer.
+            if order < 4 || resets {
+                held.answer();
+            }
+        }
+        if resets && !is_refused {
+            guest.assert_works();
+            guest.handle.end();
+        }
+        let result = guest.result();
+        if order == 4 && !resets {
+            held.answer();
+        }
+        assert!(result.is_ok() || is_refused, "{result:?}");
+        let is_note = |event: &Event| matches!(event, Event::VariablesNote(_));
+        let mut events: Vec<_> = guest.events.try_iter().collect();
+        late += u32::from(!events.iter().any(is_note));
+        // After a refusal, there is no answer.
+        let _ = guest.variables.call(Request::Finish, None, || false);
+        is_finished.send(()).unwrap();
+        assert!(guest.result.recv_timeout(TIMEOUT).is_err());
+        events.extend(guest.events.try_iter());
+        let notes = events.iter().filter(|e| is_note(e)).count();
+        assert_eq!(notes, 1, "round {round}: {events:?}");
+        let is_fault = |event: &Event| matches!(event, Event::VariablesFailed { .. });
+        if let Some(fault) = events.iter().position(is_fault) {
+            assert!(events[..fault].iter().any(is_note), "{events:?}");
+        }
+        guest.end();
+    }
+    println!("told after the end: {late} of {rounds}");
+    assert!(late > 0);
+}
+
+/// The control thread is busy with another event when the VM ends, so it never handles the note.
+#[test]
+fn a_note_that_the_control_thread_leaves_is_told() {
+    for is_gone in [false, true] {
+        let (activate, held) = held(|_| Reply::Activated {
+            note: Note::new("a file is damaged"),
+        });
+        let guest = Options {
+            activate,
+            ..Options::default()
+        }
+        .start();
+        held.wait_until_asked();
+        let vcpus = {
+            let state = guest.handle.0.lock();
+            state.announced_vcpus().unwrap().clone()
+        };
+        {
+            // Nobody else changes anything while this has the lock.
+            let mut state = guest.handle.0.lock();
+            if is_gone {
+                // The VM still seems to be there.
+                vcpus.end();
+            }
+            *state.variables_note.lock() = Some(Note::new("a file is damaged"));
+            state.announced_vcpus().unwrap().report_variables_note();
+            guest.handle.0.end(&mut state);
+        }
+        assert_requested(&guest.result);
+        let is_note = |event: &Event| matches!(event, Event::VariablesNote(_));
+        assert_eq!(guest.events.try_iter().filter(is_note).count(), 1);
+        drop(held);
+        guest.end();
+    }
+}
+
+/// The threads of the VM have already lost their connection, but nobody has told that they end.
+#[test]
+fn a_vm_that_cannot_ask_leaves_that_to_the_next_one() {
+    let guest = paused().start();
+    wait_until("the VM is there", || guest.handle.has_started());
+    {
+        let state = guest.handle.0.lock();
+        let vcpus = state.announced_vcpus().unwrap().clone();
+        vcpus.end();
+        let asked = vcpus.activate_variables(generation(2));
+        assert_eq!(asked, Ok(false));
+    }
+    guest.handle.end();
+    assert_requested(&guest.result);
+    guest.end();
+}
+
+/// The generation is the one that the ownership record has.
+#[test]
+fn the_generation_cannot_be_replaced() {
+    let guest = Options::default().start_with(|mut machine, sender| {
+        machine.use_variables(generation(7));
+        assert_eq!(
+            machine.shared.lock().activation,
+            Activation::Prepared(generation(2))
+        );
+        thread::spawn(move || sender.send(machine.run()));
+    });
+    guest.assert_works();
+    guest.handle.end();
+    assert_requested(&guest.result);
+    guest.end();
+}
+
+/// There is no next VM that the resume could wait for.
+#[test]
+fn a_resume_does_not_wait_if_there_is_no_next_vm() {
+    let (activate, held) = held(|reply| reply);
+    let guest = Options {
+        activate,
+        ..paused()
+    }
+    .start();
+    wait_until("the VM is there", || guest.handle.has_started());
+    let handle = guest.handle.clone();
+    let resume = thread::spawn(move || handle.resume(TIMEOUT));
+    held.wait_until_asked();
+    let start = Instant::now();
+    guest.handle.0.lock().next_vm_failed = true;
+    guest.handle.0.changed.notify_all();
+    let interrupted = Err(OperationError::ResumeInterrupted);
+    assert_eq!(resume.join().unwrap(), interrupted);
+    assert!(start.elapsed() < SOON);
+    held.answer();
+    guest.handle.end();
+    assert_requested(&guest.result);
+    guest.end();
 }
 
 /// Before there is a VM, too: it is built, but the other process is not even asked.

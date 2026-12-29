@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use tivisor_common::generation::Generation;
@@ -83,6 +83,8 @@ enum Request {
     Wake,
     /// The UEFI variables have failed, so the VM has to end.
     VariablesFailed,
+    /// Report the note of the process that keeps them.
+    VariablesNote,
 }
 
 impl Wake for mpsc::Sender<Request> {
@@ -100,6 +102,17 @@ pub struct DelayStatistics {
     pub count: u64,
     /// Sum of the delays.
     pub total: Duration,
+}
+
+/// A note of the process that keeps the UEFI variables, until whoever reports it takes it. So it is
+/// neither lost with a VM that ends nor reported twice.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NoteSlot(Arc<Mutex<Option<Note>>>);
+
+impl NoteSlot {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Option<Note>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Sends changes to the control thread.
@@ -158,6 +171,12 @@ impl ControlHandle {
             Some(Waited::Done) => Outcome::Done,
             Some(Waited::Ended | Waited::Failed) | None => Outcome::Terminated,
         }
+    }
+
+    /// Lets the control thread report the note that is in [`Limits::variables_note`]. If it ends before
+    /// that, the note stays there.
+    pub(crate) fn report_variables_note(&self) {
+        let _ = self.requests.send(Request::VariablesNote);
     }
 
     /// See [`Variables::activate`](crate::uefi_variables::Variables::activate).
@@ -648,6 +667,8 @@ pub(crate) struct Limits {
     last_failures: Option<ReportedFailures>,
     /// Whether [`Event::VariablesFailed`] was sent.
     variables_event: bool,
+    /// From the process that keeps the UEFI variables, until it is reported.
+    variables_note: NoteSlot,
     /// When [`Event::VariablesDelayed`] was last sent.
     delay_event: Option<Instant>,
     /// Why the VM is paused, as far as the events say it.
@@ -681,6 +702,7 @@ impl Limits {
             pause_event: false,
             last_failures: None,
             variables_event: false,
+            variables_note: NoteSlot::default(),
             delay_event: None,
             pause_reasons: PauseReasons::default(),
             generation_id: None,
@@ -751,9 +773,12 @@ impl Limits {
         self.report_state(Event::VariablesFailed { error });
     }
 
-    /// Reports a note that no control thread has got.
-    pub(crate) fn report_variables_note(&mut self, note: Note) {
-        self.report_state(Event::VariablesNote(note));
+    /// Reports the note of the process that keeps the UEFI variables, if nobody has done that.
+    pub(crate) fn report_variables_note(&mut self) {
+        let note = self.variables_note.lock().take();
+        if let Some(note) = note {
+            self.report_state(Event::VariablesNote(note));
+        }
     }
 
     /// Reports a reset. If the guest caused it, counts it and returns when the next VM may
@@ -943,6 +968,11 @@ impl Limits {
     /// The statistics, which stay the same object over all resets.
     pub(crate) fn delays(&self) -> Arc<Mutex<DelayStatistics>> {
         Arc::clone(&self.delays)
+    }
+
+    /// Where a note has to be for [`Self::report_variables_note`]. It stays the same object, too.
+    pub(crate) fn variables_note(&self) -> NoteSlot {
+        self.variables_note.clone()
     }
 }
 
@@ -1259,6 +1289,7 @@ impl Control {
                 }
                 Ok(Request::VcpusPaused) => self.pause_for_disk(DiskPauseStep::VcpusPaused),
                 Ok(Request::Wake) => {}
+                Ok(Request::VariablesNote) => self.limits.report_variables_note(),
                 Ok(Request::VariablesFailed) => return ControlEnd::VariablesFailed,
                 // The vCPU waits itself.
                 Ok(Request::Change(ConfigChange::WaitForVariables, _)) => {}
