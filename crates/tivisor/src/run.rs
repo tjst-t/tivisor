@@ -50,6 +50,7 @@ mod ownership;
 mod saved;
 mod socket;
 mod status;
+mod variables;
 use end::{Interruption, Outcome, handle_signals, lock, not_started};
 use image_info::{InfoFile, InfoSource};
 use saved::SavedArguments;
@@ -103,6 +104,8 @@ pub struct Arguments {
     isolation: bool,
     /// Which record says whether the VM may start.
     ownership: Option<ownership::Arguments>,
+    /// The connection to the process that keeps the UEFI variables. Only with firmware and a record.
+    variables: Option<variables::Arguments>,
     /// How long the VM waits for the operator after a failure.
     failure_timeout: Duration,
     /// What a disk does if the host cannot write.
@@ -261,10 +264,10 @@ impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 22;
-        const NIC: usize = 25;
-        const NIC_WITH: usize = 26;
-        const NAMES: [&str; 27] = [
+        const DISK: usize = 23;
+        const NIC: usize = 26;
+        const NIC_WITH: usize = 27;
+        const NAMES: [&str; 28] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -287,6 +290,7 @@ impl Arguments {
             "--generation-id",
             "--failure-timeout",
             "--write-errors",
+            variables::NAME,
             DiskArgument::NAMES[0],
             DiskArgument::NAMES[1],
             DiskArgument::NAMES[2],
@@ -340,6 +344,12 @@ impl Arguments {
                     return Err(format!(
                         "restore has no {name}, because the saved VM has its firmware; give neither \
                          --firmware nor --kernel for such a VM"
+                    ));
+                }
+                (true, variables::NAME) => {
+                    return Err(format!(
+                        "restore has no {name} yet, because a VM that keeps its UEFI variables cannot be \
+                         saved"
                     ));
                 }
                 (
@@ -404,6 +414,7 @@ impl Arguments {
             generation_id,
             failure_timeout,
             write_errors,
+            variables,
         ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
         let boot = match command {
@@ -455,8 +466,18 @@ impl Arguments {
         };
         let keeps_generation_id =
             matches!(&source, VmSource::Saved(saved) if saved.keeps_generation_id);
-        let ownership =
-            ownership::Arguments::new(ownership, claim, is_restore, keeps_generation_id)?;
+        let variables = variables.map(|value| variables::Arguments::parse(&value));
+        let variables = variables.transpose()?;
+        if variables.is_some() {
+            variables::check_other_arguments(&boot, ownership.is_some())?;
+        }
+        let ownership = ownership::Arguments::new(
+            ownership,
+            claim,
+            is_restore,
+            keeps_generation_id,
+            variables.is_some(),
+        )?;
         let allocation = match allocation {
             None => RamAllocation::default(),
             Some(value) if value == "on-demand" => RamAllocation::OnDemand,
@@ -520,6 +541,7 @@ impl Arguments {
             paused,
             isolation,
             ownership,
+            variables,
             failure_timeout,
             write_errors,
         };
@@ -532,7 +554,10 @@ impl Arguments {
         let socket = self.api.as_ref().and_then(socket::Arguments::descriptor);
         let disks = self.disks.iter().filter_map(DiskArgument::descriptor);
         let nics = self.nics.iter().filter_map(NicArgument::descriptor);
-        socket.into_iter().chain(disks).chain(nics)
+        let variables = self.variables.as_ref();
+        let variables = variables.and_then(variables::Arguments::descriptor);
+        let sockets = socket.into_iter().chain(variables);
+        sockets.chain(disks).chain(nics)
     }
 
     /// Refuses a descriptor that is used for two things. Two paths can mean the same one. The error is a
@@ -646,7 +671,7 @@ impl BootFiles {
             Self::Firmware { image, .. } => BootSource::Firmware(Firmware {
                 image: read_firmware(image, inherited)?.into(),
                 boot_order: disk_slots.into_iter().map(PciSlot::from).collect(),
-                // #344 connects them.
+                // The connection only exists after the process is restricted.
                 variables: None,
             }),
             Self::SavedFirmware => BootSource::SavedFirmware,
@@ -1046,6 +1071,15 @@ fn check_signal() -> Result<(), String> {
     })
 }
 
+/// What [`create`] returns.
+struct Created {
+    machine: Machine,
+    /// Only for a VM with a record.
+    ready: Option<ownership::Ready>,
+    /// Only for a VM that keeps its UEFI variables.
+    variables: Option<variables::Service>,
+}
+
 /// Creates the VM, and decides with its record whether it may start. The error is a message for the
 /// user.
 fn create(
@@ -1056,7 +1090,7 @@ fn create(
     backtraces: &Backtraces,
     interruption: &Mutex<Interruption>,
     isolation: &Isolation,
-) -> Result<(Machine, Option<ownership::Ready>), String> {
+) -> Result<Created, String> {
     let mut host = Host::open().map_err(|e| describe_host(&e))?;
     let describe = |e: MachineError| describe(&e, arguments);
     // What this version does not know, for a new VM. A restored one has the features that it had.
@@ -1123,7 +1157,12 @@ fn create(
              do, each frame reaches only one of them"
         ));
     }
-    // The disks and the taps have descriptors of their own.
+    // Whether nobody wants the VM any more.
+    let is_over = || lock(interruption).is_over();
+    let connection = arguments.variables.as_ref();
+    let connection = connection.map(|variables| variables.connect(inherited, is_over, &messages));
+    let connection = connection.transpose()?;
+    // The disks, the taps and the connection have descriptors of their own.
     drop(files);
     backtraces.wait_until_ready().map_err(|e| e.to_string())?;
     // From here on, no thread can open a file, also not for the VMs after a reset (D-41, D-42).
@@ -1138,11 +1177,21 @@ fn create(
     // Without one, whoever has started this command learns at once that the VM has failed.
     let failure_timeout = arguments.failure_timeout;
     // Decides whether the VM may start, before anything takes long.
-    let check = |restored| {
+    let check = |restored, service: Option<&variables::Service>| {
         let Some(ownership) = ownership else {
             return Ok(None);
         };
-        let ready = ownership.prepare(restored)?;
+        let reading = ownership.read()?;
+        let found = match (service, reading.recorded()) {
+            (None, _) => None,
+            (Some(service), Some(recorded)) => {
+                let found = service.open(recorded, is_over);
+                Some(found.map_err(|e| reading.refused_by_store(&e))?)
+            }
+            // Without a record, the VM is refused whatever the other process has.
+            (Some(_), None) => Some(variables::nothing_found()),
+        };
+        let ready = reading.prepare(restored, found)?;
         let mut interruption = lock(interruption);
         // Together, or a signal could end the process with a warning that is not true any more.
         if !interruption.is_over() {
@@ -1155,18 +1204,25 @@ fn create(
         Some(ready) => ready.not_begun(error),
         None => error,
     };
+    let mut service = None;
     let (mut config, ready, saved) = match &arguments.source {
         VmSource::New(vm) => {
-            let boot = boot?;
-            if let (BootSource::Firmware(firmware), Some(info)) = (&boot, &image_info)
-                && let Some(warning) = info.check_without_variables(&firmware.image)?
-            {
-                messages.message(&format!("warning: {warning}"));
+            let mut boot = boot?;
+            if let (BootSource::Firmware(firmware), Some(info)) = (&mut boot, &image_info) {
+                if let Some(connection) = connection {
+                    info.check_with_variables(&firmware.image)?;
+                    let started = variables::Service::start(connection, messages.clone())?;
+                    started.greet(is_over)?;
+                    firmware.variables = Some(started.variables());
+                    service = Some(started);
+                } else if let Some(warning) = info.check_without_variables(&firmware.image)? {
+                    messages.message(&format!("warning: {warning}"));
+                }
             }
             let topology = Topology::one_package(vm.cpus);
             let mut config = Config::new(topology, vm.memory, boot, failure_timeout);
             config.identity = vm.identity.clone();
-            let ready = check(None)?;
+            let ready = check(None, service.as_ref())?;
             config.generation_id = ready.as_ref().map(ownership::Ready::generation_id);
             (config, ready, None)
         }
@@ -1178,10 +1234,11 @@ fn create(
             // Before the record can refuse them. So the user can compare the ID with another message.
             let (directory, id) = (&saved.directory, state.id);
             messages.message(&format!("the saved VM in {directory:?} has the ID {id}"));
-            let ready = check(Some(RestoredFrom {
+            let restored = RestoredFrom {
                 id: state.id,
                 keeps_generation_id: saved.keeps_generation_id,
-            }))?;
+            };
+            let ready = check(Some(restored), None)?;
             // Only now, because a file that does not fit can mean that the limit is too small for the
             // VM. The state tells that better, but nothing may look at it before the restrictions.
             let boot = boot.map_err(|e| not_begun(&ready, e))?;
@@ -1247,14 +1304,18 @@ fn create(
                 waits: arguments.paused,
                 time: saved.time,
             };
-            Machine::restore(host, config, saved, &|| lock(interruption).is_over())
+            Machine::restore(host, config, saved, &is_over)
         }
     }
     .map_err(|e| not_begun(&ready, describe(e)))?;
     if let Some(unknown) = unknown {
         messages.message(&unknown);
     }
-    Ok((machine, ready))
+    Ok(Created {
+        machine,
+        ready,
+        variables: service,
+    })
 }
 
 /// Duplicates a standard stream. A write to the result has no buffer in this process.
@@ -1301,8 +1362,7 @@ fn begin_isolation(
         disks: !arguments.disks.is_empty(),
         nics: !arguments.nics.is_empty(),
         restore: arguments.saved().is_some(),
-        // No argument has the connection yet (#344).
-        variables: false,
+        variables: arguments.variables.is_some(),
         ownership: ownership.map(ownership::Opened::store),
     })
 }
@@ -1414,6 +1474,10 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>, inherited: Vec
             return failed(&e);
         }
     };
+    if arguments.variables.is_some() && !arguments.isolation {
+        remove_socket();
+        return failed(&variables::NEEDS_ISOLATION);
+    }
     if let (Some(ownership), Some(e)) = (ownership, isolation.landlock_error()) {
         remove_socket();
         return failed(&ownership::needs_landlock(&ownership.directory, e));
@@ -1434,7 +1498,12 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>, inherited: Vec
         };
         let messages = Output::new(stderr, Format::Raw, line, None)?;
         let warnings = isolation_warnings(&isolation, arguments);
-        for warning in warnings.into_iter().chain(uuid_warning(arguments)) {
+        let is_experimental = arguments
+            .variables
+            .as_ref()
+            .map(|_| variables::IS_EXPERIMENTAL);
+        let warnings = warnings.into_iter().chain(uuid_warning(arguments));
+        for warning in warnings.chain(is_experimental.map(String::from)) {
             messages.message(&warning);
         }
         let backtraces = panics::report_to(messages.clone())?;
@@ -1531,7 +1600,11 @@ fn run_vm(
     interruption: &Arc<Mutex<Interruption>>,
     isolation: &Isolation,
 ) {
-    let (machine, ready) = match create(
+    let Created {
+        machine,
+        ready,
+        variables,
+    } = match create(
         arguments,
         files,
         serial.clone(),
@@ -1566,6 +1639,36 @@ fn run_vm(
         interruption.ownership.clone()
     };
     // As the machine, this keeps its lock until the process ends if anything can be left.
+    let mut ready = ManuallyDrop::new(ready);
+    // The generation of this start.
+    let mut generation = None;
+    if let (Some(service), Some(ready)) = (&variables, &mut *ready) {
+        // Without the lock, because the other process can take long.
+        let is_over = || {
+            let interruption = lock(interruption);
+            interruption.is_over() || interruption.cause.is_some()
+        };
+        match service.prepare_for(ready, is_over) {
+            Ok(prepared) => {
+                machine.use_variables(prepared.clone());
+                generation = Some(prepared);
+            }
+            Err(e) => {
+                let mut interruption = lock(interruption);
+                if interruption.is_over() {
+                    return;
+                }
+                // Somebody can have asked for the end. Then that is the reason, and nothing of the VM runs.
+                if interruption.cause.is_none() {
+                    let e = ready.not_begun(e);
+                    messages.message(&not_started(interruption.is_restored, &e));
+                    interruption.decide(Outcome::not_created(without_advice(&e)));
+                    return;
+                }
+            }
+        }
+    }
+    let ready = ManuallyDrop::into_inner(ready);
     let waiting = ManuallyDrop::new(Arc::new(Mutex::new(ready)));
     // Everything else that can fail before the VM runs is done.
     if arguments.saved().is_some() {
@@ -1612,9 +1715,21 @@ fn run_vm(
             Err(_) => ownership::End::Failed,
         }
     };
-    let wait = |timeout| {
+    let wait = |end, deadline: Instant| {
+        let timeout = deadline.saturating_duration_since(Instant::now());
         let result = machine.wait_until_unused(timeout);
-        result.map_err(|e| format!("something of the VM is left: {e}"))
+        result.map_err(|e| format!("something of the VM is left: {e}"))?;
+        let (Some(service), Some(generation)) = (&variables, &generation) else {
+            return Ok(None);
+        };
+        let last = service.finish(generation, deadline);
+        // The answer to the start can have come after the end of the VM.
+        machine.report_variables_note();
+        match end {
+            // The record gets its old content, so nothing depends on the last generation.
+            ownership::End::NotRun => Ok(None),
+            _ => last.map(Some),
+        }
     };
     let has_begun = ownership.is_in_use();
     ownership.end(wait, how, messages);
@@ -1788,8 +1903,10 @@ mod tests {
                 Some("unknown".into()),
                 false,
                 false,
+                false,
             )
             .unwrap(),
+            variables: None,
             isolation: false,
             failure_timeout: Duration::from_secs(3600),
             write_errors: WriteErrors::Pause,

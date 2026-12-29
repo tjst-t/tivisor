@@ -9,7 +9,7 @@ TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM. One process run
 | Works | Does not work yet |
 |---|---|
 | Linux guests that start from a disk with UEFI, or from a kernel file | Windows, and disks that need a BIOS |
-| Up to 255 vCPUs | Secure Boot, TPM, and UEFI variables that stay after a restart |
+| Up to 255 vCPUs | Secure Boot, TPM, and UEFI variables that stay after a restart (only [experimental](docs/uefi-variables.md)) |
 | Raw disk images, block devices, and network interfaces (virtio) | qcow2 and other image formats, CD-ROM, and adding or removing devices while the VM runs |
 | Serial console | Screen, keyboard and VNC |
 | Save a VM to files, and restore it | Live migration |

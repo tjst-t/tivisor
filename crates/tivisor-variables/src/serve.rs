@@ -257,13 +257,11 @@ fn open(store: Store, recorded: Recorded) -> Result<Opened, Why> {
     opened.map_err(|e| describe_error(&e))
 }
 
-/// The reason with what to do, as 6.7 says it. The VMM adds nothing to it.
+/// The reason, and what to look at. How to go on is only in `docs/uefi-variables.md`, because it depends
+/// on the disks, the record and the saved data, too. An older copy can be the wrong one.
 fn describe_error(error: &OpenError) -> Why {
     let advice = match error {
-        OpenError::Empty => {
-            "Check the path, and whether its file system is mounted. If they are really lost, go back \
-             to a copy or to saved data"
-        }
+        OpenError::Empty => "Check the path, and whether its file system is mounted",
         OpenError::NotEmpty(_) => "Use another directory",
         OpenError::StrangeName(_) => {
             "If somebody has renamed a file, give it back its name. If not, move it to another place"
@@ -272,14 +270,14 @@ fn describe_error(error: &OpenError) -> Why {
             "Find out where they come from, and move those that do not belong here to another place"
         }
         OpenError::Version(..) => {
-            "Use the version of TiVisor that has written them. If there is none, they are damaged: go \
-             back to a copy"
+            "Use the version of TiVisor that has written them. If there is none, they are damaged. \
+             Keep the store as it is"
         }
         OpenError::NewestDamaged(_, Damage::Unreadable(_))
         | OpenError::RecordedDamaged(_, Damage::Unreadable(_)) => {
             "Check the disk first: if it can be read again, nothing is lost"
         }
-        OpenError::NewestDamaged(..) | OpenError::RecordedDamaged(..) => "Go back to a copy",
+        OpenError::NewestDamaged(..) | OpenError::RecordedDamaged(..) => "Keep the store as it is",
         OpenError::Older(_) | OpenError::OwnerTooSmall(_) => {
             "Check whether only the ownership record was copied back, whether the VM runs on another \
              host, and whether somebody has taken the VMM over"

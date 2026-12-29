@@ -426,10 +426,18 @@ impl Interruption {
     /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a
     /// device may have done something, the user must not repeat a restore, and the ownership record
     /// must not say the same as before.
+    ///
+    /// The process that keeps the UEFI variables may change them from the moment when it is asked to
+    /// begin, whether the guest then runs or not. Until then, nothing of a VM that waits is lost if
+    /// that process fails.
     pub(super) fn has_done_nothing(&self, machine: &MachineHandle) -> bool {
-        match self.is_restored {
-            true => machine.was_not_restored(),
-            false => !machine.has_started(),
+        match (self.is_restored, machine.keeps_variables()) {
+            (true, _) => machine.was_not_restored(),
+            (false, false) => !machine.has_started(),
+            (false, true) => {
+                !machine.has_continued()
+                    && (!machine.has_started() || machine.variables_have_failed())
+            }
         }
     }
 

@@ -1293,10 +1293,11 @@ fn wrong_arguments_are_mistakes_of_the_user() {
     };
     for (mut command, expected) in [
         (vm.run("yes"), "is continues, rolled-back or unknown"),
-        // Only for a VM that keeps its UEFI variables, and this version has none.
+        // Only for a VM that keeps its UEFI variables.
+        (vm.run("discards-saved"), "only for tivisor run with"),
         (
-            vm.run("discards-saved"),
-            "is continues, rolled-back or unknown",
+            vm.restore("saved", "discards-saved"),
+            "only for tivisor run with",
         ),
         (
             vm.restore("saved", "unknown"),

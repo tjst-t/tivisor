@@ -1,7 +1,7 @@
 //! The UEFI variables of a VM, in a process of their own (D-15).
 //!
-//! `docs/spec/03-firmware-boot/06-variable-service.md` describes this process. No version of
-//! `tivisor` uses it yet, and it refuses all changes that need a signature.
+//! `docs/spec/03-firmware-boot/06-variable-service.md` describes this process. It
+//! refuses all changes that need a signature.
 //!
 //! - [`content`]: the variables, and the bytes of a file with all of them
 //! - [`store`]: the files, and which one is the current one

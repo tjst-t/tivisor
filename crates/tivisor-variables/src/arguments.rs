@@ -5,7 +5,8 @@ use std::os::fd::RawFd;
 use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "\
-Keeps the UEFI variables of one VM. No version of tivisor uses this program yet.
+Keeps the UEFI variables of one VM, for tivisor run --variables-with. This is experimental: no keys
+for Secure Boot can be set yet, and such a VM cannot be saved or restored.
 
 Usage:
   tivisor-variables create STORE --template none

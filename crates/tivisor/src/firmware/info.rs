@@ -10,7 +10,7 @@
 //!
 //! The caller reads the files, and gives the bytes to [`check_with_variables`],
 //! [`check_without_variables`] or, for a saved VM, [`Info::check`], after the restrictions of
-//! [`crate::isolation`] have begun. `tivisor run` only uses the second one yet.
+//! [`crate::isolation`] have begun. `tivisor run` uses the first two.
 
 use std::fmt;
 
@@ -126,7 +126,8 @@ impl fmt::Display for Problem {
                 f,
                 "this image of the firmware needs a store for UEFI variables, and the VM has \
                  none, so it would not start\nhint: use the image that scripts/build-firmware.sh \
-                 makes without an argument"
+                 makes without an argument, or --variables-with, which is experimental, see \
+                 docs/uefi-variables.md"
             ),
             Self::NotTested => write!(
                 f,

@@ -1,5 +1,7 @@
 //! How the process ends, for each reason and each moment (10.1 in
-//! `docs/spec/02-management-api/02-vmm-socket.md`). The table there is the same as [`CASES`].
+//! `docs/spec/02-management-api/02-vmm-socket.md`). The table there is the same as [`CASES`],
+//! except for its rows about the process with the UEFI variables. Those are in
+//! `tests/variables_command.rs`.
 //!
 //! The process waits much longer than usual, so nothing changes only because the host is busy.
 
@@ -578,6 +580,7 @@ fn run_process(directory: &Path) -> ! {
         allocation: RamAllocation::OnDemand,
         isolation: true,
         ownership: ownership::Arguments::for_test(directory.join(RECORD), was_set_back),
+        variables: None,
         failure_timeout: Duration::from_secs(FAILURE_TIMEOUT.load(Ordering::SeqCst).into()),
         write_errors: WriteErrors::Report,
     });

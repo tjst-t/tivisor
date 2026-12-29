@@ -96,6 +96,7 @@ fn process_without_files() {
         allocation: RamAllocation::Prepared,
         isolation: true,
         ownership: None,
+        variables: None,
         failure_timeout: Duration::ZERO,
         write_errors: WriteErrors::Report,
     };

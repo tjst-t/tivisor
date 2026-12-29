@@ -2291,6 +2291,17 @@ impl MachineHandle {
         Ok(())
     }
 
+    /// Whether another process keeps the UEFI variables ([`Firmware::variables`]).
+    pub fn keeps_variables(&self) -> bool {
+        self.0.lock().has_variables
+    }
+
+    /// Whether nobody can use the UEFI variables any more. If [`Self::has_continued`] is false after
+    /// the end, the other process was not even asked to begin.
+    pub fn variables_have_failed(&self) -> bool {
+        self.0.lock().variables_fault.is_some()
+    }
+
     /// Whether a guest was ever started. If not, an error of [`Machine::run`] means that the
     /// VM could not start, for example because the host has no more threads.
     pub fn has_started(&self) -> bool {
@@ -2725,7 +2736,9 @@ impl Machine {
             state.not_restored = false;
             state.unchanged_at_end = None;
             state.disks_at_end = None;
+            // Nobody prepares them for a VM that has to end before it runs.
             if let Activation::NotPrepared = state.activation
+                && !state.end
                 && state.variables_fault.is_none()
             {
                 state.variables_fault = Some(VariablesFault::NotPrepared);

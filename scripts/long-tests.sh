@@ -39,11 +39,17 @@ else
 fi
 
 # Optimized, but with the checks of a debug build. Those for overflows have a setting of their own.
+cargo_with_checks() {
+    command=$1
+    shift
+    cargo "$command" --release --config profile.release.debug-assertions=true \
+        --config profile.release.overflow-checks=true "$@"
+}
+
 run() {
     package=$1
     shift
-    cargo test --release --config profile.release.debug-assertions=true \
-        --config profile.release.overflow-checks=true -p "$package" "$@" -- \
+    cargo_with_checks test -p "$package" "$@" -- \
         --ignored --nocapture --test-threads=1 --skip host_tap --skip varlinkctl \
         --skip uapi_headers
 }
@@ -75,7 +81,10 @@ for step in "$@"; do
         case $step in
         lib) run tivisor --lib --bins ;;
         variables)
-            run tivisor-variables --lib && run tivisor-common --test variables
+            run tivisor-variables --lib && run tivisor-common --test variables &&
+                # The tests of both programs together use this one.
+                cargo_with_checks build -p tivisor --bins &&
+                run tivisor-variables --test with_tivisor
             ;;
         *) run tivisor --test "$step" ;;
         esac

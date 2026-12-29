@@ -292,6 +292,7 @@ fn process_with_lists() {
         allocation: RamAllocation::OnDemand,
         isolation: before.is_isolated,
         ownership: None,
+        variables: None,
         failure_timeout: Duration::ZERO,
         write_errors: WriteErrors::Report,
         paused: false,

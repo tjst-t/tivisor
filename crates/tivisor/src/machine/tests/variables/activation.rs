@@ -659,6 +659,28 @@ fn a_machine_without_a_generation_does_not_run() {
     guest.end();
 }
 
+/// For example a signal while the other process prepares them. That is no fault.
+#[test]
+fn a_machine_that_ends_before_that_needs_no_generation() {
+    for is_paused in [false, true] {
+        let guest = Options {
+            is_prepared: false,
+            is_paused,
+            ..Options::default()
+        }
+        .start_with(|mut machine, result| {
+            machine.handle().end();
+            thread::spawn(move || result.send(machine.run()));
+        });
+        assert_requested(&guest.result);
+        guest.assert_has_not_run();
+        assert!(!guest.handle.has_continued());
+        assert!(!guest.handle.has_started());
+        assert!(!guest.handle.variables_have_failed());
+        guest.end();
+    }
+}
+
 /// All of it at random moments. The guest itself checks that nothing runs too early.
 #[test]
 fn random_operations_before_the_answer() {

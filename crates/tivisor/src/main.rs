@@ -49,9 +49,15 @@ Commands:
            End a running VM at once, like a power cut
   ownership create DIR
            Create the ownership record for a new VM, for the argument --ownership of run and
-           restore
+           restore. With --variables GENERATION, which is experimental, it is for a VM with
+           --variables-with. tivisor-variables create prints the generation.
   ownership show DIR
            Show what the record says: whether the VM was stopped, and which saved VM continues it
+  ownership set-variables DIR --revision REVISION --to GENERATION [--discard-saved]
+           Experimental, for a VM with --variables-with: choose which UEFI variables the next start
+           uses, after they were changed while the VM was stopped, or its store was created again.
+           The record has to be the one that show has printed with this revision. --discard-saved
+           gives up the saved VM that the record has.
   saved show DIR
            Show the ID of a saved VM, without restoring it
   check    List the required host features and whether each one is available, and the CPU
@@ -70,9 +76,19 @@ Arguments of run:
   --firmware-info FILE
                       What scripts/build-firmware.sh has written about the image
                       (optional). The default is the name of the image with .info at the
-                      end, if that file is there. If it says that this kind of image cannot
-                      start in this VM, TiVisor refuses it. This finds a wrong file, but does
-                      not protect the image: whoever can change it can change both
+                      end, if that file is there. For an image as /dev/fd/N, there is no
+                      default, so its kind is only checked with this argument. If the file
+                      says that this kind of image cannot start in this VM, TiVisor refuses
+                      it. This finds a wrong file, but does not protect the image: whoever
+                      can change it can change both
+  --variables-with fd=N|socket=PATH
+                      Experimental: keep the UEFI variables of the VM (optional). Another
+                      process, tivisor-variables serve, has them, and this is the connection to
+                      it: a connected socket that TiVisor inherits as the descriptor N, or the
+                      path of the socket of that process. Needs --firmware with the image that
+                      scripts/build-firmware.sh variables builds, its file with the information,
+                      --ownership, and a host with Landlock. There is no way yet to set the keys
+                      for Secure Boot, and such a VM cannot be saved or restored.
   --cpus N            Number of vCPUs, from 1 to 255
   --memory-mib N      RAM in MiB
   --memory-allocation on-demand|prepared
@@ -160,7 +176,7 @@ Arguments of run:
                       is protected, so give it to every run and restore of the VM. The host must
                       support Landlock. Put nothing else in DIR: the process can change and delete
                       everything below it, also after a guest has taken it over.
-  --ownership-claim continues|rolled-back|unknown
+  --ownership-claim continues|rolled-back|unknown|discards-saved
                       What you know about the disks. It is necessary with --ownership.
                       continues: they are as they were when the VM has ended the last time.
                       rolled-back: you have set them back to an earlier moment, for example with a
@@ -168,6 +184,8 @@ Arguments of run:
                       The last two give the VM a new VM Generation ID. If the VM was saved
                       when it ended last, use restore. run refuses then, except with rolled-back,
                       which gives up the memory of the guest and this saved VM for ever.
+                      discards-saved, only with --variables-with, gives up the same, but the disks
+                      are as they were when the VM has ended.
 
 Only the standard streams stay open of what the process inherits, and --api-fd, and fd=N, and what a
 FILE names as /dev/fd/N or /proc/self/fd/N, as shells do for <(command).
@@ -503,9 +521,23 @@ fn main() -> ExitCode {
             match ownership_command::parse(rest) {
                 Ok(command) => {
                     let result = match &command {
-                        ownership_command::Command::Create(directory) => {
-                            ownership_command::create(directory, None).map(|()| ExitCode::SUCCESS)
-                        }
+                        ownership_command::Command::Create {
+                            directory,
+                            variables,
+                        } => ownership_command::create(directory, variables.clone())
+                            .map(|()| ExitCode::SUCCESS),
+                        ownership_command::Command::SetVariables {
+                            directory,
+                            revision,
+                            to,
+                            discards_saved,
+                        } => ownership_command::set_variables(
+                            directory,
+                            *revision,
+                            to.clone(),
+                            *discards_saved,
+                        )
+                        .map(|revision| print(&format!("Revision:       {revision}\n"))),
                         ownership_command::Command::Show(directory) => {
                             hide_from_the_vmm();
                             ownership_command::show(directory).map(|text| print(&text))

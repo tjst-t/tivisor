@@ -108,7 +108,7 @@ mod table_loader;
 #[doc(hidden)]
 pub mod terminal;
 pub mod topology;
-// No VM can use it yet. Public for the command `tivisor`, which will (#344).
+// Public only for the command `tivisor`.
 #[doc(hidden)]
 pub mod uefi_variables;
 pub mod vcpu;

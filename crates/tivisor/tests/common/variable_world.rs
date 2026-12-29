@@ -822,6 +822,7 @@ enum Line {
     RightOnes,
     HasRun,
     Restore,
+    NewStore,
     FromDisks,
     Nothing,
 }
@@ -906,6 +907,21 @@ impl<S: Store> Situation<'_, S> {
                 false => Source::SavedWithNewStore,
             };
             return self.last_command(directory, from, Line::Restore);
+        }
+        let is_store_left = |files: &S| !(files.valid().is_empty() && files.prepared().is_empty());
+        let others = [&self.real.files, &self.real.backup.files];
+        if !is_store_left(&self.used.files)
+            && !(self.has_last && others.into_iter().any(is_store_left))
+        {
+            let (world, first) = self.used.create_store();
+            let world = world.choose(directory, &first);
+            let claim = match world.disk == self.real.disk {
+                true => Claim::Continues,
+                false => EVERYTHING,
+            };
+            // Nothing is older than what the user has given up on purpose.
+            let start = world.start(directory, claim, Source::Store, End::KilledEarly);
+            return start.map_or(Line::Nothing, |_| Line::NewStore);
         }
         self.last_command(directory, Source::Store, Line::FromDisks)
     }
@@ -1028,6 +1044,6 @@ pub fn there_is_always_a_way_to_go_on_with_the_right_variables<S: Store>(
         println!("{} worlds after {step} steps", known.len());
     }
     // Each line of the document has a case.
-    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines.len(), 7, "{lines:?}");
     known.len()
 }

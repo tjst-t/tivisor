@@ -384,3 +384,153 @@ pub fn has_no_problems(text: &str) {
         assert!(!text.contains(problem), "{problem:?} in:\n{text}");
     }
 }
+
+// Changes a UEFI variable with efivarfs, one step per start, and restarts: creates it, replaces the
+// value, deletes it, and so on.
+machine_code!(
+    variable_init,
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 20f]",
+    "mov esi, 0x1ff",
+    "call 4f",
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 21f]",
+    "lea rsi, [rip + 20f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "sub rsp, 64",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 22f]",
+    "xor esi, esi",
+    "syscall",
+    "cmp eax, -2", // ENOENT
+    "je 1f",
+    "test eax, eax",
+    "js 9f",
+    "mov ebx, eax",
+    "call 5f",
+    "cmp eax, 8",
+    "je 2f",
+    // The second value, so it is deleted.
+    "mov r12d, 203",
+    "cmp eax, 9",
+    "jne 10f",
+    "lea rsi, [rip + 24f]",
+    "call 6f",
+    "call 7f",
+    "mov eax, 87", // unlink
+    "lea rdi, [rip + 22f]",
+    "call 4f",
+    "mov eax, 2",
+    "lea rdi, [rip + 22f]",
+    "xor esi, esi",
+    "syscall",
+    "mov r12d, 204",
+    "cmp eax, -2",
+    "jne 10f",
+    "lea rsi, [rip + 32f]",
+    "jmp 8f",
+    // There is none.
+    "1: mov esi, 0x41", // O_WRONLY | O_CREAT
+    "lea r13, [rip + 23f]",
+    "mov r14d, 8",
+    "call 3f",
+    "lea rsi, [rip + 30f]",
+    "jmp 8f",
+    // The first value, so it is replaced.
+    "2: lea rsi, [rip + 23f]",
+    "call 6f",
+    "call 7f",
+    "mov esi, 1",
+    "lea r13, [rip + 24f]",
+    "mov r14d, 9",
+    "call 3f",
+    "lea rsi, [rip + 31f]",
+    // Prints the 20 bytes at `rsi` and restarts.
+    "8: mov eax, 1",
+    "mov edi, 1",
+    "mov edx, 20",
+    "syscall",
+    "mov eax, 16",
+    "mov edi, 1",
+    "mov esi, 0x5409",
+    "mov edx, 1",
+    "syscall",
+    "mov eax, 169",
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "mov edx, 0x1234567",
+    "syscall",
+    "ud2",
+    // Opens the variable with the flags `esi`, writes `r14d` bytes at `r13`, and closes it.
+    "3: mov eax, 2",
+    "lea rdi, [rip + 22f]",
+    "mov edx, 0x1a4",
+    "call 4f",
+    "mov ebx, eax",
+    "mov eax, 1",
+    "mov edi, ebx",
+    "mov rsi, r13",
+    "mov edx, r14d",
+    "call 4f",
+    "mov r12d, 205",
+    "cmp eax, r14d",
+    "jne 10f",
+    "mov eax, 3",
+    "mov edi, ebx",
+    "jmp 4f",
+    // Reads the file `ebx` to the stack of the caller.
+    "5: xor eax, eax",
+    "mov edi, ebx",
+    "lea rsi, [rsp + 8]",
+    "mov edx, 64",
+    "jmp 4f",
+    // Compares the `eax` bytes there with those at `rsi`.
+    "6: mov ecx, eax",
+    "lea rdi, [rsp + 8]",
+    "mov r12d, 206",
+    "repe cmpsb",
+    "jne 10f",
+    "ret",
+    // Allows changes: the kernel protects variables that it does not know.
+    "7: push 0",
+    "mov eax, 16", // ioctl
+    "mov edi, ebx",
+    "mov esi, 0x40086602", // FS_IOC_SETFLAGS
+    "mov rdx, rsp",
+    "call 4f",
+    "pop rax",
+    "ret",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov r12d, eax",
+    "10: mov edi, r12d",
+    "mov eax, 60", // exit
+    "syscall",
+    "20: .asciz \"/v\"",
+    "21: .asciz \"efivarfs\"",
+    "22: .asciz \"/v/TiVisorTest-5f0c1a52-6f0e-4b55-9d2f-3a1c7be0d344\"",
+    "23: .byte 7, 0, 0, 0, 1, 2, 3, 4",
+    "24: .byte 7, 0, 0, 0, 5, 6, 7, 8, 9",
+    "30: .ascii \"TiVisor: is new.   \\n\"",
+    "31: .ascii \"TiVisor: replaced. \\n\"",
+    "32: .ascii \"TiVisor: deleted.  \\n\"",
+);
+
+/// An initramfs whose program creates, replaces or deletes a UEFI variable, tells that with one of
+/// [`VARIABLE_STEPS`], and restarts. The next step comes after the next start.
+pub fn variable_initramfs() -> Vec<u8> {
+    cpio("init", &elf(variable_init()))
+}
+
+pub const VARIABLE_STEPS: [&str; 3] = [
+    "TiVisor: is new.",
+    "TiVisor: replaced.",
+    "TiVisor: deleted.",
+];

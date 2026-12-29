@@ -4,8 +4,7 @@
 //! something shows that the record or the store is not the last one, what was found, and where the steps
 //! are. **No message says what to do.** TiVisor does not know from which moment the disks are, or whether
 //! the VM has run on another host, and the wrong step destroys the file systems of the guest or loses its
-//! keys. `docs/uefi-variables.md` tells what to find out first, and it is the only place for that. No VM
-//! of today keeps its variables, so nobody sees these messages yet.
+//! keys. `docs/uefi-variables.md` tells what to find out first, and it is the only place for that.
 //!
 //! The rules are 4.6 in `docs/spec/03-firmware-boot/04-ownership-record.md`.
 
@@ -42,6 +41,17 @@ pub(super) fn describe(
         None => without_variables(refusal, request),
     }
 }
+
+/// The same if the process with the UEFI variables has refused before the record could. `error` is from
+/// that process, so nobody has checked it, and nothing here depends on it.
+pub(super) fn refused_by_store(error: &str, record: &Contents) -> String {
+    let record = of_record(record);
+    format!("{error}\nwarning: {IF_NEWER}\nownership record: {record}\nnote: {NOTE}\nhint: {STEPS}")
+}
+
+const IF_NEWER: &str = "if the store is newer than the ownership record, the record can be an older copy. \
+                        The disks are newer than it then, and the saved data that it names must not be \
+                        used";
 
 fn with_variables(
     refusal: &Refusal,
@@ -159,7 +169,7 @@ fn variables(generation: Option<&Generation>) -> String {
 const OTHER_HOST: &str =
     "the VM belongs to another host, or the machine ID of this host has changed";
 
-/// The VMs of today. These texts have the steps, because only the disks and the saved data have to fit.
+/// The VMs without `--variables-with`. These texts have the steps, because only the disks and the saved data have to fit.
 fn without_variables(refusal: &Refusal, request: &StartRequest) -> String {
     let hint = match refusal {
         // It does not help to print the names, which are no names that anybody knows.
@@ -219,8 +229,8 @@ fn without_variables(refusal: &Refusal, request: &StartRequest) -> String {
     format!("{refusal}\nhint: {hint}")
 }
 
-/// Whoever is told to claim a rollback also reads this. `discards-saved` does not exist yet for the VMs of
-/// today, and the texts about the other claims are older.
+/// Whoever is told to claim a rollback also reads this. `discards-saved` does not exist for VMs without
+/// `--variables-with`, and this is only for them.
 const ONCE: &str = "use --ownership-claim rolled-back for one start only, and never write it into \
                     anything that starts the VM by itself, because it turns the protection off. If the \
                     VM is started by the example for systemd, follow docs/systemd.md instead of using \
@@ -302,7 +312,7 @@ mod tests {
             }
         }
 
-        /// It keeps no UEFI variables, like all VMs of today.
+        /// It keeps no UEFI variables.
         fn without_variables(name: &'static str, claim: Claim) -> Self {
             let mut new = Self::new(name, claim, None, &[]);
             new.record.generations.variables = None;
@@ -593,6 +603,21 @@ mod tests {
         ]
     }
 
+    /// It has no part that this process has not checked, except for the reason.
+    #[test]
+    fn a_refusal_of_the_store_has_the_same_parts() {
+        let case = Case::new("of the store", Claim::Continues, None, &[]);
+        let expected = "the reason
+warning: if the store is newer than the ownership record, the record can be an older copy. The disks are \
+newer than it then, and the saved data that it names must not be used
+ownership record: variables abababababababababababababababab:0000000000000005-0000000000000010:1010; the VM \
+was stopped
+note: do not start or restore this VM before you know which of its disks, store, ownership record and \
+saved data are the newest, and never set newer ones back so that they fit to older ones
+hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the steps";
+        assert_eq!(refused_by_store("the reason", &case.record), expected);
+    }
+
     fn all() -> Vec<(Case, String)> {
         let ids = [SavedId::random().unwrap(), SavedId::random().unwrap()];
         let with_text = |case: Case| {
@@ -859,7 +884,7 @@ mod tests {
     /// [`Opened::prepare`](super::super::Opened::prepare) never tells a store, whatever is in the
     /// record.
     #[test]
-    fn no_vm_of_today_gets_a_hint_about_uefi_variables() {
+    fn a_vm_without_a_store_gets_no_hint_about_uefi_variables() {
         let id = SavedId::random().unwrap();
         let generations = [
             None,

@@ -16,6 +16,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 - Optionally allocate all RAM before the VM starts, in 2 MiB pages also with the default settings of the host (`--memory-allocation prepared`). Up to 8 threads do it; in a test VM with 16 CPUs, this took about 0.1 seconds for each GiB
 - Start with files that another program has already opened: `--disk-with …,fd=N`, `--nic-with mac=MAC,mtu=MTU,fd=N`, and `/dev/fd/N` for the kernel, the initramfs and the firmware
 - Refuse an image of the firmware that cannot start in the VM, if the file that `scripts/build-firmware.sh` writes next to it says so (`--firmware-info`)
+- **Experimental:** keep the UEFI variables of a VM, such as the boot order, with another process (`--variables-with`, `tivisor-variables`, `tivisor ownership create --variables`, `tivisor ownership set-variables`). There is no way yet to set the keys for Secure Boot, or to save and restore such a VM. `tivisor-variables` has to be built from the source. See [UEFI variables](docs/uefi-variables.md)
 - Restart and power off by the guest, and a serial console
 - Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice. `tivisor ownership show` prints what it says, and `tivisor saved show` the ID of a saved VM
 - A management API on a UNIX socket, and commands that use it
@@ -24,7 +25,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 
 **What you have to know:**
 
-- UEFI variables are lost at every restart, and Secure Boot does not protect the VM.
+- UEFI variables are lost at every restart, except with the experimental `--variables-with`. Secure Boot does not protect the VM.
 - A saved VM can only be restored by a version of TiVisor with the same format. Before you install another version, restore each saved VM.
 - If you limit the number of threads yourself, for example in a container, compare the limit with [what a VM needs](docs/running.md#threads). If you have copied an older version of the examples for systemd, change `TasksMax=600` to `TasksMax=1024`.
 - The firmware is not in the archive. `scripts/build-firmware.sh` builds it.

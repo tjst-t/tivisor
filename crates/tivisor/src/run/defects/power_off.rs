@@ -63,6 +63,7 @@ fn process_with_a_disk() {
         allocation: RamAllocation::OnDemand,
         isolation: true,
         ownership: None,
+        variables: None,
         failure_timeout: Duration::ZERO,
         write_errors: WriteErrors::Report,
         nics: Vec::new(),

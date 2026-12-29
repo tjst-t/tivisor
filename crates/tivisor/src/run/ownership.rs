@@ -4,7 +4,9 @@
 //! The order matters, and `docs/spec/03-firmware-boot/04-ownership-record.md` tells the reasons:
 //!
 //! 1. [`Arguments::open`] opens the directory and takes the lock, before there is any thread.
-//! 2. [`Opened::prepare`] reads the record and decides, after the process is restricted.
+//! 2. [`Opened::read`] reads the record and [`Reading::prepare`] decides, after the process is
+//!    restricted. In between, the process with the UEFI variables tells what it has, if there is one
+//!    ([`super::variables`]).
 //! 3. [`Ready::begin`] writes that the VM is in use, when nothing else is left to do before it runs.
 //! 4. [`InUse::end`] writes how it has ended, before the process tells that to anybody.
 //!
@@ -18,11 +20,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tivisor::ownership::{
-    self, Cause, Claim, FileStore, Generations, HostId, OwnershipError, Prepared, Record,
-    RestoredFrom, Rollback, RunLock, StartRequest, Started, StoreError, Unverified,
+    self, Cause, Claim, Current, FileStore, Generation, Generations, HostId, OwnershipError,
+    Prepared, Record, RestoredFrom, Rollback, RunLock, StartRequest, Started, StoreError,
+    Unverified, VariableStore, VariablesAtStart,
 };
 use tivisor::saved::SavedId;
 use tivisor::vmgenid::{GenerationId, OnRestore};
+use tivisor_common::variables::Recorded;
 
 use super::limit;
 use crate::output::Output;
@@ -231,6 +235,7 @@ impl Arguments {
         claim: Option<OsString>,
         is_restore: bool,
         keeps_generation_id: bool,
+        keeps_variables: bool,
     ) -> Result<Option<Self>, String> {
         let (directory, claim) = match (directory, claim) {
             (None, None) => return Ok(None),
@@ -259,6 +264,13 @@ impl Arguments {
                 );
             }
             Some("unknown") => Claim::Unknown,
+            Some("discards-saved") if keeps_variables && !is_restore => Claim::DiscardsSaved,
+            Some("discards-saved") => {
+                return Err(
+                    "--ownership-claim discards-saved is only for tivisor run with --variables-with"
+                        .into(),
+                );
+            }
             _ => {
                 return Err(format!(
                     "--ownership-claim is continues, rolled-back or unknown, not {claim:?}"
@@ -331,9 +343,8 @@ impl Opened {
         &self.store
     }
 
-    /// Decides whether the VM may start. The error is a message for the user. [`Ready::warn`] has to
-    /// follow.
-    pub(super) fn prepare(self, restored: Option<RestoredFrom>) -> Result<Ready, String> {
+    /// The error is a message for the user.
+    pub(super) fn read(self) -> Result<Reading, String> {
         let Self {
             path,
             claim,
@@ -341,7 +352,76 @@ impl Opened {
             store,
             lock,
         } = self;
+        let current =
+            ownership::read(&store, lock).map_err(|e| format!("--ownership {path:?}: {e}"))?;
+        Ok(Reading {
+            path,
+            claim,
+            host,
+            store,
+            current,
+        })
+    }
+}
+
+/// The UEFI variables that the other process has found for a start.
+pub(super) struct FoundVariables {
+    /// The generation that the start would use.
+    pub(super) candidate: Option<Generation>,
+    pub(super) store: VariableStore,
+}
+
+/// The record was read, and nobody has decided anything.
+pub(super) struct Reading {
+    path: PathBuf,
+    claim: Claim,
+    host: HostId,
+    store: FileStore,
+    current: Current,
+}
+
+impl Reading {
+    /// What the process with the UEFI variables needs to know. `None` without a record: [`Self::prepare`]
+    /// then refuses the start whatever the store has.
+    pub(super) fn recorded(&self) -> Option<Recorded> {
+        let contents = self.current.record()?.contents();
+        Some(Recorded {
+            owner: contents.owner.number,
+            generation: contents.generations.variables.clone(),
+        })
+    }
+
+    /// The message for the user if the process with the UEFI variables does not open the store for this
+    /// record, for example because the store is newer. `error` tells why.
+    pub(super) fn refused_by_store(&self, error: &str) -> String {
+        match self.current.record() {
+            Some(record) => {
+                let error = hints::refused_by_store(error, record.contents());
+                format!("--ownership {:?}: {error}", self.path)
+            }
+            None => error.into(),
+        }
+    }
+
+    /// Decides whether the VM may start. `variables` are for a VM that keeps its UEFI variables. The
+    /// error is a message for the user. [`Ready::warn`] has to follow.
+    pub(super) fn prepare(
+        self,
+        restored: Option<RestoredFrom>,
+        variables: Option<FoundVariables>,
+    ) -> Result<Ready, String> {
+        let Self {
+            path,
+            claim,
+            host,
+            store,
+            current,
+        } = self;
         let new = GenerationId::random().map_err(|e| format!("no random number: {e}"))?;
+        let (candidate, variables) = match variables {
+            Some(found) => (found.candidate, Some(found.store)),
+            None => (None, None),
+        };
         let request = StartRequest {
             host,
             number: None,
@@ -350,23 +430,19 @@ impl Opened {
                 accepted: None,
             },
             restored,
-            // There is no store for variables or a TPM yet.
-            found: Generations::default(),
-            variables: None,
+            found: Generations {
+                variables: candidate,
+                // There is no store for a TPM yet.
+                tpm: None,
+            },
+            variables,
             unverified: Unverified::Start,
             new_generation_id: new.to_bytes(),
         };
-        let refused = |e, record: Option<&Record>| {
-            format!(
-                "--ownership {path:?}: {}",
-                hints::describe(&e, &request, record)
-            )
-        };
-        let current = ownership::read(&store, lock).map_err(|e| refused(e, None))?;
         let record = current.record().cloned();
         let prepared = current
             .prepare(&request)
-            .map_err(|e| refused(e, record.as_ref()))?;
+            .map_err(|e| refused(&path, &e, &request, record.as_ref()))?;
         // Nobody knows whether there are any (5.1).
         let loses_saved_data = prepared.start().problems.unverified && restored.is_none();
         let given = restored.map(|restored| restored.id);
@@ -384,8 +460,20 @@ impl Opened {
             is_restore: restored.is_some(),
             if_not_run,
             prepared,
+            request,
+            record,
         })
     }
+}
+
+fn refused(
+    path: &Path,
+    error: &OwnershipError,
+    request: &StartRequest,
+    record: Option<&Record>,
+) -> String {
+    let error = hints::describe(error, request, record);
+    format!("--ownership {path:?}: {error}")
 }
 
 /// The VM may start, and nothing says so yet.
@@ -395,6 +483,9 @@ pub(super) struct Ready {
     is_restore: bool,
     if_not_run: Option<IfNotRun>,
     prepared: Prepared,
+    /// What was decided about, for the message if the variables are wrong.
+    request: StartRequest,
+    record: Option<Record>,
 }
 
 impl Ready {
@@ -416,10 +507,53 @@ impl Ready {
                  cannot be used with these disks any more, because the VM starts without them",
             );
         }
+        self.warn_about_variables(messages);
         if start.generation_id_changed && !self.is_restore {
             messages.message("the VM gets a new VM Generation ID");
         }
         self.if_not_run
+    }
+
+    /// The other process can tell the user something too, but nobody may have to rely on that.
+    fn warn_about_variables(&self, messages: &Output) {
+        let Some(store) = &self.request.variables else {
+            return;
+        };
+        if self.prepared.start().problems.mismatch {
+            messages.message(
+                "warning: the UEFI variables are not the last ones that the ownership record knows, \
+                 so changes of them can be lost, and the keys and the revocation list (dbx) can be \
+                 old; install the updates of the dbx again",
+            );
+        }
+        if !store.prepared().is_empty() {
+            let unused: Vec<_> = store.prepared().iter().map(Generation::to_string).collect();
+            messages.message(&format!(
+                "warning: the store has UEFI variables that were prepared but never used, and this \
+                 start gives them up: {}. If somebody has changed the keys or other variables while \
+                 the VM was stopped, that has to be done again",
+                unused.join(", ")
+            ));
+        }
+    }
+
+    /// Whether the VM needs a new generation of its UEFI variables. `None` if it does not keep any.
+    pub(super) fn creates_variables(&self) -> Option<bool> {
+        match self.prepared.start().variables {
+            VariablesAtStart::NotKept => None,
+            VariablesAtStart::AsFound => Some(false),
+            VariablesAtStart::New => Some(true),
+        }
+    }
+
+    /// The generation that the other process has prepared. Necessary before the record can be written if
+    /// [`Self::creates_variables`] is `Some`. The error is a message for the user, without what
+    /// [`Self::not_begun`] adds.
+    pub(super) fn set_variables(&mut self, prepared: Generation) -> Result<(), String> {
+        self.prepared.set_variables(prepared).map_err(|refusal| {
+            let error = OwnershipError::Refused(refusal);
+            refused(&self.path, &error, &self.request, self.record.as_ref())
+        })
     }
 
     /// For a VM that is not restored.
@@ -449,6 +583,8 @@ impl Ready {
             is_restore,
             if_not_run,
             prepared,
+            request: _,
+            record: _,
         } = self;
         match prepared.begin(&store) {
             Ok(started) => Ok(InUse {
@@ -596,10 +732,11 @@ pub(super) struct InUse {
 
 impl InUse {
     /// Writes how the VM has ended, and lets the lock go. If that is not possible, this returns the
-    /// lock. `is_told` is [`Shared::is_told`].
+    /// lock. `variables` are the last ones, if the VM keeps them. `is_told` is [`Shared::is_told`].
     fn end(
         self,
         end: End,
+        variables: Option<Generation>,
         deadline: Instant,
         is_told: &Mutex<bool>,
         messages: &Output,
@@ -621,7 +758,10 @@ impl InUse {
         let result = match end {
             End::NotRun => ownership::undo(&store, started),
             _ => {
-                let generations = started.record().contents().generations.clone();
+                let mut generations = started.record().contents().generations.clone();
+                if variables.is_some() {
+                    generations.variables = variables;
+                }
                 ownership::finish(&store, started, &generations, saved)
             }
         };
@@ -813,9 +953,10 @@ impl Ownership {
         }
     }
 
-    /// Writes how the VM has ended. `wait` waits until nothing of the VM is left, but only as long as
-    /// it is told. Both functions are only called if there is a record. The main thread does this once,
-    /// after the last VM has ended.
+    /// Writes how the VM has ended. `wait` waits until nothing of the VM is left, but only until the
+    /// deadline, and returns the last generation of its UEFI variables if it keeps them. Both functions
+    /// are only called if there is a record. The main thread does this once, after the last VM has
+    /// ended.
     ///
     /// The lock stays until the process ends if the VM has failed, if something of it is left, or if
     /// any of this panics: another VM with the same disks could otherwise start too early. If only
@@ -824,7 +965,7 @@ impl Ownership {
     /// start of a VM that has done nothing.
     pub(super) fn end(
         &self,
-        wait: impl FnOnce(Duration) -> Result<(), String>,
+        wait: impl FnOnce(End, Instant) -> Result<Option<Generation>, String>,
         end: impl FnOnce() -> End,
         messages: &Output,
     ) {
@@ -843,36 +984,55 @@ impl Ownership {
         };
         let deadline = Instant::now() + patience();
         let end = end();
-        let left = match end {
+        let last = match end {
             End::Failed => Err("the VM has ended with an error".into()),
             End::Incomplete => Err(
                 "the guest has turned the power off, but a part of the VM did not \
                                     end in time"
                     .into(),
             ),
-            _ => wait(deadline.saturating_duration_since(Instant::now())),
+            _ => wait(end, deadline),
         };
-        if let Err(reason) = left {
-            let is_told = &self.0.is_told;
-            let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
-            if std::mem::replace(&mut *is_told, true) {
-                messages.message(&format!(
-                    "--ownership {path:?}: {reason}, so the record still says that the VM is in use"
-                ));
-            } else {
-                warn(&path, &reason, messages);
-                let (last_state, others) = end.data_for_disks(is_restore, if_not_run);
-                advise(last_state, others, messages);
+        let variables = match last {
+            Ok(variables) => variables,
+            Err(reason) => {
+                self.leave_in_use(
+                    &path,
+                    &reason,
+                    end.data_for_disks(is_restore, if_not_run),
+                    messages,
+                );
+                return;
             }
-            drop(is_told);
-            self.give_up();
-            return;
-        }
+        };
         let Stage::Ending(Some(in_use)) = self.set(Stage::Ending(None)) else {
             unreachable!("only this thread changes the stage");
         };
-        let lock = in_use.end(end, deadline, &self.0.is_told, messages);
+        let lock = in_use.end(end, variables, deadline, &self.0.is_told, messages);
         self.set(Stage::Over { _lock: lock });
+    }
+
+    /// The record still says that the VM is in use, for this reason. `data` are from
+    /// [`End::data_for_disks`].
+    fn leave_in_use(
+        &self,
+        path: &Path,
+        reason: &str,
+        data: (Option<LastState>, Option<Others>),
+        messages: &Output,
+    ) {
+        let is_told = &self.0.is_told;
+        let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
+        if std::mem::replace(&mut *is_told, true) {
+            messages.message(&format!(
+                "--ownership {path:?}: {reason}, so the record still says that the VM is in use"
+            ));
+        } else {
+            warn(path, &reason, messages);
+            advise(data.0, data.1, messages);
+        }
+        drop(is_told);
+        self.give_up();
     }
 
     /// Nobody writes anything any more, for example because the main thread has panicked. The lock
@@ -1102,7 +1262,13 @@ mod tests {
                 id,
                 keeps_generation_id: false,
             });
-            let ready = arguments.open().unwrap().prepare(restored).unwrap();
+            let ready = arguments
+                .open()
+                .unwrap()
+                .read()
+                .unwrap()
+                .prepare(restored, None)
+                .unwrap();
             let _ = ready.warn(&messages);
             (Self(path, Ownership::default(), messages), ready, reader)
         }
@@ -1393,9 +1559,9 @@ mod tests {
                 if is_ending {
                     end::begin_record(&interruption, &ready, &vm.2).unwrap();
                     change(&vm);
-                    let wait = |_| {
+                    let wait = |_, _| {
                         ends_now();
-                        Ok(())
+                        Ok(None)
                     };
                     vm.1.end(wait, || End::NotRun, &vm.2);
                 } else {
@@ -1548,11 +1714,11 @@ mod tests {
             if is_blocked {
                 vm.block();
             }
-            let wait = |_| {
+            let wait = |_, _| {
                 if late == "ending" {
                     ends_now();
                 }
-                Ok(())
+                Ok(None)
             };
             vm.1.end(wait, || End::NotRun, &vm.2);
             // Nothing follows if the main thread was first.
@@ -1608,14 +1774,14 @@ mod tests {
                 let (vm, ready, reader) = Vm::prepared_after(&name, Usage::Stopped);
                 vm.begin(ready);
                 let (last_state, others) = end.data_for_disks(false, None);
-                let wait = |_| {
+                let wait = |_, _| {
                     if is_late {
                         vm.1.warn_in_use(last_state, others, &vm.2);
                     }
                     if is_blocked {
                         vm.block();
                     }
-                    Ok(())
+                    Ok(None)
                 };
                 vm.1.end(wait, || end, &vm.2);
                 vm.2.message("the end");
@@ -1668,7 +1834,7 @@ mod tests {
                     }
                     end
                 };
-                vm.1.end(|_| Err("I/O".into()), ends, &vm.2);
+                vm.1.end(|_, _| Err("I/O".into()), ends, &vm.2);
                 // The other thread was waiting, and has not seen yet that this is over.
                 warn();
                 vm.2.message("the end");
@@ -1953,7 +2119,7 @@ mod tests {
                             "undone" => End::NotRun,
                             _ => End::Stopped(None),
                         };
-                        vm.1.end(|_| Ok(()), || end, &vm.2);
+                        vm.1.end(|_, _| Ok(None), || end, &vm.2);
                     }
                 }
                 vm.2.message("the end");
@@ -2011,7 +2177,7 @@ mod tests {
                     _ => vm.change(|contents| contents.owner.number += 1),
                 }
                 let end = End::of(has_run, is_saved.then_some(id));
-                vm.1.end(|_| Ok(()), || end, &vm.2);
+                vm.1.end(|_, _| Ok(None), || end, &vm.2);
                 let text = vm.messages(reader);
                 assert_eq!(text.contains(REMOVED), change == "removed", "{text}");
                 assert_eq!(text.contains(IN_USE), change != "removed", "{text}");
@@ -2044,7 +2210,7 @@ mod tests {
                     Vm::prepared_with(&name, Usage::Stopped, claim, Some(other), given);
                 vm.begin(ready);
                 vm.block();
-                vm.1.end(|_| Ok(()), || End::of(has_run, saved), &vm.2);
+                vm.1.end(|_, _| Ok(None), || End::of(has_run, saved), &vm.2);
                 let text = vm.messages(reader);
                 let warning = format!("warning: {}", if_set_back(other, given.is_some()));
                 assert_eq!(text.contains(&warning), !has_run, "{text}");
@@ -2073,7 +2239,7 @@ mod tests {
                 if is_blocked {
                     vm.block();
                 }
-                vm.1.end(|_| Ok(()), || End::NotRun, &vm.2);
+                vm.1.end(|_, _| Ok(None), || End::NotRun, &vm.2);
                 let text = vm.messages(reader);
                 assert_eq!(text.contains(STILL_USABLE), !is_blocked, "{text}");
                 if !is_blocked {
@@ -2087,12 +2253,13 @@ mod tests {
     fn the_lock_is_free_after_the_record_is_written() {
         for (name, end) in [("stopped", End::Stopped(None)), ("not-run", End::NotRun)] {
             let vm = Vm::new(name);
-            let wait = |timeout| {
+            let wait = |_, deadline: Instant| {
+                let timeout = deadline.saturating_duration_since(Instant::now());
                 assert!(timeout > Duration::from_secs(1) && timeout <= limit(END_TIMEOUT));
                 // Something of the VM can still be there.
                 vm.is(Usage::InUse, true);
                 assert!(vm.1.is_ending());
-                Ok(())
+                Ok(None)
             };
             vm.1.end(wait, || end, &vm.2);
             vm.is(Usage::Stopped, false);
@@ -2104,18 +2271,20 @@ mod tests {
     #[test]
     fn the_lock_stays_if_something_can_be_left() {
         let failed = Vm::new("failed");
-        let wait = |_| panic!("nothing depends on it");
+        let wait = |_, _| panic!("nothing depends on it");
         failed.1.end(wait, || End::Failed, &failed.2);
 
         let left = Vm::new("left");
-        let wait = |_| Err("I/O".into());
+        let wait = |_, _| Err("I/O".into());
         left.1.end(wait, || End::Stopped(None), &left.2);
 
         let locked = Vm::new("locked");
         let other = fs::File::open(locked.0.join("lock")).unwrap();
         other.lock().unwrap();
         let start = Instant::now();
-        locked.1.end(|_| Ok(()), || End::Stopped(None), &locked.2);
+        locked
+            .1
+            .end(|_, _| Ok(None), || End::Stopped(None), &locked.2);
         // Less than what a change waits without a deadline.
         assert!(start.elapsed() < limit(END_TIMEOUT) + Duration::from_secs(4));
 
@@ -2131,11 +2300,11 @@ mod tests {
         let in_end = Vm::new("end");
         let end = || panic!("a test");
         catch_unwind(AssertUnwindSafe(|| {
-            in_end.1.end(|_| Ok(()), end, &in_end.2);
+            in_end.1.end(|_, _| Ok(None), end, &in_end.2);
         }))
         .unwrap_err();
         let in_wait = Vm::new("wait");
-        let wait = |_| panic!("a test");
+        let wait = |_, _| panic!("a test");
         catch_unwind(AssertUnwindSafe(|| {
             in_wait.1.end(wait, || End::Stopped(None), &in_wait.2);
         }))

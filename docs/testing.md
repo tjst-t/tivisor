@@ -12,7 +12,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 10 minutes | |
 | `cargo test` | The same tests with the checks of a debug build, for example for forbidden system calls | 10 minutes | |
 | `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 2 hours | 16 GiB of memory, and `scripts/build-firmware.sh variables` |
-| `TEST_AS_ROOT=1 TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power scripts/test-on-kernel.sh 6.12` | The files with UEFI variables after a simulated loss of power. No VM uses them yet | 10 minutes | Nested virtualization, QEMU |
+| `TEST_AS_ROOT=1 TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power scripts/test-on-kernel.sh 6.12` | The files with UEFI variables after a simulated loss of power | 10 minutes | Nested virtualization, QEMU |
 | `scripts/tap-tests.sh` | Network interfaces of the host | some minutes | User namespaces, or `sudo` |
 | `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
 | `scripts/uapi-tests.sh` | The definitions for device assignment, which no VM uses yet | 1 minute | A C compiler, and the headers of Linux (package `linux-libc-dev`) |
@@ -51,10 +51,10 @@ Some tests take minutes, so `cargo test` shows them as ignored. This runs all of
 ```sh
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp
 scripts/long-tests.sh clock    # only one part, here the long tests in tests/clock.rs
-scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 15 minutes
+scripts/long-tests.sh variables    # the UEFI variables: the store, the messages, and Linux with both programs, about 30 minutes
 ```
 
-The steps `lib` and `uefi` also need the second image of the firmware, which no command can use yet:
+The steps `lib`, `uefi` and `variables` also need the second image of the firmware, for VMs that keep their UEFI variables:
 
 ```sh
 scripts/build-firmware.sh variables    # some minutes

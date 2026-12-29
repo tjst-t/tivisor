@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-use tivisor::firmware::info::{Info, check_without_variables};
+use tivisor::firmware::info::{Info, check_with_variables, check_without_variables};
 
 use super::{cannot_read, read_up_to};
 use crate::preparation::{ArgumentFile, descriptor_of};
@@ -151,6 +151,22 @@ impl InfoData {
             Ok(warning) => Ok(warning.map(describe)),
             Err(problem) => Err(describe(problem)),
         }
+    }
+
+    /// The same for a VM that keeps them. Its image has to be the right one, or the VM would only seem to
+    /// be protected, so there are no warnings.
+    pub(super) fn check_with_variables(&self, image: &[u8]) -> Result<(), String> {
+        let (path, data) = match self {
+            Self::Read { path, data } => (Some(path), Some(&**data)),
+            Self::Missing => (None, None),
+            Self::Unusable(reason) => return Err(reason.clone()),
+        };
+        check_with_variables(image, data)
+            .map(drop)
+            .map_err(|problem| match path {
+                Some(path) => format!("{path:?}: {problem}"),
+                None => problem.to_string(),
+            })
     }
 }
 

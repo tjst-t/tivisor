@@ -1,6 +1,47 @@
 # UEFI variables
 
-**No command can use this yet.** The VMs of today do not keep their UEFI variables: each start begins with those of the firmware image. This page is for the VMs that will have a store for them.
+**This is experimental.** Without the argument `--variables-with`, a VM does not keep its UEFI variables: each start begins with those of the firmware image. With it, another process, `tivisor-variables`, keeps them in a directory, the *store* of the VM. What is missing:
+
+- **There is no Secure Boot.** No command can set its keys yet, and the guest cannot enroll any.
+- **Such a VM cannot be saved or restored**, so nothing below about saved data applies to it yet.
+- `tivisor-variables` is not in the archive of a release, and the examples for systemd do not use it.
+- Only Linux guests were tested.
+
+## Start a VM that keeps its variables
+
+Both programs have to come from the same version of the source. Build them and the image of the firmware, which is another one than for other VMs:
+
+```sh
+cargo build --release
+scripts/build-firmware.sh variables      # writes .tmp/firmware/OVMF-variables.fd and .info
+```
+
+Create the store and the ownership record, once for each VM. The store has to be a directory that only its user can access:
+
+```sh
+mkdir -m 0700 store
+generation=$(tivisor-variables create store --template none)
+tivisor ownership create record --variables "$generation"
+```
+
+For each start, first start the process with the variables. It waits for the VM, serves only this one, and ends with it:
+
+```sh
+tivisor-variables serve store --socket variables.sock --peer-user "$(id -u)" &
+tivisor run \
+    --firmware .tmp/firmware/OVMF-variables.fd \
+    --variables-with socket=variables.sock \
+    --ownership record --ownership-claim continues \
+    --disk disk.raw --cpus 2 --memory-mib 2048
+```
+
+- **Use two users for a VM that you do not trust:** one for `tivisor`, and another one for `tivisor-variables` and the store. `--peer-user` is the number of the first one. With the same user, as above, TiVisor warns: a guest that has taken over `tivisor` can then also change the store.
+- `tivisor` waits up to 5 seconds for the socket. If `tivisor-variables` was killed, it leaves the file of the socket, and the next `serve` refuses to start. Remove the file then.
+- A program that starts both can also connect them itself: `--fd N` of `tivisor-variables` and `--variables-with fd=N` are the two ends of one socket pair (`SOCK_SEQPACKET`).
+- **If `tivisor-variables` ends or does not answer while the VM runs, the VM ends at once**, as after a power cut, with the exit code 3. A reset is not possible. Start both again. A change of a variable that the guest was told to be stored is still there.
+- Every change is written to the disk before the guest continues. So the store needs a file system that keeps its promise after `fsync`, and a slow one makes the guest wait. After 15 seconds, the VM ends.
+- **`BootOrder`:** a new order that the guest sets stays, but the firmware sorts it at each start: the disks of the command line come first, in that order. TiVisor cannot turn this off yet.
+- **Before you start the VM from an older copy of its disks, read [Start from the disks](#start-from-the-disks).** The store and the record are not a part of the disks.
 
 ## If TiVisor refuses to start a VM
 
@@ -44,8 +85,9 @@ Read from the top, and take the first line that is certainly true. **If you are 
 | **c** | The message says that the VM belongs to another host, or the record is lost | [Create a new record](#create-a-new-record), if the conditions there are true. If not, the last line |
 | **d** | The disks are the newest ones, but the VM has run after this record was written | The last line. Do not use any saved data that this record knows: the disks are newer than those |
 | **e** | You want to continue a saved VM, and its saved data fit to the disks | [Restore it](#restore-with-the-variables-of-the-save) |
-| **f** | There are no saved data that fit to the disks, or you give up what was in the memory of the guest | [Start it from its disks](#start-from-the-disks) |
-| **g** | Something else, you are not sure, or TiVisor still refuses after one of the other lines | Do nothing with the VM, and keep all copies. TiVisor has no command for this case yet: it cannot choose one of several stores, cannot put an old store back in use with newer disks if it does not accept it itself, and cannot create a new store without saved data |
+| **f** | No store of this VM is left, not even an older copy, or all of them are damaged. And there are no saved data that fit to the disks, or you give up what was in the memory of the guest | [Give the VM a new store](#give-the-vm-a-new-store). It loses its UEFI variables |
+| **g** | There are no saved data that fit to the disks, or you give up what was in the memory of the guest | [Start it from its disks](#start-from-the-disks) |
+| **h** | Something else, you are not sure, or TiVisor still refuses after one of the other lines | Do nothing with the VM, and keep all copies. This page has no steps for this case yet, for example for choosing one of several stores |
 
 ### Restore with the variables of the save
 
@@ -58,12 +100,26 @@ Use `tivisor restore` with `--ownership-claim rolled-back`. The UEFI variables, 
 
 ### Start from the disks
 
-Use `tivisor run` with `--ownership-claim rolled-back`. The guest starts as after a power failure. What was in its memory at a save is lost, and none of its saved data can be used with these disks after that.
+The guest starts as after a power failure. What was in its memory at a save is lost, and none of its saved data can be used with these disks after that.
+
+**If the disks are the newest ones, the store is the last one, and the record only refuses because of its `Last saved VM`,** use `tivisor run` with `--ownership-claim discards-saved`. It gives this saved VM up. TiVisor still refuses an older store then.
+
+**Otherwise,** use `tivisor run` with `--ownership-claim rolled-back`:
 
 - Use the store that belongs to these disks. If the newest store that is left is older, TiVisor accepts that one with this claim, if it is from the same store and the same owner number. The keys and the revocation list are then old too: install the updates of the dbx again. Do not set the disks back for that.
 - Never use the stores and the copies that you have not chosen again.
 
-**Use `rolled-back` for this one command only**, also after a restore, and never write it into anything that starts the VM by itself. It turns off the protection against old copies.
+**Use `rolled-back` and `discards-saved` for this one command only**, also after a restore, and never write them into anything that starts the VM by itself. `rolled-back` turns off the protection against old copies, and `discards-saved` gives up a saved VM.
+
+### Give the VM a new store
+
+**All UEFI variables of the VM are lost:** its boot order, names of boot loaders, settings of the firmware, and what programs in the guest have stored there. With a later version, also its keys and the revocation list (dbx). The disks stay as they are. If the boot loader of the guest is only at a place that a variable has named, and not at `\EFI\BOOT\BOOTX64.EFI`, the VM does not find it any more.
+
+1. Check once more that no store of this VM is left, on any host and in any backup. **After these steps, never use an old store or a copy of it again, even if somebody finds it later.** TiVisor refuses it then, because its first 32 digits are different.
+2. Create a store in an empty directory: `mkdir -m 0700 NEW`, then `tivisor-variables create NEW --template none`. It prints the generation.
+3. `tivisor ownership show DIR` prints the line `Revision`, for the record in `DIR`.
+4. `tivisor ownership set-variables DIR --revision REVISION --to GENERATION`, with the values from 3 and 2. If the record has a `Last saved VM`, this refuses. Add `--discard-saved` only if you give up what was in the memory of the guest: that saved VM can never be used again. If it says that the record was changed, find out who has done that before you try again.
+5. Start the VM with the new store. Use `--ownership-claim continues` if the disks are the newest ones. If they were set back, use `rolled-back`, for this one start only.
 
 ### Create a new record
 
