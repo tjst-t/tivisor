@@ -263,8 +263,9 @@ pub(crate) mod tests {
     /// The CPUID of a host that has everything that a guest sees in version 0.1.0, besides the vendor
     /// and the caches. The registers with features have the bits for exactly these.
     ///
-    /// **After a release, nobody may change these values:** the results for them are compared with those
-    /// of the release. For what a later version shows, add a line, or replace a 0.
+    /// **After a release, nobody may change these values or those of [`OLD_HOST`]:** the results for
+    /// them are compared with those of the release. Only add what a later version shows. If a guest of
+    /// the release could not be restored then, a test fails.
     const HOST: &[(u32, u32, [u32; 4])] = &[
         (0x1, 0, [0x000a_0f11, 0xffff_ffff, 0xfffa_320b, 0x1f8b_fbff]),
         (0x2, 0, [0x00fe_ff01, 0xf0, 0x11, 0x22]),
@@ -334,7 +335,29 @@ pub(crate) mod tests {
         (0x8000_0022, 0, [0x1, 0xf, 0x0, 0x0]),
     ];
 
-    fn host(vendor: &[u8; 12]) -> CpuId {
+    /// Where a host with fewer features differs from [`HOST`]. It shows what TiVisor adds itself, and
+    /// what it does if something is missing.
+    const OLD_HOST: &[(u32, u32, [u32; 4])] = &[
+        // Without the hypervisor, the TSC deadline timer and several threads, which TiVisor decides.
+        (0x1, 0, [0x000a_0f11, 0xffff_ffff, 0x7efa_320b, 0x0f8b_fbff]),
+        // Without the bits that a restored guest must find as they were.
+        (0x7, 0, [0x9, 0xfdbf_4fbb, 0x1b41_5f7f, 0xbc81_451c]),
+        // The frequency is not known.
+        (0x15, 0, [0x2, 0xa8, 0x0, 0x0]),
+        // Without 1 GiB pages, and the bit for several threads of AMD.
+        (
+            0x8000_0001,
+            0,
+            [0x00a2_0f12, 0x2000_0000, 0x00e3_09f1, 0xebd3_fbff],
+        ),
+        // KVM can map less than the CPU has.
+        (0x8000_0008, 0, [0x0030_3034, 0x770f_d205, 0xffff_ffff, 0x0]),
+        (0x8000_0021, 0, [0x7898_8d64, 0x0, 0x6, 0x0]),
+    ];
+    /// These leaves are missing there. The highest basic one is 0x15.
+    const NOT_ON_OLD_HOST: &[u32] = &[0x16, 0x24];
+
+    fn host(vendor: &[u8; 12], is_old: bool) -> CpuId {
         let entry = |function, index, [eax, ebx, ecx, edx]: [u32; 4]| {
             let has_index = matches!(function, 0x4 | 0x7 | 0xb | 0xd | 0x24 | 0x8000_001d);
             kvm_cpuid_entry2 {
@@ -349,27 +372,42 @@ pub(crate) mod tests {
             }
         };
         let mut leaves = vec![kvm_cpuid_entry2 {
-            eax: 0x24,
+            eax: if is_old { 0x15 } else { 0x24 },
             ..vendor_leaf(vendor)
         }];
         // Data, instructions, level 2, level 3, and the end.
         for (index, kind) in (0..).zip([0x121, 0x122, 0x143, 0x163, 0]) {
             let eax = if kind == 0 { 0 } else { 0xfc00_0000 | kind };
             for leaf in [0x4, 0x8000_001d] {
+                // On the old host, 4 threads share each cache, and there are 8 cores.
+                let sharing = if is_old && kind != 0 {
+                    3 << 14 | 7 << 26
+                } else {
+                    0
+                };
+                let eax = if is_old { kind | sharing } else { eax };
                 leaves.push(entry(leaf, index, [eax, 0x01c0_003f, 0x3f + index, index]));
             }
         }
-        leaves.extend(
-            HOST.iter()
-                .map(|&(leaf, index, values)| entry(leaf, index, values)),
-        );
+        for &(leaf, index, values) in HOST {
+            if is_old && NOT_ON_OLD_HOST.contains(&leaf) {
+                continue;
+            }
+            let mut others = OLD_HOST.iter().filter(|_| is_old);
+            let other = others.find(|(l, i, _)| (*l, *i) == (leaf, index));
+            leaves.push(entry(
+                leaf,
+                index,
+                other.map_or(values, |(_, _, other)| *other),
+            ));
+        }
         CpuId::from_entries(&leaves).unwrap()
     }
 
     /// Without this, nothing would notice that a restored VM finds another value.
     #[test]
     fn the_host_has_all_that_guests_see() {
-        let host = host(b"GenuineIntel");
+        let host = host(b"GenuineIntel", false);
         for (function, index, shown) in shown(false) {
             let mut found = [0; 4];
             for e in host.as_slice() {
@@ -379,38 +417,69 @@ pub(crate) mod tests {
                 }
             }
             for i in 0..4 {
+                let (found, shown) = (found[i] & shown[i], shown[i]);
+                let is_right = match shown {
+                    0 => true,
+                    // A value, and not features.
+                    u32::MAX => found != 0,
+                    _ => found == shown,
+                };
                 assert!(
-                    shown[i] == 0 || found[i] & shown[i] != 0,
-                    "add leaf {function:#x} {index:?}, register {i}, to HOST"
+                    is_right,
+                    "add {shown:#010x} of leaf {function:#x} {index:?}, register {i}, to HOST"
                 );
             }
         }
     }
 
-    /// The CPUID that a guest gets on [`HOST`]. A restored VM has to have the same.
+    /// The CPUID that guests get on [`HOST`] and [`OLD_HOST`]. A restored VM has to be offered the same,
+    /// or more where this does no harm.
+    ///
+    /// Each line has the name of a case, a comma and one leaf. Cases can be added after a release, but
+    /// none may be removed or get another name.
     pub(crate) fn calculated() -> Vec<String> {
+        let one = (Topology::one_package(1), 0);
+        let several = (Topology::new(2, 3, 2), 11);
+        let most = (Topology::one_package(255), 254);
         let mut lines = Vec::new();
-        for vendor in [b"GenuineIntel", b"AuthenticAMD"] {
-            let supported = host(vendor);
-            for (topology, vcpu) in [
-                (Topology::one_package(1), 0),
-                (Topology::new(2, 3, 2), 11),
-                (Topology::one_package(255), 254),
+        for (vendor, is_old) in [
+            (b"GenuineIntel", false),
+            (b"AuthenticAMD", false),
+            (b"GenuineIntel", true),
+            (b"AuthenticAMD", true),
+        ] {
+            let supported = host(vendor, is_old);
+            let vendor = std::str::from_utf8(vendor).unwrap();
+            let host = if is_old { "old host" } else { "new host" };
+            for (start, map, topologies) in [
+                (
+                    "UEFI",
+                    AddressMap::uefi(1 << 30, 46),
+                    &[one, several, most][..],
+                ),
+                // Only the widths of the addresses are different.
+                (
+                    "direct boot",
+                    AddressMap::direct_boot(1 << 30, 46),
+                    &[several],
+                ),
             ] {
-                let id = topology.apic_id(vcpu);
-                let mut cpuid = for_vcpu(&supported, id, &topology, true).unwrap();
-                tell_uefi_address_bits(&mut cpuid);
-                let vendor = std::str::from_utf8(vendor).unwrap();
-                let vcpus = topology.vcpus();
-                for e in cpuid.as_slice() {
-                    let registers = [e.eax, e.ebx, e.ecx, e.edx].map(|r| format!("{r:08x}"));
-                    lines.push(format!(
-                        "{vendor}, vCPU {vcpu} of {vcpus}, {:#010x}.{}: {} (flags {})",
-                        e.function,
-                        e.index,
-                        registers.join(" "),
-                        e.flags
-                    ));
+                let map = map.unwrap();
+                for &(topology, vcpu) in topologies {
+                    let id = topology.apic_id(vcpu);
+                    let cpuid =
+                        crate::vm::new_cpuid(&supported, true, id, &topology, &map).unwrap();
+                    let vcpus = topology.vcpus();
+                    for e in cpuid.as_slice() {
+                        let registers = [e.eax, e.ebx, e.ecx, e.edx].map(|r| format!("{r:08x}"));
+                        lines.push(format!(
+                            "{vendor}, {host}, {start}, vCPU {vcpu} of {vcpus}, {:#010x}.{}: {} (flags {})",
+                            e.function,
+                            e.index,
+                            registers.join(" "),
+                            e.flags
+                        ));
+                    }
                 }
             }
         }

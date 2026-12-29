@@ -65,8 +65,13 @@ series() {
 }
 # Without release candidates, whose VMs no version has to restore.
 earlier=$(git tag --list 'v0.*' | sed -n 's/^v\(0\.[0-9]*\.[0-9]*\)$/\1/p' | grep -Fxv "$version" || true)
-[ -n "$earlier$draft" ] || [ "${version%%-*}" = 0.1.0 ] ||
-    fail "there is no tag of an earlier release, so nothing would be compared. Run git fetch --tags"
+if [ -z "$draft" ] && [ "${version%%-*}" != 0.1.0 ]; then
+    before=$(($(series "$version") - 1))
+    # The first series has none before it.
+    [ "$before" -gt 0 ] || before=1
+    echo "$earlier" | grep -q "^0\.$before\." ||
+        fail "there is no tag of a release 0.$before, so its files would not be compared. Run git fetch --tags"
+fi
 for release in $([ -n "$draft" ] || { echo "$earlier" && ls "$formats"; } | sort -u); do
     case $release in
     current | "$version") continue ;;

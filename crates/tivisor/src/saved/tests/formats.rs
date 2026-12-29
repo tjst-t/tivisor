@@ -21,8 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{env, fs};
 
+use kvm_bindings::{CpuId, kvm_cpuid_entry2};
+
 use super::*;
 use crate::address_map::AddressMap;
+use crate::cpuid::check_saved;
 use crate::firmware::{self, Firmware};
 use crate::host::Host;
 use crate::machine::{BootSource, Config, Machine, VmState};
@@ -61,8 +64,8 @@ const RENAMED: &[(&str, &str)] = &[];
 struct RemovedMachine {
     /// Its title in the files of the releases, such as `machine 1 of version 3`.
     title: &'static str,
-    /// The release whose changelog has announced this. It has to be of an earlier series than
-    /// `removed`, so that users can start their VMs again before they update.
+    /// The release whose changelog has announced this, with the same words as in `title`. It has to be
+    /// of an earlier series than `removed`, so that users can start their VMs again before they update.
     announced: &'static str,
     /// The first version without it.
     removed: &'static str,
@@ -592,51 +595,47 @@ fn conflicts_of_bytes(name: &str, old: &[u8], new: &[u8]) -> Vec<String> {
     found
 }
 
-/// Why the VMs of the version `old` would be refused, from the lines of
-/// [`calculated`](crate::cpuid::tests::calculated). A register or a whole leaf can be new there, if a
-/// VM without it can still be restored.
-fn calculated_conflicts(old: &[String], new: &[String]) -> Vec<String> {
-    let parse = |lines: &[String]| -> BTreeMap<String, ([u32; 4], String)> {
-        let lines = lines.iter().map(|line| {
-            let (leaf, values) = line.split_once(": ").unwrap();
-            let (values, flags) = values.split_once(" (").unwrap();
-            let mut values = values.split(' ');
-            let registers = [(); 4].map(|()| values.next().unwrap());
-            let registers = registers.map(|value| u32::from_str_radix(value, 16).unwrap());
-            (leaf.into(), (registers, flags.into()))
-        });
-        lines.collect()
-    };
-    let (old, new) = (parse(old), parse(new));
-    let leaves: BTreeSet<_> = old.keys().chain(new.keys()).collect();
-    let is_harmless = |leaf: &str| {
-        let (before, now) = (old.get(leaf), new.get(leaf));
-        let Some((registers, flags)) = now else {
-            return false;
-        };
-        let (_, number) = leaf.rsplit_once(" 0x").unwrap();
+/// The CPUID of each case in the lines of [`calculated`](crate::cpuid::tests::calculated).
+fn parse_calculated(lines: &[String]) -> BTreeMap<&str, CpuId> {
+    let mut cases: BTreeMap<&str, Vec<kvm_cpuid_entry2>> = BTreeMap::new();
+    for line in lines {
+        let (case, leaf) = line.rsplit_once(", 0x").unwrap();
+        let (number, values) = leaf.split_once(": ").unwrap();
         let (function, index) = number.split_once('.').unwrap();
-        let function = u32::from_str_radix(function, 16).unwrap();
-        let (more, is_optional) = crate::cpuid::may_grow(function, index.parse().unwrap());
-        let Some((before, old_flags)) = before else {
-            return is_optional || (0..4).all(|i| registers[i] & !more[i] == 0);
-        };
-        let fits = |i: usize| {
-            before[i] == registers[i] || (before[i] == 0 && registers[i] & !more[i] == 0)
-        };
-        flags == old_flags && (0..4).all(fits)
-    };
-    let changed = leaves.into_iter().filter(|leaf| !is_harmless(leaf));
-    let text = |value: Option<&([u32; 4], String)>| match value {
-        Some((registers, flags)) => format!("{registers:08x?} ({flags}"),
-        None => "nothing".into(),
-    };
-    changed
-        .map(|leaf| {
-            let [old, new] = [&old, &new].map(|all| text(all.get(leaf)));
-            format!("  - {leaf}: {old} has become {new}")
-        })
+        let (registers, flags) = values.split_once(" (flags ").unwrap();
+        let hex = |text| u32::from_str_radix(text, 16).unwrap();
+        let mut registers = registers.split(' ').map(hex);
+        let [eax, ebx, ecx, edx] = [(); 4].map(|()| registers.next().unwrap());
+        cases.entry(case).or_default().push(kvm_cpuid_entry2 {
+            function: hex(function),
+            index: index.parse().unwrap(),
+            flags: flags.trim_end_matches(')').parse().unwrap(),
+            eax,
+            ebx,
+            ecx,
+            edx,
+            ..Default::default()
+        });
+    }
+    let cases = cases.into_iter();
+    cases
+        .map(|(case, leaves)| (case, CpuId::from_entries(&leaves).unwrap()))
         .collect()
+}
+
+/// Why the VMs of the version `old` would be refused, from the lines of
+/// [`calculated`](crate::cpuid::tests::calculated). This is what a restore checks.
+fn calculated_conflicts(old: &[String], new: &[String]) -> Vec<String> {
+    let new = parse_calculated(new);
+    let old = parse_calculated(old).into_iter();
+    let conflict = |(case, saved): (&str, CpuId)| {
+        let Some(host) = new.get(case) else {
+            return Some(format!("  - {case}: this case is gone"));
+        };
+        let error = check_saved(&saved, host).err()?;
+        Some(format!("  - {case}: {error}"))
+    };
+    old.filter_map(conflict).collect()
 }
 
 /// What a line is about: a type or a device.
@@ -983,33 +982,49 @@ fn conflicts_with_a_release_are_found() {
     });
     assert!(found[0].contains("is not optional any more"), "{found:?}");
     assert_eq!(with(CPUID, &|_, lines| lines.clear()).len(), 1);
-    let found = with(CALCULATED, &|_, lines| drop(lines.pop()));
-    assert!(found[0].ends_with("has become nothing"), "{found:?}");
 
-    // One leaf before and after.
+    // The CPUID of one vCPU, of which one leaf changes.
     let calculated = |leaf: &str, old: &str, new: &str| {
-        let line = |values: &str| match values {
-            "" => Vec::new(),
-            _ => vec![format!("AuthenticAMD, vCPU 0 of 1, {leaf}: {values})")],
+        let lines = |values: &str| {
+            let mut leaves = vec![
+                String::from("0x00000000.0: 00000024 00000001 00000002 00000003 (flags 0)"),
+                String::from("0x80000000.0: 80000022 00000001 00000002 00000003 (flags 0)"),
+            ];
+            if !values.is_empty() {
+                leaves.push(format!("{leaf}: {values})"));
+            }
+            let lines = leaves
+                .iter()
+                .map(|leaf| format!("AuthenticAMD, vCPU 0 of 1, {leaf}"));
+            lines.collect::<Vec<_>>()
         };
-        calculated_conflicts(&line(old), &line(new)).len()
+        calculated_conflicts(&lines(old), &lines(new)).len()
     };
     let zero = "00000000 00000000 00000000 00000000 (flags 1";
     let one = "00000000 00000000 00000001 00000000 (flags 1";
     let two = "00000000 00000000 00000003 00000000 (flags 1";
     let other_flags = "00000000 00000000 00000001 00000000 (flags 0";
-    // Features can be new, but no features may be replaced or lost.
+    // Features can be new, but no features may be lost.
     let features = "0x00000007.1";
-    assert_eq!(calculated(features, "", one), 0);
-    assert_eq!(calculated(features, zero, one), 0);
-    for (old, new) in [(one, two), (one, zero), (one, ""), (one, other_flags)] {
+    for (old, new) in [("", one), (zero, one), (one, two)] {
+        assert_eq!(calculated(features, old, new), 0, "{old} {new}");
+    }
+    for (old, new) in [(two, one), (one, zero), (one, ""), (one, other_flags)] {
         assert_eq!(calculated(features, old, new), 1, "{old} {new}");
     }
     // A leaf that can be missing, but only as a whole. Then one that has to be equal.
     assert_eq!(calculated("0x0000000d.10", "", one), 0);
-    assert_eq!(calculated("0x0000000d.10", zero, one), 1);
+    assert_eq!(calculated("0x0000000d.10", one, two), 1);
     assert_eq!(calculated("0x0000001f.0", "", one), 1);
     assert_eq!(calculated("0x80000006.0", one, zero), 1);
+    // Another case can be new, but none can go.
+    let case = "AuthenticAMD, new host, UEFI, vCPU 0 of 1";
+    let without = |lines: &mut Vec<String>| lines.retain(|line| !line.starts_with(case));
+    let found = with(CALCULATED, &|_, lines| without(lines));
+    assert!(found[0].ends_with("this case is gone"), "{found:?}");
+    let mut before = old.clone();
+    without(&mut before.get_mut(CALCULATED).unwrap().1);
+    assert_eq!(conflicts(&before, &old), [""; 0]);
 
     let change_line = |title: &str, start: &str, change: &dyn Fn(&str) -> String| {
         with(title, &|version, lines| {
@@ -1132,7 +1147,12 @@ fn series(version: &str) -> u32 {
 }
 
 /// Why this list of removed machines is not allowed in the version `this`.
-fn wrong_removals(removed: &[RemovedMachine], now: &Description, this: &str) -> Vec<String> {
+fn wrong_removals(
+    removed: &[RemovedMachine],
+    now: &Description,
+    this: &str,
+    changelog: &str,
+) -> Vec<String> {
     let mut found = Vec::new();
     for machine in removed {
         let title = machine.title;
@@ -1142,6 +1162,14 @@ fn wrong_removals(removed: &[RemovedMachine], now: &Description, this: &str) -> 
         if series(machine.announced) >= series(machine.removed) {
             found.push(format!(
                 "the removal of [{title}] was not announced in the series before"
+            ));
+        }
+        let mut sections = changelog.split("\n## ");
+        let announced = sections.find(|s| s.split_whitespace().next() == Some(machine.announced));
+        if !announced.is_some_and(|section| section.contains(title)) {
+            found.push(format!(
+                "the changelog of {} does not contain {title:?}",
+                machine.announced
             ));
         }
         if series(machine.removed) > series(this) {
@@ -1156,7 +1184,12 @@ fn wrong_removals(removed: &[RemovedMachine], now: &Description, this: &str) -> 
 fn removed_machines_were_announced() {
     let now = describe();
     let this = env!("CARGO_PKG_VERSION");
-    assert_eq!(wrong_removals(REMOVED_MACHINES, &now, this), [""; 0]);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+    assert_eq!(
+        wrong_removals(REMOVED_MACHINES, &now, this, &changelog),
+        [""; 0]
+    );
 
     let title = "machine 1 of version 3";
     let machine = |announced, removed| RemovedMachine {
@@ -1169,16 +1202,25 @@ fn removed_machines_were_announced() {
     assert_eq!(conflicts(&now, &without, &[]).len(), 1);
     let right = [machine("0.2.3", "0.3.0")];
     assert_eq!(conflicts(&now, &without, &right), [""; 0]);
-    assert_eq!(wrong_removals(&right, &without, "0.3.0"), [""; 0]);
-    assert_eq!(wrong_removals(&right, &without, "0.4.1"), [""; 0]);
+    let changelog = format!(
+        "# Changelog\n\n## 0.4.0 (2027-03-01)\n\n- {title}\n\n## 0.3.0 (2027-02-01)\n\n- {title}\n\n\
+         ## 0.2.3 (2027-01-02)\n\n- The next series removes {title}.\n\n## 0.2.2 (2027-01-01)\n"
+    );
+    let wrong =
+        |machine, description, this| wrong_removals(&[machine], description, this, &changelog);
+    assert_eq!(wrong(right[0], &without, "0.3.0"), [""; 0]);
+    assert_eq!(wrong(right[0], &without, "0.4.1"), [""; 0]);
     for (machine, description, this) in [
-        // It is still there, no announcement in time, and too early.
+        // It is still there, no announcement in time, not in the changelog, and too early.
         (right[0], &now, "0.3.0"),
         (machine("0.3.0", "0.3.1"), &without, "0.3.1"),
         (machine("0.4.0", "0.3.0"), &without, "0.4.0"),
+        (machine("0.2.2", "0.3.0"), &without, "0.3.0"),
+        (machine("0.2.4", "0.3.0"), &without, "0.3.0"),
         (right[0], &without, "0.2.9"),
     ] {
-        assert_eq!(wrong_removals(&[machine], description, this).len(), 1);
+        let found = wrong(machine, description, this);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 }
 

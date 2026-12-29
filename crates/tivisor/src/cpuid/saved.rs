@@ -433,6 +433,88 @@ mod tests {
         }
     }
 
+    /// The tests that compare with releases use [`rules`], so they do not notice that a rule accepts more
+    /// than before. The guest would then have something that its new host does not have.
+    #[test]
+    fn no_rule_accepts_more_than_intended() {
+        const ALL: u32 = u32::MAX;
+        // Leaf, subleaf, register, bits that the guest may have lacked, and bits that do not count.
+        let expected = [
+            (0x0, 0, 0, ALL, 0),
+            (0x1, 0, 2, ALL, 1 << 27),
+            (0x1, 0, 3, !(1 << 28), 0),
+            (0x7, 0, 0, ALL, 0),
+            (0x7, 0, 1, !(1 << 6 | 1 << 13), 0),
+            (0x7, 0, 2, ALL, 1 << 4),
+            (0x7, 0, 3, ALL, 0),
+            (0xd, 0, 0, ALL, 0),
+            (0xd, 0, 1, ALL, ALL),
+            (0xd, 0, 2, ALL, 0),
+            (0xd, 0, 3, ALL, 0),
+            (0xd, 1, 0, ALL, 0),
+            (0xd, 1, 1, ALL, ALL),
+            (0xd, 1, 2, ALL, 0),
+            (0xd, 1, 3, ALL, 0),
+            (0x4000_0000, 0, 0, ALL, 0),
+            (0x8000_0000, 0, 0, ALL, 0),
+            (0x8000_0001, 0, 2, !(1 << 1), 0),
+            (0x8000_0001, 0, 3, ALL, 0),
+            (0x8000_0008, 0, 0, 0x00ff_ffff, 0x00ff_0000),
+            (0x8000_0008, 0, 1, ALL, 0),
+            (0x8000_0021, 0, 0, !(1 << 0 | 1 << 1 | 1 << 9 | 1 << 14), 0),
+            (0x8000_0021, 0, 1, ALL, 0),
+            (0x8000_0021, 0, 2, ALL, 0),
+            (0x8000_0021, 0, 3, ALL, 0),
+        ];
+        let only_features = [
+            (0x6, 0),
+            (0x7, 1),
+            (0x7, 2),
+            (0x4000_0001, 0),
+            (0x8000_0007, 0),
+        ];
+        let optional = [(0xa, 0), (0x15, 0), (0x16, 0), (0x24, 0), (0x8000_0022, 0)];
+        let leaves = crate::cpuid::shown(false).into_iter();
+        let leaves = leaves.flat_map(|(leaf, index, _)| {
+            let indexes = index.map_or(0..4, |index| index..index + 1);
+            indexes.map(move |index| (leaf, index))
+        });
+        // The leaves that are calculated, and one that nobody knows.
+        let others = [0xb, 0x1f, 0x8000_0026, 0x1234].map(|leaf| (leaf, 0));
+        let components = (2..32).map(|index| (0xd, index));
+        for (leaf, index) in leaves.chain(others).chain(components) {
+            if index > 0 && !matches!(leaf, 0x4 | 0x7 | 0xb | 0xd | 0x24 | 0x8000_001d) {
+                continue;
+            }
+            let is_component = leaf == 0xd && index >= 2;
+            assert_eq!(
+                is_optional(leaf, index),
+                is_component || optional.contains(&(leaf, index)),
+                "{leaf:#x}.{index}"
+            );
+            for register in 0..4 {
+                let mut lines = expected.iter();
+                let line = lines.find(|(l, i, r, ..)| (*l, *i, *r) == (leaf, index, register));
+                let all = if only_features.contains(&(leaf, index)) {
+                    ALL
+                } else {
+                    0
+                };
+                let expected = line.map_or((all, 0), |(.., fewer, any)| (*fewer, *any));
+                let rule = rules(leaf, index)[register];
+                let bits = |accepts: &dyn Fn(u32) -> bool| {
+                    let bits = (0..32).map(|bit| 1 << bit).filter(|bit| accepts(*bit));
+                    bits.fold(0, |all, bit| all | bit)
+                };
+                let found = (
+                    bits(&|bit| rule.accepts(0, bit)),
+                    bits(&|bit| rule.accepts(bit, 0)),
+                );
+                assert_eq!(found, expected, "{leaf:#x}.{index}, register {register}");
+            }
+        }
+    }
+
     /// A single 0 can have a meaning: in EBX of leaf 0xA, it is that all events exist.
     #[test]
     fn a_feature_with_its_own_leaf_is_missing_only_as_a_whole() {

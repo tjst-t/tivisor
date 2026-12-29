@@ -248,14 +248,10 @@ impl Offer {
 
     /// The CPUID of a new vCPU in a VM with this layout.
     fn cpuid(&self, id: u32, topology: &Topology, map: &AddressMap) -> Result<CpuId, VmError> {
-        let cpuid = cpuid::for_vcpu(&self.supported_cpuid, id, topology, self.tsc_deadline);
-        let mut cpuid = cpuid
+        let cpuid = new_cpuid(&self.supported_cpuid, self.tsc_deadline, id, topology, map);
+        cpuid
             .ok_or(kvm_ioctls::Error::new(libc::E2BIG))
-            .map_err(kvm_error("build the CPUID"))?;
-        if map.firmware().is_some() {
-            cpuid::tell_uefi_address_bits(&mut cpuid);
-        }
-        Ok(cpuid)
+            .map_err(kvm_error("build the CPUID"))
     }
 
     /// Checks everything in the configuration of a saved VM that depends on this host.
@@ -285,6 +281,23 @@ impl Offer {
         }
         Ok(())
     }
+}
+
+/// The CPUID of a new vCPU on a host that supports this. `None` if it has too many entries.
+///
+/// The tests compare its results with those of earlier releases, because a restored VM needs the same.
+pub(crate) fn new_cpuid(
+    supported: &CpuId,
+    tsc_deadline: bool,
+    id: u32,
+    topology: &Topology,
+    map: &AddressMap,
+) -> Option<CpuId> {
+    let mut cpuid = cpuid::for_vcpu(supported, id, topology, tsc_deadline)?;
+    if map.firmware().is_some() {
+        cpuid::tell_uefi_address_bits(&mut cpuid);
+    }
+    Some(cpuid)
 }
 
 /// Checks that a guest with this CPUID can use all RAM and BARs.

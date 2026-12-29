@@ -1479,6 +1479,7 @@ def console(name):
 def update(vm, shell, good):
     """Another version refuses the saved VM, and the documented way back."""
     good(SAVE, "the VM vm1 is saved, and its service has ended")
+    others = set(vm.directory.glob("old-*-restored"))
     kept = Path("/usr/local/lib/tivisor-before-update")
     part = Path(f"{kept}.part")
     old = Path(TIVISOR).read_bytes()
@@ -1514,7 +1515,8 @@ def update(vm, shell, good):
     good(CONTINUE, "the saved VM is back")
     # As at the end of the update.
     shutil.rmtree(kept)
-    for path in vm.directory.glob("old-*-restored"):
+    # The tests after this one count those that were there before.
+    for path in set(vm.directory.glob("old-*-restored")) - others:
         path.rename(STATE / f"update-{path.name}")
 
 

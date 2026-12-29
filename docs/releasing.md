@@ -8,7 +8,7 @@ This page is for maintainers.
 - Before 1.0, each release is `0.N.0` if something changes for users, and `0.N.M` if it only corrects defects. [The changelog](../CHANGELOG.md) names every change for which users have to do something.
 - **Saved VMs:** every version 0.N and 0.(N+1) can restore what a version 0.N has saved that was released before it. The dates in the changelog show the order, so each section needs its date. [Chapter 1.3 of the format](spec/01-vm-execution/04-saved-state.md) (Japanese) has the whole promise and what follows from it.
 - A release `0.N.M` keeps the formats and the types of machines as they are. If that is not possible, for example to correct a security defect, the changelog says so at the top of its section. The promise still holds.
-- Before a type of machine is removed, the changelog of the series before announces it. A test asks for the version of the announcement.
+- Before a type of machine is removed, the changelog of the series before announces it, with the words of the test, such as `machine 1 of version 3`. The test `removed_machines_were_announced` looks for them.
 
 ## The files of a release
 
