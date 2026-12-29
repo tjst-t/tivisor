@@ -13,16 +13,13 @@
 //! **Neither the guest nor the other process is trusted.** If the connection fails, the guest gets no
 //! answer, and the VM has to end: with an error, the firmware could go on without protection.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the machine will use it (#343)")
-)]
 mod device;
 mod request;
 mod thread;
 
+pub(crate) use device::{VariableDevice, Waited};
 pub(crate) use thread::add_calls;
 pub use thread::{CallError, Notice, Variables, VariablesFault};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

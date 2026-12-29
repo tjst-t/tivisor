@@ -628,6 +628,8 @@ impl BootFiles {
             Self::Firmware(file) => BootSource::Firmware(Firmware {
                 image: read_firmware(file, inherited)?.into(),
                 boot_order: disk_slots.into_iter().map(PciSlot::from).collect(),
+                // #344 connects them.
+                variables: None,
             }),
             Self::SavedFirmware => BootSource::SavedFirmware,
         })
@@ -937,6 +939,9 @@ fn report_events(messages: Output, failure_timeout: Duration) -> impl FnMut(u64,
             // This one ends the VM.
             Event::BarNotRemoved { .. } => {
                 format!("error: {}", warning_text(&event).unwrap_or_default())
+            }
+            Event::VariablesFailed { error } => {
+                format!("error: the UEFI variables have failed, so the VM ends: {error}")
             }
             // Every other event needs a text. If somebody forgets that, the user still learns it.
             event => {

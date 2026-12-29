@@ -494,6 +494,7 @@ fn linux_from_firmware_keeps_its_connections() {
     let firmware = BootSource::Firmware(Firmware {
         image: uefi::firmware().into(),
         boot_order: vec![DISK_SLOT.into()],
+        variables: None,
     });
     let mut nic = nic_of(Arc::clone(&client_file), 2);
     let mut client = Prepared::with_boot(firmware, add_devices(&nic))
@@ -531,6 +532,7 @@ fn firmware_does_not_use_the_network() {
         let boot = BootSource::Firmware(Firmware {
             image: uefi::firmware().into(),
             boot_order,
+            variables: None,
         });
         let topology = Topology::one_package(2);
         let mut config = Config::new(topology, 256 << 20, boot, Duration::ZERO);

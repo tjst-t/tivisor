@@ -14,6 +14,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
+use tivisor_common::variables::{Fault, Reply, Request};
 
 use crate::address_map::{AddressMap, LayoutError, ram_before_changes};
 use crate::bars::{self, BarId, BarsDoNotFit};
@@ -42,6 +43,7 @@ use crate::serial::{self, Serial, SerialInput};
 use crate::smbios::SystemIdentity;
 use crate::stop::REPEAT;
 use crate::topology::Topology;
+use crate::uefi_variables::{CallError, Notice, Variables, VariablesFault};
 use crate::vcpu::{ExitReason, Vcpu};
 use crate::vcpu_state;
 use crate::vcpu_threads::{
@@ -162,15 +164,29 @@ impl Start {
     fn address_map_with(&self, ram: u64, bits: u32) -> Result<AddressMap, LayoutError> {
         match self {
             Self::Kernel(_) => AddressMap::direct_boot(ram, bits),
+            Self::Firmware(firmware) if firmware.variables.is_some() => {
+                AddressMap::uefi_with_variables(ram, bits)
+            }
             Self::Firmware(_) => AddressMap::uefi(ram, bits),
         }
     }
 
-    /// How a VM with this start is saved.
-    fn saved_as(&self) -> MachineVersion {
+    /// How a VM with this start is saved. `None` if that is not possible yet.
+    fn saved_as(&self) -> Option<MachineVersion> {
         match self {
-            Self::Kernel(_) => MachineVersion::DirectBoot3,
-            Self::Firmware(_) => MachineVersion::Uefi1,
+            Self::Kernel(_) => Some(MachineVersion::DirectBoot3),
+            Self::Firmware(firmware) => firmware
+                .variables
+                .is_none()
+                .then_some(MachineVersion::Uefi1),
+        }
+    }
+
+    /// The connection to the process that keeps the UEFI variables.
+    fn variables(&self) -> Option<&Variables> {
+        match self {
+            Self::Kernel(_) => None,
+            Self::Firmware(firmware) => firmware.variables.as_ref(),
         }
     }
 
@@ -393,6 +409,13 @@ pub enum MachineError {
     Failed(Vec<Failure>),
     /// The host kernel refused to remove a BAR. An event has told which one.
     BarNotRemoved,
+    /// The UEFI variables cannot be used any more, so no VM may run ([`Firmware::variables`]).
+    /// [`Machine::run`] returns this at once, whatever [`Config::failure_timeout`] is, because a reset
+    /// would need them too.
+    VariablesFailed(VariablesFault),
+    /// The firmware does not use the device for the UEFI variables. Its image is not of the kind that
+    /// [`Firmware::variables`] needs.
+    FirmwareWithoutVariables,
     /// The vCPUs did not end in time. Some of their threads still exist. This is also the
     /// error if others have failed, which it tells, and if the guest asked for a reset or
     /// turned its power off.
@@ -449,6 +472,14 @@ impl fmt::Display for MachineError {
                 Ok(())
             }
             Self::BarNotRemoved => write!(f, "the host refused to remove a BAR"),
+            Self::VariablesFailed(e) => {
+                write!(f, "the UEFI variables cannot be used any more: {e}")
+            }
+            Self::FirmwareWithoutVariables => write!(
+                f,
+                "the firmware does not use the device for the UEFI variables, so it would not keep them; \
+                 this needs an image that was built for it"
+            ),
             Self::NotEnded(e) => write!(f, "cannot end the VM: {e}"),
             Self::IoNotFinished { slots } => write!(
                 f,
@@ -471,6 +502,7 @@ impl Error for MachineError {
             Self::Device(e) => Some(&**e),
             Self::Failed(failures) => failures.first().map(|e| e as _),
             Self::NotEnded(e) => Some(e),
+            Self::VariablesFailed(e) => Some(e),
             Self::Clocks(e) => Some(e),
             Self::NotRestored(e) => Some(e),
             Self::BootOrder { .. }
@@ -480,6 +512,7 @@ impl Error for MachineError {
             | Self::OtherRam { .. }
             | Self::SavedVmIsGone
             | Self::BarNotRemoved
+            | Self::FirmwareWithoutVariables
             | Self::IoNotFinished { .. }
             | Self::StillInUse => None,
         }
@@ -568,6 +601,9 @@ pub struct MachineStatus {
     pub vcpus: Vec<VcpuThread>,
     /// Whether each device works, with its PCI slot. Empty if [`Self::vcpus`] is.
     pub devices: Vec<(PciSlot, Health)>,
+    /// Whether the UEFI variables can be used, if another process keeps them
+    /// ([`Firmware::variables`]). It is never [`Health::Waits`].
+    pub variables: Option<Health>,
     /// The resets until now.
     pub resets: ResetStatistics,
     /// Why the VM has failed, is about to, or has ended.
@@ -694,6 +730,14 @@ impl Stage {
         }
     }
 
+    /// To send events while no VM runs.
+    fn limits(&mut self) -> Option<&mut Limits> {
+        match self {
+            Self::Built(built) => Some(&mut built.kept.limits),
+            other => other.kept().map(|kept| &mut kept.limits),
+        }
+    }
+
     /// Frees a VM that has not run. This can take long.
     fn drop_built(&mut self) {
         match std::mem::replace(self, Self::InUse) {
@@ -794,7 +838,14 @@ impl Progress {
         match self.ending.control()? {
             ControlEnd::PoweredOff => Some(Ok(End::PoweredOff)),
             ControlEnd::BarNotRemoved => Some(Err(MachineError::BarNotRemoved.to_string())),
-            ControlEnd::ResetRequested | ControlEnd::Unused | ControlEnd::NotEnded => None,
+            ControlEnd::FirmwareWithoutVariables => {
+                Some(Err(MachineError::FirmwareWithoutVariables.to_string()))
+            }
+            // For the variables, `State` knows it, and knew it before this.
+            ControlEnd::ResetRequested
+            | ControlEnd::VariablesFailed
+            | ControlEnd::Unused
+            | ControlEnd::NotEnded => None,
         }
     }
 
@@ -838,6 +889,13 @@ struct State {
     /// is true only until `over` or the phase tells it: the receiver of the event about it can take
     /// long.
     next_vm_failed: bool,
+    /// Whether another process keeps the UEFI variables.
+    has_variables: bool,
+    /// Why nobody can use them any more. No vCPU may begin to run after that, and there is never
+    /// another VM.
+    variables_fault: Option<VariablesFault>,
+    /// Whether this is why the machine ends. False if that was decided before.
+    ends_by_variables: bool,
     /// Whether [`Config::failure_timeout`] is 0, so nobody can reset a VM that has failed.
     failures_are_final: bool,
     reset: bool,
@@ -926,6 +984,10 @@ impl State {
     /// Lets the vCPUs run. This is the only way, so that nobody forgets that the guest can have
     /// changed something.
     fn run_vcpus(&mut self, vcpus: &ThreadsHandle) {
+        // They were asked to end, but possibly not told yet.
+        if self.variables_fault.is_some() {
+            return;
+        }
         // First, so that it comes before the events that the guest causes. Nobody sees it if the
         // vCPUs were not paused, or their pause was not complete. After a reset, the last ones can
         // have been paused.
@@ -966,7 +1028,18 @@ impl State {
     /// somebody wants who asks for a reset. Any other is as new as possible, so the reset is done.
     fn ends_before_its_start(&mut self, is_restored: bool) -> bool {
         self.reset &= is_restored;
-        self.end || self.reset
+        self.must_not_start() || self.reset
+    }
+
+    /// Whether there must not be another VM.
+    fn must_not_start(&self) -> bool {
+        self.end || self.variables_fault.is_some()
+    }
+
+    /// The error if the UEFI variables are why the machine ends.
+    fn variables_error(&self) -> Option<MachineError> {
+        let fault = self.variables_fault.filter(|_| self.ends_by_variables);
+        fault.map(MachineError::VariablesFailed)
     }
 
     /// The stop of the last save, if nothing of the VM has continued since then: no vCPU, no device,
@@ -1034,26 +1107,29 @@ impl State {
     fn is_last(&self) -> bool {
         self.end
             || self.over
+            || self.variables_fault.is_some()
             || matches!(self.vm_state(), VmState::Failed | VmState::Ended)
             || self.progress.as_ref().is_some_and(Progress::is_last)
     }
 
     /// What [`Machine::run`] returns, if that is known.
     fn known_result(&self) -> Option<Result<End, String>> {
+        let variables = || self.variables_error().map(|e| Err(e.to_string()));
         let progress = || self.progress.as_ref()?.result();
-        self.result.clone().or_else(progress)
+        let result = self.result.clone();
+        result.or_else(variables).or_else(progress)
     }
 
     /// Whether nobody can reset the machine after a failure, because [`Machine::run`] returns then.
     /// Nobody loses anything if the first VM could not start, and the caller has to know that soon.
     fn ends_with_failure(&self) -> bool {
-        self.failures_are_final || !self.started
+        self.failures_are_final || !self.started || self.variables_fault.is_some()
     }
 
     /// Whether it is known already that a reset would not be done. This is false if a VM has
     /// failed or is about to, and the operator can still reset it.
     fn is_too_late_for_reset(&self) -> bool {
-        if self.end || self.over || self.next_vm_failed && self.ends_with_failure() {
+        if self.must_not_start() || self.over || self.next_vm_failed && self.ends_with_failure() {
             return true;
         }
         // A vCPU that is left of the failed VM decides nothing any more.
@@ -1093,6 +1169,10 @@ impl Shared {
                 end: false,
                 over: false,
                 next_vm_failed: false,
+                // `Machine::with_stage` sets it.
+                has_variables: false,
+                variables_fault: None,
+                ends_by_variables: false,
                 failures_are_final: false,
                 reset: false,
                 resets: 0,
@@ -1169,6 +1249,38 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// Handles a notice of the thread `variables`. After a fault, no vCPU gets a reply before this has
+    /// returned, so none of them can continue with a wrong one. This must not make system calls that
+    /// this thread may not make.
+    fn note_variables(&self, notice: Notice) {
+        let mut state = self.lock();
+        match notice {
+            Notice::Delayed => {
+                if let Some(vcpus) = state.announced_vcpus() {
+                    vcpus.send_event(Event::VariablesDelayed);
+                }
+            }
+            Notice::Failed(fault) => {
+                if state.variables_fault.is_some() {
+                    return;
+                }
+                let progress = state.progress.as_ref();
+                let is_decided = state.end
+                    || state.over
+                    || state.known_result().is_some()
+                    || progress.is_some_and(Progress::is_last);
+                state.ends_by_variables = !is_decided;
+                state.variables_fault = Some(fault);
+                // Before they are announced, `Machine::run_threads` looks at the state itself.
+                if let Some(vcpus) = state.announced_vcpus() {
+                    vcpus.variables_have_failed(fault);
+                }
+            }
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
     /// See [`MachineHandle::status`].
     fn status(&self) -> MachineStatus {
         /// A guest that resets itself all the time must not keep the caller here.
@@ -1219,6 +1331,10 @@ impl Shared {
             boot: state.statistics.count,
             vcpus: threads,
             devices: Vec::new(),
+            variables: state.has_variables.then(|| match state.variables_fault {
+                None => Health::Works,
+                Some(fault) => Health::Failed(fault.to_string()),
+            }),
             resets: state.statistics.clone(),
             error: state.known_result().and_then(Result::err),
         };
@@ -1234,6 +1350,8 @@ impl Shared {
                 state: state.vm_state(),
                 state_since: None,
                 busy_since: state.operating.as_ref().map(|o| o.since),
+                variables_have_failed: state.variables_fault.is_some(),
+                machine_is_not_saveable: state.has_variables,
                 tsc_is_unknown: false,
                 devices: Vec::new(),
             };
@@ -1278,7 +1396,8 @@ impl Shared {
 
     /// Waits until `is_gone` returns true. Nothing tells when a reference is dropped, so
     /// this looks from time to time. It does so without the lock, because dropping the last
-    /// reference can take long. If `can_be_ended`, a request of the operator to end stops this.
+    /// reference can take long. If `can_be_ended`, a request of the operator to end stops this, and so does
+    /// a failure of the UEFI variables.
     fn wait_until_gone(
         &self,
         mut is_gone: impl FnMut() -> bool,
@@ -1298,7 +1417,7 @@ impl Shared {
                 return Wait::Gone;
             }
             let state = self.lock();
-            if can_be_ended && state.end {
+            if can_be_ended && state.must_not_start() {
                 return Wait::Ended;
             }
             if left.is_zero() {
@@ -1314,7 +1433,7 @@ impl Shared {
     fn wait_for_start(&self, start: Option<Instant>) -> bool {
         let mut state = self.lock();
         loop {
-            if state.end {
+            if state.must_not_start() {
                 return false;
             }
             let left = start.map(|s| s.saturating_duration_since(Instant::now()));
@@ -2397,6 +2516,9 @@ pub struct Machine {
     /// Whether a restored VM has ended before its vCPUs were allowed to run. Only a reset can
     /// replace it.
     saved_vm_is_gone: bool,
+    /// Whether a VM may have told the process that keeps the UEFI variables something that the next
+    /// VM does not know, like the phase of the start.
+    variables_were_used: bool,
     shared: Arc<Shared>,
 }
 
@@ -2487,6 +2609,16 @@ impl Machine {
             state.id = id;
             let vcpus = 0..plan.topology.vcpus();
             state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
+            state.has_variables = plan.boot.variables().is_some();
+        }
+        if let Some(variables) = plan.boot.variables() {
+            // The connection must not keep the machine, which has the connection.
+            let shared = Arc::downgrade(&shared);
+            variables.on_notice(move |notice| {
+                if let Some(shared) = shared.upgrade() {
+                    shared.note_variables(notice);
+                }
+            });
         }
         Self {
             plan,
@@ -2494,6 +2626,7 @@ impl Machine {
             failure_timeout,
             stage,
             saved_vm_is_gone: false,
+            variables_were_used: false,
             shared,
         }
     }
@@ -2542,17 +2675,19 @@ impl Machine {
             state.not_restored = false;
             state.unchanged_at_end = None;
             state.disks_at_end = None;
+            // Also if that was after the end of the last call.
+            state.ends_by_variables = state.variables_fault.is_some();
         }
         let result = self.run_vms();
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Over);
         self.stage.drop_remains();
-        {
+        let fault = {
             let mut state = self.shared.lock();
             // From now on, `progress` does not tell this any more.
             state.over = true;
             let known = state.progress.as_ref().and_then(Progress::result);
-            state.powered_off = known == Some(Ok(End::PoweredOff));
+            state.powered_off = known == Some(Ok(End::PoweredOff)) && !state.ends_by_variables;
             // If the guest or an error has ended it, nobody has looked before.
             if state.disks_at_end.is_none() {
                 state.disks_at_end = Some(state.failed_writes());
@@ -2562,9 +2697,13 @@ impl Machine {
                 Err(e) => Err(e.to_string()),
             });
             state.progress = None;
-        }
+            state.variables_fault
+        };
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Forgotten);
+        if let (Some(fault), Some(limits)) = (fault, self.stage.limits()) {
+            limits.report_variables(fault);
+        }
         if let Some(kept) = self.stage.kept() {
             kept.limits.report_last_failures();
             kept.limits.end_pause();
@@ -2621,7 +2760,12 @@ impl Machine {
         }
         // A reset that somebody wants because the VM ran is still to do. If it was the reset that
         // failed, trying again at once could go on forever.
-        if !matches!(error, MachineError::Failed(_) | MachineError::BarNotRemoved) {
+        if !matches!(
+            error,
+            MachineError::Failed(_)
+                | MachineError::BarNotRemoved
+                | MachineError::FirmwareWithoutVariables
+        ) {
             state.reset = false;
         }
         state.phase = Phase::Failed {
@@ -2644,7 +2788,7 @@ impl Machine {
                 kept.limits.report_late_failures();
             }
             let mut state = shared.lock();
-            if state.end {
+            if state.must_not_start() {
                 state.over = true;
                 return false;
             }
@@ -2674,7 +2818,7 @@ impl Machine {
             // Whoever asks for a reset wants a new guest, and not the saved one.
             self.saved_vm_is_gone &= reset.is_none();
             if !self.wait_for_last_vm()? {
-                return Ok(End::Requested);
+                return self.end_without_vm();
             }
             // The guest can cause many resets. This delays them (D-28). Nothing of a VM exists
             // during the delay.
@@ -2697,11 +2841,11 @@ impl Machine {
                 if let (Some(_), Stage::Empty(kept)) = (start, &self.stage) {
                     kept.limits.count_delay(since);
                 }
-                if !starts {
-                    return Ok(End::Requested);
+                if !starts || !self.reset_variables() {
+                    return self.end_without_vm();
                 }
-                let mut built = match self.build(&|| shared.lock().end) {
-                    Err(MachineError::Vm(VmError::Canceled)) => return Ok(End::Requested),
+                let mut built = match self.build(&|| shared.lock().must_not_start()) {
+                    Err(MachineError::Vm(VmError::Canceled)) => return self.end_without_vm(),
                     result => result?,
                 };
                 let ram = built.vm.ram_status();
@@ -2715,6 +2859,9 @@ impl Machine {
                 Failure::Abnormal(e) => e.reason == ExitReason::TripleFault,
                 Failure::Panicked(_) => false,
             };
+            if let Some(error) = shared.lock().variables_error() {
+                return Err(error);
+            }
             // Errors are more important than what the guest asked for (S-V6).
             if !end.failures.iter().all(triple_fault) {
                 return Err(MachineError::Failed(end.failures));
@@ -2725,6 +2872,9 @@ impl Machine {
             }
             let reason = match (end.control, end.failures.first()) {
                 (ControlEnd::BarNotRemoved, _) => return Err(MachineError::BarNotRemoved),
+                (ControlEnd::FirmwareWithoutVariables, _) => {
+                    return Err(MachineError::FirmwareWithoutVariables);
+                }
                 (ControlEnd::PoweredOff, _) => return Ok(End::PoweredOff),
                 _ if state.end => return Ok(End::Requested),
                 (_, fault) => reset_reason(end.control, fault.is_some(), state.reset),
@@ -2732,6 +2882,37 @@ impl Machine {
             state.begin_reset(reason);
             reset = Some(reason);
         }
+    }
+
+    /// The result if there is no other VM, because the operator wants that or because the UEFI variables
+    /// have failed.
+    fn end_without_vm(&self) -> Result<End, MachineError> {
+        let error = self.shared.lock().variables_error();
+        error.map_or(Ok(End::Requested), Err)
+    }
+
+    /// Tells the process that keeps the UEFI variables that another VM begins. The last one is gone, so
+    /// nobody uses them now. Returns false if there must not be another VM.
+    fn reset_variables(&mut self) -> bool {
+        let Some(variables) = self.plan.boot.variables() else {
+            return true;
+        };
+        if self.variables_were_used {
+            let is_over = || self.shared.lock().must_not_start();
+            let fault = match variables.call(Request::Reset, None, is_over) {
+                Ok(Reply::Reset) => None,
+                Err(CallError::Canceled) => return false,
+                Err(CallError::Failed(fault)) => Some(fault),
+                // Somebody has ended the connection.
+                Err(CallError::Ended) => Some(VariablesFault::Connection(Fault::Closed)),
+                Ok(_) => Some(VariablesFault::Defect),
+            };
+            if let Some(fault) = fault {
+                self.shared.note_variables(Notice::Failed(fault));
+                return false;
+            }
+        }
+        true
     }
 
     /// After [`Self::run`] has returned, waits until nothing of the VM is left: no I/O is in
@@ -2833,6 +3014,7 @@ impl Machine {
     /// Runs one VM. What this thread has of it is dropped, except the VM itself, which goes
     /// to the stage.
     fn run_vm(&mut self, built: Built) -> Result<VmEnd, MachineError> {
+        self.variables_were_used = true;
         let Built { vm, parts, kept } = built;
         let Kept { battery, limits } = *kept;
         let Parts {
@@ -3054,6 +3236,8 @@ mod tests {
     // Miri has no KVM and no shared memory files.
     #[cfg(not(miri))]
     mod save;
+    #[cfg(not(miri))]
+    mod variables;
 
     use std::sync::mpsc;
 
@@ -3120,6 +3304,7 @@ mod tests {
                 origin: None,
             },
             saved_vm_is_gone: false,
+            variables_were_used: false,
             shared: Shared::new(Phase::Created, kept.limits.delays(), RamStatus::default()),
             stage: Stage::Empty(Box::new(kept)),
         }

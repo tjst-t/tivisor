@@ -303,6 +303,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - `ending` は、リセットを受け付けられなくなった時点からとする（`State::is_too_late_for_reset`）。「異常」で、まだリセットできる間は含めない。
 - `GetStatus` は、`sequence`（7 章）を先に読んでから、1 つのロックの中で VM の状態を読む。装置の状態と `blockers` は、その後に読むので、わずかに新しいことがある。その間に VM が終わっていれば、VM の状態から読み直す。3 回続けて終わっていたら、`vcpus` と `devices` を空にして返す。シグナルを待っているかと、かけた制限は、VM の状態より先に、別のロックの中で読む。
 - 装置の `state` は、装置が故障して次のリセットまで止まっているとき `failed`、書き込みエラーで待つディスクで `waiting`、ほかは `active` である。ゲストには伝えたが装置は動き続けるエラー（読み取りエラーなど）と、BAR の登録の失敗は、イベントだけで分かる。ゲストが装置をリセットすれば `active` に戻る。
+- `uefi_variables` は、別のプロセスが UEFI 変数を保存する VM だけで返す。`state` は `active` か `failed` で、`failed` では `error` に理由が入る。`failed` は変数の処理の故障で、VM は `--failure-timeout` を待たずに終わり、リセットもできない（[変数の処理](../03-firmware-boot/06-variable-service.md)の 5.3）。先に決まった終わり方は変わらないので、`failed` でも、VM の `error` に別の理由が入るか、`error` がないことがある。
 - `isolation` は、かかっている制限を返す（[隔離の設計](../05-isolation/02-design.md)の 2.3）。ファイルを開き終えるまでは `pending` で、`--isolation off` では `enabled` が偽になる。
 
 ### 6.2 操作の可否
@@ -338,8 +339,8 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 
 | 操作 | 応答を返す時点 | 期限の既定 | 内容 |
 |---|---|---|---|
-| `GetCapabilities` | すぐ | | 版、`instance`、使える機能の名前。機能の名前は、使えるメソッドの名前と、後から足した項目の名前（いまは `Resume.disk_error`、`Terminate.unchanged_since`、`Job.vm_unchanged`、`Job.disks_partly_recorded`）とする |
-| `GetStatus` | すぐ | | 6.1 の項目、vCPU とスレッドの番号、装置、リセットの回数と理由、`blockers`（設計案の 6.4）、かけた制限、異常の理由 |
+| `GetCapabilities` | すぐ | | 版、`instance`、使える機能の名前。機能の名前は、使えるメソッドの名前と、後から足した項目の名前（いまは `Resume.disk_error`、`Terminate.unchanged_since`、`Job.vm_unchanged`、`Job.disks_partly_recorded`、`Status.uefi_variables`）とする |
+| `GetStatus` | すぐ | | 6.1 の項目、vCPU とスレッドの番号、装置、UEFI 変数の状態（変数を保存する VM だけ。`uefi_variables`）、リセットの回数と理由、`blockers`（設計案の 6.4）、かけた制限、異常の理由 |
 | `Subscribe` | すぐに 1 回、その後はイベントごと | | 7 章 |
 | `Pause` | 全 vCPU が止まった後 | 30 秒 | `MachineHandle::pause`。装置は動き続ける。期限を過ぎたら止めるのを取り消し、`TimedOut` を返す。短い期限の問題は、`Save` と同じ（6.5） |
 | `Resume` | 全 vCPU が動ける状態になった後。理由が残れば、外した後すぐ。`disk_error` を外すときは、その後、再試行の結果を最大 1 秒待つ（下に書く） | 30 秒 | `MachineHandle::resume_from`。`disk_error` を外すときは、待っている要求をすべて再試行する。準備済みの VM では、`reasons` を無視して実行を始める |
@@ -542,7 +543,8 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `ended` | `powered_off`、`terminated`、`signal`、`error` | VM が終わった。最後のイベントである |
 | `job` | ジョブの状態 | ジョブが始まった、終わった |
 | `device_failed`、`disk_error`、`disk_waits`、`io_not_finished` | | 装置の故障など（`control::Event` の同じ名前のもの）。`io_not_finished` は、NIC の tap の設定や、保存に伴うディスクの書き出しが終わらないときにも出る（D-37） |
-| `warning` | `save_not_finished`、`bars_not_assigned`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back`、`long_stop` など、`control::Event` の名前 | ほかの警告 |
+| `device_failed` | `uefi_variables` | UEFI 変数が故障した（[06](../03-firmware-boot/06-variable-service.md) の 5 章）。PCI の装置ではないので、`device` は入れない。`failed` か `ended` より前に、1 回だけ出す。VM は終わり、リセットもできない |
+| `warning` | `save_not_finished`、`bars_not_assigned`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back`、`long_stop`、`uefi_variables_delayed` など、`control::Event` の名前 | ほかの警告 |
 
 - 停止に関わるイベント（`started`、`paused`、`resumed`、`pause_reasons_changed`）には、変わった後の `pause_reasons` の全体を入れる。空なら、止まっていない。
 - `long_stop` は、VM を動かすたびに、そのことを知らせるイベントの後に出す。再開では `resumed` → `long_stop`、復元では `started` → `long_stop` の順になる（`control::Event` では、再開が `Resumed` → `LongStop`、復元が `Restored` → `NewGenerationId`（新しい値があるとき）→ `Started` → `LongStop`）。`message` の秒数は、切り上げた整数である。
@@ -553,6 +555,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - `message` は 1,024 バイトまでとする。`failed` と、`error` の `ended` だけは 4,096 バイトまでとする。改行と続く空白は、1 つの空白に替える。
 - いま出すのは、上の表のすべてである。書き込みエラーで止まるときは、`disk_waits`、`paused`（`pause_reasons` は `disk_error`）の順に出る。もう `operator` で止まっていれば、`paused` の代わりに `pause_reasons_changed` を出す。`disk_waits` は 1 分に 1 回までに制限されるが、停止に関わるイベントは制限しない。`job` のイベントには、ジョブの ID（`job`）が入る。失敗と取り消しでは、`message` に理由が入る。復元したことは、イベントにしない（#254）。すぐ後に `started` が続き、プロセスを起動した側は復元だと知っているためである。復元の内容は、標準エラーに書く（10.1）。VM Generation ID の新しい値（`control::Event::NewGenerationId`）も出さない。値を渡す引数がまだなく、受け取っても次の起動で使えないためである。値を保存する #80 で、`GetStatus` の項目と一緒に足す。`control::Event` に種類を足すときは、`api/events.rs` で、API での名前か、出さないことを必ず決める。決めなければコンパイルできない。
 - `bars_not_assigned` は、ファームウェアから使える番地を割り当てられなかった BAR をまとめて 1 つのイベントで知らせる（[S-F4](../03-firmware-boot/01-behavior.md)）。すべてが同じ装置の BAR なら `device` を入れる。複数の装置なら入れず、`message` にスロットの番号を書く。BAR が多いと、`message` の長さの上限で、小さい BAR が省かれる。
+- `uefi_variables_delayed` は、ゲストが UEFI 変数を頻繁に変えたので、変数の処理が書き込みを待たせたことを示す。1 分に 1 回までとし、リセットしても数え直さない。
 - 装置のイベントは、`control::Event` と同じく、1 分に 1 回などに制限されている。**イベントがないことを、問題がないことの証明にしない。** いまの状態は `GetStatus` で分かる。
 - vCPU のスレッドの番号は、`started` に入れない。最大 255 個あり、バッファーが大きくなるためである。`GetStatus` で読む。[S-L3](../01-vm-execution/01-behavior.md) の「イベントで対応を知らせる」は、VMM の中の `control::Event` のことである。
 - **ゲストは、イベントが届くのを待たない。** vCPU を CPU に固定する管理側は、`--paused` で起動し、固定してから `Resume` する。ゲストのリセットの後は、固定する前に少し動く。

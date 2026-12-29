@@ -77,6 +77,7 @@ fn a_human_can_read_the_status() {
             1.into(),
             Health::Failed("a\u{1b}[2J\nState: b\u{9b}\u{202e}".into()),
         )],
+        variables: Some(Health::Failed("b\u{1b}[2J\nState: c".into())),
         resets: ResetStatistics {
             count: 2,
             last: Some(crate::control::ResetReason::TripleFault),
@@ -99,6 +100,7 @@ RAM:            64 MiB
 vCPUs:          1
 vCPU threads:   0=77
 Device:         rng/rng0 (slot 1): failed, a\u{fffd}[2J\u{fffd}State: b\u{fffd}\u{fffd}
+UEFI variables: failed, b\u{fffd}[2J\u{fffd}State: c
 Isolation:      on, seccomp: all, Landlock: active
 Instance:       00ff
 Boot:           2

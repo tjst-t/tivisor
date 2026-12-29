@@ -24,6 +24,7 @@ use crate::on_panic;
 use crate::seccomp::{self, Allowed};
 use crate::stop::{REPEAT, StopHandle};
 use crate::stop_time::{Outside, StopTime};
+use crate::uefi_variables::VariablesFault;
 use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu, keep_causes};
 use crate::vm::VmError;
 
@@ -749,6 +750,14 @@ impl ThreadsHandle {
     pub(crate) fn send_event(&self, event: Event) {
         if let Some(control) = &self.0.lock().control {
             control.send_event(event);
+        }
+    }
+
+    /// All vCPUs have to end, because the UEFI variables have failed. This sends no signals: the
+    /// owner of the control thread ends the vCPUs.
+    pub(crate) fn variables_have_failed(&self, fault: VariablesFault) {
+        if let Some(control) = &self.0.lock().control {
+            control.variables_have_failed(fault);
         }
     }
 

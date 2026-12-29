@@ -54,7 +54,7 @@ scripts/long-tests.sh clock    # only one part, here the long tests in tests/clo
 scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 7 minutes
 ```
 
-The step `uefi` also needs the second image of the firmware, which no VM can use yet:
+The steps `lib` and `uefi` also need the second image of the firmware, which no command can use yet:
 
 ```sh
 scripts/build-firmware.sh variables    # some minutes

@@ -21,7 +21,7 @@ use peer::{Packet, Service, Step, Usual, generation, pair};
 
 #[path = "../../../tivisor-common/tests/common/variable_peer.rs"]
 #[allow(dead_code, reason = "other tests use the rest")]
-mod peer;
+pub(crate) mod peer;
 
 mod calls;
 mod faults;
@@ -57,7 +57,7 @@ fn message(guid: [u8; 16], body: &[u8]) -> Vec<u8> {
 }
 
 /// A request for the variables whose result the guest has set to something.
-fn variable(function: u64, content: &[u8]) -> Vec<u8> {
+pub(crate) fn variable(function: u64, content: &[u8]) -> Vec<u8> {
     let body = [&function.to_le_bytes()[..], &[0xee; 8], content].concat();
     message(VARIABLE, &body)
 }
@@ -70,7 +70,7 @@ struct Setup {
 }
 
 /// Goes to the state in which the guest runs.
-fn activate(variables: &Variables) {
+pub(crate) fn activate(variables: &Variables) {
     let call = |request| variables.call(request, None, || false).unwrap();
     call(Request::Hello(Hello::new(Image::Variables)));
     call(Request::Open(Recorded {
@@ -202,7 +202,7 @@ fn command(device: &VariableDevice, command: u16) -> bool {
 }
 
 /// Shorter ones, so that no test needs long.
-fn timeouts(checking: u64, saving: u64) -> Timeouts {
+pub(crate) fn timeouts(checking: u64, saving: u64) -> Timeouts {
     Timeouts {
         checking: Duration::from_millis(checking),
         saving: Duration::from_millis(saving),

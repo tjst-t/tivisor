@@ -67,11 +67,12 @@ const METHODS: [(&str, Question); 13] = [
 
 /// What came later than its method. The features of the process have these too, so that a client can
 /// know whether it may use them.
-const ADDITIONS: [&str; 4] = [
+const ADDITIONS: [&str; 5] = [
     "Resume.disk_error",
     "Terminate.unchanged_since",
     "Job.vm_unchanged",
     "Job.disks_partly_recorded",
+    "Status.uefi_variables",
 ];
 
 /// How long an operation can take if the client does not say it.

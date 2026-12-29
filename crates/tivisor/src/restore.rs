@@ -931,7 +931,7 @@ impl CommittedVm {
         let waiting_power = has_new_id.then(|| Arc::clone(&power));
         let source = Source {
             vm: Arc::clone(&vm),
-            machine,
+            machine: Some(machine),
             topology: configuration.topology,
             identity: configuration.identity,
             vcpus: configuration.vcpus,

@@ -2,7 +2,7 @@
 
 変数の装置（[01-behavior.md](01-behavior.md) の S-S2）のレジスター、要求の形、通知の順番と、TiVisor での扱い。プロセスの設計は [06-variable-service.md](06-variable-service.md) にある。
 
-**事実の部分は、解析の担当がソースを読んで調べた。像を動かした確認は、まだしていない。** 版は EDK II の edk2-stable202611 と、QEMU 11.2.0。調べた像は、`QEMU_PV_VARS`、`SECURE_BOOT_ENABLE`、`TPM2_ENABLE` が TRUE で、SMM がない。**S-F1 の像との違いは `TPM1_ENABLE` である。** S-F1 は FALSE だが、調べたのは既定の TRUE の場合で、TPM 1.2 の検出が加わる（7 章）。「TiVisor」と書いた部分は、この設計での提案である。
+**事実の部分は、解析の担当がソースを読んで調べた。像を動かした確認は、装置を見つけて最初の要求を送るところまでである（1 章）。** 版は EDK II の edk2-stable202611 と、QEMU 11.2.0。調べた像は、`QEMU_PV_VARS`、`SECURE_BOOT_ENABLE`、`TPM2_ENABLE` が TRUE で、SMM がない。**S-F1 の像との違いは `TPM1_ENABLE` である。** S-F1 は FALSE だが、調べたのは既定の TRUE の場合で、TPM 1.2 の検出が加わる（7 章）。「TiVisor」と書いた部分は、この設計での提案である。
 
 ## 1. 見つけ方と、最初に使う時点
 
@@ -26,6 +26,8 @@ TiVisor：変数を保存する機種だけに、この要素を 1 つ入れた�
 4. BDS で PCI の装置を調べた後に、`etc/table-loader` を選択する。
 
 **最初の要求は、必ず `etc/table-loader` の選択より前になる。** ただし、PCI の列挙を無効にしない像に限る。無効にすると、ACPI の処理が DXE に早まり、順番が変わり得る。既定は無効にしない設定で、S-F1 でも変えていない。TiVisor は、この順番を像の取り違えの検査に使う。
+
+S-F1 の像（`OVMF-variables.fd`）を動かして、装置を見つけ、最初に機能 11 の要求を送り、続けて要求を送ることを確かめた（#343）。相手は、どの要求にも「見つからない」と答えるテスト用のものである。このため、正しい応答での順番と数は確かめていない。変数の装置を使わない像（`OVMF.fd`）は、`etc/table-loader` を選択した時点で止まる。
 
 | 起きたこと | TiVisor の動作 |
 |---|---|

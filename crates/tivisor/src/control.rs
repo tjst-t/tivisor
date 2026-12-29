@@ -34,6 +34,7 @@ use crate::pci::{PciNotSaved, PciState, RestoredBus};
 use crate::pci_layout::UpdateError;
 use crate::restore::Restored;
 use crate::stop::REPEAT;
+use crate::uefi_variables::{VariableDevice, VariablesFault, Waited};
 use crate::vm::RamStatus;
 use crate::vmgenid::GenerationId;
 
@@ -77,6 +78,8 @@ enum Request {
     Answer(Reply),
     /// Look again at what is waited for, and whether the VM ends.
     Wake,
+    /// The UEFI variables have failed, so the VM has to end.
+    VariablesFailed,
 }
 
 impl Wake for mpsc::Sender<Request> {
@@ -104,6 +107,8 @@ pub struct ControlHandle {
     requests: Arc<mpsc::Sender<Request>>,
     delays: Arc<Mutex<DelayStatistics>>,
     ending: Arc<Ending>,
+    /// If the VM has this device.
+    variables: Option<Arc<VariableDevice>>,
 }
 
 impl ControlHandle {
@@ -112,13 +117,17 @@ impl ControlHandle {
     /// Never call this from a [`Device`](crate::bus::Device), which must return the
     /// change instead.
     pub fn request(&self, change: ConfigChange) -> Outcome {
+        if change == ConfigChange::WaitForVariables {
+            return self.wait_for_variables();
+        }
         // Also if the control thread cannot handle this, because it waits for a device.
         match change {
             ConfigChange::Reset => self.ending.begin_for_guest(ControlEnd::ResetRequested),
             ConfigChange::PowerOff => self.ending.begin_for_guest(ControlEnd::PoweredOff),
             ConfigChange::UpdatePci(_)
             | ConfigChange::IgnoredSleep(_)
-            | ConfigChange::CheckBars => {}
+            | ConfigChange::CheckBars
+            | ConfigChange::WaitForVariables => {}
         }
         let (reply, answer) = mpsc::channel();
         if self.requests.send(Request::Change(change, reply)).is_err() {
@@ -136,6 +145,26 @@ impl ControlHandle {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    /// Waits until the guest has the reply from the process that keeps the UEFI variables. If there will
+    /// be none, the guest must never continue.
+    fn wait_for_variables(&self) -> Outcome {
+        let is_over = || self.ending.has_begun();
+        match self.variables.as_ref().map(|device| device.wait(is_over)) {
+            Some(Waited::Done) => Outcome::Done,
+            Some(Waited::Ended | Waited::Failed) | None => Outcome::Terminated,
+        }
+    }
+
+    /// The UEFI variables have failed. All vCPUs have to end, and not only the one that waits for a
+    /// reply. This sends no signals, so the thread of the variables can call it.
+    pub(crate) fn variables_have_failed(&self, fault: VariablesFault) {
+        // First, because the control thread can wait for a vCPU that waits for a reply.
+        self.ending.begin();
+        let error = fault.to_string();
+        self.send_event(Event::VariablesFailed { error });
+        let _ = self.requests.send(Request::VariablesFailed);
     }
 
     /// Sets whether the limit for slow operations may delay answers. It may at first.
@@ -245,6 +274,11 @@ pub enum ControlEnd {
     /// request ends with [`Outcome::Terminated`]. Any other owner of vCPUs has to do it
     /// when [`Control::run`] returns this.
     BarNotRemoved,
+    /// The UEFI variables have failed. No vCPU may run any more, because nobody protects them.
+    VariablesFailed,
+    /// The firmware does not use the device for the UEFI variables. It is another one than the VM
+    /// needs, and would keep them where the guest can change them.
+    FirmwareWithoutVariables,
     /// Every [`ControlHandle`] was dropped.
     Unused,
     /// The vCPUs were asked to end 30 seconds ago, and at least one still has its
@@ -421,6 +455,15 @@ pub enum Event {
         /// What the host said.
         error: String,
     },
+    /// The process that keeps the UEFI variables, or the connection to it, has failed. This ends the
+    /// VM, and no other one follows, because nobody would protect the variables. It is sent once.
+    VariablesFailed {
+        /// What happened.
+        error: String,
+    },
+    /// The guest changes its UEFI variables so often that the process that keeps them has delayed it.
+    /// This is sent at most once a minute, also after a reset.
+    VariablesDelayed,
     /// The host did not give all the 2 MiB pages that were checked when the RAM was
     /// allocated (D-11). The VM runs, but probably slower. This is sent once, and not again
     /// after a reset.
@@ -589,6 +632,10 @@ pub(crate) struct Limits {
     pause_event: bool,
     /// The failures of the devices of the last VM that ran.
     last_failures: Option<ReportedFailures>,
+    /// Whether [`Event::VariablesFailed`] was sent.
+    variables_event: bool,
+    /// When [`Event::VariablesDelayed`] was last sent.
+    delay_event: Option<Instant>,
     /// Why the VM is paused, as far as the events say it.
     pause_reasons: PauseReasons,
     /// The value of the last [`Event::NewGenerationId`].
@@ -619,6 +666,8 @@ impl Limits {
             signal_event: false,
             pause_event: false,
             last_failures: None,
+            variables_event: false,
+            delay_event: None,
             pause_reasons: PauseReasons::default(),
             generation_id: None,
         }
@@ -679,6 +728,13 @@ impl Limits {
         if !std::mem::replace(&mut self.pause_event, true) {
             self.send(Event::PauseNotAnnounced { error });
         }
+    }
+
+    /// Reports that the UEFI variables have failed, unless that was reported already: the control
+    /// thread can have ended before it has got the event.
+    pub(crate) fn report_variables(&mut self, fault: VariablesFault) {
+        let error = fault.to_string();
+        self.report_state(Event::VariablesFailed { error });
     }
 
     /// Reports a reset. If the guest caused it, counts it and returns when the next VM may
@@ -749,6 +805,21 @@ impl Limits {
             Event::PauseReasonsChanged(reasons) => return self.report_pause(reasons),
             Event::NewGenerationId(id) => {
                 self.generation_id = Some(id);
+                event
+            }
+            Event::VariablesFailed { .. } => {
+                if std::mem::replace(&mut self.variables_event, true) {
+                    return;
+                }
+                event
+            }
+            Event::VariablesDelayed => {
+                let now = Instant::now();
+                let last = self.delay_event;
+                if last.is_some_and(|last| now < last + EVENT_INTERVAL) {
+                    return;
+                }
+                self.delay_event = Some(now);
                 event
             }
             event => event,
@@ -966,6 +1037,7 @@ impl Control {
             requests: sender,
             delays: Arc::clone(&limits.delays),
             ending: Arc::clone(&editor.ending),
+            variables: editor.variables.clone(),
         };
         let control = Self {
             ending: Arc::clone(&editor.ending),
@@ -1144,6 +1216,11 @@ impl Control {
                     let _ = reply.send(());
                 }
                 Ok(Request::Change(ConfigChange::CheckBars, reply)) => {
+                    // The right firmware has used the variables long before this.
+                    let device = self.editor.variables.as_ref();
+                    if device.is_some_and(|device| !device.was_used()) {
+                        return ControlEnd::FirmwareWithoutVariables;
+                    }
                     self.check_bars();
                     // Nobody waits for the answer if the VM is ending.
                     let _ = reply.send(());
@@ -1163,6 +1240,9 @@ impl Control {
                 }
                 Ok(Request::VcpusPaused) => self.pause_for_disk(DiskPauseStep::VcpusPaused),
                 Ok(Request::Wake) => {}
+                Ok(Request::VariablesFailed) => return ControlEnd::VariablesFailed,
+                // The vCPU waits itself.
+                Ok(Request::Change(ConfigChange::WaitForVariables, _)) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
             }
@@ -1744,6 +1824,29 @@ mod tests {
             assert_eq!(ending.control(), Some(end));
             assert_eq!(moved.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
         }
+    }
+
+    /// Without a limit, the VM would never end, although nobody protects its variables any more.
+    #[test]
+    fn a_fault_of_the_uefi_variables_also_ends_a_control_thread_that_waits_for_a_device() {
+        let (entered_sender, entered) = mpsc::channel();
+        let (_leave, leave_receiver) = mpsc::channel();
+        let slow = Function::new(Slow {
+            entered: Mutex::new(entered_sender),
+            leave: Mutex::new(leave_receiver),
+        });
+        let (bus, handle, control) = control([Arc::clone(&slow) as _]);
+        control.ending.set_timeout_for_test(WATCH);
+        let ended = spawn(move || control.run());
+        enable(&slow, A, &handle);
+        spawn(move || read(&bus, A));
+        entered.recv_timeout(TIMEOUT).unwrap();
+        let moved = send(&handle, slow.set_address(B).unwrap());
+        assert!(is_waiting(&moved));
+        handle.variables_have_failed(VariablesFault::Defect);
+        // It could not read the request. The machine knows the fault itself.
+        assert_eq!(ended.recv_timeout(TIMEOUT), Ok(ControlEnd::NotEnded));
+        assert_eq!(moved.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
     }
 
     #[test]
@@ -2366,11 +2469,19 @@ mod tests {
     #[test]
     fn a_reset_and_a_power_off_end_a_delay() {
         for change in [ConfigChange::Reset, ConfigChange::PowerOff] {
-            ends_a_delay(change);
+            ends_a_delay(move |handle| handle.request(change));
         }
     }
 
-    fn ends_a_delay(end: ConfigChange) {
+    #[test]
+    fn a_fault_of_the_uefi_variables_ends_a_delay() {
+        ends_a_delay(|handle| {
+            handle.variables_have_failed(VariablesFault::Defect);
+            Outcome::Terminated
+        });
+    }
+
+    fn ends_a_delay(end: impl FnOnce(ControlHandle) -> Outcome + Send + 'static) {
         let function = Function::new(Constant(7));
         let (_bus, handle, control) = control([Arc::clone(&function) as _]);
         spawn(move || control.run());
@@ -2380,7 +2491,7 @@ mod tests {
         let other = handle.clone();
         let waiting = spawn(move || other.request(change));
         assert!(waiting.recv_timeout(WATCH).is_err());
-        let end = spawn(move || handle.request(end));
+        let end = spawn(move || end(handle));
         for request in [waiting, end] {
             assert_eq!(request.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
         }

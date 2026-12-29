@@ -77,7 +77,7 @@ use std::time::{Duration, Instant};
 
 use tivisor_common::open_file;
 
-use crate::blockers::Blocker;
+use crate::blockers::{Blocker, Code};
 use crate::clock::{ClockError, ClockMoment, ClockState};
 use crate::control::WeakControlHandle;
 use crate::devices::{Devices, NotFlushed, NotStopped, StoppedDevices};
@@ -367,7 +367,8 @@ pub(crate) type SerialPort = Serial<Box<dyn Write + Send>>;
 /// What a save needs of a VM. This keeps the VM alive.
 pub(crate) struct Source {
     pub(crate) vm: Arc<Vm>,
-    pub(crate) machine: MachineVersion,
+    /// `None` if there is no format for this machine yet.
+    pub(crate) machine: Option<MachineVersion>,
     pub(crate) topology: Topology,
     pub(crate) identity: SystemIdentity,
     pub(crate) vcpus: Vec<VcpuConfiguration>,
@@ -626,9 +627,17 @@ impl<'a> VmWithVcpus<'a> {
             pci,
             firmware: source.firmware.as_ref().map(AttachedFirmware::state),
         };
+        // Everybody has checked this before.
+        let machine = source.machine.ok_or_else(|| {
+            SaveError::Blocked(vec![Blocker {
+                code: Code::MachineNotSaveable,
+                slot: None,
+                since: None,
+            }])
+        })?;
         let state = SavedState {
             id: SavedId::random().map_err(SaveError::Id)?,
-            machine: source.machine,
+            machine,
             contents,
         };
         Ok(VmWithState {

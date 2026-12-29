@@ -135,6 +135,30 @@ fn a_request_after_a_fault_waits_for_the_notice() {
     setup.end(service);
 }
 
+/// Also if the request waits behind one of the VMM.
+#[test]
+fn a_request_that_has_not_begun_waits_for_the_notice() {
+    let (setup, service) = Setup::new(Timeouts::USUAL, |_, _, _| {
+        vec![Step::Wait(Duration::from_millis(300)), Step::End]
+    });
+    let is_over = Arc::new(AtomicBool::new(false));
+    let for_notice = Arc::clone(&is_over);
+    setup.variables.on_notice(move |_| {
+        thread::sleep(Duration::from_millis(200));
+        for_notice.store(true, Ordering::SeqCst);
+    });
+    thread::scope(|scope| {
+        let reset = scope.spawn(|| setup.variables.call(Request::Reset, None, || false));
+        thread::sleep(Duration::from_millis(100));
+        assert!(setup.begin(&variable(3, &[])));
+        assert!(!is_over.load(Ordering::SeqCst));
+        assert_eq!(setup.device.wait(|| false), Waited::Failed);
+        assert!(is_over.load(Ordering::SeqCst));
+        assert!(matches!(reset.join().unwrap(), Err(CallError::Failed(_))));
+    });
+    setup.end(service);
+}
+
 #[test]
 fn a_fault_is_noticed_without_a_request() {
     let (setup, service) = Setup::new(Timeouts::USUAL, |_, _, reply| {

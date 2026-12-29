@@ -175,6 +175,16 @@ fn every_event_of_the_vm_has_a_name() {
             ),
         ),
         (
+            Event::VariablesFailed { error: error() },
+            (
+                "device_failed",
+                Some("uefi_variables"),
+                None,
+                None,
+                Some("no more"),
+            ),
+        ),
+        (
             Event::DiskError {
                 slot: 2.into(),
                 error: error(),
@@ -277,6 +287,12 @@ fn every_event_of_the_vm_has_a_name() {
             "bar_not_removed",
             None,
             "the host refused to remove BAR 4 of PCI slot 31: no more",
+        ),
+        (
+            Event::VariablesDelayed,
+            "uefi_variables_delayed",
+            None,
+            "the guest changes its UEFI variables too often, so it has to wait",
         ),
         (
             Event::HugePagesMissing(RamStatus {

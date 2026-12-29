@@ -23,6 +23,7 @@ use crate::pci_slot::FUNCTIONS;
 use crate::restore::VmNotRestored;
 use crate::saved::{FirmwareImage, FirmwareState, MAX_VCPUS};
 use crate::smbios::{self, Hardware, SystemIdentity};
+use crate::uefi_variables::{VariableDevice, Variables};
 use crate::vcpu::Vcpu;
 use crate::vm::{Vm, VmError};
 
@@ -69,6 +70,10 @@ pub struct Firmware {
     /// Programs that the firmware starts can only read these disks through it, so all disks should
     /// be here. If this is empty, the firmware tries all devices in an order of its own.
     pub boot_order: Vec<PciSlot>,
+    /// Another process keeps the UEFI variables ([`crate::uefi_variables`]). This needs another kind of
+    /// image, and is another machine, which cannot be saved yet. With `None`, the firmware forgets
+    /// changed variables at each reset.
+    pub variables: Option<Variables>,
 }
 
 impl Firmware {
@@ -80,6 +85,7 @@ impl Firmware {
         Self {
             image: image.into(),
             boot_order: Vec::new(),
+            variables: None,
         }
     }
 
@@ -95,6 +101,8 @@ impl Firmware {
 
     /// The layout of a VM with `ram` bytes of RAM that starts from firmware on this host. It
     /// fails if there is none, for example if the RAM is too small.
+    ///
+    /// The layout with [`Self::variables`] has another region, but the same ones for RAM and BARs.
     pub fn address_map(host: &Host, ram: u64) -> Result<AddressMap, MachineError> {
         Ok(AddressMap::uefi(ram, host.uefi_address_bits()?)?)
     }
@@ -106,6 +114,7 @@ impl From<&FirmwareState> for Firmware {
         Self {
             image: Arc::clone(&state.image.0),
             boot_order: state.boot_order.clone(),
+            variables: None,
         }
     }
 }
@@ -130,6 +139,9 @@ impl AttachedFirmware {
         root.add_fixed(lpc::SLOT, Arc::new(lpc::bridge()))
             .expect("the bus is still empty");
         let device = FwCfg::attach(editor, vm.ram(), items)?;
+        if let Some(variables) = &firmware.variables {
+            VariableDevice::attach(editor, vm.ram(), variables.clone())?;
+        }
         Ok(Self { firmware, device })
     }
 

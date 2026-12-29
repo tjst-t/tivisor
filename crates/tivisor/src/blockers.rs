@@ -20,9 +20,10 @@ pub const IO_LIMIT: Duration = Duration::from_secs(30);
 
 /// A reason. More can follow. Whoever does not know one looks at its [`Kind`].
 ///
-/// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::FailedIoHeld`], [`Self::VmFailed`],
-/// [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`] and [`Self::DeviceStateNotSaveable`] are
-/// looked for yet. The parts that cause the others do not exist or do not report them.
+/// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::FailedIoHeld`], [`Self::UefiVarsFault`],
+/// [`Self::VmFailed`], [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`],
+/// [`Self::MachineNotSaveable`] and [`Self::DeviceStateNotSaveable`] are looked for yet. The parts
+/// that cause the others do not exist or do not report them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Code {
@@ -42,7 +43,7 @@ pub enum Code {
     FailedIoHeld,
     /// The TPM has failed (S-P2, D-21).
     TpmFault,
-    /// The UEFI variables have failed (S-F7, D-21).
+    /// The UEFI variables have failed (S-F7, D-21). The VM ends, and cannot be reset.
     UefiVarsFault,
     /// The VM is in the state [`VmState::Failed`], or will be when it has ended.
     VmFailed,
@@ -52,8 +53,8 @@ pub enum Code {
     DeviceNoDirtyLog,
     /// The host could not tell the frequency of its TSC when the VM was created (S-T2).
     TscFrequencyUnknown,
-    /// VMs that start in this way cannot be saved yet. There is no such way now, but a new one can
-    /// begin with this.
+    /// VMs that start in this way cannot be saved yet: those with
+    /// [`Firmware::variables`](crate::firmware::Firmware::variables).
     MachineNotSaveable,
     /// The device cannot return its state.
     DeviceStateNotSaveable,
@@ -207,7 +208,9 @@ impl Code {
             Self::OwnershipRecordUnavailable => &[Wait],
             Self::HandoverUnknown => &[ResolveOwnership],
             Self::FailedIoHeld => &[CheckStorage, Resume, Reset],
-            Self::TpmFault | Self::UefiVarsFault => &[Reset, RetryStart],
+            Self::TpmFault => &[Reset, RetryStart],
+            // No reset, because the process cannot get another connection yet (#174).
+            Self::UefiVarsFault => &[RetryStart],
             Self::VmFailed => &[Reset, Terminate],
             Self::VmNotResumed => &[Resume, Discard],
             Self::DeviceNoDirtyLog => &[ReplaceBackend, Terminate],
@@ -281,6 +284,10 @@ pub(crate) struct Facts {
     /// When the operation began that is not finished. An operation that asks for itself leaves
     /// itself out.
     pub(crate) busy_since: Option<Instant>,
+    /// Whether the UEFI variables have failed.
+    pub(crate) variables_have_failed: bool,
+    /// Whether there is no format for this kind of VM.
+    pub(crate) machine_is_not_saveable: bool,
     /// Whether the clocks cannot be saved. False while there is no VM.
     pub(crate) tsc_is_unknown: bool,
     /// Empty while there is no VM, for example during a reset.
@@ -305,6 +312,8 @@ impl Facts {
         let by_state = match self.state {
             // There is nothing to save or to migrate.
             VmState::NotStarted | VmState::Ended => return Vec::new(),
+            // Alone, because a reset is what to do about a failed VM, and this refuses that.
+            _ if self.variables_have_failed => Some(Code::UefiVarsFault),
             VmState::Prepared => Some(Code::VmNotResumed),
             VmState::Failed => Some(Code::VmFailed),
             VmState::Running | VmState::Paused => None,
@@ -317,6 +326,8 @@ impl Facts {
         let mut blockers = Vec::new();
         blockers.extend(by_state.map(|code| of_vm(code, self.state_since)));
         blockers.extend(self.busy_since.map(|since| of_vm(Code::Busy, Some(since))));
+        let machine = Code::MachineNotSaveable;
+        blockers.extend(self.machine_is_not_saveable.then(|| of_vm(machine, None)));
         let tsc = Code::TscFrequencyUnknown;
         blockers.extend(self.tsc_is_unknown.then(|| of_vm(tsc, None)));
         for device in &self.devices {
@@ -352,6 +363,8 @@ mod tests {
             state,
             state_since: None,
             busy_since: None,
+            variables_have_failed: false,
+            machine_is_not_saveable: false,
             tsc_is_unknown: false,
             devices: Vec::new(),
         }
@@ -382,7 +395,7 @@ mod tests {
             handover_unknown | needs_action | save migrate | resolve_ownership
             failed_io_held | needs_action | save migrate | check_storage resume reset
             tpm_fault | needs_action | save migrate | reset retry_start
-            uefi_vars_fault | needs_action | save migrate | reset retry_start
+            uefi_vars_fault | needs_action | save migrate | retry_start
             vm_failed | needs_action | save migrate | reset terminate
             vm_not_resumed | needs_action | save migrate | resume discard
             device_no_dirty_log | configuration | migrate | replace_backend terminate

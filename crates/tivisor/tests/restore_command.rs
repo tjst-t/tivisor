@@ -256,6 +256,7 @@ impl Saved {
             BootSource::Firmware(Firmware {
                 image: uefi::image_with(echo_firmware()).into(),
                 boot_order: (2..).take(self.disks.len()).map(PciSlot::from).collect(),
+                variables: None,
             })
         } else {
             BootSource::Kernel(Kernel::new(boot::bzimage(echo())))

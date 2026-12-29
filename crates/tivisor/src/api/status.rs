@@ -246,6 +246,11 @@ impl Status {
                         .object(|device| write_device(name, *slot, health, device));
                 }
             });
+            if let Some(health) = vm.and_then(|vm| vm.variables.as_ref()) {
+                status
+                    .member("uefi_variables")
+                    .object(|variables| write_health(health, variables));
+            }
             status
                 .member("resets")
                 .object(|resets| write_resets(vm, resets));
@@ -328,13 +333,17 @@ pub(super) fn one_line(text: &str) -> String {
 }
 
 fn write_device(name: &str, slot: PciSlot, health: &Health, to: &mut ObjectWriter<'_>) {
+    to.member("id").string(name);
+    to.member("slot").integer(slot.device());
+    write_health(health, to);
+}
+
+fn write_health(health: &Health, to: &mut ObjectWriter<'_>) {
     let (state, error) = match health {
         Health::Works => ("active", None),
         Health::Failed(error) => ("failed", Some(error)),
         Health::Waits(error) => ("waiting", Some(error)),
     };
-    to.member("id").string(name);
-    to.member("slot").integer(slot.device());
     to.member("state").string(state);
     if let Some(error) = error {
         to.member("error").shortened(error, DEVICE_ERROR);

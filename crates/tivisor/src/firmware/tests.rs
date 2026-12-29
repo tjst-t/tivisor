@@ -496,6 +496,7 @@ fn impossible_boot_orders_are_refused() {
         config.boot = BootSource::Firmware(Firmware {
             image: vec![0xf4; IMAGE].into(),
             boot_order: slots.clone(),
+            variables: None,
         });
         match Machine::new(host(), config) {
             Ok(_) => assert!(is_possible, "{slots:?}"),

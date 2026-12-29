@@ -561,9 +561,12 @@ fn a_failure_is_more_important_than_the_end_of_the_control_thread() {
         }
     };
     let removed = MachineError::BarNotRemoved.to_string();
+    let without = MachineError::FirmwareWithoutVariables.to_string();
     for (control, result) in [
         (ControlEnd::PoweredOff, Some(Ok(End::PoweredOff))),
         (ControlEnd::BarNotRemoved, Some(Err(removed))),
+        (ControlEnd::FirmwareWithoutVariables, Some(Err(without))),
+        (ControlEnd::VariablesFailed, None),
         (ControlEnd::ResetRequested, None),
         (ControlEnd::Unused, None),
         (ControlEnd::NotEnded, None),

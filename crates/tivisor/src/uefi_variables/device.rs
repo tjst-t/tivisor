@@ -7,6 +7,8 @@ use tivisor_common::variables::{Phase, Reply, Request};
 
 use super::request::{self, Place, Status, Wanted};
 use super::thread::{LOOK_INTERVAL, Variables};
+use crate::address_map::UEFI_VARIABLES;
+use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::memory::GuestMemory;
 
 /// What the firmware reads to find out whether the device exists.
@@ -74,6 +76,19 @@ impl VariableDevice {
                 current: None,
             }),
         }
+    }
+
+    /// Adds the device to a new VM. It stays there.
+    pub(crate) fn attach(
+        editor: &mut BusEditor,
+        memory: Arc<GuestMemory>,
+        variables: Variables,
+    ) -> Result<(), BusError> {
+        let device = Arc::new(Self::new(memory, variables));
+        let registers: Arc<dyn Device> = Arc::<Self>::clone(&device);
+        editor.add_mmio(UEFI_VARIABLES.start(), Self::LEN, registers)?;
+        editor.variables = Some(device);
+        Ok(())
     }
 
     fn registers(&self) -> MutexGuard<'_, Registers> {
@@ -204,5 +219,16 @@ impl VariableDevice {
         // Another vCPU that sees this also sees the reply.
         self.registers().status = Status::Success;
         Waited::Done
+    }
+}
+
+impl Device for VariableDevice {
+    fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        Self::read(self, offset, data);
+        None
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        Self::write(self, offset, data).then_some(ConfigChange::WaitForVariables)
     }
 }

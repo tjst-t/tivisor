@@ -89,7 +89,9 @@ impl Shared {
         let says_more = match error {
             // The other operation can have ended just now.
             OperationError::Busy | OperationError::NotAllowed(_) => !reasons.is_empty(),
-            OperationError::Ended => reasons.iter().any(|b| b.code == Code::VmFailed),
+            OperationError::Ended => reasons
+                .iter()
+                .any(|b| matches!(b.code, Code::VmFailed | Code::UefiVarsFault)),
             _ => false,
         };
         if says_more {

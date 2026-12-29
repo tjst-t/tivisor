@@ -20,6 +20,7 @@ use crate::pci::PciSlot;
 use crate::pci_layout::PciLayout;
 use crate::range_map::{AddressRange, RangeError, RangeMap};
 use crate::stop::REPEAT;
+use crate::uefi_variables::VariableDevice;
 
 /// A change of the VM that a device asks for but must not make itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,10 @@ pub enum ConfigChange {
     /// tell the operator about them (S-F4). The firmware has just finished giving addresses to all
     /// BARs. The vCPU waits, so that the registers are still those of the firmware.
     CheckBars,
+    /// Change nothing, but wait for the reply of the process that keeps the UEFI variables, and give it
+    /// to the guest. The vCPU does this itself, so the control thread does not wait for that process.
+    /// Only the device for the variables asks for this.
+    WaitForVariables,
 }
 
 impl ConfigChange {
@@ -53,7 +58,11 @@ impl ConfigChange {
     pub(crate) fn asked_by(self, slot: PciSlot) -> Self {
         match self {
             Self::UpdatePci(_) => Self::UpdatePci(Some(slot)),
-            Self::Reset | Self::PowerOff | Self::IgnoredSleep(_) | Self::CheckBars => self,
+            Self::Reset
+            | Self::PowerOff
+            | Self::IgnoredSleep(_)
+            | Self::CheckBars
+            | Self::WaitForVariables => self,
         }
     }
 }
@@ -185,6 +194,7 @@ impl DeviceBus {
             unused,
             ending: Arc::new(Ending::new()),
             pci: None,
+            variables: None,
         };
         (Self(current), editor)
     }
@@ -251,6 +261,8 @@ pub struct BusEditor {
     pub(crate) ending: Arc<Ending>,
     /// The PCI functions, whose BARs come and go.
     pub(crate) pci: Option<PciLayout>,
+    /// The device for the UEFI variables, if the VM has one.
+    pub(crate) variables: Option<Arc<VariableDevice>>,
 }
 
 /// A range and what belongs there.

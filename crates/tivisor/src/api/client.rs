@@ -841,6 +841,17 @@ fn describe_status(status: &mut Members) -> Result<String, InvalidParameter> {
     for device in devices.unwrap_or_default() {
         add("Device:", &device);
     }
+    let variables = status.optional_object("uefi_variables", |variables| {
+        let state: String = variables.required("state")?;
+        let error = variables.optional::<String>("error")?;
+        Ok::<_, InvalidParameter>(match error {
+            Some(error) => format!("{state}, {error}"),
+            None => state,
+        })
+    })?;
+    if let Some(variables) = variables {
+        add("UEFI variables:", &variables);
+    }
     let blockers = status.optional_objects("blockers", |blocker| {
         let code: String = blocker.required("code")?;
         let operations: Vec<String> = blocker.required("operations")?;

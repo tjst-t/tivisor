@@ -133,7 +133,7 @@ impl Ending {
     pub(crate) fn control(&self) -> Option<ControlEnd> {
         let state = self.lock();
         match state.control? {
-            ControlEnd::BarNotRemoved => Some(ControlEnd::BarNotRemoved),
+            end @ (ControlEnd::BarNotRemoved | ControlEnd::FirmwareWithoutVariables) => Some(end),
             end => Some(state.guest.unwrap_or(end)),
         }
     }
@@ -255,6 +255,23 @@ mod tests {
             assert_eq!(count.load(Ordering::SeqCst), u32::from(is_off));
             // The control thread does not know it yet.
             assert_eq!(ending.control(), None);
+        }
+    }
+
+    /// The guest can still ask for a reset until its vCPUs have ended, and this must not hide why the
+    /// VM had to end.
+    #[test]
+    fn the_guest_cannot_hide_a_failure() {
+        for failure in [
+            ControlEnd::BarNotRemoved,
+            ControlEnd::FirmwareWithoutVariables,
+        ] {
+            for guest in [ControlEnd::ResetRequested, ControlEnd::PoweredOff] {
+                let ending = Ending::new();
+                ending.set_control(failure);
+                ending.begin_for_guest(guest);
+                assert_eq!(ending.control(), Some(failure));
+            }
         }
     }
 

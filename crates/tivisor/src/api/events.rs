@@ -29,6 +29,8 @@ const MESSAGE: usize = 1024;
 const FAILURE: usize = 4096;
 
 const WARNING: &str = "warning";
+/// The UEFI variables of the VM. They are not a PCI device.
+const UEFI_VARIABLES: &str = "uefi_variables";
 
 /// The longest text that follows the events in a reply.
 const RESERVE: usize = "],\"missed\":false,\"next\":9007199254740991},\"continues\":true}\0".len();
@@ -131,6 +133,17 @@ impl Content {
                 "bar_not_removed",
                 Some(bar.slot),
                 format!("the host refused to remove {bar}: {error}"),
+            ),
+            // There is no slot, and nothing else has this code.
+            Event::VariablesFailed { error } => Self {
+                code: Some(UEFI_VARIABLES),
+                message: Some(error.clone()),
+                ..new("device_failed")
+            },
+            Event::VariablesDelayed => warning(
+                "uefi_variables_delayed",
+                None,
+                "the guest changes its UEFI variables too often, so it has to wait".into(),
             ),
             Event::HugePagesMissing(status) => {
                 warning("huge_pages_missing", None, status.to_string())

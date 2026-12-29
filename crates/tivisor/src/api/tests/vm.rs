@@ -129,6 +129,7 @@ pub(super) fn running() -> MachineStatus {
             thread: 77,
         }],
         devices: vec![(1.into(), Health::Works)],
+        variables: None,
         resets: ResetStatistics::default(),
         error: None,
     }
@@ -173,7 +174,8 @@ pub(super) fn asked(question: Question) -> Asked {
     }
 }
 
-/// The largest one that is possible: no list of the rules in `Facts::blockers` is longer. With texts that need as much room as they can.
+/// The largest one that is possible: no list of the rules in `Facts::blockers` is longer. With texts
+/// that need as much room as they can.
 fn largest() -> Status {
     let text = "\u{1}€\"".repeat(5000);
     let vm = MachineStatus {
@@ -188,6 +190,7 @@ fn largest() -> Status {
         devices: (1..32)
             .map(|slot: u8| (slot.into(), Health::Failed(text.clone())))
             .collect(),
+        variables: Some(Health::Failed(text.clone())),
         resets: ResetStatistics {
             count: u64::MAX,
             last: Some(ResetReason::TripleFault),
@@ -401,6 +404,7 @@ fn the_features_are_the_methods_that_work() {
         "Terminate.unchanged_since",
         "Job.vm_unchanged",
         "Job.disks_partly_recorded",
+        "Status.uefi_variables",
     ];
     let features = Value::Array(methods.chain(additions.map(text)).collect());
     assert_eq!(at(&capabilities, "features"), Some(&features));
@@ -571,6 +575,7 @@ fn the_status_has_the_details() {
             (2.into(), Health::Failed("broken".into())),
             (31.into(), Health::Waits("full".into())),
         ],
+        variables: Some(Health::Failed("gone".into())),
         resets: ResetStatistics {
             count: 3,
             last: Some(ResetReason::TripleFault),
@@ -603,6 +608,8 @@ fn the_status_has_the_details() {
         ("devices.2.state", Some(text("waiting"))),
         ("devices.2.error", Some(text("full"))),
         ("devices.3", None),
+        ("uefi_variables.state", Some(text("failed"))),
+        ("uefi_variables.error", Some(text("gone"))),
         ("resets.count", Some(Value::Integer(3))),
         ("resets.last_reason", Some(text("triple_fault"))),
         ("resets.last_triple_fault", Some(text("vCPU 0: rip 1"))),
@@ -611,6 +618,21 @@ fn the_status_has_the_details() {
         let path = format!("status.{path}");
         assert_eq!(at(&parameters, &path), expected.as_ref(), "{path}");
     }
+
+    let check = |variables, state: Option<&str>| {
+        let vm = MachineStatus {
+            variables,
+            ..running()
+        };
+        let status = self::status(Vm::Created(vm));
+        let parameters = self::parameters(Question::Status, &status);
+        assert_eq!(at(&parameters, "status.uefi_variables.error"), None);
+        let found = at(&parameters, "status.uefi_variables.state");
+        assert_eq!(found, state.map(text).as_ref());
+    };
+    check(Some(Health::Works), Some("active"));
+    // Most VMs do not have them.
+    check(None, None);
 }
 
 #[test]

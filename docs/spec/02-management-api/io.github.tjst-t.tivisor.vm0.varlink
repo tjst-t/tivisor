@@ -34,6 +34,10 @@ type Vcpu (id: int, thread: int)
 # error: why it failed or waits. An error after which the device continues is only an event.
 type Device (id: string, slot: int, state: string, error: ?string)
 
+# state: one of active, failed
+# error: why they have failed
+type UefiVariables (state: string, error: ?string)
+
 # Why the VM cannot be saved or migrated. See 6.4 in design.md.
 # kind: only temporary, needs_action, configuration
 # operations: any of save, migrate
@@ -62,6 +66,8 @@ type Isolation (enabled: bool, seccomp: string, landlock: string, error: ?string
 
 # vcpus and devices: empty while there is no VM, and while its vCPUs end
 # ram_bytes: 0 as long as it is unknown, because the process still has to read the saved VM
+# uefi_variables: null unless another process keeps the UEFI variables of the VM. If they have failed, the
+# VM ends, and a reset is refused.
 # blockers: why the VM cannot be saved or migrated now. An empty list promises nothing: Save checks
 # again, and refuses while the VM is created, reset or ended.
 # error: why the VM is failed, or has ended after a failure. It can already be there with ending.
@@ -73,6 +79,7 @@ type Status (
   vcpus: []Vcpu,
   ram_bytes: int,
   devices: []Device,
+  uefi_variables: ?UefiVariables,
   resets: Resets,
   blockers: []Blocker,
   isolation: Isolation,
@@ -141,7 +148,7 @@ type Job (
 # boot: the number of the VM that the event is about, but for a reset that of the next one
 # pause_reasons: all reasons after the event. Null if the event has nothing to do with them.
 # code: the signal of shutting_down, the reason of a reset, the result of the end, the state of a
-# job, or the kind of a warning
+# job, the kind of a warning, or uefi_variables if device_failed is about the UEFI variables
 type Event (
   sequence: int,
   time_ms: int,
