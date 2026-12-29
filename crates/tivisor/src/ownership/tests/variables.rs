@@ -307,6 +307,24 @@ impl Case<'_> {
     /// again, and there is always something to do, except if only other files help.
     fn check_steps(&self, record: &Record, request: &StartRequest, refusal: &Refusal) {
         let steps = refusal.steps(request);
+        let newest = match refusal {
+            Refusal::NoVariables(unclear) | Refusal::ChooseVariables(unclear) => {
+                unclear.newest.clone()
+            }
+            Refusal::Problems(_, Some(unclear)) => unclear.newest.clone(),
+            _ => None,
+        };
+        // Only these files have what somebody has changed while the VM was stopped.
+        if let Refusal::OtherStore(other) = refusal {
+            for unused in &other.prepared {
+                assert!(steps.contains(&Step::Choose(unused.clone())), "{self:?}");
+            }
+        }
+        // 7.6: a restore into a new store does not need the old one.
+        let is_restore = request.restored.is_some();
+        if is_restore && !self.is_empty && matches!(refusal, Refusal::NoVariables(_)) {
+            assert!(steps.contains(&Step::RestoreIntoNewStore), "{self:?}");
+        }
         let needs_files = matches!(refusal, Refusal::OtherVariables { saved: None, .. });
         // Somebody has to accept these, and no command can do that yet.
         let needs_consent = matches!(refusal, Refusal::Problems(report, None)
@@ -332,8 +350,9 @@ impl Case<'_> {
                 }
                 Step::Choose(to) => assert!(to.number.owner <= OWNER, "{self:?}"),
                 Step::CreateFrom => {
-                    let found = self.row.found.as_ref().unwrap();
-                    assert!(found.number.owner > OWNER, "{self:?}");
+                    let found = self.row.found.as_ref();
+                    let shown = found.or(newest.as_ref()).unwrap();
+                    assert!(shown.number.owner > OWNER, "{self:?}");
                 }
                 Step::Restore(id) => assert_eq!(record.contents().saved_state, Some(id)),
                 Step::RestoreIntoNewStore | Step::CreateStore => {
@@ -345,6 +364,17 @@ impl Case<'_> {
     }
 
     fn check(&self) {
+        // Nobody else than the user has to know the newest one if there is a candidate.
+        self.check_with(generation(3, 1, b"newest"));
+        if self.row.found.is_none() && !self.is_empty {
+            // A former owner has written it after the record.
+            self.check_with(generation(OWNER - 1, 40, b"newest"));
+            self.check_with(generation(OWNER + 1, 1, b"newest"));
+        }
+    }
+
+    /// `newest` only counts if there is no candidate.
+    fn check_with(&self, newest: Generation) {
         let row = self.row;
         let tpm = |sequence| generation(OWNER, sequence, b"tpm");
         let contents = Contents {
@@ -377,8 +407,7 @@ impl Case<'_> {
                 VariableStore::new(Vec::from_iter(self.has_unused.then(|| unused.clone()))).unwrap()
             }
         };
-        // The other process always tells it. It only counts if there is no candidate.
-        let newest = generation(3, 1, b"newest");
+        // The other process always tells it.
         if !self.is_empty {
             store = store.with_newest(newest.clone());
         }
@@ -450,6 +479,10 @@ impl Case<'_> {
                     prepared: Vec::from_iter(self.has_unused.then_some(unused)),
                     owner: OWNER,
                 };
+                let recorded = row.recorded.as_ref().map(|recorded| recorded.number);
+                let shown = unclear.found.as_ref().or(unclear.newest.as_ref());
+                let is_newer = shown.is_some_and(|shown| Some(shown.number) > recorded);
+                assert_eq!(unclear.has_newer(), is_newer && recorded.is_some());
                 match refusal {
                     Refusal::Problems(report, shown) => {
                         assert_eq!(report.problems, problems, "{self:?}");

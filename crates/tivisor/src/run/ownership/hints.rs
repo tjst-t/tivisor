@@ -8,8 +8,8 @@
 //!   does not say which one it is.
 //! - Whoever is told to claim a rollback also reads that it is for one start only.
 //! - What the store has is what the other process says. No text says that it is certain.
-
-use std::cmp::Ordering;
+//! - A hint for a restore never tells to start the VM: that changes the disks, so that they do not fit to
+//!   the saved data any more.
 
 use tivisor::ownership::{
     Claim, Generation, OwnershipError, Refusal, Rollback, StartRequest, Step, StoreKind,
@@ -18,9 +18,9 @@ use tivisor::ownership::{
 
 use super::SET_BACK;
 
-/// How to choose UEFI variables. This follows a condition.
+/// How to choose UEFI variables. This follows a condition, and [`then`] has what comes after it.
 const CHOOSE: &str = "choose them with tivisor ownership set-variables, with the revision that tivisor \
-                      ownership show prints, and start the VM again";
+                      ownership show prints";
 
 /// What a choice means. [`describe`] adds it to each hint that has [`CHOOSE`].
 const CHOSEN: &str = "after somebody has chosen UEFI variables, the changes in all others are lost, \
@@ -34,8 +34,13 @@ const FIRST: &str = "first make sure that this is the store of this VM, and that
 
 /// The first number of a generation is too large for the record.
 const NEW_NUMBERS: &str = "UEFI variables with a first number that is larger than the owner number \
-                           of the record cannot be chosen: for them, tivisor-variables create \
-                           --from makes a new store, which needs a new ownership record";
+                           of the record cannot be chosen. Only if this VM has such a store on \
+                           purpose, and if it is certain that the VM does not run on any host, \
+                           tivisor-variables create --from makes a new store of them, which needs a \
+                           new ownership record. Before you create that record, move the directory of \
+                           the old one, on all hosts, to where nothing uses it to start the VM: a VM \
+                           with the old record and one with the new record do not notice each other, \
+                           and destroy the disks";
 
 /// [`describe`] adds it to each hint that names the claim. The VMs without UEFI variables have the texts
 /// that they always had.
@@ -102,6 +107,7 @@ pub(super) fn describe(error: &OwnershipError, request: &StartRequest) -> String
 fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
     let steps = refusal.steps(request);
     let is_restore = request.restored.is_some();
+    let then = then(request);
     let can_choose = steps.iter().any(|step| matches!(step, Step::Choose(_)));
     let can_roll_back = steps.contains(&Step::Claim(Claim::RolledBack(Rollback::ALL)));
     // Only if it applies: most users have never heard of these numbers.
@@ -128,9 +134,9 @@ fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
                 None => format!("{continues} --ownership-claim rolled-back: {lost}"),
                 // The other claim would also accept an old store.
                 Some(_) => format!(
-                    "{continues} --ownership-claim discards-saved: {lost}. If the disks or the store \
-                     of the UEFI variables were set back to an earlier moment, the right claim is \
-                     --ownership-claim rolled-back instead"
+                    "{continues} --ownership-claim discards-saved: {lost}. If the disks and the store \
+                     of the UEFI variables were set back to the same earlier moment, the right claim \
+                     is --ownership-claim rolled-back instead"
                 ),
             }
         }
@@ -147,7 +153,8 @@ fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
         Refusal::CannotDiscard if is_restore => format!(
             "--ownership-claim discards-saved is only for tivisor run. To restore the VM, use \
              --ownership-claim continues if nobody has changed its disks since the save. If something \
-             was set back: {SET_BACK}"
+             was set back: {}",
+            set_back(request)
         ),
         Refusal::CannotDiscard => String::from(
             "use --ownership-claim continues. If the record then names saved data, and you want to \
@@ -157,16 +164,21 @@ fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
             StoreKind::Variables => {
                 let unused = unused(&other.prepared);
                 let choose = match can_choose {
-                    true => {
-                        format!("Only if this VM has a new store on purpose, {CHOOSE}{unused}. ")
-                    }
+                    true => format!(
+                        "Only if this VM has a new store on purpose, {CHOOSE}{unused}{then}. "
+                    ),
                     false => String::new(),
+                };
+                let condition = match is_restore && can_choose {
+                    // It is already in `then`.
+                    true => String::new(),
+                    false => format!("{RESTORE_BACK}. "),
                 };
                 format!(
                     "use the store that belongs to this ownership record. The most likely reason is \
                      that this one belongs to another VM, or was replaced by a new one. {choose}If \
                      the VM was saved, tivisor restore can also create a new store from the saved \
-                     data. {RESTORE_BACK}. {OLD_STORE}{numbers}"
+                     data. {condition}{OLD_STORE}{numbers}"
                 )
             }
             StoreKind::Tpm => {
@@ -183,8 +195,7 @@ fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
             match kind {
                 StoreKind::Variables if can_choose => {
                     format!(
-                        "{first}. Only if it is certain that it has not, {CHOOSE}{numbers}{}",
-                        then(request)
+                        "{first}. Only if it is certain that it has not, {CHOOSE}{then}{numbers}"
                     )
                 }
                 StoreKind::Variables => format!("{first}{numbers}"),
@@ -194,29 +205,28 @@ fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
             }
         }
         Refusal::ChooseVariables(unclear) if can_choose || !numbers.is_empty() => {
-            let then = then(request);
+            let unused = unused(&unclear.prepared);
             let hint = if unclear.is_chosen {
+                let other = match can_choose {
+                    true => format!(". If other ones are right, {CHOOSE}{unused}{then}"),
+                    false => String::new(),
+                };
                 format!(
-                    "use the store that has the chosen ones, for example the copy that they were \
+                    "{}use the store that has the chosen ones, for example the copy that they were \
                      chosen for. An older generation in a store that also has newer ones cannot be \
-                     used: tivisor-variables change --recover makes a new one of it. If other ones \
-                     are right, {CHOOSE}"
+                     used: tivisor-variables change --recover makes a new one of it{other}",
+                    warning(unclear).unwrap_or_default()
                 )
             } else if unclear.recorded.is_none() {
                 format!(
                     "{FIRST}. The record has no UEFI variables, so TiVisor cannot find out whether \
                      this is the store of another VM. Only if it is certain that it is the right \
-                     one, {CHOOSE}{}",
-                    unused(&unclear.prepared)
+                     one, {CHOOSE}{unused}{then}"
                 )
             } else {
-                format!(
-                    "{}{CHOOSE}{}",
-                    before_choice(unclear),
-                    unused(&unclear.prepared)
-                )
+                format!("{}{CHOOSE}{unused}{then}", before_choice(unclear))
             };
-            format!("{hint}{numbers}{then}")
+            format!("{hint}{numbers}")
         }
         Refusal::NoVariables(_) | Refusal::ChooseVariables(_) if is_restore && can_roll_back => {
             format!(
@@ -225,22 +235,34 @@ fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
             )
         }
         Refusal::NoVariables(unclear) if can_choose || !numbers.is_empty() => {
+            let warning = warning(unclear);
+            let first = match &warning {
+                Some(warning) => format!(
+                    "another owner of the VM has written UEFI variables that are newer than those of \
+                     the ownership record, and the VM may still run there. {}",
+                    capitalized(warning)
+                ),
+                None => format!(
+                    "{FIRST}. A store looks like this if it was set back to a copy from before its \
+                     first start, or from before the VM got another owner. Only if it was, "
+                ),
+            };
             let choose = match can_choose {
-                true => format!(". Only if it was, {CHOOSE}{}", unused(&unclear.prepared)),
-                false => String::new(),
+                true => format!("{CHOOSE}{}{then}", unused(&unclear.prepared)),
+                false => "go on".into(),
             };
-            let new_store = match is_restore {
-                true => {
-                    ". Instead of all this, tivisor restore can also create a new store from the saved \
-                     data. After that, never use the old store or a copy of it again"
-                }
-                false => "",
+            let new_store = match (is_restore, &warning) {
+                (true, None) => format!(
+                    ". Instead of the choice, tivisor restore can also create a new store from the \
+                     saved data. {OLD_STORE}"
+                ),
+                (true, Some(_)) => format!(
+                    ". Under the same condition, tivisor restore can also create a new store from the \
+                     saved data instead of the choice. {OLD_STORE}"
+                ),
+                (false, _) => String::new(),
             };
-            let then = then(request);
-            format!(
-                "{FIRST}. A store looks like this if it was set back to a copy from before its first \
-                 start, or from before the VM got another owner{choose}{numbers}{then}{new_store}"
-            )
+            format!("{first}{choose}{new_store}{numbers}")
         }
         Refusal::OtherVariables { saved: None, .. } => {
             "these are not saved data of this VM as it is now. Use the right ones".into()
@@ -259,31 +281,47 @@ fn hint(refusal: &Refusal, request: &StartRequest) -> Option<String> {
             "first make sure that this is the path of the store of this VM, that its file system is \
              mounted, and that the VM does not run on another host. If the store is lost and the VM \
              was saved, tivisor restore can create a new store from the saved data. {RESTORE_BACK}. \
-             Without saved data, tivisor-variables create --recorded makes a new store: the keys, \
-             the revocation list and the boot order are lost. Then {CHOOSE}. For both: {OLD_STORE}"
+             Without saved data, or if the disks are not as they were at the save, tivisor-variables \
+             create --recorded makes a new store: the keys, the revocation list and the boot order \
+             are lost. Then {CHOOSE}{then}. For both ways: {OLD_STORE}"
         ),
         Refusal::VariablesNotPrepared | Refusal::WrongVariables(_) => {
             "this is a mistake of tivisor-variables, or it has another version than tivisor. The \
-             ownership record is as before. Start the VM again with the same version of both"
+             ownership record is as before. Use the same version of both, and try the same again"
                 .into()
         }
-        Refusal::Problems(_, None) => return None,
-        Refusal::Problems(..) if is_restore => format!(
-            "{FIRST}. The store fits to the saved data, but it is not as at the last end of the VM. \
-             {RESTORE_BACK}"
+        // The TPM, or a VM without UEFI variables.
+        Refusal::Problems(_, None) if !can_roll_back || request.variables.is_none() => return None,
+        Refusal::Problems(_, None) => {
+            let how = match is_restore {
+                true => RESTORE_BACK,
+                false => {
+                    "Only if the disks and the store of the UEFI variables were set back to the same \
+                     moment, add --ownership-claim rolled-back: the keys and the revocation list are \
+                     then old too, and somebody has to make the changes since then again"
+                }
+            };
+            format!(
+                "the ownership record says that somebody has set back only a part of the VM. Set the \
+                 rest back to the same moment too. {how}"
+            )
+        }
+        Refusal::Problems(_, Some(unclear)) if is_restore => format!(
+            "{}. The store fits to the saved data, but it is not as at the last end of the VM. \
+             {RESTORE_BACK}",
+            warning(unclear).map_or(FIRST.into(), |warning| format!("{warning}go on"))
         ),
         Refusal::Problems(_, Some(unclear)) if can_roll_back => format!(
             "{FIRST}. If the VM still has the store that the record knows, use that one. If the \
              disks and the store were set back to the same moment, add --ownership-claim \
              rolled-back: the keys and the revocation list are then old too, and somebody has to \
-             make the changes since then again. If only the store was set back, {CHOOSE}{}",
+             make the changes since then again. If only the store was set back, {CHOOSE}{}{then}",
             unused(&unclear.prepared)
         ),
         Refusal::Problems(_, Some(unclear)) => format!(
-            "{}{CHOOSE}{}{numbers}{}",
+            "{}{CHOOSE}{}{then}{numbers}",
             before_choice(unclear),
-            unused(&unclear.prepared),
-            then(request)
+            unused(&unclear.prepared)
         ),
     })
 }
@@ -303,27 +341,31 @@ fn set_back(request: &StartRequest) -> String {
 /// back.
 fn then(request: &StartRequest) -> String {
     match request.restored {
-        Some(_) => format!(". Then restore the VM again. {RESTORE_BACK}"),
+        Some(_) => {
+            format!(". Then restore the VM again, and do not start it in between. {RESTORE_BACK}")
+        }
         None => String::from(
-            ". If the disks or the store were set back, that start needs --ownership-claim \
-             rolled-back, although it is not refused without it",
+            ". Then start the VM again. If the disks or the store were set back, that start needs \
+             --ownership-claim rolled-back, although it is not refused without it",
         ),
     }
 }
 
-/// What has to be certain before somebody chooses.
-fn before_choice(unclear: &UnclearVariables) -> String {
-    let is_newer = match (&unclear.recorded, &unclear.found) {
-        (Some(recorded), Some(found)) => found.number.cmp(&recorded.number) == Ordering::Greater,
-        _ => false,
-    };
-    match is_newer {
-        true => format!(
+/// What has to be certain before somebody uses variables that are newer than those of the record.
+/// `None` if there are none.
+fn warning(unclear: &UnclearVariables) -> Option<String> {
+    unclear.has_newer().then(|| {
+        format!(
             "{OLD_RECORD}. {}. Only if it is certain that the VM has not run on another host, ",
             capitalized(FIRST)
-        ),
-        false => format!("{FIRST}. Find out which of them belong to the disks. Then "),
-    }
+        )
+    })
+}
+
+/// What has to be certain before somebody chooses.
+fn before_choice(unclear: &UnclearVariables) -> String {
+    let find_out = || format!("{FIRST}. Find out which of them belong to the disks. Then ");
+    warning(unclear).unwrap_or_else(find_out)
 }
 
 /// Where a change of the keys can be. This follows [`CHOOSE`].
@@ -369,6 +411,8 @@ mod tests {
         name: &'static str,
         record: Contents,
         request: StartRequest,
+        /// What another function than [`decide`] says.
+        later: Option<Refusal>,
     }
 
     impl Case {
@@ -412,6 +456,7 @@ mod tests {
                     unverified: Unverified::Start,
                     new_generation_id: [2; 16],
                 },
+                later: None,
             }
         }
 
@@ -445,7 +490,15 @@ mod tests {
             }
         }
 
+        fn later(mut self, refusal: Refusal) -> Self {
+            self.later = Some(refusal);
+            self
+        }
+
         fn refusal(&self) -> Refusal {
+            if let Some(refusal) = &self.later {
+                return refusal.clone();
+            }
             let record = Record::new(self.record.clone()).unwrap();
             decide(Some(&record), &self.request).expect_err(self.name)
         }
@@ -466,6 +519,7 @@ mod tests {
         let chosen = |contents: &mut Contents| contents.variables_chosen = true;
         let nothing = |contents: &mut Contents| contents.generations.variables = None;
         let empty = |_| VariableStore::empty();
+        let disks = Rollback::new(true, false, false).unwrap();
         let tpm = |mut case: Case, found| {
             case.record.generations.tpm = Some(g(OWNER, 1));
             case.request.found.tpm = Some(found);
@@ -492,6 +546,23 @@ mod tests {
                 &[g(6, 1)],
             ),
             Case::new("no variables, run, nothing", Continues, None, &[]),
+            Case::new(
+                "no variables, run, a former owner has gone on",
+                Continues,
+                None,
+                &[],
+            )
+            .record(|contents| contents.generations.variables = some(4, 16))
+            .store(|store| store.with_newest(g(4, 18))),
+            Case::new(
+                "no variables, restore, a former owner has gone on",
+                EVERYTHING,
+                None,
+                &[],
+            )
+            .record(|contents| contents.generations.variables = some(4, 16))
+            .store(|store| store.with_newest(g(4, 18)))
+            .restores(id, some(4, 16)),
             Case::new("no variables, restore, a new store", Continues, None, &[])
                 .record(saved)
                 .store(empty)
@@ -561,6 +632,22 @@ mod tests {
             ),
             Case::new("choose, newer variables", EVERYTHING, some(5, 17), &[]),
             Case::new("choose, others are chosen", Continues, some(5, 17), &[]).record(chosen),
+            // The command only has the claim for everything, which needs no choice here.
+            Case::new(
+                "choose, others are chosen, restore",
+                Claim::RolledBack(Rollback::new(true, false, false).unwrap()),
+                some(5, 15),
+                &[],
+            )
+            .record(chosen)
+            .restores(id, some(5, 15)),
+            Case::new(
+                "choose, others are chosen, a number that is too large",
+                Continues,
+                None,
+                &[g(6, 1)],
+            )
+            .record(chosen),
             Case::new("choose, the chosen ones are lost", Continues, None, &[]).record(chosen),
             Case::new("another store", Continues, elsewhere(5), &[]),
             Case::new(
@@ -575,13 +662,42 @@ mod tests {
                 elsewhere(6),
                 &[],
             ),
+            Case::new(
+                "another store, restore",
+                Continues,
+                elsewhere(5),
+                &[generation(0xcd, 5, 10)],
+            )
+            .restores(id, some(5, 16)),
             tpm(
                 Case::new("another store of the TPM", Continues, some(5, 16), &[]),
                 generation(0xcd, 5, 1),
             ),
             Case::new("a former owner", Continues, some(4, 17), &[])
                 .record(|contents| contents.generations.variables = some(4, 16)),
+            Case::new("a former owner, restore", Continues, some(4, 17), &[])
+                .record(|contents| contents.generations.variables = some(4, 16))
+                .restores(id, some(4, 17)),
             Case::new("a later owner", Continues, some(6, 1), &[]),
+            Case::new("only a part was set back, run", Continues, some(5, 16), &[])
+                .record(|contents| contents.rollback = Some(disks)),
+            Case::new(
+                "only a part was set back, restore",
+                RolledBack(disks),
+                some(5, 16),
+                &[],
+            )
+            .restores(id, some(5, 16)),
+            Case::new("no answer about the variables", Continues, some(5, 16), &[])
+                .later(Refusal::VariablesNotPrepared),
+            Case::new(
+                "a wrong answer about the variables, restore",
+                Continues,
+                some(5, 16),
+                &[],
+            )
+            .restores(id, some(5, 16))
+            .later(Refusal::WrongVariables(g(5, 1))),
             tpm(
                 Case::new("a later owner of the TPM", Continues, some(5, 16), &[]),
                 g(6, 1),
@@ -721,6 +837,151 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Whoever starts the VM before a restore loses its memory, and the disks do not fit to the saved
+    /// data any more. Whoever is not told that the VM may have run elsewhere uses the wrong disks. This
+    /// checks all refusals that a VM with variables can get, not only those of `hints.txt`.
+    #[test]
+    fn no_hint_is_dangerous() {
+        let ids = [SavedId::random().unwrap(), SavedId::random().unwrap()];
+        let g = |owner, sequence| generation(0xab, owner, sequence);
+        let elsewhere = generation(0xcd, OWNER, 16);
+        let recorded = [None, Some(g(4, 16)), Some(g(OWNER, 16))];
+        let generations = [
+            None,
+            Some(g(4, 15)),
+            Some(g(4, 16)),
+            Some(g(4, 18)),
+            Some(g(OWNER, 15)),
+            Some(g(OWNER, 16)),
+            Some(g(OWNER, 18)),
+            Some(g(6, 1)),
+            Some(elsewhere.clone()),
+        ];
+        let unused = [vec![], vec![g(OWNER, 20)], vec![g(6, 2)]];
+        let claims = [
+            Claim::Continues,
+            Claim::Unknown,
+            Claim::DiscardsSaved,
+            EVERYTHING,
+            Claim::RolledBack(Rollback::new(true, false, false).unwrap()),
+        ];
+        let states = [
+            (Usage::InUse, None, false),
+            (Usage::InUse, None, true),
+            (Usage::Stopped, None, false),
+            (Usage::Stopped, None, true),
+            (Usage::Stopped, Some(ids[0]), false),
+        ];
+        let restores = [
+            None,
+            Some((ids[0], None)),
+            Some((ids[0], Some(g(OWNER, 16)))),
+            Some((ids[0], Some(g(OWNER, 18)))),
+            Some((ids[1], Some(elsewhere))),
+        ];
+        // It can begin a sentence.
+        let (_, old_record) = OLD_RECORD.split_at(1);
+        let (mut restored, mut warned) = (0, 0);
+        let mut check = |case: Case| {
+            let record = Record::new(case.record.clone()).unwrap();
+            if case.later.is_none() && decide(Some(&record), &case.request).is_ok() {
+                return;
+            }
+            let refusal = case.refusal();
+            let text = case.text();
+            let hint = text.split_once("\nhint: ").map_or("", |(_, hint)| hint);
+            if case.request.restored.is_some() {
+                // All other places that have the word.
+                let harmless = [
+                    NEW_NUMBERS,
+                    old_record,
+                    ONCE,
+                    "its disks have changed too, so do not start it here",
+                    "a copy from before its first start",
+                    "Then restore the VM again, and do not start it in between",
+                    "discards-saved is only for tivisor run",
+                ];
+                let mut rest = hint.to_string();
+                for harmless in harmless {
+                    rest = rest.replace(harmless, "");
+                }
+                assert!(!rest.contains("start"), "{text}");
+                assert!(!rest.contains("tivisor run"), "{text}");
+                restored += 1;
+            }
+            // Otherwise somebody could start the VM after the choice, or not know about the claim.
+            if hint.contains(CHOOSE) {
+                let (_, after) = hint.split_once(CHOOSE).unwrap();
+                assert!(after.contains(&then(&case.request)), "{text}");
+            }
+            let unclear = match &refusal {
+                Refusal::NoVariables(unclear) | Refusal::ChooseVariables(unclear) => unclear,
+                Refusal::Problems(_, Some(unclear)) => unclear,
+                _ => return,
+            };
+            let is_newer = |shown: &Option<Generation>| {
+                let shown = shown.as_ref().map(|shown| shown.number);
+                let recorded = unclear.recorded.as_ref().map(|recorded| recorded.number);
+                recorded.is_some() && shown > recorded
+            };
+            let is_newer = is_newer(&unclear.found) || is_newer(&unclear.newest);
+            assert_eq!(hint.contains(old_record), is_newer, "{text}");
+            if is_newer {
+                // The condition is before everything that somebody could do.
+                let condition = "Only if it is certain that the VM has not run on another host, ";
+                let (before, _) = hint.split_once(condition).expect(&text);
+                for word in ["set-variables", "--ownership-claim", "create"] {
+                    assert!(!before.contains(word), "{text}");
+                }
+                warned += 1;
+            }
+        };
+        for recorded in &recorded {
+            for found in &generations {
+                // The other process always tells it. It only counts if there is no candidate.
+                for newest in &generations {
+                    if found.is_some() && newest.is_some() {
+                        continue;
+                    }
+                    for unused in &unused {
+                        for claim in claims {
+                            for (usage, saved_state, is_chosen) in states {
+                                if is_chosen && recorded.is_none() {
+                                    continue;
+                                }
+                                for restore in &restores {
+                                    let mut case = Case::new("any", claim, found.clone(), unused);
+                                    case = case.record(|contents| {
+                                        contents.generations.variables = recorded.clone();
+                                        contents.usage = usage;
+                                        contents.saved_state = saved_state;
+                                        contents.variables_chosen = is_chosen;
+                                    });
+                                    if let Some(newest) = newest {
+                                        case =
+                                            case.store(|store| store.with_newest(newest.clone()));
+                                    }
+                                    if let Some((id, saved)) = restore {
+                                        case = case.restores(*id, saved.clone());
+                                    }
+                                    check(case);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for later in [
+            Refusal::VariablesNotPrepared,
+            Refusal::WrongVariables(g(OWNER, 1)),
+        ] {
+            let case = Case::new("later", EVERYTHING, Some(g(OWNER, 16)), &[]);
+            check(case.restores(ids[0], Some(g(OWNER, 16))).later(later));
+        }
+        assert!(restored > 10_000 && warned > 1_000, "{restored} {warned}");
     }
 
     /// [`Opened::prepare`](super::super::Opened::prepare) never tells a store, whatever is in the

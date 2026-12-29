@@ -442,6 +442,39 @@ impl<S: Store> World<S> {
         }
     }
 
+    /// The VM has gone on under the number of a former owner, after that one had lost it (6.4). It
+    /// starts, and changes two variables: only the last two generations stay, so the store does not have
+    /// the one of the record any more. Nobody has told that to the record.
+    fn go_on_as_former_owner(&self) -> Option<Self> {
+        let recorded = self.recorded();
+        let is_former = recorded.number.owner < self.record.owner.number;
+        let is_last = |last: &&Generation| last.number == recorded.number;
+        let newest = self.files.valid().iter().max_by_key(|valid| valid.number);
+        let last = newest.filter(is_last)?.clone();
+        if !is_former || self.record.variables_chosen || last != *recorded {
+            return None;
+        }
+        let mut changed = self.clone();
+        changed.files.activate(&last);
+        let names = [changed.name(), changed.name()];
+        names
+            .iter()
+            .fold(last, |last, name| changed.files.change(&last, *name));
+        Some(changed)
+    }
+
+    /// Whoever has to choose gets a warning if the VM may have run elsewhere.
+    fn check_warning(&self, refusal: &Refusal) {
+        let unclear = match refusal {
+            Refusal::NoVariables(unclear) | Refusal::ChooseVariables(unclear) => unclear,
+            Refusal::Problems(_, Some(unclear)) => unclear,
+            _ => return,
+        };
+        let newest = self.files.valid().iter().map(|valid| valid.number).max();
+        let is_newer = newest > Some(self.recorded().number);
+        assert_eq!(unclear.has_newer(), is_newer, "{self:?}");
+    }
+
     fn choose(&self, directory: &Path, to: &Generation) -> Self {
         let store = MemoryRecord::new(&self.record);
         let choose = |discards_saved| {
@@ -507,6 +540,7 @@ impl<S: Store> World<S> {
             moved.record.owner.number = 2;
             all.push(moved);
         }
+        all.extend(self.go_on_as_former_owner());
         let backup = self.files.clone();
         all.push(Self {
             backup,
@@ -549,6 +583,9 @@ impl<S: Store> World<S> {
                 return chosen.follow(directory, claim, from, steps + 1, &shown);
             }
         };
+        if from != Source::SavedWithNewStore {
+            self.check_warning(&refusal);
+        }
         let shown = format!("{shown}\n{refusal}");
         let mut can_go_on = false;
         for step in refusal.steps(&request) {

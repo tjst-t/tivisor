@@ -131,6 +131,17 @@ impl Refusal {
 }
 
 impl UnclearVariables {
+    /// Whether the store has newer variables than the record. Then the record can be an older copy, or
+    /// a former owner has gone on after it had lost the VM: the VM can have run on another host, and its
+    /// disks can have changed there. Whoever chooses something has to know that first.
+    pub fn has_newer(&self) -> bool {
+        let shown = self.found.iter().chain(&self.newest);
+        let mut numbers = shown.map(|generation| generation.number);
+        self.recorded
+            .as_ref()
+            .is_some_and(|recorded| numbers.any(|number| number > recorded.number))
+    }
+
     /// The steps for all of them.
     fn choices(&self) -> Vec<Step> {
         let shown = self.found.iter().chain(&self.newest);
