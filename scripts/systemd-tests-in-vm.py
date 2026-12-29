@@ -836,6 +836,17 @@ def ownership():
     check("which gives the saved VM up", NEW_ID in record(small.unit), record(small.unit))
     code, text = follow(small, SAVE)
     check("save", code == 0, text, small.why())
+    # As if its file system was not mounted.
+    found = small.directory / "ownership/record"
+    away = small.directory / "record-of-the-test"
+    found.rename(away)
+    code, text = follow(small, CONTINUE)
+    check("without the record, the saved VM does not continue", code == 1 and "has not run" in text
+          and "first check whether its file system is mounted" in text and "saved" in places(small), text)
+    code, text = follow(small, FROM_DISK)
+    check("and is not given up", code == 1 and "there is no ownership record in" in text
+          and "saved" in places(small) and not once.exists(), text)
+    away.rename(found)
     # As if the command was killed after this.
     (small.directory / "saved").rename(small.directory / "old-20260101-000000-saved")
     start(small.unit)

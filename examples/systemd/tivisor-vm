@@ -334,7 +334,7 @@ continue_vm() {
         sync .
         other=Correct
         # First, because users would lose data that still fit to the disk.
-        [ "$record" != yes ] || other='If the reason is the ownership record, first read "If the record refuses a saved VM" in docs/systemd.md. Otherwise, correct'
+        [ "$record" != yes ] || other='If the reason is the ownership record, first check whether its file system is mounted, and read "If the record refuses a saved VM" in docs/systemd.md. Otherwise, correct'
         result="the guest has not run, and $files/saved is as before. $other the reason, and try it again. If you have installed another version of TiVisor since the save, first use the version that \"saved by\" shows, or a later one: \"Updating TiVisor\" in docs/systemd.md. If that is not possible, $give_up"
     fi
     show_journal "$id"
@@ -349,6 +349,9 @@ claim_rollback() {
     once=$locks/$name.from-disk
     trap 'rm -f "$once"' EXIT
     [ "$record" = yes ] || return 0
+    # Without it, TiVisor would refuse the start, and the saved VM would already have another name.
+    [ -f "$files/ownership/record" ] ||
+        fail "there is no ownership record in $files/ownership, so nothing was changed. First check whether its file system is mounted. If the record is really lost, \"If the record refuses a saved VM\" in docs/systemd.md tells how to go on"
     echo "TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back" >"$once" ||
         fail "$once could not be written, so nothing was changed. Correct the reason, and try it again"
 }

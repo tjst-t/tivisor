@@ -707,12 +707,12 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
     /// The file system is not mounted, for example. The store was not looked at, and nobody learns that it
     /// has no variables.
     #[test]
-    fn without_a_record_nobody_is_told_to_create_one_for_a_vm_that_has_run() {
-        const HINT: &str = "hint: first check the path, and whether its file system is mounted. Only a VM \
-that has never run gets a new record (tivisor ownership create). If this VM has run before, do not create \
-one: look for its record, also on the host where it ran last. With a new record, TiVisor cannot notice that \
-the VM runs on another host, and two VMs with the same disks destroy them. \"If the record is not found\" in \
-docs/save-restore.md tells more";
+    fn without_a_record_nobody_is_told_to_create_another_one() {
+        const HINT: &str = "hint: first check the path, and whether its file system is mounted. If this VM \
+has run with an ownership record before, do not create another one: look for its record, also on the host \
+where it ran last. With another record, TiVisor cannot notice that the VM runs on another host, and two VMs \
+with the same disks destroy them. If it never had one, tivisor ownership create creates it. \"If the record \
+is not found\" in docs/save-restore.md tells more";
         let id = SavedId::random().unwrap();
         let text = |case: Case| {
             let refusal = decide(None, &case.request).unwrap_err();

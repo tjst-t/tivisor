@@ -345,8 +345,8 @@ impl Drop for Process {
 const NOT_VERIFIED: &str =
     "warning: the ownership record says that the VM was not stopped properly after its last start";
 /// The rest is in the tests of the texts.
-const NOT_FOUND: &str = "\ntivisor: hint: first check the path, and whether its file system is mounted. Only a VM that \
-                         has never run gets a new record";
+const NOT_FOUND: &str = "\ntivisor: hint: first check the path, and whether its file system is mounted. If this VM \
+                         has run with an ownership record before, do not create another one";
 const SAVED_LATER: &str =
     "warning: as soon as the guest runs, saved data of the VM from after its last";
 const STILL_USABLE: &str = "it has not made saved data of the VM unusable";
@@ -1347,6 +1347,77 @@ fn wrong_arguments_are_mistakes_of_the_user() {
     let (code, _, errors) = Process::start(vm.run("continues")).wait();
     assert_eq!(code, Some(1));
     assert!(errors.contains(NOT_FOUND), "{errors}");
+}
+
+/// Whoever runs the command can have got the path from somebody else.
+#[test]
+fn no_message_has_the_control_characters_of_a_path() {
+    let vm = Vm::new();
+    let mut process = Process::start(vm.run("continues"));
+    process.wait_for("+");
+    vm.save(&process, "saved", true);
+    drop(process);
+    let path = vm.path("a\u{1b}[2Jb");
+    let ownership = |arguments: &[&str]| {
+        let mut command = tivisor("ownership");
+        command.arg(arguments[0]).arg(&path);
+        command.args(&arguments[1..]);
+        command
+    };
+    let with_path = |mut command: Command| {
+        command.arg("--ownership").arg(&path);
+        command.args(["--ownership-claim", "continues"]);
+        command
+    };
+    let (revision, generation) = (
+        "0".repeat(32),
+        format!("{0}:{1}-{1}:01{0}{0}", "1".repeat(32), "0".repeat(15) + "1"),
+    );
+    let mut restore = tivisor("restore");
+    restore.arg(vm.path("saved"));
+    restore.arg("--kernel").arg(vm.path("kernel"));
+    let mut run = tivisor("run");
+    run.args(["--cpus=1", "--memory-mib=64"]);
+    run.arg("--kernel").arg(vm.path("kernel"));
+    let set = [
+        "set-variables",
+        "--revision",
+        &revision,
+        "--to",
+        &generation,
+    ];
+    for mut command in [
+        with_path(run),
+        with_path(restore),
+        ownership(&["show"]),
+        ownership(&set),
+    ] {
+        let (code, errors) = run_to_end(&mut command);
+        assert_eq!(code, Some(1), "{errors:?}");
+        assert!(errors.contains(NOT_FOUND), "{errors:?}");
+        assert!(errors.contains(r"a\u{1b}[2Jb"), "{errors:?}");
+        assert!(!errors.contains('\u{1b}'), "{errors:?}");
+    }
+    // It is there already, without a record.
+    fs::create_dir(&path).unwrap();
+    let (code, errors) = run_to_end(&mut ownership(&["create"]));
+    assert_eq!(code, Some(1), "{errors:?}");
+    assert!(!errors.contains('\u{1b}'), "{errors:?}");
+    let advice = "If there is no file record in it, perhaps its file system is not mounted. Only if you are \
+                  certain that the VM never had a record, create it in another directory\n";
+    assert!(errors.ends_with(advice), "{errors:?}");
+}
+
+#[test]
+fn the_help_does_not_tell_to_replace_a_missing_record() {
+    let output = tivisor("run").arg("--help").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let words: Vec<_> = text.split_whitespace().collect();
+    let text = words.join(" ");
+    let expected = "ownership create creates it, once for each VM, while it is stopped. Never create it \
+                    again only because it is not found: it may be on a file system that is not mounted, or \
+                    on another host.";
+    assert!(text.contains(expected), "{text}");
 }
 
 // Prints the same letter for ever, also when it continues after a save.

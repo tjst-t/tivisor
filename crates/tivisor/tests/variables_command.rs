@@ -915,7 +915,7 @@ fn without_a_record_the_message_does_not_say_that_the_store_is_empty() {
         assert_eq!((code, &*output), (1, ""), "{errors}");
         let always = [
             "hint: first check the path, and whether its file system is mounted",
-            "If this VM has run before, do not create one",
+            "do not create another one: look for its record",
             "docs/uefi-variables.md has the steps",
         ];
         for part in always.iter().chain(expected) {

@@ -368,6 +368,13 @@ impl Host {
         fs::write(self.path(name), text).unwrap();
     }
 
+    /// The settings have a record, and it exists.
+    fn use_record(&self) {
+        self.set("record", "used");
+        fs::create_dir(self.file("ownership")).unwrap();
+        fs::write(self.file("ownership/record"), "").unwrap();
+    }
+
     fn get(&self, name: &str) -> String {
         fs::read_to_string(self.path(name))
             .unwrap_or_default()
@@ -470,7 +477,7 @@ impl Host {
         let mut found: Vec<_> = fs::read_dir(self.path("vms/vm1"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| !["vm", "disk.raw"].contains(&name.as_str()))
+            .filter(|name| !["vm", "disk.raw", "ownership"].contains(&name.as_str()))
             .map(|name| match name.rsplit_once('-') {
                 Some((_, kind)) => format!("old-{kind}"),
                 None => name,
@@ -822,7 +829,7 @@ fn nobody_reads_the_messages() {
 #[test]
 fn a_vm_with_an_ownership_record() {
     let host = Host::new();
-    host.set("record", "used");
+    host.use_record();
     host.start_vm();
     host.check("save", 0, "");
     fs::rename(host.file("saved"), host.file("old-0-saved")).unwrap();
@@ -864,7 +871,7 @@ fn a_record_that_refuses_a_saved_vm() {
     for has_record in [true, false] {
         let host = Host::new();
         if has_record {
-            host.set("record", "used");
+            host.use_record();
         }
         host.start_vm();
         host.check("save", 0, "");
@@ -878,8 +885,7 @@ fn a_record_that_refuses_a_saved_vm() {
         assert_eq!(done.code, Some(1), "{}", done.text);
         assert!(done.text.contains("saved is as before"), "{}", done.text);
         // Before the command that gives the saved VM up.
-        let hint =
-            "first read \"If the record refuses a saved VM\" in docs/systemd.md. Otherwise, ";
+        let hint = "first check whether its file system is mounted, and read \"If the record refuses a saved VM\" in docs/systemd.md. Otherwise, ";
         let hint = done.text.find(hint);
         let give_up = done.text.find("start-from-disk vm1").unwrap();
         assert_eq!(hint.is_some(), has_record, "{}", done.text);
@@ -896,10 +902,41 @@ fn a_record_that_refuses_a_saved_vm() {
     }
 }
 
+/// Its file system is not mounted, for example. The saved VM must not be given up because of that.
+#[test]
+fn a_record_that_is_not_there() {
+    let host = Host::new();
+    host.use_record();
+    host.start_vm();
+    host.check("save", 0, "");
+    let record = host.file("ownership");
+    let found = fs::read(record.join("record")).unwrap();
+    fs::remove_file(record.join("record")).unwrap();
+    let text =
+        "vms/vm1/ownership, so nothing was changed. First check whether its file system is mounted";
+    let before = host.all();
+    host.check("start-from-disk", 1, text);
+    assert_eq!(host.all(), before);
+    fs::remove_dir(&record).unwrap();
+    let before = host.all();
+    host.check("start-from-disk", 1, text);
+    assert_eq!(host.all(), before);
+    assert!(!host.claims_a_rollback());
+    fs::create_dir(&record).unwrap();
+    fs::write(record.join("record"), found).unwrap();
+    host.check("continue", 0, "the saved VM is back");
+
+    // A VM that runs does not start, so it needs none.
+    fs::remove_file(record.join("record")).unwrap();
+    host.check("start-from-disk", 0, "runs already");
+}
+
 /// Only the user can create a new record, so each success reminds them.
 #[test]
 fn a_record_that_was_put_aside() {
     let warning = "warning: no ownership record protects the VM vm1";
+    let conditions =
+        "When the VM is stopped, not saved, and cannot run on another host, create a new one";
     for (record, old, warns) in [
         (false, "old-ownership", true),
         (false, "old-ownership-2", true),
@@ -915,10 +952,10 @@ fn a_record_that_was_put_aside() {
     ] {
         let host = Host::new();
         if record {
-            host.set("record", "used");
+            host.use_record();
         }
         if !old.is_empty() {
-            fs::create_dir(host.file(old)).unwrap();
+            fs::create_dir_all(host.file(old)).unwrap();
         }
         host.start_vm();
         for (command, text) in [
@@ -935,6 +972,7 @@ fn a_record_that_was_put_aside() {
             assert_eq!(done.code, Some(0), "{what}");
             assert!(done.text.contains(text), "{what}");
             assert_eq!(done.text.contains(warning), warns, "{what}");
+            assert_eq!(done.text.contains(conditions), warns, "{what}");
             assert!(!done.text.contains("run this"), "{what}");
         }
         // Other programs can read the status, so it only has what `tivisor` prints.
@@ -960,7 +998,7 @@ fn systemd_does_not_answer() {
         for call in 1.. {
             let what = format!("{before:?} {command} {call}");
             let host = Host::new();
-            host.set("record", "used");
+            host.use_record();
             host.start_vm();
             if !before.is_empty() {
                 host.check("save", 0, "");
@@ -1057,7 +1095,7 @@ fn the_journal_of_a_start_that_fails() {
 #[test]
 fn a_claim_that_cannot_be_written() {
     let host = Host::new();
-    host.set("record", "used");
+    host.use_record();
     host.start_vm();
     host.check("save", 0, "");
     // `rm -f` does not remove a directory.
@@ -1765,7 +1803,7 @@ fn killed_at_every_step() {
             ] {
                 let host = Host::new();
                 if has_record {
-                    host.set("record", "used");
+                    host.use_record();
                 }
                 host.start_vm();
                 // With old data of a restore.

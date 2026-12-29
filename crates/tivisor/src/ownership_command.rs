@@ -149,11 +149,11 @@ impl Values {
 
 /// For whoever finds no record where it should be. A new one would hide that the VM runs on another host.
 /// An empty directory can be the place for a file system that is not mounted.
-pub const MISSING: &str = "hint: first check the path, and whether its file system is mounted. Only a VM \
-    that has never run gets a new record (tivisor ownership create). If this VM has run before, do not \
-    create one: look for its record, also on the host where it ran last. With a new record, TiVisor cannot \
-    notice that the VM runs on another host, and two VMs with the same disks destroy them. \"If the record \
-    is not found\" in docs/save-restore.md tells more";
+pub const MISSING: &str = "hint: first check the path, and whether its file system is mounted. If this VM \
+    has run with an ownership record before, do not create another one: look for its record, also on the \
+    host where it ran last. With another record, TiVisor cannot notice that the VM runs on another host, \
+    and two VMs with the same disks destroy them. If it never had one, tivisor ownership create creates \
+    it. \"If the record is not found\" in docs/save-restore.md tells more";
 
 /// In addition for a VM with `--variables-with`.
 pub const MISSING_WITH_VARIABLES: &str = "If the VM keeps its UEFI variables, \"If TiVisor refuses to start \
@@ -266,8 +266,8 @@ pub fn create(directory: &Path, variables: Option<Generation>) -> Result<(), Str
             io::ErrorKind::AlreadyExists => format!(
                 "{}\nhint: each VM has one record for as long as it exists. If this is the one of \
                  the VM, use it. If there is no file record in it, perhaps its file system is not \
-                 mounted. Only if an earlier tivisor ownership create has failed, and the VM has \
-                 never run, remove the directory and create it again",
+                 mounted. Only if you are certain that the VM never had a record, create it in \
+                 another directory",
                 failed(&e)
             ),
             _ => failed(&e),

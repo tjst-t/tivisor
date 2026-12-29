@@ -525,6 +525,24 @@ impl<S: Store> World<S> {
         self.is_record_last.then_some(changed)
     }
 
+    /// The record was not found, for example because its file system was not mounted. Somebody creates a new
+    /// one for the same store, and the VM runs with it. Then the old one is there again.
+    fn run_with_new_record(&self, directory: &Path) -> Option<Self> {
+        let newest = self.files.valid().iter().max_by_key(|valid| valid.number)?;
+        let new = Self {
+            backup: Backup {
+                record: self.record.clone(),
+                files: self.files.clone(),
+                disk: self.disk,
+            },
+            record: Contents::of_new_vm(this_host(), ID, Some(newest.clone())),
+            is_record_last: false,
+            ..self.clone()
+        };
+        let start = new.start(directory, Claim::Continues, Source::Store, End::Stopped);
+        self.is_record_last.then_some(start.ok()?.after)
+    }
+
     /// Whoever is refused gets a warning if the record can be an older copy, or if the store was used
     /// twice, whatever the reason is.
     fn check_warning(&self, request: &StartRequest) {
@@ -629,6 +647,7 @@ impl<S: Store> World<S> {
         }
         all.extend(self.go_on_as_former_owner());
         all.extend(self.run_without_record());
+        all.extend(self.run_with_new_record(directory));
         let backup = Backup {
             record: self.record.clone(),
             files: self.files.clone(),
@@ -653,6 +672,26 @@ impl<S: Store> World<S> {
         created.files = S::new(StoreId::from_bytes([name; 16]));
         let first = created.files.prepare(&self.record, Some(name)).unwrap();
         (created, first)
+    }
+
+    /// Each variables that the message shows and that belong to a later owner, copied to a new store with a
+    /// new record.
+    fn create_from(&self, request: &StartRequest) -> Vec<Self> {
+        let store = request.variables.as_ref().unwrap();
+        let shown = request.found.variables.iter().chain(store.newest());
+        let shown = shown.chain(store.prepared());
+        let is_later = |shown: &&Generation| shown.number.owner > self.record.owner.number;
+        let copy = |from: &Generation| {
+            let mut copy = self.clone();
+            let name = copy.name();
+            copy.files = S::new(StoreId::from_bytes([name; 16]));
+            copy.content = from.hash[1];
+            let empty = Contents::of_new_vm(this_host(), ID, None);
+            let first = copy.files.prepare(&empty, Some(copy.content));
+            copy.record = Contents::of_new_vm(this_host(), ID, first);
+            copy
+        };
+        shown.filter(is_later).map(copy).collect()
     }
 
     /// Does whatever a refusal tells, until the VM starts. A person would only do what fits to the
@@ -705,7 +744,20 @@ impl<S: Store> World<S> {
                     let (created, first) = self.create_store();
                     (created.choose(directory, &first), claim, from)
                 }
-                Step::CreateFrom => panic!("the number of the record never decreases: {self:?}"),
+                Step::CreateFrom => {
+                    // A new record begins with the first number again, but the store has a later one.
+                    let copies = self.create_from(&request);
+                    can_go_on |= !copies.is_empty();
+                    for copy in copies {
+                        let claim = match from {
+                            Source::Store => Claim::Continues,
+                            // The new record does not know the saved data.
+                            Source::Saved | Source::SavedWithNewStore => EVERYTHING,
+                        };
+                        copy.follow(directory, claim, from, steps + 1, &shown);
+                    }
+                    continue;
+                }
             };
             can_go_on = true;
             next.follow(directory, claim, from, steps + 1, &shown);
