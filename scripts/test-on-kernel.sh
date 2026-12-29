@@ -9,8 +9,8 @@
 #
 # The host needs nested virtualization, scripts/fetch-test-kernel.sh, QEMU, busybox-static,
 # curl, dpkg-deb, xz, modinfo, mke2fs, and memory for the VM. Nothing on the host is changed,
-# and the VM has no network. The KVM of the host is still below that of the VM, so the results
-# are not those of a real host with that version, and time limits can fail more often.
+# and the VM has no network but its loopback. The KVM of the host is still below that of the VM, so
+# the results are not those of a real host with that version, and time limits can fail more often.
 #
 # The exit code is 0 only if every test of the plan has reported its end and none failed. The
 # logs stay in .tmp/kernel-tests/. Settings in the environment:
@@ -366,6 +366,8 @@ $b ln -s /proc/self/fd/1 /dev/stdout
 $b ln -s /proc/self/fd/2 /dev/stderr
 $b mkdir -p /dev/pts
 $b mount -t devpts devpts /dev/pts
+# Some tests make connections within the VM.
+$b ip link set lo up || stop "the loopback interface"
 [ -c /dev/kvm ] || stop "no /dev/kvm"
 $b chmod 666 /dev/kvm
 for directory in proc sys dev; do
