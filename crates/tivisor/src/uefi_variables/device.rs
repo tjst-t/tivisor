@@ -10,7 +10,9 @@ use super::request::{self, Place, Status, Wanted};
 use super::thread::{LOOK_INTERVAL, Variables, VariablesFault};
 use crate::address_map::UEFI_VARIABLES;
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
+use crate::device_state::InvalidState;
 use crate::memory::GuestMemory;
+use crate::saved::format::record;
 
 /// What the firmware reads to find out whether the device exists.
 const MAGIC: u16 = 0x0ef1;
@@ -51,6 +53,38 @@ pub(crate) enum Waited {
     Failed,
 }
 
+/// The device of a stopped VM. The variables are not in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VariableDeviceState {
+    /// The size of the buffer for a request, which can have any value.
+    pub size: u32,
+    /// The address of the buffer, which can have any value.
+    pub address: u64,
+    /// What the guest reads as the result of the last command.
+    pub status: u16,
+    /// How far the start of the guest was. The process that keeps the variables has the same.
+    pub phase: Phase,
+    /// Whether the firmware has sent a request for the variables since the start of the VM.
+    pub was_used: bool,
+}
+
+record!(VariableDeviceState {
+    size: u32,
+    address: u64,
+    status: u16,
+    phase: Phase,
+    was_used: bool,
+} check VariableDeviceState::check);
+
+impl VariableDeviceState {
+    fn check(&self) -> Result<(), &'static str> {
+        let status = Status::from_saved(self.status);
+        status
+            .map(|_| ())
+            .ok_or("the status of the device for the UEFI variables")
+    }
+}
+
 /// The device of one VM.
 #[derive(Debug)]
 pub(crate) struct VariableDevice {
@@ -84,18 +118,68 @@ impl VariableDevice {
         editor: &mut BusEditor,
         memory: Arc<GuestMemory>,
         variables: Variables,
-    ) -> Result<(), BusError> {
+    ) -> Result<Arc<Self>, BusError> {
         let device = Arc::new(Self::new(memory, variables));
         let registers: Arc<dyn Device> = Arc::<Self>::clone(&device);
         editor.add_mmio(UEFI_VARIABLES.start(), Self::LEN, registers)?;
-        editor.variables = Some(device);
-        Ok(())
+        editor.variables = Some(Arc::clone(&device));
+        Ok(device)
     }
 
     fn registers(&self) -> MutexGuard<'_, Registers> {
         self.registers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The registers while all vCPUs are stopped. `None` if one of them still waits for a reply, which
+    /// it only does if the VM ends.
+    pub(crate) fn state(&self) -> Option<VariableDeviceState> {
+        // Names all fields, so that none can be forgotten.
+        let Registers {
+            size,
+            address,
+            status,
+            phase,
+            was_used,
+            current: _,
+        } = *self.registers();
+        (status != Status::Busy).then_some(VariableDeviceState {
+            size,
+            address,
+            status: status as u16,
+            phase,
+            was_used,
+        })
+    }
+
+    /// Continues with a state, before any vCPU has run.
+    pub(crate) fn set_state(&self, state: &VariableDeviceState) -> Result<(), InvalidState> {
+        let VariableDeviceState {
+            size,
+            address,
+            status,
+            phase,
+            was_used,
+        } = *state;
+        let status = Status::from_saved(status).ok_or(InvalidState {
+            device: "device for the UEFI variables",
+            item: "the status",
+        })?;
+        *self.registers() = Registers {
+            size,
+            address,
+            status,
+            phase,
+            was_used,
+            current: None,
+        };
+        Ok(())
+    }
+
+    /// The connection.
+    pub(crate) fn variables(&self) -> &Variables {
+        &self.variables
     }
 
     /// See [`Variables::activate`].

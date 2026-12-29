@@ -13,6 +13,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +38,8 @@ mod pass;
 #[path = "common/requests.rs"]
 #[allow(dead_code, reason = "the tests in src/ use the rest")]
 mod requests;
+#[path = "with_tivisor/restore.rs"]
+mod restore;
 #[path = "../../tivisor-common/tests/common/variable_peer.rs"]
 #[allow(dead_code, reason = "other crates use the rest")]
 mod variable_peer;
@@ -90,6 +93,8 @@ struct Vm {
     store: PathBuf,
     /// How much longer each change of a variable takes than its file system.
     delay: Duration,
+    /// The kind of the message that does not arrive any more. The test learns when it was sent.
+    stops_at: Option<(u16, Sender<()>)>,
 }
 
 impl Vm {
@@ -114,6 +119,7 @@ impl Vm {
         let mut vm = Self {
             store: PathBuf::new(),
             delay: Duration::ZERO,
+            stops_at: None,
             files,
         };
         let generation = vm.create_store("store");
@@ -171,11 +177,27 @@ impl Vm {
 
     /// Both processes. With `has_name`, the socket has one.
     fn start(&self, claim: &str, has_name: bool) -> Processes {
-        let mut service = Command::new(env!("CARGO_BIN_EXE_tivisor-variables"));
-        service.arg("serve").arg(&self.store);
+        self.start_with(self.run(), claim, &[], has_name)
+    }
+
+    /// The command for a new start, without what a restore needs too.
+    fn run(&self) -> Command {
         let mut vmm = tivisor();
         vmm.args(["run", "--cpus=2", "--memory-mib=1024"]);
         vmm.arg("--firmware").arg(self.path("image"));
+        vmm
+    }
+
+    /// `arguments` are for the process with the variables.
+    fn start_with(
+        &self,
+        mut vmm: Command,
+        claim: &str,
+        arguments: &[&str],
+        has_name: bool,
+    ) -> Processes {
+        let mut service = Command::new(env!("CARGO_BIN_EXE_tivisor-variables"));
+        service.arg("serve").arg(&self.store).args(arguments);
         vmm.arg("--disk").arg(self.path("empty"));
         vmm.arg("--disk").arg(self.path("linux"));
         vmm.arg("--ownership").arg(self.path("record"));
@@ -199,11 +221,15 @@ impl Vm {
             pass(&mut vmm, &ends.1, CONNECTION);
         }
         let others = pair();
-        if !self.delay.is_zero() {
+        if !self.delay.is_zero() || self.stops_at.is_some() {
             assert!(!has_name);
             pass(&mut vmm, &others.1, CONNECTION);
             let service = ends.1.try_clone().unwrap();
-            relay(service, others.0.try_clone().unwrap(), self.delay);
+            let vmm = others.0.try_clone().unwrap();
+            match &self.stops_at {
+                Some((kind, stopped)) => relay_until(service, vmm, *kind, stopped),
+                None => relay(service, vmm, self.delay),
+            }
         }
         let processes = Processes {
             service: Process::start(&mut service),
@@ -330,6 +356,10 @@ impl Process {
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
     }
 
+    fn errors(&self) -> String {
+        String::from_utf8_lossy(&self.errors.lock().unwrap()).into_owned()
+    }
+
     fn has_ended(&mut self) -> bool {
         self.child.try_wait().unwrap().is_some()
     }
@@ -410,8 +440,39 @@ fn relay(service: OwnedFd, vmm: OwnedFd, delay: Duration) {
     });
 }
 
+/// Copies all packets until one has this kind, whoever sends it. From then on, nothing arrives.
+fn relay_until(service: OwnedFd, vmm: OwnedFd, kind: u16, stopped: &Sender<()>) {
+    let ends = Arc::new((service, vmm));
+    for is_reply in [false, true] {
+        let (ends, stopped) = (Arc::clone(&ends), stopped.clone());
+        thread::spawn(move || {
+            let (from, to) = match is_reply {
+                true => (&ends.0, &ends.1),
+                false => (&ends.1, &ends.0),
+            };
+            let accepts = |start: [u8; 2]| u16::from_le_bytes(start) != kind;
+            let mut has_stopped = false;
+            while let Some(start) = copy_if(from, to, |start| !has_stopped && accepts(start)) {
+                if !accepts(start) {
+                    has_stopped = true;
+                    let _ = stopped.send(());
+                }
+            }
+        });
+    }
+}
+
 /// Returns the start of the packet. If one side has ended, this ends the other one.
 fn copy(from: &OwnedFd, to: &OwnedFd) -> Option<[u8; 2]> {
+    copy_if(from, to, |_| true)
+}
+
+/// The same, but only sends what `accepts` allows.
+fn copy_if(
+    from: &OwnedFd,
+    to: &OwnedFd,
+    mut accepts: impl FnMut([u8; 2]) -> bool,
+) -> Option<[u8; 2]> {
     let mut packet = vec![0_u8; 1 << 17];
     // SAFETY: the buffer is valid for the call and has this length.
     let len = unsafe {
@@ -422,6 +483,9 @@ fn copy(from: &OwnedFd, to: &OwnedFd) -> Option<[u8; 2]> {
             0,
         )
     };
+    if len > 0 && !accepts([packet[0], packet[1]]) {
+        return Some([packet[0], packet[1]]);
+    }
     // SAFETY: the buffer is valid for the call and has at least this length.
     let sent = unsafe {
         let len = usize::try_from(len).unwrap_or(0);

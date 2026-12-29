@@ -676,6 +676,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `--max-stopped-seconds N` | `--time real` のときだけ使える。止まっていた時間の合計の上限。既定は 600 |
 | `--generation-id new\|keep` | `new`（既定）は新しい VM Generation ID を作る。`keep` は変えない（[S-A7](../03-firmware-boot/01-behavior.md)）。値の指定はまだない |
 | `--ownership DIR`、`--ownership-claim` | 実行権の記録を使う。`tivisor run` にもある（[実行権の記録](../03-firmware-boot/04-ownership-record.md)の 5 章） |
+| `--variables-with` | UEFI 変数を保存する VM では必須。`tivisor run` にもある（[UEFI 変数の処理の設計](../03-firmware-boot/06-variable-service.md)の 3.5 と 7.3）。保存データと合わなければ、終了コード 1 |
 
 - **`--max-memory-mib` は、壊れたデータや取り違えを早く見つけるための検査で、メモリが足りることは保証しない。** `MemAvailable` は、コンテナなどの cgroup の制限を反映しないことがある。
 - カーネルと initramfs のファイルも、この上限までしか読まない。読めなかったときのエラーは、ファイルが見つからないときを除き、状態のファイルの検査が終わってから出す。先に出すと、上限が VM の RAM より小さいことと、必要な大きさが分からないためである。
@@ -765,6 +766,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | 変数の処理の `Activate` を待つ間 | シグナル、`Terminate` | シグナルは 130、143、`Terminate` は 0。応答を待たずに終える。ゲストには頼まない。まだ何も動いておらず、後から応答が届いても動かさない | メイン | `ending`、`ended` |
 | | 応答がないか、断られた | 3。`Resume` で頼んだときは、`Resume` も失敗する | メイン | `ending`、`ended`、`error` |
 | `--paused` で待つ間 | 変数の処理の故障 | 1。まだ何も動いておらず、実行権の記録は元に戻す | メイン | `ended`、`error` |
+| 保存した後、一時停止中 | 変数の処理の故障 | 3。保存データは使えるので、動いていないと確かめられれば、ID を伝える | メイン | `ending`、`ended`、`error` |
 | 停止、再開の途中 | シグナル、`Terminate` | 実行中と同じ。操作は取り消す。止まったままなら、一時停止中と同じ | メイン | 実行中、一時停止中と同じ |
 | 電源断を待つ間 | vCPU の異常かパニック | 3。`--failure-timeout` があっても待たない | メイン | `ending`、`ended`、`error` |
 | | 2 回目のシグナル | 1 回目の 130、143 | シグナル | `ended` |
@@ -794,7 +796,8 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 
 - 「シグナル」が実行者の行でも、メインが先に引き受ければ、メインが行う。終了コードとメッセージは変わらない。
 - この表の組み合わせは、`crates/tivisor/src/run/defects/end.rs` のテストで確かめる。`ended` の `code` が終わり方と合い、最後に 1 回だけ届くことも、すべての組み合わせで確かめる。
-- 例外は、変数の処理がある VM の行である。`crates/tivisor/tests/variables_command.rs` で、試験用の相手を途中で止め、断らせ、終わらせて確かめる。終わった後の記録も調べる。
+- 変数の処理がある VM の行は、復元でも同じである。`Activate` を待つ間に終わった復元では、ディスクは変わっていないので、保存データの ID と、`rolled-back` で復元できることを伝える（[UEFI 変数の処理の設計](../03-firmware-boot/06-variable-service.md)の 7.3）。
+- 例外は、変数の処理がある VM の行である。`crates/tivisor/tests/variables_command.rs` と `variables_command/restore.rs` で、試験用の相手を途中で止め、断らせ、終わらせて確かめる。終わった後の記録も調べる。
 - 復元した VM の始まりは、`tivisor restore` のプロセスを、動かす前、装置を動かす直前、最初の装置を動かした後（vCPU の前）で止めて確かめる。`GetStatus` が `prepared` を返す状態は、`--paused` を付けて作る。開始と終了が重なる細かい時点は、`run/defects/prepared.rs` で、終了処理の関数を直接呼んで確かめる。
 - 作成中の `Terminate` では、`api-control` が結果を決め、最後の処理をシグナルのスレッドに頼む。頼むときは、vCPU への通知（SIGUSR1）とは別の SIGUSR2 を、`tgkill` でそのスレッドに送る。受けた側は、ロックの中で頼まれたかどうかを調べ、なければ無視する。ほかのプロセスも同じシグナルを送れるためである。`--api` がなければ、SIGUSR2 は既定の動作のままにする。リアルタイムシグナルは使わない。同じユーザーのプロセス全体で、待っているシグナルが多すぎると（`RLIMIT_SIGPENDING`）、送れないためである。
 - **`Terminate` の応答は、必ず最後の処理より先に作り始めている。** 4 で待つので、クライアントが読む限り、応答は届く。応答を必要としない要求（`oneway`）も、実行する。

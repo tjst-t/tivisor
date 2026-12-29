@@ -89,7 +89,7 @@ Arguments of run:
                       path of the socket of that process. Needs --firmware with the image that
                       scripts/build-firmware.sh variables builds, its file with the information,
                       --ownership, and a host with Landlock. There is no way yet to set the keys
-                      for Secure Boot, and such a VM cannot be saved or restored.
+                      for Secure Boot.
   --cpus N            Number of vCPUs, from 1 to 255
   --memory-mib N      RAM in MiB
   --memory-allocation on-demand|prepared
@@ -254,6 +254,11 @@ Arguments of restore, which begin with a directory:
                       disks that it has changed since. Set the disks back to the moment of the save
                       before you use rolled-back. TiVisor cannot check whether you did that, and with
                       other disks, the file systems of the guest can be destroyed.
+  --variables-with fd=N|socket=PATH
+                      Experimental, and only for a VM that was started with it, which cannot be
+                      restored without it. As for run, but tivisor-variables serve has to be started
+                      with --for-restore, and no image is necessary. With rolled-back, the VM gets
+                      the UEFI variables of the save, and changes of the keys after it are lost.
 The number of vCPUs, the RAM, the firmware, the UUID and the serial number come from the saved VM.
 Everything else is as for run.
 Only one VM may continue from the same saved data, unless each has its own copy of the disks and

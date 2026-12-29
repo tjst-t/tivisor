@@ -83,6 +83,10 @@ impl PreparedMachine {
         &self.kept
     }
 
+    pub(super) fn limits(&mut self) -> &mut Limits {
+        &mut self.kept.limits
+    }
+
     pub(super) fn phase(&self) -> Phase {
         let continues = !self.waits;
         Phase::Prepared { continues }
@@ -107,11 +111,13 @@ fn left(kept: Box<Kept>, vm: VmWatch) -> Leaving {
 }
 
 impl Shared {
-    /// Waits until the operator wants the VM to continue. Returns false if it must not.
+    /// Waits until the operator wants the VM to continue. Returns false if it must not, because of the
+    /// operator or because the UEFI variables have failed.
     fn wait_for_resume(&self) -> bool {
         let mut state = self.lock();
         loop {
-            if state.end {
+            // The connection to the process with the UEFI variables can fail meanwhile.
+            if state.must_not_start() {
                 return false;
             }
             if let Phase::Prepared { continues: true } = state.phase {
@@ -140,6 +146,12 @@ impl Machine {
     ///   [`BootSource::Kernel`]. The restored guest runs already, so its kernel, initramfs and command
     ///   line are only used from the next reset on. Nobody checks whether they are those of the saved
     ///   VM.
+    ///
+    ///   If another process kept the UEFI variables of the saved VM, `variables` in
+    ///   [`BootSource::SavedFirmware`] is the connection to one that has already got the saved ones.
+    ///   [`Self::use_variables`] or, in [`Self::before_continuing`],
+    ///   [`MachineHandle::use_variables`](super::MachineHandle::use_variables) then tells what that
+    ///   process has prepared. The devices and vCPUs only continue when it uses that.
     /// - [`Config::clock_offset`] and [`Config::identity`] are not used. The saved data have both.
     /// - [`Config::generation_id`] is not used either. [`SavedVm::generation_id`] decides.
     /// - [`Config::add_devices`] must not write to the RAM when it is called for the first time,
@@ -215,6 +227,7 @@ impl Machine {
         let id = GenerationId::from_bytes([0; 16]);
         plan.boot.check(&plan.map, &plan.identity, id)?;
         let restore = RestoreConfig {
+            variables: plan.boot.variables().cloned(),
             ram,
             ram_allocation: plan.ram_allocation,
             max_ram: size,
@@ -291,7 +304,7 @@ impl Machine {
         #[cfg(test)]
         super::tests::hook::reach(super::tests::hook::Point::Continues);
         // Nothing takes an end back, so the VM does not continue then.
-        let is_ending = self.shared.lock().end;
+        let is_ending = self.shared.lock().must_not_start();
         // Before the time by which the clocks advance is known, because this can take long.
         let ready = match if is_ending { Ok(()) } else { before() } {
             Ok(()) => commit(vm, kept),
@@ -315,6 +328,8 @@ impl Machine {
             source,
             restored,
         } = ready;
+        // The next VM begins at the start again.
+        self.variables_were_used = true;
         let vm = Arc::clone(&source.vm);
         let clock = Arc::clone(&source.clock);
         let repeated_end = vcpus.handle().repeated();

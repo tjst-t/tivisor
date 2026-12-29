@@ -4,8 +4,9 @@
 //! The order matters, together with that of the ownership record ([`super::ownership`]):
 //!
 //! 1. [`Arguments::connect`], before the process is restricted.
-//! 2. [`Service::start`] and [`Service::open`], after that. The record then decides about the start.
-//! 3. [`Service::prepare`], when the VM exists. The record then gets the generation.
+//! 2. [`Service::start`] and [`Service::open`], after that. The record then decides about the start. If
+//!    the VM is restored, [`Service::load`] follows, before its RAM is read.
+//! 3. [`Service::prepare`], when the VM exists, and if it was restored, when it has to continue. The record then gets the generation.
 //! 4. The machine lets the other process use it, just before anything of the VM runs.
 //! 5. [`Service::finish`], when nothing of the VM is left. The record then gets the last generation.
 //!
@@ -24,9 +25,9 @@ use std::time::{Duration, Instant};
 use tivisor::api::MAX_PATH;
 use tivisor::ownership::VariableStore;
 use tivisor::uefi_variables::Variables;
-use tivisor_common::generation::Generation;
+use tivisor_common::generation::{Generation, Reason};
 use tivisor_common::variables::{
-    Client, Hello, Image, Note, Opened, Recorded, Reply, Request, Timeouts,
+    Client, Hello, Image, Note, Opened, Recorded, Reply, Request, Saved, Timeouts,
 };
 
 use super::Boot;
@@ -45,7 +46,7 @@ const CONNECT_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What this version cannot do yet, for every start.
 pub(super) const IS_EXPERIMENTAL: &str = "warning: --variables-with is experimental: there is no way yet to \
-    set the keys for Secure Boot, or to save and restore the VM";
+    set the keys for Secure Boot";
 
 /// Why the process does not start with `--isolation off`.
 pub(super) const NEEDS_ISOLATION: &str = "--variables-with cannot be used with --isolation off: a guest \
@@ -61,13 +62,14 @@ pub(super) fn check_other_arguments(boot: &Boot, has_record: bool) -> Result<(),
             "{NAME} needs --firmware-info if the image is a descriptor, because TiVisor has to know \
              what kind of image it is"
         )),
-        Boot::Firmware { .. } if has_record => Ok(()),
-        Boot::Firmware { .. } => Err(format!(
+        Boot::Firmware { .. } | Boot::SavedFirmware if has_record => Ok(()),
+        Boot::Firmware { .. } | Boot::SavedFirmware => Err(format!(
             "{NAME} needs --ownership, because nothing else notices that the UEFI variables are old \
              ones"
         )),
-        Boot::Kernel { .. } | Boot::SavedFirmware => Err(format!(
-            "{NAME} needs --firmware, because a kernel that starts without it has no UEFI variables"
+        Boot::Kernel { .. } => Err(format!(
+            "{NAME} cannot be used with --kernel, because only a VM that starts from firmware has \
+             UEFI variables"
         )),
     }
 }
@@ -256,6 +258,16 @@ impl Service {
 
     /// Nobody waits for the reply longer than `is_over` is false. The error is a message for the user.
     fn ask(&self, request: Request, is_over: impl Fn() -> bool) -> Result<Reply, String> {
+        self.ask_with_hint(request, "", is_over)
+    }
+
+    /// `hint` is for the user if there is no answer.
+    fn ask_with_hint(
+        &self,
+        request: Request,
+        hint: &str,
+        is_over: impl Fn() -> bool,
+    ) -> Result<Reply, String> {
         match self.variables.call(request, None, is_over) {
             Ok(Reply::Refused(refusal)) => {
                 let note = match refusal.note.is_empty() {
@@ -267,7 +279,7 @@ impl Service {
                 ))
             }
             Ok(reply) => Ok(reply),
-            Err(e) => Err(format!("cannot use the UEFI variables: {e}")),
+            Err(e) => Err(format!("cannot use the UEFI variables: {e}{hint}")),
         }
     }
 
@@ -283,10 +295,12 @@ impl Service {
         self.ask(Request::Hello(hello), is_over).map(drop)
     }
 
-    /// What the store has for this record. This changes nothing.
+    /// What the store has for this record. This changes nothing. `saved` is the generation in the saved
+    /// data of a VM that is restored.
     pub(super) fn open(
         &self,
         recorded: Recorded,
+        saved: Option<Generation>,
         is_over: impl Fn() -> bool,
     ) -> Result<FoundVariables, String> {
         let Reply::Opened(opened) = self.ask(Request::Open(recorded), is_over)? else {
@@ -308,11 +322,30 @@ impl Service {
         if let Some(newest) = newest {
             store = store.with_newest(newest);
         }
+        if let Some(saved) = saved {
+            store = store.with_saved(saved);
+        }
         Ok(FoundVariables {
+            is_from_restore: candidate
+                .as_ref()
+                .is_some_and(|c| c.is_prepared && c.reason == Reason::Restored),
             candidate: candidate.map(|candidate| candidate.generation),
             store,
             source: self.source.clone(),
         })
+    }
+
+    /// Gives the other process the variables of the saved data, after the record has decided that the VM
+    /// may continue with them. This changes nothing.
+    pub(super) fn load(&self, saved: Saved, is_over: impl Fn() -> bool) -> Result<(), String> {
+        // Such a process does not say why it ends: for it, this is a VMM that somebody has taken over.
+        const HINT: &str =
+            ". This also happens if tivisor-variables serve was started without --for-restore";
+        match self.ask_with_hint(Request::Load(saved), HINT, is_over)? {
+            // Whether they are those of the store decides `Prepare`, and before it the record.
+            Reply::Loaded { is_candidate: _ } => Ok(()),
+            _ => Err(WRONG_REPLY.into()),
+        }
     }
 
     /// Lets the other process prepare what the record has decided about, and tells the record. Nothing
@@ -364,6 +397,7 @@ impl Service {
 pub(super) fn nothing_found(service: &Service) -> FoundVariables {
     FoundVariables {
         candidate: None,
+        is_from_restore: false,
         store: VariableStore::default(),
         source: service.source.clone(),
     }

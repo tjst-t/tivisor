@@ -80,6 +80,20 @@ pub(super) enum Status {
     WrongSize = 0x12,
 }
 
+impl Status {
+    /// The status of a VM that was saved. Nobody waits for a reply then, so it is never
+    /// [`Self::Busy`].
+    pub(super) fn from_saved(value: u16) -> Option<Self> {
+        let possible = [
+            Self::Success,
+            Self::UnknownError,
+            Self::Unsupported,
+            Self::WrongSize,
+        ];
+        possible.into_iter().find(|status| *status as u16 == value)
+    }
+}
+
 /// What the guest wants.
 #[derive(Debug)]
 pub(super) enum Wanted {

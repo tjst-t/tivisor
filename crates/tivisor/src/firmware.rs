@@ -11,6 +11,8 @@ pub mod info;
 
 use std::sync::Arc;
 
+use tivisor_common::variables::{Reply, Request};
+
 use crate::acpi;
 use crate::address_map::{self, AddressMap, PciWindows};
 use crate::bus::{BusEditor, BusError};
@@ -22,7 +24,7 @@ use crate::pci::{PciRoot, PciSlot};
 use crate::pci_slot::FUNCTIONS;
 use crate::range_map::AddressRange;
 use crate::restore::VmNotRestored;
-use crate::saved::{FirmwareImage, FirmwareState, MAX_VCPUS};
+use crate::saved::{Contents, FirmwareImage, FirmwareState, MAX_VCPUS, VariablesState};
 use crate::smbios::{self, Hardware, SystemIdentity};
 use crate::uefi_variables::{VariableDevice, Variables};
 use crate::vcpu::Vcpu;
@@ -72,9 +74,13 @@ pub struct Firmware {
     /// be here. If this is empty, the firmware tries all devices in an order of its own.
     pub boot_order: Vec<PciSlot>,
     /// Another process keeps the UEFI variables ([`crate::uefi_variables`]). This needs another kind of
-    /// image, and is another machine, which cannot be saved yet. With `None`, the firmware forgets
-    /// changed variables at each reset.
+    /// image, and is another machine. With `None`, the firmware forgets changed variables at each
+    /// reset.
     pub variables: Option<Variables>,
+    /// The content of the file that `scripts/build-firmware.sh` puts next to the image ([`info`]). With
+    /// [`Self::variables`], it has to say that the image is of the right kind, and saved data have it
+    /// too. Otherwise nobody looks at it.
+    pub info: Arc<[u8]>,
 }
 
 impl Firmware {
@@ -87,6 +93,7 @@ impl Firmware {
             image: image.into(),
             boot_order: Vec::new(),
             variables: None,
+            info: Arc::default(),
         }
     }
 
@@ -118,21 +125,47 @@ impl Firmware {
     }
 }
 
-/// The firmware of a saved VM.
-impl From<&FirmwareState> for Firmware {
-    fn from(state: &FirmwareState) -> Self {
-        Self {
-            image: Arc::clone(&state.image.0),
-            boot_order: state.boot_order.clone(),
-            variables: None,
+/// Why a VM does not have the firmware that it needs, or the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OtherFirmware;
+
+impl Firmware {
+    /// The firmware of a saved VM. `variables` is the connection to the process that keeps the UEFI
+    /// variables of the restored one. Fails if the saved VM had such a process and there is none, or
+    /// the other way round.
+    pub(crate) fn of_saved(
+        contents: &Contents,
+        variables: Option<Variables>,
+    ) -> Result<Option<Self>, OtherFirmware> {
+        let (firmware, state) = (contents.firmware.as_ref(), contents.variables.as_ref());
+        if state.is_some() != variables.is_some() || state.is_some() && firmware.is_none() {
+            return Err(OtherFirmware);
         }
+        Ok(firmware.map(|firmware| Self {
+            image: Arc::clone(&firmware.image.0),
+            boot_order: firmware.boot_order.clone(),
+            variables,
+            info: state.map_or_else(Arc::default, |state| state.image_info.as_slice().into()),
+        }))
     }
+}
+
+/// Why the UEFI variables of a VM are not in its saved data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VariablesNotSaved {
+    /// The VM ends, or nobody wants them any more.
+    Ended,
+    /// The process that keeps them believes that the start of the guest was not as far, or further.
+    /// The saved data could not be restored.
+    OtherPhase,
 }
 
 /// The firmware of a VM with the device that it reads. A save needs both.
 pub(crate) struct AttachedFirmware {
     firmware: Firmware,
     device: Arc<FwCfg>,
+    /// With [`Firmware::variables`].
+    variables: Option<Arc<VariableDevice>>,
 }
 
 impl AttachedFirmware {
@@ -149,10 +182,13 @@ impl AttachedFirmware {
         root.add_fixed(lpc::SLOT, Arc::new(lpc::bridge()))
             .expect("the bus is still empty");
         let device = FwCfg::attach(editor, vm.ram(), items)?;
-        if let Some(variables) = &firmware.variables {
-            VariableDevice::attach(editor, vm.ram(), variables.clone())?;
-        }
-        Ok(Self { firmware, device })
+        let variables = firmware.variables.clone();
+        let variables = variables.map(|v| VariableDevice::attach(editor, vm.ram(), v));
+        Ok(Self {
+            firmware,
+            device,
+            variables: variables.transpose()?,
+        })
     }
 
     /// What the firmware can read in a VM with these vCPUs.
@@ -177,9 +213,46 @@ impl AttachedFirmware {
         }
     }
 
+    /// Asks the process that keeps the UEFI variables for them, if there is one. All vCPUs and devices
+    /// are stopped, so nothing can change them until the VM continues. `is_canceled` can end the wait.
+    pub(crate) fn variables_state(
+        &self,
+        is_canceled: impl Fn() -> bool,
+    ) -> Result<Option<VariablesState>, VariablesNotSaved> {
+        let Some(variables) = &self.variables else {
+            return Ok(None);
+        };
+        let device = variables.state().ok_or(VariablesNotSaved::Ended)?;
+        let reply = variables
+            .variables()
+            .call(Request::Save, None, is_canceled)
+            .map_err(|_| VariablesNotSaved::Ended)?;
+        let Reply::Saved(saved) = reply else {
+            return Err(VariablesNotSaved::Ended);
+        };
+        if saved.phase != device.phase {
+            return Err(VariablesNotSaved::OtherPhase);
+        }
+        Ok(Some(VariablesState {
+            image_info: self.firmware.info.to_vec(),
+            device,
+            generation: saved.generation,
+            state: saved.state,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn variable_device_for_test(&self) -> &VariableDevice {
+        self.variables.as_ref().expect("there is one")
+    }
+
     /// Continues with a state, before any vCPU has run. This VM was created with the image and the
     /// order in there.
-    pub(crate) fn set_state(&self, state: &FirmwareState) -> Result<(), VmNotRestored> {
+    pub(crate) fn set_state(
+        &self,
+        state: &FirmwareState,
+        variables: Option<&VariablesState>,
+    ) -> Result<(), VmNotRestored> {
         // Names all fields, so that none can be forgotten.
         let FirmwareState {
             image: _,
@@ -190,6 +263,10 @@ impl AttachedFirmware {
         let same = self.device.check_items(items);
         same.map_err(|item| VmNotRestored::OtherFirmwareItem { item })?;
         self.device.set_state(device)?;
+        if let (Some(device), Some(state)) = (&self.variables, variables) {
+            // The other process gets the rest (`VariablesState::to_load`).
+            device.set_state(&state.device)?;
+        }
         Ok(())
     }
 }

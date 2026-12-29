@@ -346,12 +346,6 @@ impl Arguments {
                          --firmware nor --kernel for such a VM"
                     ));
                 }
-                (true, variables::NAME) => {
-                    return Err(format!(
-                        "restore has no {name} yet, because a VM that keeps its UEFI variables cannot be \
-                         saved"
-                    ));
-                }
                 (
                     false,
                     "--max-memory-mib" | "--time" | "--max-stopped-seconds" | "--generation-id",
@@ -671,10 +665,12 @@ impl BootFiles {
             Self::Firmware { image, .. } => BootSource::Firmware(Firmware {
                 image: read_firmware(image, inherited)?.into(),
                 boot_order: disk_slots.into_iter().map(PciSlot::from).collect(),
-                // The connection only exists after the process is restricted.
+                // The connection only exists after the process is restricted. The information is only
+                // looked at then.
                 variables: None,
+                info: Arc::default(),
             }),
-            Self::SavedFirmware => BootSource::SavedFirmware,
+            Self::SavedFirmware => BootSource::SavedFirmware { variables: None },
         })
     }
 }
@@ -1177,7 +1173,7 @@ fn create(
     // Without one, whoever has started this command learns at once that the VM has failed.
     let failure_timeout = arguments.failure_timeout;
     // Decides whether the VM may start, before anything takes long.
-    let check = |restored, service: Option<&variables::Service>| {
+    let check = |restored, service: Option<&variables::Service>, saved| {
         let Some(ownership) = ownership else {
             return Ok(None);
         };
@@ -1185,7 +1181,7 @@ fn create(
         let found = match (service, reading.recorded()) {
             (None, _) => None,
             (Some(service), Some(recorded)) => {
-                let found = service.open(recorded, is_over);
+                let found = service.open(recorded, saved, is_over);
                 Some(found.map_err(|e| reading.refused_by_store(&e, service.source()))?)
             }
             // Without a record, the VM is refused whatever the other process has.
@@ -1214,6 +1210,7 @@ fn create(
                     let started = variables::Service::start(connection, from, messages.clone())?;
                     started.greet(is_over)?;
                     firmware.variables = Some(started.variables());
+                    firmware.info = info.data().into();
                     service = Some(started);
                 } else if let Some(warning) = info.check_without_variables(&firmware.image)? {
                     messages.message(&format!("warning: {warning}"));
@@ -1222,7 +1219,7 @@ fn create(
             let topology = Topology::one_package(vm.cpus);
             let mut config = Config::new(topology, vm.memory, boot, failure_timeout);
             config.identity = vm.identity.clone();
-            let ready = check(None, service.as_ref())?;
+            let ready = check(None, service.as_ref(), None)?;
             config.generation_id = ready.as_ref().map(ownership::Ready::generation_id);
             (config, ready, None)
         }
@@ -1230,7 +1227,14 @@ fn create(
             let (Some(files), Some(limit)) = (&saved_files, ram_limit) else {
                 unreachable!("a saved VM has files and a limit");
             };
-            let state = saved::read_state(files, limit, &arguments.boot, &disk_slots, &nic_slots)?;
+            let state = saved::read_state(
+                files,
+                limit,
+                &arguments.boot,
+                connection.is_some(),
+                &disk_slots,
+                &nic_slots,
+            )?;
             // Before the record can refuse them. So the user can compare the ID with another message.
             let (directory, id) = (&saved.directory, state.id);
             // The version helps if anything after this refuses the VM.
@@ -1242,10 +1246,26 @@ fn create(
                 id: state.id,
                 keeps_generation_id: saved.keeps_generation_id,
             };
-            let ready = check(Some(restored), None)?;
+            lock(interruption).given = Some(state.id);
+            if let Some((connection, from)) = connection.zip(arguments.variables.as_ref()) {
+                let started = variables::Service::start(connection, from, messages.clone())?;
+                started.greet(is_over)?;
+                service = Some(started);
+            }
+            let saved_variables = state.contents.variables.as_ref();
+            let generation = saved_variables.map(|saved| saved.generation.clone());
+            let ready = check(Some(restored), service.as_ref(), generation)?;
             // Only now, because a file that does not fit can mean that the limit is too small for the
             // VM. The state tells that better, but nothing may look at it before the restrictions.
-            let boot = boot.map_err(|e| not_begun(&ready, e))?;
+            let mut boot = boot.map_err(|e| not_begun(&ready, e))?;
+            if let (Some(service), Some(saved)) = (&service, saved_variables) {
+                // Before the RAM, which can take long.
+                let loaded = service.load(saved.to_load(), is_over);
+                loaded.map_err(|e| not_begun(&ready, e))?;
+                boot = BootSource::SavedFirmware {
+                    variables: Some(service.variables()),
+                };
+            }
             // Before the restore, because its errors only have the slots.
             for disk in saved::describe_disks(&disk_slots, &arguments.disks) {
                 messages.message(&disk);
@@ -1643,46 +1663,32 @@ fn run_vm(
         interruption.ownership.clone()
     };
     // As the machine, this keeps its lock until the process ends if anything can be left.
-    let mut ready = ManuallyDrop::new(ready);
-    // The generation of this start.
-    let mut generation = None;
-    if let (Some(service), Some(ready)) = (&variables, &mut *ready) {
-        // Without the lock, because the other process can take long.
-        let is_over = || {
-            let interruption = lock(interruption);
-            interruption.is_over() || interruption.cause.is_some()
-        };
-        match service.prepare_for(ready, is_over) {
-            Ok(prepared) => {
-                machine.use_variables(prepared.clone());
-                generation = Some(prepared);
-            }
-            Err(e) => {
-                let mut interruption = lock(interruption);
-                if interruption.is_over() {
-                    return;
-                }
-                // Somebody can have asked for the end. Then that is the reason, and nothing of the VM runs.
-                if interruption.cause.is_none() {
-                    let e = ready.not_begun(e);
-                    messages.message(&not_started(interruption.is_restored, &e));
-                    interruption.decide(Outcome::not_created(without_advice(&e)));
-                    return;
-                }
-            }
-        }
-    }
-    let ready = ManuallyDrop::into_inner(ready);
     let waiting = ManuallyDrop::new(Arc::new(Mutex::new(ready)));
+    // The generation of this start, if the VM keeps its UEFI variables.
+    let generation = Arc::new(Mutex::new(None));
     // Everything else that can fail before the VM runs is done.
-    if arguments.saved().is_some() {
-        // It can wait for long before it continues, and ends as if it had never been there if it does
-        // not. The record must say the same then.
+    let begin = {
+        let (service, handle) = (variables.clone(), handle.clone());
         let interruption = Arc::clone(interruption);
         let waiting = Arc::clone(&*waiting);
+        let generation = Arc::clone(&generation);
         let messages = messages.clone();
-        machine.before_continuing(move || end::begin_record(&interruption, &waiting, &messages));
-    } else if let Err(e) = end::begin_record(interruption, &waiting, messages) {
+        move || {
+            if let Some(service) = &service {
+                let prepared = end::prepare_variables(&interruption, &waiting, service)?;
+                if let Some(prepared) = prepared {
+                    handle.use_variables(prepared.clone());
+                    *lock(&generation) = Some(prepared);
+                }
+            }
+            end::begin_record(&interruption, &waiting, &messages)
+        }
+    };
+    if arguments.saved().is_some() {
+        // It can wait for long before it continues, and ends as if it had never been there if it does
+        // not. The record and the store with the UEFI variables must be as before then.
+        machine.before_continuing(begin);
+    } else if let Err(e) = begin() {
         let mut interruption = lock(interruption);
         if !interruption.is_over() {
             messages.message(&not_started(interruption.is_restored, &e));
@@ -1715,14 +1721,14 @@ fn run_vm(
         match &result {
             Ok(_) => interruption.how_without_error(&handle),
             Err(_) if handle.has_powered_off() => ownership::End::Incomplete,
-            Err(_) if interruption.has_done_nothing(&handle) => ownership::End::NotRun,
-            Err(_) => ownership::End::Failed,
+            Err(_) => interruption.how_with_error(&handle),
         }
     };
     let wait = |end, deadline: Instant| {
         let timeout = deadline.saturating_duration_since(Instant::now());
         let result = machine.wait_until_unused(timeout);
         result.map_err(|e| format!("something of the VM is left: {e}"))?;
+        let generation = lock(&generation).clone();
         let (Some(service), Some(generation)) = (&variables, &generation) else {
             return Ok(None);
         };

@@ -1017,6 +1017,7 @@ section 6: power
 section 7: serial
 section 8: pci
 section 9: firmware
+section 11: variables, only for some machines
 longest data: 67108864 bytes
 memory: 524288 and 2097152
 
@@ -1074,6 +1075,50 @@ large, fw_cfg 0x0023: 0x67aa281f
 large, fw_cfg 0x0024: 0x0a248957
 large, fw_cfg 0x0025: 0x831be561
 large, fw_cfg 0x0026: 0x0fd9bb54
+
+[machine 3 of version 1]
+small, address ranges: 0x5af3b449
+small, fw_cfg 0x0000: 0x7a726cc3
+small, fw_cfg 0x0001: 0x33f170f2
+small, fw_cfg 0x0005: 0x58c223be
+small, fw_cfg 0x000f: 0x58c223be
+small, fw_cfg 0x0019: 0x92b043a5
+small, fw_cfg 0x0020: 0xe76fbd8e
+small, fw_cfg 0x0021: 0x0d504c88
+small, fw_cfg 0x0022: 0x1d5afd70
+small, fw_cfg 0x0023: 0x67aa281f
+small, fw_cfg 0x0024: 0x0a248957
+small, fw_cfg 0x0025: 0xbd695d12
+small, fw_cfg 0x0026: 0x4e893c1e
+small, fw_cfg 0x0027: 0x2023bde0
+medium, address ranges: 0xbea395e3
+medium, fw_cfg 0x0000: 0x7a726cc3
+medium, fw_cfg 0x0001: 0x33f170f2
+medium, fw_cfg 0x0005: 0xed6c5df3
+medium, fw_cfg 0x000f: 0xed6c5df3
+medium, fw_cfg 0x0019: 0xab07f0a1
+medium, fw_cfg 0x0020: 0x1ba40e26
+medium, fw_cfg 0x0021: 0x7245cfbd
+medium, fw_cfg 0x0022: 0x9fbdfc5c
+medium, fw_cfg 0x0023: 0x67aa281f
+medium, fw_cfg 0x0024: 0x0a248957
+medium, fw_cfg 0x0025: 0x002bb4b7
+medium, fw_cfg 0x0026: 0x5be4a9df
+medium, fw_cfg 0x0027: 0x2023bde0
+large, address ranges: 0xdb89378a
+large, fw_cfg 0x0000: 0x7a726cc3
+large, fw_cfg 0x0001: 0x33f170f2
+large, fw_cfg 0x0005: 0xd2fdef8d
+large, fw_cfg 0x000f: 0xd2fdef8d
+large, fw_cfg 0x0019: 0xe8f14076
+large, fw_cfg 0x0020: 0xe74aa091
+large, fw_cfg 0x0021: 0x5ec50afc
+large, fw_cfg 0x0022: 0xa85ed55d
+large, fw_cfg 0x0023: 0x67aa281f
+large, fw_cfg 0x0024: 0x0a248957
+large, fw_cfg 0x0025: 0x831be561
+large, fw_cfg 0x0026: 0x0fd9bb54
+large, fw_cfg 0x0027: 0x2023bde0
 
 [ownership record, version 2]
 longest data: 1024 bytes
@@ -1157,6 +1202,28 @@ Configuration #5 identity: SystemIdentity
 [section 10, version 1]
 content: SavedBy
 SavedBy #1 text: up to 64 of u8
+
+[section 11, version 1]
+content: VariablesState, or no section
+Phase: one of these u8
+Phase = 0: Start
+Phase = 1: EndOfDxe
+Phase = 2: ReadyToBoot
+Phase = 3: Runtime
+VariableDeviceState #1 size: u32
+VariableDeviceState #2 address: u64
+VariableDeviceState #3 status: u16
+VariableDeviceState #4 phase: Phase
+VariableDeviceState #5 was_used: bool
+GenerationNumber #1 owner: u64
+GenerationNumber #2 sequence: u64
+Generation #1 store: [u8; 16]
+Generation #2 number: GenerationNumber
+Generation #3 hash: up to 64 of u8
+VariablesState #1 image_info: up to 4096 of u8
+VariablesState #2 device: VariableDeviceState
+VariablesState #3 generation: Generation
+VariablesState #4 state: up to 1048576 of u8
 
 [section 2, version 1]
 content: up to 255 of VcpuState

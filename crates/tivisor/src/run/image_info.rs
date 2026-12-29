@@ -138,6 +138,14 @@ pub(super) enum InfoData {
 }
 
 impl InfoData {
+    /// What was read, or nothing.
+    pub(super) fn data(&self) -> &[u8] {
+        match self {
+            Self::Read { data, .. } => data,
+            Self::Missing | Self::Unusable(_) => &[],
+        }
+    }
+
     /// Checks the image for a VM that does not keep its UEFI variables. The error is a message for the
     /// user, and the value is a warning.
     pub(super) fn check_without_variables(&self, image: &[u8]) -> Result<Option<String>, String> {

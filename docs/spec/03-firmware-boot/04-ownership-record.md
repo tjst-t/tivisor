@@ -6,7 +6,7 @@
 
 | いま作ってあるもの | まだないもの |
 |---|---|
-| 記録の形式、条件付きの書き換えの API、API のテスト一式、1 台用の実装、起動の判定、起動と停止の記録、巻き戻しの登録、`tivisor run`、`restore`、`ownership create`、`ownership show` との接続。UEFI 変数の世代の判定と、停止中に世代を選ぶ操作（4.6）。`tivisor run --variables-with` との接続 | 巻き戻しを登録するコマンド、UEFI 変数を保存する VM の復元（#345）、TPM の世代の書き込み（段階 3）、複数ホスト用の実装、移行の確定（段階 4） |
+| 記録の形式、条件付きの書き換えの API、API のテスト一式、1 台用の実装、起動の判定、起動と停止の記録、巻き戻しの登録、`tivisor run`、`restore`、`ownership create`、`ownership show` との接続。UEFI 変数の世代の判定と、停止中に世代を選ぶ操作（4.6）。`tivisor run`、`restore` の `--variables-with` との接続 | 巻き戻しを登録するコマンド、TPM の世代の書き込み（段階 3）、複数ホスト用の実装、移行の確定（段階 4） |
 
 ## 1. 記録の形式
 
@@ -288,7 +288,7 @@ machine-id は、そのまま外に出さないことが求められる値なの
 
 ### 4.6 UEFI 変数を保存する VM
 
-[UEFI 変数の処理の設計](06-variable-service.md)の 6.3〜6.5、7.6、10.3 の規則のうち、記録の側が行うもの。実装は `ownership/variables.rs` にあり、`tivisor run --variables-with` が使う（#344）。`restore` はまだ使わない（#345）。変数を保存しない VM（`StartRequest::variables` が `None`）の判定は、4.2 のままである。
+[UEFI 変数の処理の設計](06-variable-service.md)の 6.3〜6.5、7.6、10.3 の規則のうち、記録の側が行うもの。実装は `ownership/variables.rs` にあり、`tivisor run`（#344）と `restore`（#345）の `--variables-with` が使う。変数を保存しない VM（`StartRequest::variables` が `None`）の判定は、4.2 のままである。
 
 起動の手順：
 

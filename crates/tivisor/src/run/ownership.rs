@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use tivisor::ownership::{
     self, Cause, Claim, Current, FileStore, Generation, Generations, HostId, OwnershipError,
-    Prepared, Record, RestoredFrom, Rollback, RunLock, StartRequest, Started, StoreError,
-    Unverified, VariableStore, VariablesAtStart,
+    Prepared, Record, ReplacedVariables, RestoredFrom, Rollback, RunLock, StartRequest, Started,
+    StoreError, Unverified, Usage, VariableStore, VariablesAtStart,
 };
 use tivisor::saved::SavedId;
 use tivisor::vmgenid::{GenerationId, OnRestore};
@@ -77,6 +77,9 @@ const REMOVED_LATER: &str = "somebody has removed the record, and can have run t
 pub(super) enum LastState {
     /// Those that this command should restore. The VM has not continued.
     Given,
+    /// The same, but the record does not name them any more: the process that keeps the UEFI variables was
+    /// asked to use those of the VM, which is the first step. No device and no guest has done anything.
+    NothingRan(SavedId),
     /// Those of the last save from this process. The VM has not continued since then. The user can have
     /// others that they take for the last ones: this process does not know whether tivisor save could
     /// give the files their names, or was stopped. So the message has the ID.
@@ -89,13 +92,15 @@ impl LastState {
     /// so this must not say that none do.
     fn advice(self, has_others: bool) -> String {
         let data = match self {
-            Self::Given => "the saved data that this tivisor restore was given".into(),
+            Self::Given | Self::NothingRan(_) => {
+                "the saved data that this tivisor restore was given".into()
+            }
             Self::Saved(id) => format!("the saved data with the ID {id}"),
         };
         let how_to_find = match self {
             // The record can still have others as the last ones: it does not know about a claim before
             // the VM continues.
-            Self::Given => {
+            Self::Given | Self::NothingRan(_) => {
                 ". If all of this is so, do not use others with these disks, even if \
                  --ownership-claim continues accepts them"
             }
@@ -108,7 +113,7 @@ impl LastState {
         };
         let condition = match self {
             // The user can have forgotten to set them back. The comparison of the contents can miss that.
-            Self::Given => {
+            Self::Given | Self::NothingRan(_) => {
                 "if they were from that moment when this command began, and nothing else has used \
                  them since"
             }
@@ -119,8 +124,16 @@ impl LastState {
         } else {
             " and not to those of another moment,"
         };
+        let nothing_ran = match self {
+            Self::NothingRan(id) => format!(
+                "this attempt has not run the guest, and no device has changed the disks. So it has not \
+                 made the saved data with the ID {id} unusable, but the ownership record does not accept \
+                 them with --ownership-claim continues any more. "
+            ),
+            Self::Given | Self::Saved(_) => String::new(),
+        };
         format!(
-            "{DISKS_FIT} {data},{only} {condition}. If you need these data, copy the disks before \
+            "{nothing_ran}{DISKS_FIT} {data},{only} {condition}. If you need these data, copy the disks before \
              anything changes them. To restore these data with the copies, --ownership-claim \
              rolled-back is right{how_to_find}"
         )
@@ -220,6 +233,35 @@ pub(super) const DISKS_FIT: &str = "The disks still fit to";
 /// only tells what this process has done: nobody reads the record again to find changes by others.
 pub(super) const STILL_USABLE: &str = "this attempt has not run the guest, and has left the ownership record as it \
                             was, so it has not made saved data of the VM unusable";
+
+/// Where the steps are for going back to the UEFI variables from before a restore.
+const GO_BACK: &str = "\"After a restore that has not run the VM\" in docs/uefi-variables.md tells how to go \
+                       back to the variables from before. That is not possible any more after the VM has run";
+
+/// The UEFI variables that a restore has prepared from the saved data, and those from before it. If the VM
+/// does not run and the record cannot be set back, the next start uses the wrong ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SetBack {
+    prepared: Generation,
+    before: Option<Generation>,
+}
+
+impl SetBack {
+    fn warn(&self, messages: &Output) {
+        let Self { prepared, before } = self;
+        let before = match before {
+            Some(before) => format!("{before}"),
+            None => "in another store".into(),
+        };
+        messages.message(&format!(
+            "warning: the ownership record can still name the UEFI variables {prepared}, which this \
+             tivisor restore has made from the saved data, although the VM has not run with them. The next \
+             start then uses them, with the keys and the revocation list (dbx) of the save. The variables \
+             from before are {before}. If the disks are not from the moment of the save, do not start the \
+             VM yet: {GO_BACK}"
+        ));
+    }
+}
 
 /// The arguments about the record.
 #[derive(Debug, PartialEq, Eq)]
@@ -369,6 +411,8 @@ impl Opened {
 pub(super) struct FoundVariables {
     /// The generation that the start would use.
     pub(super) candidate: Option<Generation>,
+    /// Whether a restore has prepared it from saved data, and the VM has never run with it.
+    pub(super) is_from_restore: bool,
     pub(super) store: VariableStore,
     /// The argument with which the user has named that process.
     pub(super) source: String,
@@ -421,9 +465,14 @@ impl Reading {
             current,
         } = self;
         let new = GenerationId::random().map_err(|e| format!("no random number: {e}"))?;
-        let (candidate, variables, source) = match variables {
-            Some(found) => (found.candidate, Some(found.store), found.source),
-            None => (None, None, String::new()),
+        let (candidate, is_from_restore, variables, source) = match variables {
+            Some(found) => (
+                found.candidate,
+                found.is_from_restore,
+                Some(found.store),
+                found.source,
+            ),
+            None => (None, false, None, String::new()),
         };
         let request = StartRequest {
             host,
@@ -462,6 +511,8 @@ impl Reading {
             store,
             is_restore: restored.is_some(),
             if_not_run,
+            is_from_restore,
+            set_back: None,
             prepared,
             request,
             record,
@@ -487,6 +538,10 @@ pub(super) struct Ready {
     store: FileStore,
     is_restore: bool,
     if_not_run: Option<IfNotRun>,
+    /// See [`FoundVariables`].
+    is_from_restore: bool,
+    /// If the VM gets new UEFI variables from its saved data, as soon as they are prepared.
+    set_back: Option<SetBack>,
     prepared: Prepared,
     /// What was decided about, for the message if the variables are wrong.
     request: StartRequest,
@@ -525,7 +580,24 @@ impl Ready {
         let Some(store) = &self.request.variables else {
             return;
         };
-        if self.prepared.start().problems.mismatch {
+        let start = self.prepared.start();
+        let found = &self.request.found.variables;
+        if let Some(replaced) = start.replaced {
+            self.warn_about_replaced(replaced, messages);
+        } else if let (true, Some(found)) = (self.is_from_restore, found) {
+            // Without this, nobody would learn that the keys are old ones.
+            let before = match store.newest() {
+                Some(newest) => format!("The last ones before them are {newest}"),
+                None => "The store has no others".into(),
+            };
+            messages.message(&format!(
+                "warning: a tivisor restore has made the UEFI variables {found} from saved data, but the \
+                 VM has never run with them, and the ownership record could not be set back. This start \
+                 uses them, with the keys and the revocation list (dbx) of the save. {before}. If the \
+                 disks are not from the moment of that save, end the VM: {GO_BACK}"
+            ));
+        }
+        if start.problems.mismatch && start.replaced.is_none() {
             messages.message(
                 "warning: the UEFI variables are not the last ones that the ownership record knows, \
                  so changes of them can be lost, and the keys and the revocation list (dbx) can be \
@@ -543,6 +615,44 @@ impl Ready {
         }
     }
 
+    /// The VM gets the UEFI variables of its saved data, whatever the store has.
+    fn warn_about_replaced(&self, replaced: ReplacedVariables, messages: &Output) {
+        let ReplacedVariables {
+            loses_changes,
+            is_from_other_store,
+        } = replaced;
+        // If this is false, nobody knows that there are no changes.
+        if loses_changes {
+            messages.message(
+                "warning: the VM gets the UEFI variables of the save. The keys, the revocation list (dbx) \
+                 or other variables were changed after it, or can have been, and these changes are lost. \
+                 Make them again, and install the updates of the dbx again",
+            );
+        }
+        if is_from_other_store {
+            messages.message(
+                "warning: the saved UEFI variables are from another store than those of the ownership \
+                 record. That is only right if somebody has given this VM a new store after the save. \
+                 Otherwise these are the saved data of another VM: end this one at once. Its store and its \
+                 disks can have changed already, so follow docs/uefi-variables.md before you start it \
+                 again",
+            );
+        }
+        let recorded = self.record.as_ref().map(Record::contents);
+        let recorded = recorded.filter(|contents| contents.usage == Usage::Stopped);
+        let recorded = recorded.and_then(|contents| contents.generations.variables.as_ref());
+        if let (Some(recorded), Some(found)) = (recorded, &self.request.found.variables)
+            && found.store == recorded.store
+            && found.number > recorded.number
+        {
+            messages.message(&format!(
+                "warning: the store has newer UEFI variables, {found}, than the ownership record, \
+                 {recorded}, although that says that the VM was stopped. So the record can be an older \
+                 copy. Make sure that the VM does not run on another host"
+            ));
+        }
+    }
+
     /// Whether the VM needs a new generation of its UEFI variables. `None` if it does not keep any.
     pub(super) fn creates_variables(&self) -> Option<bool> {
         match self.prepared.start().variables {
@@ -556,11 +666,18 @@ impl Ready {
     /// [`Self::creates_variables`] is `Some`. The error is a message for the user, without what
     /// [`Self::not_begun`] adds.
     pub(super) fn set_variables(&mut self, prepared: Generation) -> Result<(), String> {
+        let set_back = SetBack {
+            prepared: prepared.clone(),
+            before: self.request.found.variables.clone(),
+        };
         self.prepared.set_variables(prepared).map_err(|refusal| {
             let error = OwnershipError::Refused(refusal);
             let record = self.record.as_ref();
             refused(&self.path, &error, &self.request, record, &self.source)
-        })
+        })?;
+        let is_new = self.creates_variables() == Some(true);
+        self.set_back = (self.is_restore && is_new).then_some(set_back);
+        Ok(())
     }
 
     /// For a VM that is not restored.
@@ -589,6 +706,8 @@ impl Ready {
             store,
             is_restore,
             if_not_run,
+            is_from_restore: _,
+            set_back,
             prepared,
             request: _,
             record: _,
@@ -600,9 +719,10 @@ impl Ready {
                 store,
                 is_restore,
                 if_not_run,
+                set_back,
                 started,
             }),
-            Err(e) => Err(Box::new(NotBegun::new(path, e, if_not_run))),
+            Err(e) => Err(Box::new(NotBegun::new(path, e, if_not_run, set_back))),
         }
     }
 }
@@ -614,10 +734,16 @@ pub(super) struct NotBegun {
     /// The message for the user.
     error: String,
     pub(super) record: Left,
+    set_back: Option<SetBack>,
 }
 
 impl NotBegun {
-    fn new(path: PathBuf, reason: OwnershipError, if_not_run: Option<IfNotRun>) -> Self {
+    fn new(
+        path: PathBuf,
+        reason: OwnershipError,
+        if_not_run: Option<IfNotRun>,
+        set_back: Option<SetBack>,
+    ) -> Self {
         let is_unknown = matches!(reason, OwnershipError::Unknown(_));
         let record = match is_change_by_others(&reason) {
             true => Left::ByOthers,
@@ -638,6 +764,7 @@ impl NotBegun {
             reason,
             error,
             record,
+            set_back,
         }
     }
 
@@ -650,6 +777,13 @@ impl NotBegun {
     /// What follows for the record. `was_told` is [`Ownership::is_told`].
     pub(super) fn warn(&self, was_told: bool, messages: &Output) {
         warn_of_error(&self.path, &self.reason, was_told, messages);
+    }
+
+    /// The record can name the UEFI variables of this start, although the VM does not run.
+    pub(super) fn warn_about_variables(&self, messages: &Output) {
+        if let Some(set_back) = &self.set_back {
+            set_back.warn(messages);
+        }
     }
 
     /// Somebody else has changed the record, and it is decided how the process ends, so nobody reports
@@ -693,8 +827,11 @@ pub(super) enum End {
     Stopped(Option<SavedId>),
     /// The guest has turned its power off, but not all of the VM could end.
     Incomplete,
-    /// With an error.
-    Failed,
+    /// The VM was restored from these data, and then only the process that keeps its UEFI variables was
+    /// asked to use them.
+    NothingRan(SavedId),
+    /// With an error. `Some` if the disks still fit to these saved data.
+    Failed(Option<LastState>),
 }
 
 impl End {
@@ -718,12 +855,17 @@ impl End {
             Self::NotRun => is_restore.then_some(LastState::Given),
             Self::OnlySaved(id) => Some(LastState::Saved(id)),
             Self::Stopped(saved) => saved.map(LastState::Saved),
-            Self::Incomplete | Self::Failed => None,
+            Self::NothingRan(id) => Some(LastState::NothingRan(id)),
+            Self::Failed(last_state) => last_state,
+            Self::Incomplete => None,
         };
         // A save does not change the disks, so the others can still be the right ones.
         let others = match self {
-            Self::NotRun | Self::OnlySaved(_) => if_not_run.and_then(IfNotRun::others),
-            Self::Stopped(_) | Self::Incomplete | Self::Failed => None,
+            Self::NotRun
+            | Self::OnlySaved(_)
+            | Self::NothingRan(_)
+            | Self::Failed(Some(LastState::NothingRan(_))) => if_not_run.and_then(IfNotRun::others),
+            Self::Stopped(_) | Self::Incomplete | Self::Failed(_) => None,
         };
         (last_state, others)
     }
@@ -735,6 +877,7 @@ pub(super) struct InUse {
     store: FileStore,
     is_restore: bool,
     if_not_run: Option<IfNotRun>,
+    set_back: Option<SetBack>,
     started: Started,
 }
 
@@ -754,14 +897,15 @@ impl InUse {
             store,
             is_restore,
             if_not_run,
+            set_back,
             started,
         } = self;
         let store = store.with_deadline(deadline);
         let saved = match end {
-            End::NotRun => None,
+            End::NotRun | End::NothingRan(_) => None,
             End::OnlySaved(id) => Some(id),
             End::Stopped(saved) => saved,
-            End::Incomplete | End::Failed => return Some(started),
+            End::Incomplete | End::Failed(_) => return Some(started),
         };
         let result = match end {
             End::NotRun => ownership::undo(&store, started),
@@ -776,6 +920,7 @@ impl InUse {
         // Until all messages are there, so that the other thread does not end the process before.
         let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
         let was_told = std::mem::replace(&mut *is_told, true);
+        let data = end.data_for_disks(is_restore, if_not_run);
         let Err(e) = result else {
             match (was_told, end) {
                 // The user knows which saved data fit or not, but not that the record could be written
@@ -787,13 +932,14 @@ impl InUse {
                         text.tell(messages);
                     }
                 }
+                // The record is right, but it does not say this.
+                (false, End::NothingRan(_)) => advise(data.0, data.1, None, messages),
                 (false, _) => {}
             }
             return None;
         };
         // The record can be as before nevertheless.
-        let data = end.data_for_disks(is_restore, if_not_run);
-        not_ended(&path, &e.error, was_told, data, messages);
+        not_ended(&path, &e.error, was_told, data, set_back.as_ref(), messages);
         e.started.map(|started| *started)
     }
 }
@@ -814,22 +960,32 @@ fn not_ended(
     e: &OwnershipError,
     was_told: bool,
     data: (Option<LastState>, Option<Others>),
+    set_back: Option<&SetBack>,
     messages: &Output,
 ) {
     warn_of_error(path, e, was_told, messages);
     if !was_told && !is_change_by_others(e) {
-        advise(data.0, data.1, messages);
+        advise(data.0, data.1, set_back, messages);
     }
 }
 
 /// Tells for which saved data this process has left the disks as they need them, and which others the
-/// record can still have if the VM has not run.
-fn advise(last_state: Option<LastState>, others: Option<Others>, messages: &Output) {
+/// record can still have if the VM has not run. `set_back` are the UEFI variables that it can still name
+/// then.
+fn advise(
+    last_state: Option<LastState>,
+    others: Option<Others>,
+    set_back: Option<&SetBack>,
+    messages: &Output,
+) {
     if let Some(last_state) = last_state {
         messages.message(&last_state.advice(others.is_some()));
     }
     if let Some(others) = others {
         others.warn(messages);
+    }
+    if let (Some(LastState::Given), Some(set_back)) = (last_state, set_back) {
+        set_back.warn(messages);
     }
 }
 
@@ -901,8 +1057,8 @@ pub(super) struct Ownership(Arc<Shared>);
 struct Shared {
     stage: Mutex<Stage>,
     changed: Condvar,
-    /// The directory, as soon as the VM uses the record.
-    path: OnceLock<PathBuf>,
+    /// The directory, as soon as the VM uses the record, and what [`SetBack`] needs.
+    start: OnceLock<(PathBuf, Option<SetBack>)>,
     /// One of the two threads has told what the end of the VM means for the disks and the saved data:
     /// the main thread with the record written or not, or the one for signals, which did not wait any
     /// longer. The record can still be written after that. Nobody waits for anything with this lock.
@@ -926,7 +1082,8 @@ impl Ownership {
     /// process could end while the record gets its new content, and the VM would look like one that has
     /// run.
     pub(super) fn announce(&self, ready: &Ready) {
-        let _ = self.0.path.set(ready.path.clone());
+        let start = (ready.path.clone(), ready.set_back.clone());
+        let _ = self.0.start.set(start);
         self.set(Stage::Beginning);
     }
 
@@ -993,7 +1150,7 @@ impl Ownership {
         let deadline = Instant::now() + patience();
         let end = end();
         let last = match end {
-            End::Failed => Err("the VM has ended with an error".into()),
+            End::Failed(_) => Err("the VM has ended with an error".into()),
             End::Incomplete => Err(
                 "the guest has turned the power off, but a part of the VM did not \
                                     end in time"
@@ -1037,7 +1194,12 @@ impl Ownership {
             ));
         } else {
             warn(path, &reason, messages);
-            advise(data.0, data.1, messages);
+            let set_back = self
+                .0
+                .start
+                .get()
+                .and_then(|(_, set_back)| set_back.as_ref());
+            advise(data.0, data.1, set_back, messages);
         }
         drop(is_told);
         self.give_up();
@@ -1098,7 +1260,7 @@ impl Ownership {
         others: Option<Others>,
         messages: &Output,
     ) {
-        let Some(path) = self.0.path.get() else {
+        let Some((path, set_back)) = self.0.start.get() else {
             return;
         };
         #[cfg(test)]
@@ -1110,7 +1272,7 @@ impl Ownership {
         }
         let reason = "the process ends before the record says how the VM has ended";
         warn(path, &reason, messages);
-        advise(last_state, others, messages);
+        advise(last_state, others, set_back.as_ref(), messages);
     }
 }
 
@@ -1152,7 +1314,9 @@ mod tests {
 
     use tivisor::host::Host;
     use tivisor::machine::Machine;
-    use tivisor::ownership::{Contents, Owner, Record, RecordStore, Refusal, Usage};
+    use tivisor::ownership::{
+        Contents, GenerationNumber, Owner, Record, RecordStore, Refusal, StoreId, Usage,
+    };
 
     use super::super::defects::prepared::config;
     use super::super::end::{self, Cause, Interruption, Outcome};
@@ -1623,7 +1787,7 @@ mod tests {
                     end::warn_about_record(&interruption, &vm.2);
                 }
                 vm.2.message("the write fails");
-                let failure = NotBegun::new("d".into(), error, None);
+                let failure = NotBegun::new("d".into(), error, None, None);
                 interruption.lock().unwrap().not_begun(&failure, &vm.2);
                 vm.2.message("the end");
                 let text = vm.messages(reader);
@@ -1823,10 +1987,19 @@ mod tests {
             (End::Stopped(Some(id)), Some(LastState::Saved(id))),
             (End::Stopped(None), None),
             (End::Incomplete, None),
-            (End::Failed, None),
+            (End::NothingRan(id), Some(LastState::NothingRan(id))),
+            (End::Failed(None), None),
+            (
+                End::Failed(Some(LastState::Saved(id))),
+                Some(LastState::Saved(id)),
+            ),
+            (
+                End::Failed(Some(LastState::NothingRan(id))),
+                Some(LastState::NothingRan(id)),
+            ),
         ] {
             for is_late in [false, true] {
-                let name = format!("left-{end:?}-{is_late}").replace(' ', "");
+                let name = format!("left-{end:?}-{is_late}").replace([' ', '\n'], "");
                 let (vm, ready, reader) = Vm::prepared_with(
                     &name,
                     Usage::Stopped,
@@ -1852,7 +2025,9 @@ mod tests {
                 assert_eq!(text.matches(IN_USE).count(), 1, "{text}");
                 let still = "so the record still says that the VM is in use";
                 assert_eq!(text.contains(still), is_late, "{text}");
-                let has_others = matches!(end, End::NotRun | End::OnlySaved(_));
+                let nothing_ran = Some(LastState::NothingRan(id));
+                let has_others =
+                    matches!(end, End::NotRun | End::OnlySaved(_)) || last_state == nothing_ran;
                 assert!(is_advised(&text, last_state, has_others), "{text}");
                 let count = text.matches(&if_set_back(other, true)).count();
                 assert_eq!(count, usize::from(has_others), "{text}");
@@ -1940,7 +2115,7 @@ mod tests {
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
             let last = Some(IfNotRun::StillUsable);
             let is_removed = error.is_removed();
-            let failure = NotBegun::new("d".into(), error, last);
+            let failure = NotBegun::new("d".into(), error, last, None);
             let mut interruption = Interruption::default();
             interruption.not_begun(&failure, &messages);
             messages.message("the end");
@@ -1958,7 +2133,8 @@ mod tests {
                 is_restore: true,
             };
             let last = Some(IfNotRun::OthersAreLast(others));
-            let failure = NotBegun::new("d".into(), failure.reason, last);
+            let set_back = set_back();
+            let failure = NotBegun::new("d".into(), failure.reason, last, Some(set_back.clone()));
             let text = |is_over: bool| {
                 let (reader, writer) = io::pipe().unwrap();
                 let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
@@ -1982,6 +2158,10 @@ mod tests {
             for told in [false, true].map(text) {
                 let count = told.matches(&if_set_back(others.id, true)).count();
                 assert_eq!(count, usize::from(!is_change), "{told}");
+                // If the VM does not run, the variables of the save must not be used without notice.
+                let may_have_changed = is_unknown && !is_change;
+                let count = told.matches(&can_still_name(&set_back)).count();
+                assert_eq!(count, usize::from(may_have_changed), "{told}");
                 assert_eq!(
                     told.contains("When it read the ownership record"),
                     is_as_before,
@@ -1997,7 +2177,8 @@ mod tests {
     fn disks_that_somebody_else_can_have_used_do_not_fit_to_saved_data() {
         for (error, is_change) in errors() {
             let saved = LastState::Saved(SavedId::random().unwrap());
-            let last_states = [None, Some(LastState::Given), Some(saved)];
+            let nothing_ran = LastState::NothingRan(SavedId::random().unwrap());
+            let last_states = [None, Some(LastState::Given), Some(saved), Some(nothing_ran)];
             for (last_state, has_others) in last_states
                 .into_iter()
                 .flat_map(|s| [(s, false), (s, true)])
@@ -2010,8 +2191,14 @@ mod tests {
                     is_restore: true,
                 });
                 let path = Path::new("d");
-                not_ended(path, &error, false, (last_state, others), &messages);
+                let set_back = set_back();
+                let data = (last_state, others);
+                not_ended(path, &error, false, data, Some(&set_back), &messages);
                 let text = read(&messages, reader);
+                // Otherwise the VM has begun to use the variables, so nobody can go back.
+                let can_go_back = last_state == Some(LastState::Given) && !is_change;
+                let count = text.matches(&can_still_name(&set_back)).count();
+                assert_eq!(count, usize::from(can_go_back), "{text}");
                 let is_told = text.contains(&format!("warning: {}", if_set_back(id, true)));
                 assert_eq!(is_told, has_others && !is_change, "{text}");
                 let is_removed = error.is_removed();
@@ -2050,6 +2237,12 @@ mod tests {
             false => " and not to those of another moment,",
         };
         match last_state {
+            LastState::NothingRan(id) => format!(
+                "this attempt has not run the guest, and no device has changed the disks. So it has not \
+                 made the saved data with the ID {id} unusable, but the ownership record does not accept \
+                 them with --ownership-claim continues any more. {}",
+                disks_fit(LastState::Given, has_others)
+            ),
             LastState::Given => format!(
                 "The disks still fit to the saved data that this tivisor restore was given,{only} if they \
                  were from that moment when this command began, and nothing else has used them since. If \
@@ -2067,6 +2260,32 @@ mod tests {
                  right names first, as docs/save-restore.md describes\n"
             ),
         }
+    }
+
+    fn set_back() -> SetBack {
+        let generation = |sequence| Generation {
+            store: StoreId::from_bytes([0xab; 16]),
+            number: GenerationNumber { owner: 1, sequence },
+            hash: vec![sequence as u8],
+        };
+        SetBack {
+            prepared: generation(8),
+            before: Some(generation(7)),
+        }
+    }
+
+    /// The next start would use the keys of the save.
+    fn can_still_name(set_back: &SetBack) -> String {
+        let SetBack { prepared, before } = set_back;
+        let before = before.as_ref().unwrap();
+        format!(
+            "warning: the ownership record can still name the UEFI variables {prepared}, which this \
+             tivisor restore has made from the saved data, although the VM has not run with them. The next \
+             start then uses them, with the keys and the revocation list (dbx) of the save. The variables \
+             from before are {before}. If the disks are not from the moment of the save, do not start the \
+             VM yet: \"After a restore that has not run the VM\" in docs/uefi-variables.md tells how to go \
+             back to the variables from before. That is not possible any more after the VM has run\n"
+        )
     }
 
     /// The disks can be from the right moment or not, and the user learns what to do in both cases.
@@ -2155,6 +2374,41 @@ mod tests {
         match last_state {
             None => count == 0,
             Some(one) => count == 1 && text.contains(&disks_fit(one, has_others)),
+        }
+    }
+
+    /// The record can be written, but it does not tell what the user has to know: whoever believes that the
+    /// saved data are lost could delete them.
+    #[test]
+    fn saved_data_are_not_lost_because_the_variables_have_begun() {
+        let id = SavedId::random().unwrap();
+        for (claim, last, has_others) in [
+            (Claim::Continues, id, false),
+            (
+                Claim::RolledBack(Rollback::ALL),
+                SavedId::random().unwrap(),
+                true,
+            ),
+        ] {
+            for is_late in [false, true] {
+                let name = format!("nothing-ran-{has_others}-{is_late}");
+                let (vm, ready, reader) =
+                    Vm::prepared_with(&name, Usage::Stopped, claim, Some(last), Some(id));
+                let end = End::NothingRan(id);
+                let (last_state, others) = end.data_for_disks(true, ready.if_not_run);
+                vm.begin(ready);
+                if is_late {
+                    vm.1.warn_in_use(last_state, others, &vm.2);
+                }
+                vm.1.end(|_, _| Ok(None), || end, &vm.2);
+                let text = vm.messages(reader);
+                vm.is(Usage::Stopped, false);
+                assert_eq!(vm.contents().saved_state, None);
+                let expected = Some(LastState::NothingRan(id));
+                assert!(is_advised(&text, expected, has_others), "{text}");
+                let count = text.matches(&if_set_back(last, true)).count();
+                assert_eq!(count, usize::from(has_others), "{text}");
+            }
         }
     }
 
@@ -2281,7 +2535,7 @@ mod tests {
     fn the_lock_stays_if_something_can_be_left() {
         let failed = Vm::new("failed");
         let wait = |_, _| panic!("nothing depends on it");
-        failed.1.end(wait, || End::Failed, &failed.2);
+        failed.1.end(wait, || End::Failed(None), &failed.2);
 
         let left = Vm::new("left");
         let wait = |_, _| Err("I/O".into());

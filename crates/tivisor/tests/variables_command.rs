@@ -5,6 +5,8 @@
 //! `variable_peer.rs` plays the process with the UEFI variables, so that it can refuse, say nothing or
 //! go away at every moment. The tests of `tivisor-variables` use the real one.
 //!
+//! [`restore`] is the same for `tivisor restore` (7.3).
+//!
 //! Whether a guest has run is never concluded from the exit code. The guest writes a letter to its serial
 //! port as soon as it runs.
 
@@ -31,6 +33,8 @@ mod common;
 mod directory;
 #[path = "common/pass.rs"]
 mod pass;
+#[path = "variables_command/restore.rs"]
+mod restore;
 #[path = "../../tivisor-common/tests/common/variable_peer.rs"]
 #[allow(dead_code, reason = "other tests need the rest")]
 mod variable_peer;
@@ -44,14 +48,24 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECTION: i32 = 950;
 
 // It starts in real mode. It prints "+" at its start. Ctrl+D turns the power off, and "r" resets the VM.
+// After "p", it prints dots all the time, so that the output tells whether it runs after a restore.
 machine_code!(
     firmware,
     ".code16",
     "cli",
+    "xor bx, bx",
     "mov dx, 0x3f8",
     "mov al, 0x2b",
     "out dx, al",
-    "1: mov dx, 0x3fd",
+    "1: test bl, bl",
+    "jz 5f",
+    "dec cx",
+    "jnz 5f",
+    "mov cx, 0x1000",
+    "mov dx, 0x3f8",
+    "mov al, 0x2e",
+    "out dx, al",
+    "5: mov dx, 0x3fd",
     "in al, dx",
     "test al, 1",
     "jnz 2f",
@@ -61,7 +75,12 @@ machine_code!(
     "in al, dx",
     "cmp al, 4",
     "je 3f",
-    "cmp al, 0x72",
+    "cmp al, 0x70",
+    "jne 6f",
+    "mov bl, 1",
+    "mov cx, 1",
+    "jmp 1b",
+    "6: cmp al, 0x72",
     "jne 1b",
     "mov al, 0xfe",
     "out 0x64, al",
@@ -569,7 +588,15 @@ const CASES: &[Case] = &[
 
 #[test]
 fn every_end_with_variables_is_as_in_the_table() {
-    let next = Mutex::new(CASES.iter().enumerate());
+    in_parallel(CASES.iter(), check);
+}
+
+/// Checks all cases, a few at the same time, and reports all that fail.
+fn in_parallel<T: std::fmt::Debug + Send>(
+    cases: impl Iterator<Item = T> + Send,
+    check: impl Fn(T) + Sync,
+) {
+    let next = Mutex::new(cases.enumerate());
     let failed = Mutex::new(Vec::new());
     thread::scope(|scope| {
         for _ in 0..8 {
@@ -579,9 +606,10 @@ fn every_end_with_variables_is_as_in_the_table() {
                     let Some((i, case)) = case else {
                         return;
                     };
+                    let text = format!("{i}: {case:?}");
                     let check = std::panic::AssertUnwindSafe(|| check(case));
                     if std::panic::catch_unwind(check).is_err() {
-                        failed.lock().unwrap().push(format!("{i}: {case:?}"));
+                        failed.lock().unwrap().push(text);
                     }
                 }
             });
@@ -616,23 +644,14 @@ impl Leaves {
     }
 }
 
-fn check(case: &Case) {
-    let vm = Vm::new();
-    let before = vm.record();
-    let (script, go_on, moments) = script(case.at, case.fault);
-    let mut command = vm.command("continues");
-    if matches!(case.when, Paused | Resumed) {
-        command.arg("--paused");
-    }
-    let (own, other) = pair();
-    let leaves = Leaves(Arc::new(Mutex::new(Some(own.try_clone().unwrap()))));
-    command.arg(format!("--variables-with=fd={CONNECTION}"));
-    pass(&mut command, &other, CONNECTION);
-    let service = Service::start(own, false, script);
-    let mut process = Process::start(&mut command, vm.path("api"));
-    drop(other);
-    process.service = Some(service);
-
+/// Waits until the VM is where the case wants it. `runs` waits for the guest. If somebody resumes the VM,
+/// the thread has the exit code of that.
+fn reach(
+    case: &Case,
+    process: &mut Process,
+    moments: &Receiver<&'static str>,
+    runs: impl FnOnce(&mut Process),
+) -> Option<thread::JoinHandle<Option<i32>>> {
     let wait_for = |wanted| {
         while moments.recv_timeout(TIMEOUT).expect("the request comes") != wanted {}
     };
@@ -643,8 +662,12 @@ fn check(case: &Case) {
             wait_until("the pause", || {
                 let mut status = tivisor(&[&"status", &"--api", &process.socket]);
                 let (_, text, _) = run_to_end(&mut status);
-                text.lines()
-                    .any(|line| line.starts_with("State:") && line.contains("paused"))
+                text.lines().any(|line| {
+                    line.starts_with("State:")
+                        && ["paused", "prepared"]
+                            .iter()
+                            .any(|state| line.contains(state))
+                })
             });
             if case.when == Resumed {
                 let mut resume = tivisor(&[&"resume", &"--api", &process.socket]);
@@ -655,10 +678,14 @@ fn check(case: &Case) {
                 wait_for("Activate");
             }
         }
-        Runs => process.wait_for_output("+"),
+        Runs => runs(process),
     }
+    resumed
+}
+
+/// Ends the VM.
+fn end(case: &Case, process: &mut Process, go_on: &Sender<()>) {
     match (case.end, case.at) {
-        (Nobody, "Prepare") if case.when == Paused => leaves.now(),
         (Nobody, "Reset") => process.send(b"r"),
         (Nobody, _) => {}
         (End::Signal(signal), _) => process.signal(signal),
@@ -683,6 +710,33 @@ fn check(case: &Case) {
         });
         thread::sleep(Duration::from_millis(100));
         go_on.send(()).unwrap();
+    }
+}
+
+fn check(case: &Case) {
+    let vm = Vm::new();
+    let before = vm.record();
+    let (script, go_on, moments) = script(case.at, case.fault);
+    let mut command = vm.command("continues");
+    if matches!(case.when, Paused | Resumed) {
+        command.arg("--paused");
+    }
+    let (own, other) = pair();
+    let leaves = Leaves(Arc::new(Mutex::new(Some(own.try_clone().unwrap()))));
+    command.arg(format!("--variables-with=fd={CONNECTION}"));
+    pass(&mut command, &other, CONNECTION);
+    let service = Service::start(own, false, script);
+    let mut process = Process::start(&mut command, vm.path("api"));
+    drop(other);
+    process.service = Some(service);
+
+    let resumed = reach(case, &mut process, &moments, |process| {
+        process.wait_for_output("+");
+    });
+    if case.end == Nobody && case.when == Paused {
+        leaves.now();
+    } else {
+        end(case, &mut process, &go_on);
     }
     process.wait_for_end();
     // The other process also ends if it has never answered.

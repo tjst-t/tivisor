@@ -43,14 +43,15 @@ const WRONG_SIZE: u16 = 0x12;
 // In the order of the memory, written independently of the product.
 const VARIABLE: [u8; 16] = *b"\x33\xd5\x32\xed\xe6\x99\x09\x42\x9c\xc0\x2d\x72\xcd\xd9\x98\xa7";
 const POLICY: [u8; 16] = *b"\x11\x0d\x1b\xda\xa7\xd1\xc4\x46\x9d\xc9\xf3\x71\x48\x75\xc6\xeb";
-const END_OF_DXE: [u8; 16] = *b"\x7a\x96\xce\x02\x7e\xdd\xfc\x4f\x9e\xe7\x81\x0c\xf0\x47\x08\x80";
+pub(crate) const END_OF_DXE: [u8; 16] =
+    *b"\x7a\x96\xce\x02\x7e\xdd\xfc\x4f\x9e\xe7\x81\x0c\xf0\x47\x08\x80";
 const READY_TO_BOOT: [u8; 16] =
     *b"\xb3\x8f\xe8\x7c\xd7\x4b\x79\x46\x87\xa8\xa8\xd8\xde\xe5\x0d\x2b";
 const EXIT_BOOT_SERVICES: [u8; 16] =
     *b"\x55\xf0\xab\x27\xb8\xb1\x26\x4c\x80\x48\x74\x8f\x37\xba\xa2\xdf";
 
 /// The outer header and what follows.
-fn message(guid: [u8; 16], body: &[u8]) -> Vec<u8> {
+pub(crate) fn message(guid: [u8; 16], body: &[u8]) -> Vec<u8> {
     [&guid[..], &(body.len() as u64).to_le_bytes(), body].concat()
 }
 

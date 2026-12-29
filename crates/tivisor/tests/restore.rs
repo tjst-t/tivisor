@@ -150,6 +150,7 @@ fn read_state(file: &File) -> SavedState {
 
 fn prepare(state: SavedState, ram: &File, output: &Output) -> Result<PreparedVm, VmNotRestored> {
     let config = RestoreConfig {
+        variables: None,
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
@@ -319,6 +320,7 @@ fn assert_same_state(saved: &Contents, now: &Contents, time: Duration) {
         serial,
         pci,
         firmware,
+        variables,
     } = now;
     assert_eq!(*saved_by, saved.saved_by);
     assert_eq!(*configuration, saved.configuration);
@@ -327,6 +329,7 @@ fn assert_same_state(saved: &Contents, now: &Contents, time: Duration) {
     assert_eq!(*serial, saved.serial);
     assert_eq!(*pci, saved.pci);
     assert_eq!(*firmware, saved.firmware);
+    assert_eq!(*variables, saved.variables);
     let mut rtc = rtc.clone();
     assert!(rtc.host_time >= saved.rtc.host_time);
     rtc.host_time = saved.rtc.host_time;
@@ -397,6 +400,7 @@ fn check_committed(state: &SavedState, ram: &File, pause: Duration) {
         ranges.iter().map(read).collect()
     };
     let config = RestoreConfig {
+        variables: None,
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
@@ -903,6 +907,7 @@ fn try_changed(
         Ok(root.add(slot, Arc::new(device))?)
     };
     let config = RestoreConfig {
+        variables: None,
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: around.max_ram,
@@ -1612,6 +1617,7 @@ fn without_new_threads() -> Result<(), Box<dyn Error>> {
     let output = Output::default();
     let works = Arc::new(Mutex::new(false));
     let config = RestoreConfig {
+        variables: None,
         ram: &ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,

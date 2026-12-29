@@ -254,6 +254,9 @@ pub(crate) struct SectionType {
     pub(crate) version: u16,
     /// For errors.
     pub(crate) name: &'static str,
+    /// Whether only some machines have it. Then a program that does not know the section does not know
+    /// those machines either, and says so. Without such a machine, the data are as if it did not exist.
+    pub(crate) is_optional: bool,
 }
 
 /// All sections of a state. [`sections`] implements it.
@@ -275,26 +278,48 @@ pub(crate) trait Sections: Sized {
 /// ```
 ///
 /// The number is the type of the section, and its name is the name of the field.
+///
+/// The fields in the second list, after `optional`, are an [`Option`] of the type in the list. Without a value, there is no
+/// section. Which machine has it is up to the caller.
 macro_rules! sections {
     ($type:ty { $(
         $field:ident: $item:ty $([$max:expr])? = $kind:literal, version $version:literal
-    );+ $(;)? }) => {
+    );+ $(;)? } $(optional { $(
+        $option:ident: $option_item:ty = $option_kind:literal, version $option_version:literal
+    );+ $(;)? })?) => {
         impl $crate::saved::format::Sections for $type {
             const TYPES: &'static [$crate::saved::format::SectionType] = &[$(
                 $crate::saved::format::SectionType {
                     kind: $kind,
                     version: $version,
                     name: stringify!($field),
-                }
-            ),+];
+                    is_optional: false,
+                },
+            )+ $($(
+                $crate::saved::format::SectionType {
+                    kind: $option_kind,
+                    version: $option_version,
+                    name: stringify!($option),
+                    is_optional: true,
+                },
+            )+)?];
 
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::saved::FormatError> {
-                let Self { $($field),+ } = self;
+                let Self { $($field,)+ $($($option),+)? } = self;
                 let mut types = Self::TYPES.iter();
                 $($crate::saved::format::write_section(types.next(), out, |out| {
                     $crate::saved::format::record!(@write out, $field $(, $max)?);
                     Ok(())
                 })?;)+
+                $($({
+                    let section = types.next();
+                    if let Some(option) = $option {
+                        $crate::saved::format::write_section(section, out, |out| {
+                            $crate::saved::format::record!(@write out, option);
+                            Ok(())
+                        })?;
+                    }
+                })+)?
                 Ok(())
             }
 
@@ -305,7 +330,10 @@ macro_rules! sections {
                 Ok(Self {
                     $($field: found.read(types.next(), |input| {
                         Ok($crate::saved::format::record!(@read input, $item $(, $max)?))
-                    })?),+
+                    })?,)+
+                    $($($option: found.read_optional(types.next(), |input| {
+                        Ok($crate::saved::format::record!(@read input, $option_item))
+                    })?),+)?
                 })
             }
 
@@ -323,7 +351,15 @@ macro_rules! sections {
                         @layout types_of_section, $item $(, $max)?
                     );
                     (*types.next().expect("there is a type for each field"), content, layout)
-                }),+]
+                },)+ $($({
+                    let mut layout = $crate::saved::format::Layout::default();
+                    let types_of_section = &mut layout;
+                    let content = $crate::saved::format::record!(
+                        @layout types_of_section, $option_item
+                    );
+                    let content = format!("{content}, or no section");
+                    (*types.next().expect("there is a type for each field"), content, layout)
+                }),+)?]
             }
         }
     };
@@ -406,16 +442,28 @@ impl<'a> FoundSections<'a> {
         section: Option<&SectionType>,
         read: impl FnOnce(&mut Reader<'_>) -> Result<T, ItemError>,
     ) -> Result<T, FormatError> {
+        let name = section.map_or("", |section| section.name);
+        let found = self.read_optional(section, read)?;
+        found.ok_or(FormatError::MissingSection(name))
+    }
+
+    /// `None` if there is no such section.
+    pub(crate) fn read_optional<T>(
+        &self,
+        section: Option<&SectionType>,
+        read: impl FnOnce(&mut Reader<'_>) -> Result<T, ItemError>,
+    ) -> Result<Option<T>, FormatError> {
         let section = section.expect("there is a type for each field");
-        let found = self.list.iter().find(|(known, _)| known == section);
-        let (_, content) = found.ok_or(FormatError::MissingSection(section.name))?;
+        let Some((_, content)) = self.list.iter().find(|(known, _)| known == section) else {
+            return Ok(None);
+        };
         let mut input = Reader::new(content, self.memory.get());
         let item = read(&mut input).and_then(|item| {
             input.finish()?;
             Ok(item)
         });
         self.memory.set(input.memory());
-        item.map_err(|error| FormatError::Section {
+        item.map(Some).map_err(|error| FormatError::Section {
             section: section.name,
             error,
         })

@@ -810,7 +810,7 @@ fn a_configuration_for_another_vm_is_refused() {
     );
     assert!(matches!(error, MachineError::OtherStart));
     let error = refused(
-        |config| config.boot = BootSource::SavedFirmware,
+        |config| config.boot = BootSource::SavedFirmware { variables: None },
         "another way",
     );
     assert!(matches!(error, MachineError::OtherStart));

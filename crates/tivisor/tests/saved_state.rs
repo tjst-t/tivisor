@@ -14,6 +14,7 @@ use tivisor::rtc::Time;
 use tivisor::saved::{
     Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareState, FormatError,
     ItemChecksum, ItemError, MachineVersion, SavedBy, SavedId, SavedState, SavedStateError,
+    VariablesState,
 };
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr};
@@ -24,7 +25,7 @@ use tivisor::virtio::{
 #[path = "common/saved_state.rs"]
 mod example;
 
-use example::{entry, uefi_contents};
+use example::{entry, uefi_contents, uefi_variables_contents};
 
 /// Counts what each thread has allocated.
 struct Counting;
@@ -490,6 +491,127 @@ fn the_firmware_has_the_documented_bytes() {
     }
 }
 
+fn variables_state() -> SavedState {
+    SavedState {
+        id: SavedId::random().unwrap(),
+        machine: MachineVersion::UefiVariables1,
+        contents: uefi_variables_contents(2, 3, 256 << 20),
+    }
+}
+
+/// As above, for a VM whose UEFI variables are kept by another process.
+#[test]
+fn the_variables_have_the_documented_bytes() {
+    let state = variables_state();
+    let data = state.to_bytes().unwrap();
+    assert_eq!(data[8..16], [4, 0, 0, 0, 3, 0, 1, 0]);
+    let content = &data[section(&data, 11)];
+    // It is the last one.
+    assert_eq!(section(&data, 11).end + 4, data.len());
+    let info = &state.contents.variables.as_ref().unwrap().image_info;
+    assert!(info.starts_with(b"tivisor-firmware-info 1\nkind variables\n"));
+    let mut expected = Bytes::default();
+    expected.u32s(&[info.len() as u32]).u8s(info);
+    expected.u32s(&[0x2122_2324]).u64s(&[0x2526_2728_292a_2b2c]);
+    expected.u16s(&[0x11]).u8s(&[2, 1]);
+    let store: Vec<u8> = (0x31..=0x40).collect();
+    expected.u8s(&store);
+    expected.u64s(&[0x4142_4344_4546_4748, 0x494a_4b4c_4d4e_4f50]);
+    let hash = tivisor_common::sha256::sha256(b"the variables");
+    expected.u32s(&[33]).u8s(&[1]).u8s(&hash);
+    expected.u32s(&[3]).u8s(&[0x51, 0x52, 0x53]);
+    assert_eq!(content, expected.0);
+    assert_eq!(SavedState::from_bytes(&data).unwrap(), state);
+
+    // The state can have secrets of the guest.
+    let debug = format!("{:?}", state.contents.variables);
+    assert!(debug.contains("3 bytes"), "{debug}");
+    let secrets = [81, 82, 83].map(|byte| format!("{byte}, "));
+    assert!(!debug.contains(&secrets.concat()[..10]), "{debug}");
+
+    let phase = section(&data, 11).start + 4 + info.len() + 4 + 8 + 2;
+    // Each one takes long, because the image is large.
+    for value in [0, 1, 2, 3, 4, 5, 255] {
+        let mut data = data.clone();
+        data[phase] = value;
+        repair(&mut data);
+        assert_eq!(read(&data).is_ok(), value < 4, "{value}");
+    }
+}
+
+/// The section belongs to one machine, and each item has a limit.
+#[test]
+fn impossible_variables_are_neither_written_nor_read() {
+    let valid = variables_state();
+    let wrong = |change: &dyn Fn(&mut SavedState), name, text: &str| {
+        let mut state = valid.clone();
+        change(&mut state);
+        let error = state.to_bytes().unwrap_err();
+        assert!(
+            matches!(error, FormatError::Section { section, .. } if section == name),
+            "{error}"
+        );
+        assert!(error.to_string().contains(text), "{error}");
+    };
+    let presence = "whether another process keeps them";
+    wrong(&|s| s.contents.variables = None, "variables", presence);
+    let mut other = uefi_state(2, 256 << 20);
+    other.contents.variables = valid.contents.variables.clone();
+    let error = other.to_bytes().unwrap_err().to_string();
+    assert!(error.contains(presence), "{error}");
+    let mut other = state(1, 1, 2 << 20);
+    other.contents.variables = valid.contents.variables.clone();
+    let error = other.to_bytes().unwrap_err().to_string();
+    assert!(error.contains(presence), "{error}");
+    // Each of the two machines has its own address ranges.
+    let layout = "the address ranges for this type of machine";
+    let no_device = |s: &mut SavedState| s.machine = MachineVersion::Uefi1;
+    wrong(&no_device, "configuration", layout);
+    let uefi = |s: &mut SavedState| {
+        s.contents.configuration.addresses = AddressMap::uefi(256 << 20, 39).unwrap();
+    };
+    wrong(&uefi, "configuration", layout);
+
+    let variables = |change: &dyn Fn(&mut VariablesState), text| {
+        let change = |s: &mut SavedState| change(s.contents.variables.as_mut().unwrap());
+        wrong(&change, "variables", text);
+    };
+    variables(&|v| v.image_info = vec![b'a'; 4097], "4096 are the limit");
+    variables(
+        &|v| v.state = vec![0; (1 << 20) + 1],
+        "1048576 are the limit",
+    );
+    variables(&|v| v.state.clear(), "the state of the process");
+    variables(&|v| v.generation.hash.pop().map_or((), drop), "the hash");
+    variables(&|v| v.generation.hash[0] = b'A', "the hash");
+    variables(&|v| v.device.status = 1, "status");
+    // The firmware has read its tables without a request for the variables.
+    variables(&|v| v.device.was_used = false, "has not used them");
+    let mut state = valid.clone();
+    state.contents.variables.as_mut().unwrap().device.was_used = false;
+    let firmware = state.contents.firmware.as_mut().unwrap();
+    firmware.device.loader_selected = false;
+    assert_eq!(read(&state.to_bytes().unwrap()).unwrap(), state);
+
+    // The section is missing, or is in the data of another machine.
+    let data = valid.to_bytes().unwrap();
+    let content = section(&data, 11);
+    let mut without = data.clone();
+    without.drain(content.start - 8..content.end);
+    repair(&mut without);
+    let error = read(&without).unwrap_err().to_string();
+    assert!(error.contains(presence), "{error}");
+    let mut other = uefi_state(2, 256 << 20).to_bytes().unwrap();
+    let end = other.len() - 4;
+    other.splice(
+        end..end,
+        data[content.start - 8..content.end].iter().copied(),
+    );
+    repair(&mut other);
+    let error = read(&other).unwrap_err().to_string();
+    assert!(error.contains(presence), "{error}");
+}
+
 /// What is wrong is found before anything is created from it, in both directions.
 #[test]
 fn an_impossible_firmware_is_neither_written_nor_read() {
@@ -599,8 +721,12 @@ fn an_impossible_firmware_is_neither_written_nor_read() {
 /// As the test with random damage below, but nothing is in the image, which can have any content.
 #[test]
 fn damaged_firmware_data_are_refused_or_read_again() {
-    let valid = uefi_state(1, 256 << 20).to_bytes().unwrap();
-    let image = section(&valid, 9).start + 1;
+    read_damaged_firmware(&uefi_state(1, 256 << 20).to_bytes().unwrap());
+    read_damaged_firmware(&variables_state().to_bytes().unwrap());
+}
+
+fn read_damaged_firmware(valid: &[u8]) {
+    let image = section(valid, 9).start + 1;
     let image = image..image + (4 << 20);
     let places: Vec<_> = (0..valid.len() - 4)
         .filter(|at| !image.contains(at))
@@ -609,7 +735,7 @@ fn damaged_firmware_data_are_refused_or_read_again() {
     let mut accepted = 0;
     // Each one takes long, because the image is large.
     for _ in 0..50 {
-        let mut data = valid.clone();
+        let mut data = valid.to_vec();
         for _ in 0..=random.below(3) {
             data[places[random.below(places.len())]] = random.next() as u8;
         }
@@ -883,6 +1009,9 @@ fn the_document_lists_the_sections() {
     });
     let mut rows: Vec<_> = rows.collect();
 
+    // Only some machines have the last one.
+    assert_eq!(rows.pop(), Some((11, 1, "variables")));
+    assert_eq!(text.matches("（種類 11、版 1）").count(), 1);
     // The numbers and versions are in the data, and the names are in the errors. The table has the
     // order of the numbers, but the last section is the first one in the data.
     rows.rotate_right(1);

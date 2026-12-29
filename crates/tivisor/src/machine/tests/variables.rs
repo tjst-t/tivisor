@@ -5,7 +5,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use tivisor_common::variables::{Client, Timeouts};
+use tivisor_common::sha256::sha256;
+use tivisor_common::variables::{Client, Hello, Image, Recorded, Timeouts};
 
 use super::hook::{self, Point};
 use super::pause::{assert_requested, wait_until};
@@ -13,13 +14,23 @@ use super::restore::memory_file;
 use super::*;
 use crate::blockers::{Code, IO_LIMIT};
 use crate::bus::{ConfigChange, Device};
+use crate::clock::GuestTime;
+use crate::config_space::{ConfigSpace, Decoding, Identity};
 use crate::device_state::random_numbers;
+use crate::pci::{
+    DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, PciFunction, Saveable,
+    SlowOperations, StopCompletion,
+};
 use crate::save::{SaveError, SaveFiles};
+use crate::saved::{DeviceKind, SavedState};
 use crate::uefi::{Running, image_with};
-use crate::uefi_variables::tests::peer::{Service, Step, Usual, pair};
+use crate::uefi_variables::tests::peer::{Service, Step, Usual, generation, pair};
 use crate::uefi_variables::tests::{prepare, timeouts, variable};
+use crate::vmgenid::OnRestore;
+use std::fs::File;
 
 mod activation;
+mod restore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Nothing that must not wait needs this long.
@@ -31,15 +42,21 @@ const IDLE: u8 = 0;
 const SEND: u8 = 1;
 /// Selects all files of the firmware configuration, and with them the one for the ACPI tables.
 const SELECT_FILES: u8 = 2;
+/// Starts a timer that needs [`TIMER_COUNT`], and tells when it has ended. Only for the first vCPU.
+const START_TIMER: u8 = 3;
+const AWAIT_TIMER: u8 = 4;
 const BEGUN: u8 = 1;
 const DONE: u8 = 2;
 const WAS_BUSY: u8 = 3;
 const WRONG: u8 = 4;
 const SELECTED: u8 = 5;
 const ELSEWHERE: u8 = 6;
+const TIMER_STARTED: u8 = 7;
+const TIMER_ENDED: u8 = 8;
 
 /// The request that each vCPU copies to a buffer of its own.
 const TEMPLATE: u64 = 0x5000;
+const TIMER_COUNT: u64 = 0x5100;
 /// The code for the other vCPUs, and where it finds the descriptors.
 const OTHERS: u64 = 0x8000;
 const DESCRIPTORS: u64 = 0x1_6000;
@@ -85,6 +102,10 @@ machine_code!(
     "je 3f",
     "cmp al, 2",
     "je 7f",
+    "cmp al, 3",
+    "je 9f",
+    "cmp al, 4",
+    "je 20f",
     "pause",
     "jmp 2b",
     // A request.
@@ -127,6 +148,30 @@ machine_code!(
     "mov al, 5",
     "out dx, al",
     "jmp 2b",
+    // The timer of the APIC sends an interrupt once, in units of 128 ns.
+    "9: xor edx, edx",
+    "mov ecx, 0x83e",
+    "mov eax, 10",
+    "wrmsr",
+    "mov ecx, 0x832",
+    "mov eax, 0x40",
+    "wrmsr",
+    "mov ecx, 0x838",
+    "mov eax, [0x5100]",
+    "wrmsr",
+    "mov dx, 0x320",
+    "mov al, 7",
+    "out dx, al",
+    "jmp 2b",
+    // Whether that interrupt waits. The vCPU never accepts it.
+    "20: mov ecx, 0x822",
+    "rdmsr",
+    "test al, 1",
+    "je 2b",
+    "mov dx, 0x320",
+    "mov al, 8",
+    "out dx, al",
+    "jmp 2b",
 );
 
 /// What the vCPUs do next, and what they have done. All VMs of a machine share it.
@@ -136,6 +181,8 @@ struct Orders {
     /// The next read turns the power off or resets the VM.
     power_off: AtomicBool,
     reset: AtomicBool,
+    /// How often a vCPU was told to send a request.
+    sent: AtomicU64,
     begun: AtomicU64,
     /// How many requests of the guest the other process has got.
     arrived: AtomicU64,
@@ -145,10 +192,14 @@ struct Orders {
     was_busy: AtomicU64,
     wrong: AtomicU64,
     selected: AtomicU64,
+    timer_started: AtomicU64,
+    timer_ended: AtomicU64,
     /// The other process has said that the guest may run.
     is_active: AtomicBool,
-    /// How often the guest did something, and how often that was before `is_active`.
+    /// How often the guest did something, how often a device of a restored VM continued, and how often
+    /// one of both was before `is_active`.
     reads: AtomicU64,
+    resumes: AtomicU64,
     too_early: AtomicU64,
     /// No other VM can be built.
     cannot_be_built: AtomicBool,
@@ -157,13 +208,22 @@ struct Orders {
     is_blocked: AtomicBool,
 }
 
-impl Device for Orders {
-    fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
-        self.reads.fetch_add(1, SeqCst);
+impl Orders {
+    /// Something of the VM runs.
+    fn count(&self, counter: &AtomicU64) {
+        counter.fetch_add(1, SeqCst);
         if !self.is_active.load(SeqCst) {
             self.too_early.fetch_add(1, SeqCst);
         }
-        data.fill(self.order.load(SeqCst));
+    }
+}
+
+impl Device for Orders {
+    fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.count(&self.reads);
+        let order = self.order.load(SeqCst);
+        self.sent.fetch_add(u64::from(order == SEND), SeqCst);
+        data.fill(order);
         let block = self.block.lock().unwrap().take();
         if let Some(block) = block {
             self.is_blocked.store(true, SeqCst);
@@ -185,10 +245,70 @@ impl Device for Orders {
             WAS_BUSY => &self.was_busy,
             WRONG => &self.wrong,
             SELECTED => &self.selected,
+            TIMER_STARTED => &self.timer_started,
+            TIMER_ENDED => &self.timer_ended,
             other => panic!("{other}"),
         };
         counter.fetch_add(1, SeqCst);
         None
+    }
+}
+
+/// A device that only counts how often it continues.
+struct Witness {
+    space: Mutex<ConfigSpace>,
+    orders: Arc<Orders>,
+}
+
+impl Witness {
+    fn new(orders: &Arc<Orders>) -> Self {
+        Self {
+            space: Mutex::new(ConfigSpace::new(&Identity::default())),
+            orders: Arc::clone(orders),
+        }
+    }
+}
+
+impl PciFunction for Witness {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.space.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.space.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        PciFunction::decoding(&self.space)
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {
+        self.orders.count(&self.orders.resumes);
+    }
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        Some(self)
+    }
+}
+
+impl Saveable for Witness {
+    fn config_space(&self) -> &Mutex<ConfigSpace> {
+        &self.space
+    }
+    // It has the state of no other device.
+    fn kind(&self) -> Option<DeviceKind> {
+        Some(DeviceKind::VirtioRng)
+    }
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
+        Ok(DeviceState::Empty)
+    }
+    fn set_state(&self, _: &DeviceState) -> Result<(), DeviceNotRestored> {
+        Ok(())
     }
 }
 
@@ -227,6 +347,55 @@ fn stepwise() -> (Script, Sender<()>) {
     (Box::new(script), release)
 }
 
+/// What `scripts/build-firmware.sh` writes for an image that needs the device.
+fn info_about(image: &[u8]) -> Vec<u8> {
+    let hash: String = sha256(image).iter().map(|b| format!("{b:02x}")).collect();
+    let source = "e1".repeat(20);
+    let kind = "tivisor-firmware-info 1\nkind variables";
+    format!("{kind}\nedk2 {source}\noptions -D A\nsha256 {hash}\n").into()
+}
+
+/// The saved data of a VM.
+struct Snapshot {
+    state: SavedState,
+    ram: File,
+    moment: crate::save::SavedMoment,
+}
+
+impl Snapshot {
+    fn new(handle: &MachineHandle) -> Self {
+        let [state, ram] = [(); 2].map(|()| memory_file());
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        let result = handle.save(&files, TIMEOUT, &|| false);
+        let saved = result.unwrap_or_else(|e| panic!("{e:?}: {:?}", handle.status()));
+        let state = SavedState::read_from_file(&state).unwrap();
+        Self {
+            state,
+            ram,
+            moment: saved.moment,
+        }
+    }
+
+    /// Gives the variables to the process of the restored VM. Returns the generation for it.
+    fn load_into(&self, variables: &Variables) -> Generation {
+        let call = |request| variables.call(request, None, || false).unwrap();
+        let saved = self.state.contents.variables.as_ref().unwrap();
+        call(Request::Hello(Hello::new(Image::Variables)));
+        call(Request::Open(Recorded {
+            owner: 1,
+            generation: Some(generation(1)),
+        }));
+        call(Request::Load(saved.to_load()));
+        let Reply::Prepared { generation, .. } = call(Request::Prepare { creates: true }) else {
+            panic!("another reply");
+        };
+        generation
+    }
+}
+
 struct Guest {
     vcpus: u32,
     handle: MachineHandle,
@@ -237,6 +406,7 @@ struct Guest {
     /// The end of the connection that belongs to the other process.
     socket: OwnedFd,
     service: Service,
+    is_restored: bool,
 }
 
 struct Options {
@@ -256,6 +426,8 @@ struct Options {
     gate: Option<Receiver<()>>,
     /// How long the vCPUs have to end, if not as long as usual.
     end_timeout: Option<Duration>,
+    /// Continues with this VM instead of a new one.
+    saved: Option<Snapshot>,
 }
 
 impl Default for Options {
@@ -271,6 +443,7 @@ impl Default for Options {
             is_prepared: true,
             gate: None,
             end_timeout: None,
+            saved: None,
         }
     }
 }
@@ -296,10 +469,13 @@ impl Options {
         let (mut usual, mut script) = (Usual::default(), self.script);
         let orders = Arc::new(Orders::default());
         let (for_service, mut activate) = (Arc::clone(&orders), Some(self.activate));
-        let service = Service::start(theirs, false, move |request, number| {
+        let is_restored = self.saved.is_some();
+        let service = Service::start(theirs, is_restored, move |request, number| {
             let reply = usual.answer(request);
             match request {
-                Request::Open(_) | Request::Prepare { .. } => vec![Step::Reply(reply)],
+                Request::Open(_) | Request::Load(_) | Request::Prepare { .. } => {
+                    vec![Step::Reply(reply)]
+                }
                 Request::Activate(_) => {
                     let activate = activate.take().expect("there is only one");
                     let reply = activate(reply);
@@ -316,11 +492,22 @@ impl Options {
             }
         });
         let variables = Variables::start(Client::new(ours, self.timeouts).unwrap()).unwrap();
-        let generation = prepare(&variables);
-        let boot = BootSource::Firmware(Firmware {
-            variables: Some(variables.clone()),
-            ..Firmware::new(image_with(uses_variables()))
-        });
+        let generation = match &self.saved {
+            None => prepare(&variables),
+            Some(saved) => saved.load_into(&variables),
+        };
+        let boot = if is_restored {
+            BootSource::SavedFirmware {
+                variables: Some(variables.clone()),
+            }
+        } else {
+            let image = image_with(uses_variables());
+            BootSource::Firmware(Firmware {
+                variables: Some(variables.clone()),
+                info: info_about(&image).into(),
+                ..Firmware::new(image)
+            })
+        };
         let topology = Topology::one_package(self.vcpus);
         let mut config = Config::new(topology, 256 << 20, boot, self.failure_timeout);
         let (sender, events) = channel();
@@ -337,25 +524,43 @@ impl Options {
             }
         });
         let for_guest = Arc::clone(&orders);
-        config.add_devices = Box::new(move |vm, _, editor| {
+        let mut has_ram = is_restored;
+        config.add_devices = Box::new(move |vm, root, editor| {
             if for_guest.cannot_be_built.load(SeqCst) {
                 vm.write_ram(u64::MAX, &[0])?;
             }
-            vm.write_ram(TEMPLATE, &variable(3, &[]))?;
-            vm.write_ram(OTHERS, uses_variables())?;
-            vm.write_ram(DESCRIPTORS, &[0x0f, 0, 0x10, 0x60, 0x01, 0])?;
-            vm.write_ram(DESCRIPTORS + 0x18, &0x00cf_9300_0000_ffffu64.to_le_bytes())?;
+            // That of a restored VM is there already.
+            if !std::mem::take(&mut has_ram) {
+                vm.write_ram(TEMPLATE, &variable(3, &[]))?;
+                vm.write_ram(OTHERS, uses_variables())?;
+                vm.write_ram(DESCRIPTORS, &[0x0f, 0, 0x10, 0x60, 0x01, 0])?;
+                vm.write_ram(DESCRIPTORS + 0x18, &0x00cf_9300_0000_ffffu64.to_le_bytes())?;
+            }
+            root.add(5, Arc::new(Witness::new(&for_guest)))?;
             editor.add_ports(PORT, 1, Arc::clone(&for_guest) as _)?;
             if let Some(timeout) = self.end_timeout {
                 editor.ending.set_timeout_for_test(timeout);
             }
             Ok(())
         });
-        let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let host = Host::open().unwrap();
+        let machine = match &self.saved {
+            None => Machine::new(host, config).unwrap(),
+            Some(saved) => {
+                let saved = SavedVm {
+                    state: saved.state.clone(),
+                    ram: &saved.ram,
+                    generation_id: OnRestore::New,
+                    waits: self.is_paused,
+                    time: GuestTime::Saved,
+                };
+                Machine::restore(host, config, saved, &|| false).unwrap()
+            }
+        };
         if self.is_prepared {
             machine.use_variables(generation);
         }
-        if self.is_paused {
+        if self.is_paused && !is_restored {
             machine.pause_at_start();
         }
         let handle = machine.handle();
@@ -370,6 +575,7 @@ impl Options {
             variables,
             socket,
             service,
+            is_restored,
         }
     }
 }
@@ -438,6 +644,12 @@ impl Guest {
     #[track_caller]
     fn assert_failed(self) {
         let result = self.result();
+        self.assert_failed_with(result);
+    }
+
+    /// The same, but the result is there already.
+    #[track_caller]
+    fn assert_failed_with(self, result: Result<End, MachineError>) {
         assert!(
             matches!(result, Err(MachineError::VariablesFailed(_))),
             "{result:?}"
@@ -478,6 +690,7 @@ impl Guest {
             result,
             service,
             orders,
+            is_restored,
             ..
         } = self;
         assert_eq!(orders.too_early.load(SeqCst), 0);
@@ -485,13 +698,13 @@ impl Guest {
         drop(variables);
         let start = Instant::now();
         let mut requests = service.end().1;
-        assert!(matches!(
-            requests[..2],
-            [Request::Open(_), Request::Prepare { .. }]
-        ));
+        assert!(matches!(requests.remove(0), Request::Open(_)));
+        if is_restored {
+            assert!(matches!(requests.remove(0), Request::Load(_)));
+        }
+        assert!(matches!(requests.remove(0), Request::Prepare { .. }));
         let is_activation = |request: &&Request| matches!(request, Request::Activate(_));
         assert!(requests.iter().filter(is_activation).count() <= 1);
-        requests.drain(..2);
         requests.retain(|request| !is_activation(&request));
         assert!(start.elapsed() < TIMEOUT);
         requests
@@ -857,10 +1070,7 @@ fn nothing_lets_the_vcpus_run_after_a_fault() {
     // It would never be done.
     assert_eq!(guest.handle.reset(), Err(OperationError::Ended));
     assert!(!guest.handle.0.lock().reset);
-    assert_eq!(
-        try_to_save(&guest.handle),
-        [Code::UefiVarsFault, Code::MachineNotSaveable]
-    );
+    assert_eq!(try_to_save(&guest.handle), [Code::UefiVarsFault]);
     drop(open);
     // The same is the result.
     wait_until("the machine has ended", || {
@@ -1165,7 +1375,7 @@ fn a_fault_ends_the_wait_for_the_operator() {
     guest.order(IDLE);
     let blockers = guest.handle.blockers(IO_LIMIT);
     let codes: Vec<_> = blockers.iter().map(|b| b.code).collect();
-    assert_eq!(codes, [Code::VmFailed, Code::MachineNotSaveable]);
+    assert_eq!(codes, [Code::VmFailed]);
     guest.cut();
     let result = guest.result();
     assert!(
@@ -1237,24 +1447,6 @@ fn try_to_save(handle: &MachineHandle) -> Vec<Code> {
         assert_eq!(file.metadata().unwrap().len(), 0);
     }
     blockers.iter().map(|b| b.code).collect()
-}
-
-/// There is no format for the variables yet. The VM must not even be paused for a moment.
-#[test]
-fn the_vm_cannot_be_saved() {
-    let guest = Options::default().start();
-    let handle = guest.handle.clone();
-    guest.assert_works();
-    assert_eq!(try_to_save(&handle), [Code::MachineNotSaveable]);
-    let was_paused = |event: &Event| matches!(event, Event::Paused | Event::Resumed);
-    assert!(!guest.events.try_iter().any(|event| was_paused(&event)));
-    assert_eq!(handle.state(), VmState::Running);
-    handle.pause(TIMEOUT).unwrap();
-    assert_eq!(try_to_save(&handle), [Code::MachineNotSaveable]);
-    assert_eq!(handle.state(), VmState::Paused);
-    handle.end();
-    assert_requested(&guest.result);
-    guest.end();
 }
 
 /// A reset would be refused, so nothing says that it helps.
@@ -1444,6 +1636,8 @@ fn the_other_image_is_stopped() {
     let generation = prepare(&variables);
     if let BootSource::Firmware(firmware) = &mut config.boot {
         firmware.variables = Some(variables);
+        // Somebody has changed the information.
+        firmware.info = info_about(&firmware.image).into();
     }
     let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
     machine.use_variables(generation);
@@ -1484,6 +1678,7 @@ fn the_right_image_uses_the_device() {
     let generation = prepare(&variables);
     let boot = BootSource::Firmware(Firmware {
         variables: Some(variables.clone()),
+        info: std::fs::read([path, ".info"].concat()).unwrap().into(),
         ..Firmware::new(image)
     });
     let config = Config::new(Topology::one_package(1), 256 << 20, boot, Duration::ZERO);

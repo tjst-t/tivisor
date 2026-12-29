@@ -60,19 +60,21 @@ fn describe(state: &SavedState) -> String {
         None => "kernel",
     };
     let ram = state.contents.configuration.ram();
-    [
+    // As in the ownership record, so that somebody can compare them.
+    let variables = state.contents.variables.as_ref();
+    let variables = variables.map(|variables| ("Variables:", variables.generation.to_string()));
+    let all = [
         ("Saved VM:", state.id.to_string()),
         ("Saved at:", state.contents.clocks.utc()),
         ("Saved by:", state.contents.saved_by.to_string()),
         ("Start:", start.into()),
         ("RAM:", format!("{} MiB", ram >> 20)),
-        (
-            "Files:",
-            "belong together (the content of the RAM was not checked)".into(),
-        ),
-    ]
-    .map(|(name, value)| format!("{name:<16}{value}\n"))
-    .concat()
+    ];
+    let files = "belong together (the content of the RAM was not checked)";
+    let all = all.into_iter().chain(variables);
+    all.chain([("Files:", files.into())])
+        .map(|(name, value)| format!("{name:<16}{value}\n"))
+        .collect()
 }
 
 /// Before the content of the files is read. As for a VM, Landlock is only the second protection, and

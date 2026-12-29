@@ -358,8 +358,10 @@ impl AddressMap {
         Self::for_uefi(ram_size, address_bits, false)
     }
 
-    /// As [`Self::uefi`], with the device for the UEFI variables. This is another machine, which cannot
-    /// be saved yet.
+    /// As [`Self::uefi`], with the device for the UEFI variables. This is another machine
+    /// ([`MachineVersion::UefiVariables1`]).
+    ///
+    /// [`MachineVersion::UefiVariables1`]: crate::saved::MachineVersion::UefiVariables1
     pub fn uefi_with_variables(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
         Self::for_uefi(ram_size, address_bits, true)
     }
@@ -444,8 +446,9 @@ impl AddressMap {
     }
 
     /// Whether [`Self::uefi`] gives this layout for any RAM size and these bits.
-    pub(crate) fn is_uefi(&self, address_bits: u32) -> bool {
-        Self::uefi(self.ram_size(), address_bits).is_ok_and(|map| map == *self)
+    pub(crate) fn is_uefi(&self, address_bits: u32, has_variables: bool) -> bool {
+        let expected = Self::for_uefi(self.ram_size(), address_bits, has_variables);
+        expected.is_ok_and(|map| map == *self)
     }
 
     /// Bytes of RAM.
@@ -949,8 +952,9 @@ mod tests {
             assert!(with.accepts_fixed_device(registers));
             assert!(!without.accepts_fixed_device(registers));
             // So it cannot be saved as another machine.
-            assert!(!with.is_uefi(46) && !with.is_direct_boot());
-            assert!(without.is_uefi(46));
+            assert!(with.is_uefi(46, true) && !with.is_uefi(46, false));
+            assert!(without.is_uefi(46, false) && !without.is_uefi(46, true));
+            assert!(!with.is_direct_boot() && !without.is_direct_boot());
         }
         let error = AddressMap::uefi_with_variables(MIB, 46).unwrap_err();
         assert_eq!(error, LayoutError::UefiRamSize(MIB));

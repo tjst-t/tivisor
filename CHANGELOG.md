@@ -4,7 +4,7 @@ Before version 1.0, every version can change the arguments and the management AP
 
 ## 0.2.0 (not released yet)
 
-Nothing has changed for users yet.
+- **Experimental:** a VM that keeps its UEFI variables (`--variables-with`) can be saved, and restored with `tivisor-variables serve --for-restore` and `tivisor restore --variables-with`. TiVisor 0.1.0 cannot restore such a VM. See [UEFI variables](docs/uefi-variables.md#save-and-restore-such-a-vm)
 
 ## 0.1.0 (2026-12-30)
 

@@ -17,6 +17,7 @@ mod device;
 mod request;
 mod thread;
 
+pub use device::VariableDeviceState;
 pub(crate) use device::{VariableDevice, Waited};
 pub(crate) use thread::add_calls;
 pub use thread::{CallError, Notice, Variables, VariablesFault};

@@ -17,6 +17,7 @@ use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
 use tivisor::vm::{RamAllocation, VmError};
 use tivisor::vmgenid::OnRestore;
 
+use super::variables::NAME;
 use super::{Boot, DiskArgument, FIRMWARE_SLOT, RNG_SLOT, number};
 use crate::saved_files::{STATE, SavedFiles};
 
@@ -187,6 +188,7 @@ pub(super) fn read_state(
     files: &SavedFiles,
     limit: RamLimit,
     boot: &Boot,
+    has_connection: bool,
     disk_slots: &[u8],
     nic_slots: &[u8],
 ) -> Result<SavedState, String> {
@@ -195,6 +197,7 @@ pub(super) fn read_state(
         .map_err(|e| format!("the file {STATE:?} of the saved VM is not usable: {e}"))?;
     // First, because the devices of both kinds have other places.
     check_start(state.contents.firmware.is_some(), boot)?;
+    check_variables(state.contents.variables.is_some(), has_connection)?;
     let configuration = &state.contents.configuration;
     limit.check(configuration.ram())?;
     check_devices(configuration, disk_slots, nic_slots)?;
@@ -220,6 +223,22 @@ fn check_start(has_firmware: bool, boot: &Boot) -> Result<(), String> {
              needs"
                 .into(),
         ),
+        _ => Ok(()),
+    }
+}
+
+/// The VM would continue without its variables, or get those of another one.
+fn check_variables(are_saved: bool, has_connection: bool) -> Result<(), String> {
+    match (are_saved, has_connection) {
+        (true, false) => Err(format!(
+            "the saved VM keeps its UEFI variables, but the arguments have no {NAME}\nhint: start \
+             tivisor-variables serve with --for-restore and the store of the VM, and give {NAME} with \
+             the connection to it"
+        )),
+        (false, true) => Err(format!(
+            "the saved VM does not keep its UEFI variables, but the arguments have {NAME}\nhint: check \
+             whether this is the right directory. If it is, leave {NAME} out"
+        )),
         _ => Ok(()),
     }
 }

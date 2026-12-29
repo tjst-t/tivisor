@@ -582,7 +582,7 @@ fn a_restored_vm_can_be_reset_on_a_host_with_more_bits() {
     guest.end().wait_until_unused(LIMIT).unwrap();
 
     let state = SavedState::read_from_file(&state).unwrap();
-    let (restored, disks) = config(BootSource::SavedFirmware);
+    let (restored, disks) = config(BootSource::SavedFirmware { variables: None });
     let guest = Running::new(restored, move |config| {
         let saved = SavedVm {
             state,
@@ -751,8 +751,13 @@ fn the_reset_of_a_restored_vm_does_not_use_the_addresses_of_the_host() {
         waits: false,
         time: GuestTime::Saved,
     };
-    let mut machine =
-        Machine::restore(host(), config(BootSource::SavedFirmware), saved, &|| false).unwrap();
+    let mut machine = Machine::restore(
+        host(),
+        config(BootSource::SavedFirmware { variables: None }),
+        saved,
+        &|| false,
+    )
+    .unwrap();
     let handle = machine.handle();
     std::thread::scope(|scope| {
         let guest = scope.spawn(|| machine.run());

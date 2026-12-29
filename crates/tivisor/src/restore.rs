@@ -109,7 +109,7 @@ use crate::clock::{Advance, ClockError, ClockState, ClockStatus, GuestTime, TscF
 use crate::control::{Control, ControlHandle, Event, Limits};
 use crate::device_state::InvalidState;
 use crate::devices::{RestoredDevices, kinds};
-use crate::firmware::{AttachedFirmware, Firmware};
+use crate::firmware::{AttachedFirmware, Firmware, OtherFirmware};
 use crate::host::Host;
 use crate::interrupts::{IoapicState, IoapicStateError, StoppedInterrupts};
 use crate::machine::DeviceError;
@@ -125,6 +125,7 @@ use crate::saved::{
 };
 use crate::serial::{self, Serial, SerialState};
 use crate::stop_time::StopTime;
+use crate::uefi_variables::Variables;
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{
     PreparedVcpus, RestoreError as VcpusNotRestored, RestoredVcpus, StateAtClocks, TimedVcpus,
@@ -161,6 +162,11 @@ pub struct RestoreConfig<'a> {
     pub time: GuestTime,
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`].
     pub serial: Box<dyn Write + Send>,
+    /// The connection to the process that keeps the UEFI variables, if there was one when the VM was
+    /// saved. That process must have got the saved ones already
+    /// ([`VariablesState::to_load`](crate::saved::VariablesState::to_load)), and has to use them before
+    /// the VM starts.
+    pub variables: Option<Variables>,
     /// Adds the same devices to the same places as before. They get their state later, and must
     /// not write to RAM.
     pub add_devices: AddSavedDevices<'a>,
@@ -173,6 +179,7 @@ impl fmt::Debug for RestoreConfig<'_> {
             .field("max_ram", &self.max_ram)
             .field("generation_id", &self.generation_id)
             .field("time", &self.time)
+            .field("variables", &self.variables)
             .finish_non_exhaustive()
     }
 }
@@ -222,6 +229,9 @@ pub enum VmNotRestored {
         /// The name of the first item that differs.
         item: String,
     },
+    /// The UEFI variables of the saved VM were kept by another process and [`RestoreConfig::variables`]
+    /// is missing, or the other way round.
+    OtherVariables,
     /// The state of a device that every VM has is not possible.
     Device(InvalidState),
     /// The state of the IOAPIC could not be restored.
@@ -264,6 +274,11 @@ impl fmt::Display for VmNotRestored {
                 "this version of TiVisor describes the VM to its firmware in another way than when \
                  it was saved ({item})"
             ),
+            Self::OtherVariables => write!(
+                f,
+                "either the saved VM or this one has a process that keeps its UEFI variables, but not \
+                 both"
+            ),
             Self::Device(e) => e.fmt(f),
             Self::Interrupts(e) => e.fmt(f),
             Self::Pci(e) => e.fmt(f),
@@ -279,7 +294,8 @@ impl Error for VmNotRestored {
             | Self::Refused(_)
             | Self::SameGenerationId(_)
             | Self::OtherDevice { .. }
-            | Self::OtherFirmwareItem { .. } => None,
+            | Self::OtherFirmwareItem { .. }
+            | Self::OtherVariables => None,
             Self::Vm(e) => Some(e),
             Self::Random(e) => Some(e),
             Self::Ram(e) => Some(e),
@@ -541,6 +557,10 @@ impl PreparedVm {
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmNotRestored> {
         // Names all fields, so that none can be forgotten.
+        // If the state contradicts itself, the layout has no place for the image, or the image is
+        // missing there.
+        let firmware = Firmware::of_saved(&state.contents, config.variables);
+        let firmware = firmware.map_err(|OtherFirmware| VmNotRestored::OtherVariables)?;
         let SavedState {
             id,
             machine,
@@ -557,14 +577,15 @@ impl PreparedVm {
                     serial: serial_state,
                     pci,
                     firmware: firmware_state,
+                    variables: variables_state,
                 },
         } = state;
-        // Another machine may need other devices below. If the state contradicts itself, the layout
-        // has no place for the image, or the image is missing there.
-        let firmware = match machine {
-            MachineVersion::DirectBoot3 => None,
-            MachineVersion::Uefi1 => firmware_state.as_ref().map(Firmware::from),
-        };
+        // Another machine may need other devices below.
+        match machine {
+            MachineVersion::DirectBoot3
+            | MachineVersion::Uefi1
+            | MachineVersion::UefiVariables1 => {}
+        }
         let image = firmware
             .as_ref()
             .map_or(&[][..], |firmware| &firmware.image);
@@ -633,7 +654,7 @@ impl PreparedVm {
         });
         let firmware = firmware.transpose()?;
         if let (Some(firmware), Some(state)) = (&firmware, &firmware_state) {
-            firmware.set_state(state)?;
+            firmware.set_state(state, variables_state.as_ref())?;
         }
         (config.add_devices)(&vm, &mut root, &mut editor).map_err(VmNotRestored::AddDevice)?;
         if let Some(slot) = other_device(&configuration.devices, &kinds(&root)) {
@@ -933,7 +954,7 @@ impl CommittedVm {
         let waiting_power = has_new_id.then(|| Arc::clone(&power));
         let source = Source {
             vm: Arc::clone(&vm),
-            machine: Some(machine),
+            machine,
             topology: configuration.topology,
             identity: configuration.identity,
             vcpus: configuration.vcpus,
@@ -1011,6 +1032,9 @@ impl CommittedVm {
         let states = vcpus.iter().map(|vcpu| vcpu.state_since(&moment));
         let states = states.collect::<Result<Vec<_>, _>>()?;
         let (ioapic, _) = common.interrupts.state(&moment, &states)?;
+        let firmware = common.firmware.as_ref();
+        let variables = firmware.map(|firmware| firmware.variables_state(|| false));
+        let variables = variables.transpose();
         Ok(Contents {
             saved_by: SavedBy::this_program(),
             configuration: common.configuration.clone(),
@@ -1021,7 +1045,8 @@ impl CommittedVm {
             power: common.power.state(),
             serial: common.serial.state(),
             pci: control.pci_state()?,
-            firmware: common.firmware.as_ref().map(AttachedFirmware::state),
+            firmware: firmware.map(AttachedFirmware::state),
+            variables: variables.map_err(|e| format!("{e:?}"))?.flatten(),
         })
     }
 }
@@ -1088,6 +1113,7 @@ mod tests {
 
     fn prepare(state: SavedState, ram: &File) -> PreparedVm {
         let config = RestoreConfig {
+            variables: None,
             ram,
             ram_allocation: RamAllocation::OnDemand,
             max_ram: RAM,
@@ -1144,6 +1170,7 @@ mod tests {
         let (state, ram) = saved_vm(1);
         let restore = || {
             let config = RestoreConfig {
+                variables: None,
                 ram: &ram,
                 ram_allocation: RamAllocation::Prepared,
                 max_ram: RAM,

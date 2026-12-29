@@ -77,11 +77,11 @@ use std::time::{Duration, Instant};
 
 use tivisor_common::open_file;
 
-use crate::blockers::{Blocker, Code};
+use crate::blockers::Blocker;
 use crate::clock::{ClockError, ClockMoment, ClockState};
 use crate::control::WeakControlHandle;
 use crate::devices::{Devices, NotFlushed, NotStopped, StoppedDevices};
-use crate::firmware::AttachedFirmware;
+use crate::firmware::{AttachedFirmware, VariablesNotSaved};
 use crate::interrupts::StoppedInterrupts;
 use crate::limit::Limit;
 use crate::machine::{LateAnswer, OperationError};
@@ -222,6 +222,9 @@ pub enum SaveError {
     Interrupts(VmError),
     /// The state of a PCI device could not be read.
     Pci(PciNotSaved),
+    /// The process that keeps the UEFI variables does not agree with the VMM about how far the start of
+    /// the guest was. One of them has a defect.
+    VariablesPhase,
     /// The host gave no random number for the ID.
     Id(io::Error),
     /// The file for the state could not be written, or the state has a mistake.
@@ -260,6 +263,11 @@ impl fmt::Display for SaveError {
             Self::Vcpu(e) => e.fmt(f),
             Self::Interrupts(e) => e.fmt(f),
             Self::Pci(e) => e.fmt(f),
+            Self::VariablesPhase => write!(
+                f,
+                "TiVisor has a defect: the VM and its UEFI variables are not in the same phase of the \
+                 start"
+            ),
             Self::Id(e) => write!(f, "cannot create an ID for the saved state: {e}"),
             Self::State(e) => e.fmt(f),
             Self::Ram(e) => e.fmt(f),
@@ -274,6 +282,7 @@ impl Error for SaveError {
             | Self::SameFile
             | Self::Reset
             | Self::Canceled
+            | Self::VariablesPhase
             | Self::Flush { .. } => None,
             Self::File(e) => Some(e),
             Self::Operation(e) => Some(e),
@@ -367,8 +376,7 @@ pub(crate) type SerialPort = Serial<Box<dyn Write + Send>>;
 /// What a save needs of a VM. This keeps the VM alive.
 pub(crate) struct Source {
     pub(crate) vm: Arc<Vm>,
-    /// `None` if there is no format for this machine yet.
-    pub(crate) machine: Option<MachineVersion>,
+    pub(crate) machine: MachineVersion,
     pub(crate) topology: Topology,
     pub(crate) identity: SystemIdentity,
     pub(crate) vcpus: Vec<VcpuConfiguration>,
@@ -610,6 +618,15 @@ impl<'a> VmWithVcpus<'a> {
                 return Err(OperationError::TimedOut(LateAnswer::ControlThread).into());
             }
         };
+        // The last question, so that the VM does not wait for the other process if something else fails.
+        let variables = source.firmware.as_ref().map(|firmware| {
+            let variables = firmware.variables_state(|| vm.limit.is_canceled());
+            variables.map_err(|e| match e {
+                VariablesNotSaved::Ended => SaveError::Canceled,
+                VariablesNotSaved::OtherPhase => SaveError::VariablesPhase,
+            })
+        });
+        let variables = variables.transpose()?.flatten();
         let contents = Contents {
             saved_by: SavedBy::this_program(),
             configuration: Configuration {
@@ -627,18 +644,11 @@ impl<'a> VmWithVcpus<'a> {
             serial: source.serial.state(),
             pci,
             firmware: source.firmware.as_ref().map(AttachedFirmware::state),
+            variables,
         };
-        // Everybody has checked this before.
-        let machine = source.machine.ok_or_else(|| {
-            SaveError::Blocked(vec![Blocker {
-                code: Code::MachineNotSaveable,
-                slot: None,
-                since: None,
-            }])
-        })?;
         let state = SavedState {
             id: SavedId::random().map_err(SaveError::Id)?,
-            machine,
+            machine: source.machine,
             contents,
         };
         Ok(VmWithState {

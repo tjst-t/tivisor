@@ -29,9 +29,11 @@ use tivisor::pci::PciSlot;
 use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
+use tivisor_common::generation::Generation;
 
 use super::ownership::{self, IfNotRun, LastState, Left, NotBegun, Others, Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
+use super::variables::Service;
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
 use crate::signals::{self, EndSignals};
@@ -139,6 +141,8 @@ pub(super) struct Interruption {
     pub(super) machine: Option<MachineHandle>,
     /// The VM comes from saved data.
     pub(super) is_restored: bool,
+    /// The ID of these data, as soon as it is known.
+    pub(super) given: Option<SavedId>,
     /// The size of its RAM in bytes. It is 0 as long as only the saved data know it.
     pub(super) ram: u64,
     /// What applies to the process now.
@@ -185,6 +189,7 @@ impl Default for Interruption {
         Self {
             machine: None,
             is_restored: false,
+            given: None,
             ram: 0,
             isolation: IsolationStatus::default(),
             jobs: Jobs::new(events.clone()),
@@ -420,7 +425,34 @@ impl Interruption {
     /// How the VM has ended, if there was no error. The main thread and the one for signals both use
     /// this, so that they tell the same.
     pub(super) fn how_without_error(&self, machine: &MachineHandle) -> ownership::End {
+        if let Some(id) = self.only_variables_have_begun(machine) {
+            return ownership::End::NothingRan(id);
+        }
         ownership::End::of(machine.has_continued(), self.last_state(machine))
+    }
+
+    /// The same after an error.
+    pub(super) fn how_with_error(&self, machine: &MachineHandle) -> ownership::End {
+        if self.has_done_nothing(machine) {
+            return ownership::End::NotRun;
+        }
+        let last_state = match self.only_variables_have_begun(machine) {
+            Some(id) => Some(LastState::NothingRan(id)),
+            // The reason is outside the VM, so its last state is as good as before. The save has
+            // succeeded, and nothing has happened since.
+            None if machine.variables_have_failed() => {
+                self.last_state(machine).map(LastState::Saved)
+            }
+            None => None,
+        };
+        ownership::End::Failed(last_state)
+    }
+
+    /// The ID of the saved data of this VM if it was restored, but nothing of it has continued except
+    /// that the other process was asked to use its UEFI variables. The record does not accept these data
+    /// as the last ones any more, but the disks are still as they were.
+    fn only_variables_have_begun(&self, machine: &MachineHandle) -> Option<SavedId> {
+        self.given.filter(|_| machine.has_only_begun_variables())
     }
 
     /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a
@@ -626,6 +658,7 @@ impl Interruption {
                 if let Some(others) = self.if_not_run.take().and_then(IfNotRun::others) {
                     others.warn(messages);
                 }
+                failure.warn_about_variables(messages);
             }
             Left::ByOthers => {
                 self.if_not_run = None;
@@ -781,7 +814,8 @@ impl Interruption {
             }
             Err(e) => {
                 let mut end = format!("error: the VM cannot continue: {e}");
-                if self.is_restored {
+                // Otherwise, the user learns from the record what to do with the saved data.
+                if self.is_restored && self.only_variables_have_begun(machine).is_none() {
                     end = format!("{end}\n{DO_NOT_REPEAT}");
                 }
                 (
@@ -856,6 +890,31 @@ pub(super) fn wait_for_save(jobs: &Jobs) {
     #[cfg(test)]
     let timeout = super::defects::end::save_timeout().unwrap_or(timeout);
     jobs.wait(timeout);
+}
+
+/// Lets the other process prepare the UEFI variables of the VM, just before the record is written.
+/// `None` if somebody has asked for the end meanwhile: [`begin_record`] then does what is necessary. The
+/// error is a message for the user.
+pub(super) fn prepare_variables(
+    interruption: &Mutex<Interruption>,
+    waiting: &Mutex<Option<Ready>>,
+    service: &Service,
+) -> Result<Option<Generation>, String> {
+    // Without this lock, because the other process can take long. Nobody else uses `waiting` before the
+    // VM has ended.
+    let is_over = || {
+        let interruption = lock(interruption);
+        interruption.is_over() || interruption.cause.is_some()
+    };
+    let mut waiting = lock(waiting);
+    let ready = waiting
+        .as_mut()
+        .ok_or("TiVisor has a defect: a VM with UEFI variables has no record")?;
+    match service.prepare_for(ready, is_over) {
+        Ok(prepared) => Ok(Some(prepared)),
+        Err(_) if is_over() => Ok(None),
+        Err(e) => Err(ready.not_begun(e)),
+    }
 }
 
 /// Writes that the VM is in use, unless it is decided already how the process ends. If somebody has

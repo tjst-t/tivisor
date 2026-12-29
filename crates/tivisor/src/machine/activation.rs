@@ -1,18 +1,23 @@
 //! The moment when the process that keeps the UEFI variables begins to use the generation of this start
 //! (7.2 in `06-variable-service.md`).
 //!
-//! It is just before the first vCPU runs, and [`State::run_vcpus`] is the one place for all ways to get
-//! there. The devices of a restored VM begin earlier and elsewhere (`Machine::run_threads`), so such a
-//! VM is refused if it has variables: this does not work for it yet (#345).
+//! It is just before the first device or vCPU of a VM can change something. There are two places:
 //!
-//! That process can need long, so nobody waits for it with a lock: the thread `variables` lets the
-//! vCPUs run when the answer is there. Until then, they are paused, and everything else works as usual.
+//! - [`State::run_vcpus`] for all ways to let the vCPUs run. The devices of a new VM do nothing before
+//!   its guest does.
+//! - [`Shared::begin_devices`] for the devices of a restored VM, which begin before its vCPUs.
+//!
+//! That process can need long, so nobody waits for it with a lock. In the first case, the thread
+//! `variables` lets the vCPUs run when the answer is there. In the second one, the thread of the machine
+//! waits, and it stops as soon as the VM has to end or to be reset. Until then, the vCPUs are paused, and
+//! everything else works as usual.
 
+use std::sync::PoisonError;
 use std::time::Instant;
 
 use tivisor_common::generation::Generation;
 
-use super::{Operation, OperationError, Progress, State};
+use super::{Operation, OperationError, Progress, Shared, State};
 use crate::limit::Limit;
 use crate::stop::REPEAT;
 use crate::uefi_variables::VariablesFault;
@@ -90,11 +95,46 @@ impl State {
             || self.next_vm_failed
             || self.known_result().is_some()
             || progress.is_some_and(Progress::is_last);
-        self.ends_by_variables = !is_decided;
+        if !is_decided {
+            // Before the vCPUs end, because this looks at them.
+            self.unchanged_at_end = self.unchanged_since();
+            self.ends_by_variables = true;
+        }
         self.variables_fault = Some(fault);
         // Before they are announced, `Machine::run_threads` looks at the state itself.
         if let Some(vcpus) = self.announced_vcpus() {
             vcpus.variables_have_failed(fault);
+        }
+    }
+}
+
+impl Shared {
+    /// Decides whether the devices of a restored VM may continue, and after them its vCPUs. This first
+    /// waits until the other process uses the generation, if there is one. The VM is not announced yet.
+    ///
+    /// All is decided with one lock: if this returns true, the answer was there and nobody had asked
+    /// for the end or a reset. Whoever wants the end from then on has to ask the guest, or what the
+    /// devices have not written yet would be lost. They have used up the saved data.
+    pub(super) fn begin_devices(&self, vcpus: &ThreadsHandle) -> bool {
+        let mut state = self.lock();
+        // It is a defect, but it must not go unnoticed: nobody would ever answer.
+        if let Activation::NotPrepared = state.activation
+            && !state.must_not_start()
+        {
+            state.variables_have_failed(VariablesFault::NotPrepared);
+        }
+        loop {
+            if state.ends_before_its_start(true) {
+                return false;
+            }
+            // After a cancellation, this stays false, and whoever has canceled it ends the VM.
+            if state.variables_are_active(vcpus) {
+                state.has_continued = true;
+                state.has_run = true;
+                return true;
+            }
+            let wait = self.changed.wait(state);
+            state = wait.unwrap_or_else(PoisonError::into_inner);
         }
     }
 }

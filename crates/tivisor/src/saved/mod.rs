@@ -24,12 +24,14 @@ mod ram;
 mod saved_by;
 #[cfg(test)]
 mod tests;
+mod variables;
 
 pub use configuration::{Configuration, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration};
 pub use firmware::{FirmwareImage, FirmwareState};
 pub use format::{FormatError, ItemError};
 pub use ram::RamFileError;
 pub use saved_by::SavedBy;
+pub use variables::VariablesState;
 
 pub use crate::fw_cfg::{FwCfgState, ItemChecksum};
 pub(crate) use ram::{read_ram, write_ram};
@@ -97,6 +99,11 @@ pub enum MachineVersion {
     /// The first version of the machine that starts from UEFI firmware. The guest finds the image of
     /// the firmware, its configuration device and the LPC bridge.
     Uefi1,
+    /// The first version of the machine that starts from UEFI firmware, and whose UEFI variables are
+    /// kept by another process ([`Firmware::variables`]). The guest also finds the device for them.
+    ///
+    /// [`Firmware::variables`]: crate::firmware::Firmware::variables
+    UefiVariables1,
 }
 
 /// Gives each machine its type and its version. It does not compile if one is missing.
@@ -128,6 +135,7 @@ macro_rules! machines {
 machines! {
     DirectBoot3 = 1, version 3;
     Uefi1 = 2, version 1;
+    UefiVariables1 = 3, version 1;
 }
 
 impl MachineVersion {
@@ -137,11 +145,11 @@ impl MachineVersion {
         let possible = match self {
             Self::DirectBoot3 => addresses.is_direct_boot(),
             // The firmware calculates the same from what it finds in the CPUID.
-            Self::Uefi1 => configuration.vcpus.iter().all(|vcpu| {
+            Self::Uefi1 | Self::UefiVariables1 => configuration.vcpus.iter().all(|vcpu| {
                 let bits = vcpu
                     .cpuid()
                     .and_then(|cpuid| told_uefi_address_bits(&cpuid));
-                bits.is_some_and(|bits| addresses.is_uefi(bits))
+                bits.is_some_and(|bits| addresses.is_uefi(bits, self.has_variables()))
             }),
         };
         possible
@@ -153,7 +161,15 @@ impl MachineVersion {
     fn has_firmware(self) -> bool {
         match self {
             Self::DirectBoot3 => false,
-            Self::Uefi1 => true,
+            Self::Uefi1 | Self::UefiVariables1 => true,
+        }
+    }
+
+    /// Whether another process keeps the UEFI variables of the VM.
+    pub fn has_variables(self) -> bool {
+        match self {
+            Self::DirectBoot3 | Self::Uefi1 => false,
+            Self::UefiVariables1 => true,
         }
     }
 }
@@ -192,6 +208,9 @@ pub struct Contents {
     pub pci: PciState,
     /// The firmware, if the VM starts from it.
     pub firmware: Option<FirmwareState>,
+    /// The UEFI variables, if another process keeps them. Other machines do not have the section, so
+    /// their data are the same as before there was one.
+    pub variables: Option<VariablesState>,
 }
 
 // The document has the same list, and says what to do when it changes. Numbers of types are never
@@ -208,6 +227,8 @@ sections!(Contents {
     serial: SerialState = 7, version 2;
     pci: PciState = 8, version 4;
     firmware: Option<FirmwareState> = 9, version 1;
+} optional {
+    variables: VariablesState = 11, version 1;
 });
 
 /// Why a [`SavedState`] could not be read or written.
@@ -331,12 +352,25 @@ impl SavedState {
             serial: _,
             pci,
             firmware,
+            variables,
         } = &self.contents;
         let checked = self.machine.check(configuration);
         checked.map_err(|item| wrong("configuration")(item.into()))?;
         let has_firmware = self.machine.has_firmware();
         let is_expected = firmware.is_some() == has_firmware;
         check("firmware", is_expected, "whether there is firmware")?;
+        // Not only the wrong value: a program that knows no such machine has refused it already.
+        let is_expected = variables.is_some() == self.machine.has_variables();
+        check(
+            "variables",
+            is_expected,
+            "whether another process keeps them",
+        )?;
+        if let (Some(firmware), Some(variables)) = (firmware, variables) {
+            // Otherwise the VM would have ended before the save.
+            let is_right = variables.device.was_used || !firmware.device.loader_selected;
+            check("variables", is_right, "that the firmware has not used them")?;
+        }
 
         let count = configuration.vcpus.len();
         let ids = vcpus.iter().map(|vcpu| vcpu.id);

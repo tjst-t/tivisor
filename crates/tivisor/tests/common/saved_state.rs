@@ -18,16 +18,20 @@ use tivisor::power::{GeneralEventState, Pm1State, PowerState};
 use tivisor::rtc::{RtcState, Time};
 use tivisor::saved::{
     Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareImage, FirmwareState,
-    FwCfgState, ItemChecksum, SavedBy, VcpuConfiguration,
+    FwCfgState, ItemChecksum, SavedBy, VariablesState, VcpuConfiguration,
 };
 use tivisor::serial::SerialState;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
+use tivisor::uefi_variables::VariableDeviceState;
 use tivisor::vcpu_state::{LapicState, Msr, VcpuState};
 use tivisor::virtio::{
     BackendState, DiskContent, DiskState, NicState, Position, QueueRegistersState, QueueState,
     RecordedBlock, RegistersState, VirtioState, WrittenBlocks,
 };
+use tivisor_common::generation::{Generation, GenerationNumber, StoreId};
+use tivisor_common::sha256::sha256;
+use tivisor_common::variables::Phase;
 
 /// The vector of the interrupt that waits for its EOI.
 pub const VECTOR: u8 = 0x31;
@@ -364,6 +368,7 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
         serial: serial(),
         pci,
         firmware: None,
+        variables: None,
     }
 }
 
@@ -447,6 +452,42 @@ pub fn uefi_contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
             dma_high: 0x1718_191a,
             loader_selected: true,
         },
+    });
+    contents
+}
+
+/// The same VM, but another process keeps its UEFI variables.
+#[allow(dead_code, reason = "not all tests need it")]
+pub fn uefi_variables_contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
+    let mut contents = uefi_contents(vcpus, leaves, ram);
+    contents.configuration.addresses = AddressMap::uefi_with_variables(ram, UEFI_BITS).unwrap();
+    let image = &contents.firmware.as_ref().unwrap().image.0;
+    let digits = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (source, hash) = (digits(&[0xe1; 20]), digits(&sha256(image)));
+    let info = format!(
+        "tivisor-firmware-info 1\nkind variables\nedk2 {source}\noptions -D A\nsha256 {hash}\n"
+    );
+    contents.variables = Some(VariablesState {
+        image_info: info.into(),
+        device: VariableDeviceState {
+            size: 0x2122_2324,
+            address: 0x2526_2728_292a_2b2c,
+            status: 0x11,
+            phase: Phase::ReadyToBoot,
+            was_used: true,
+        },
+        generation: Generation {
+            store: StoreId::from_bytes([
+                0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+                0x3f, 0x40,
+            ]),
+            number: GenerationNumber {
+                owner: 0x4142_4344_4546_4748,
+                sequence: 0x494a_4b4c_4d4e_4f50,
+            },
+            hash: Generation::hash_of(sha256(b"the variables")),
+        },
+        state: vec![0x51, 0x52, 0x53],
     });
     contents
 }

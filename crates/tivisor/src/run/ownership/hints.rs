@@ -67,8 +67,9 @@ pub(super) fn describe(
 fn without_connection(refusal: &Refusal, request: &StartRequest, recorded: &Generation) -> String {
     let headline = headline(refusal);
     let hint = if request.restored.is_some() {
-        "tivisor restore cannot restore a VM that keeps its UEFI variables. If this VM does not keep any, \
-         this is the ownership record of another VM"
+        "the command has no --variables-with. If this VM keeps its UEFI variables, restore it with this \
+         argument and its own store, and start tivisor-variables serve with --for-restore. If it does not \
+         keep any, this is the ownership record of another VM"
     } else {
         "the command has no --variables-with. If this VM keeps its UEFI variables, start it with this \
          argument, its own store and the image of the firmware for it. If it does not keep any, this is \
@@ -1042,9 +1043,10 @@ docs/uefi-variables.md has the steps";
             if has_variables {
                 assert!(text.contains("keeps its UEFI variables"), "{text}");
                 assert!(text.contains("docs/uefi-variables.md"), "{text}");
+                assert!(text.contains("has no --variables-with"), "{text}");
                 assert_eq!(
-                    text.contains("has no --variables-with"),
-                    case.request.restored.is_none(),
+                    text.contains("--for-restore"),
+                    case.request.restored.is_some(),
                     "{text}"
                 );
                 for word in ["rolled-back", "use tivisor restore", "ownership create"] {

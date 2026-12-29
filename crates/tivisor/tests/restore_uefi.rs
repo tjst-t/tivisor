@@ -128,7 +128,7 @@ impl Vm {
 
     /// Nothing here has the image of the firmware but the saved data.
     fn restore(&self, saved: &Saved) -> Guest {
-        let (config, input) = self.config(BootSource::SavedFirmware);
+        let (config, input) = self.config(BootSource::SavedFirmware { variables: None });
         let (state, ram) = (saved.state.clone(), saved.ram.try_clone().unwrap());
         let running = Running::new(config, move |config| {
             let saved = SavedVm {

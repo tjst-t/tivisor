@@ -424,4 +424,4 @@ hint: the command has no --variables-with. If this VM keeps its UEFI variables, 
 ## without the connection, restore
 the UEFI variables or the TPM do not match the ownership record
 ownership record: it is of a VM that keeps its UEFI variables, abababababababababababababababab:0000000000000005-0000000000000010:1010
-hint: tivisor restore cannot restore a VM that keeps its UEFI variables. If this VM does not keep any, this is the ownership record of another VM. Do not try another --ownership-claim because of this message. "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
+hint: the command has no --variables-with. If this VM keeps its UEFI variables, restore it with this argument and its own store, and start tivisor-variables serve with --for-restore. If it does not keep any, this is the ownership record of another VM. Do not try another --ownership-claim because of this message. "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps

@@ -21,9 +21,9 @@ pub const IO_LIMIT: Duration = Duration::from_secs(30);
 /// A reason. More can follow. Whoever does not know one looks at its [`Kind`].
 ///
 /// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::FailedIoHeld`], [`Self::UefiVarsFault`],
-/// [`Self::VmFailed`], [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`],
-/// [`Self::MachineNotSaveable`] and [`Self::DeviceStateNotSaveable`] are looked for yet. The parts
-/// that cause the others do not exist or do not report them.
+/// [`Self::VmFailed`], [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`] and
+/// [`Self::DeviceStateNotSaveable`] are looked for yet. The parts that cause the others do not exist
+/// or do not report them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Code {
@@ -53,8 +53,7 @@ pub enum Code {
     DeviceNoDirtyLog,
     /// The host could not tell the frequency of its TSC when the VM was created (S-T2).
     TscFrequencyUnknown,
-    /// VMs that start in this way cannot be saved yet: those with
-    /// [`Firmware::variables`](crate::firmware::Firmware::variables).
+    /// VMs that start in this way cannot be saved yet. All of them can now, so this is for new ones.
     MachineNotSaveable,
     /// The device cannot return its state.
     DeviceStateNotSaveable,
@@ -286,8 +285,6 @@ pub(crate) struct Facts {
     pub(crate) busy_since: Option<Instant>,
     /// Whether the UEFI variables have failed.
     pub(crate) variables_have_failed: bool,
-    /// Whether there is no format for this kind of VM.
-    pub(crate) machine_is_not_saveable: bool,
     /// Whether the clocks cannot be saved. False while there is no VM.
     pub(crate) tsc_is_unknown: bool,
     /// Empty while there is no VM, for example during a reset.
@@ -326,8 +323,6 @@ impl Facts {
         let mut blockers = Vec::new();
         blockers.extend(by_state.map(|code| of_vm(code, self.state_since)));
         blockers.extend(self.busy_since.map(|since| of_vm(Code::Busy, Some(since))));
-        let machine = Code::MachineNotSaveable;
-        blockers.extend(self.machine_is_not_saveable.then(|| of_vm(machine, None)));
         let tsc = Code::TscFrequencyUnknown;
         blockers.extend(self.tsc_is_unknown.then(|| of_vm(tsc, None)));
         for device in &self.devices {
@@ -364,7 +359,6 @@ mod tests {
             state_since: None,
             busy_since: None,
             variables_have_failed: false,
-            machine_is_not_saveable: false,
             tsc_is_unknown: false,
             devices: Vec::new(),
         }

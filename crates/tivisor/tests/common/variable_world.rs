@@ -823,6 +823,31 @@ impl<S: Store> World<S> {
         }
     }
 
+    /// A VM can be saved although it has never run after its start. Its store then has the generation
+    /// only as a prepared one, if this start has made it. The saved data have to be usable all the same,
+    /// with each claim that a restore has.
+    fn check_saves_before_the_first_run(&self, directory: &Path) {
+        for claim in [Claim::Continues, Claim::DiscardsSaved, EVERYTHING] {
+            let Ok(start) = self.start(directory, claim, Source::Store, End::SavedEarly) else {
+                continue;
+            };
+            let saved = start.after;
+            let restore = |claim, from| {
+                let start = saved.start(directory, claim, from, End::KilledEarly);
+                let after =
+                    start.unwrap_or_else(|e| panic!("{claim:?}, {from:?}: {e:?}: {saved:?}"));
+                after.after
+            };
+            let after = restore(Claim::Continues, Source::Saved);
+            assert_eq!(after.recorded(), saved.recorded());
+            let after = restore(EVERYTHING, Source::Saved);
+            assert!(after.recorded().number > saved.recorded().number);
+            assert_eq!(after.content, saved.content);
+            let after = restore(EVERYTHING, Source::SavedWithNewStore);
+            assert_eq!(after.content, saved.content);
+        }
+    }
+
     /// Whatever has happened, the user can go on, with the variables that they want.
     fn check_ways_out(&self, directory: &Path) {
         let claims = [
@@ -839,6 +864,7 @@ impl<S: Store> World<S> {
                 self.follow(directory, claim, from, 0, "");
             }
         }
+        self.check_saves_before_the_first_run(directory);
         let Some(saved) = &self.saved else {
             return;
         };

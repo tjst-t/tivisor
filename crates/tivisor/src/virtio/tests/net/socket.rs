@@ -489,6 +489,7 @@ fn linux_from_firmware_keeps_its_connections() {
         image: uefi::firmware().into(),
         boot_order: vec![DISK_SLOT.into()],
         variables: None,
+        info: Arc::default(),
     });
     let mut nic = nic_of(Arc::clone(&client_file), 2);
     let mut client = Prepared::with_boot(firmware, add_devices(&nic))
@@ -496,7 +497,10 @@ fn linux_from_firmware_keeps_its_connections() {
     for _ in 0..MOVES {
         let saved = SavedGuest::new(client, &nic);
         nic = nic_of(Arc::clone(&client_file), 2);
-        let prepared = Prepared::with_boot(BootSource::SavedFirmware, add_devices(&nic));
+        let prepared = Prepared::with_boot(
+            BootSource::SavedFirmware { variables: None },
+            add_devices(&nic),
+        );
         client = saved.restore(Host::open().unwrap(), prepared);
     }
     for _ in 0..2 {
@@ -527,6 +531,7 @@ fn firmware_does_not_use_the_network() {
             image: uefi::firmware().into(),
             boot_order,
             variables: None,
+            info: Arc::default(),
         });
         let topology = Topology::one_package(2);
         let mut config = Config::new(topology, 256 << 20, boot, Duration::ZERO);

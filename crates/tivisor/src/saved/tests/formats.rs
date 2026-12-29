@@ -119,7 +119,8 @@ fn describe() -> Description {
     let sections = Contents::layouts();
     let names = sections.iter().map(|(section, ..)| {
         let SectionType { kind, name, .. } = section;
-        format!("section {kind}: {name}")
+        let machines = if section.is_optional { ONLY_SOME } else { "" };
+        format!("section {kind}: {name}{machines}")
     });
     let limits = [
         format!("{LONGEST}: {} bytes", format::MAX_LEN),
@@ -179,6 +180,7 @@ fn describe_machine(machine: MachineVersion) -> Vec<String> {
         let map = match machine {
             MachineVersion::DirectBoot3 => AddressMap::direct_boot(ram, bits),
             MachineVersion::Uefi1 => AddressMap::uefi(ram, bits),
+            MachineVersion::UefiVariables1 => AddressMap::uefi_with_variables(ram, bits),
         };
         let map = map.unwrap();
         let mut addresses = Vec::new();
@@ -197,7 +199,7 @@ fn describe_machine(machine: MachineVersion) -> Vec<String> {
                 add("SMBIOS", &smbios::tables(&hardware));
                 add("zero page", &linux::tests::zero_page(&map));
             }
-            MachineVersion::Uefi1 => {
+            MachineVersion::Uefi1 | MachineVersion::UefiVariables1 => {
                 let order = [2.into(), PciSlot::behind_port(5, 1)];
                 let items = firmware::items(&ids, &hardware, &order);
                 for (key, content) in items.finish() {
@@ -432,7 +434,7 @@ fn memory_file() -> File {
 ///
 /// **After a release, nobody may change these.** The data of the release are compared with them, byte for
 /// byte. For something new, add another example.
-fn examples() -> [(&'static str, SavedState); 2] {
+fn examples() -> [(&'static str, SavedState); 3] {
     let state = |machine, contents| SavedState {
         id: ID,
         machine,
@@ -441,9 +443,14 @@ fn examples() -> [(&'static str, SavedState); 2] {
     let direct = example::contents(3, 2, 8 * GIB);
     let mut uefi = example::uefi_contents(3, 2, 8 * GIB);
     example::add_root_port(&mut uefi);
+    let variables = example::uefi_variables_contents(3, 2, 8 * GIB);
     [
         ("direct.state", state(MachineVersion::DirectBoot3, direct)),
         ("uefi.state", state(MachineVersion::Uefi1, uefi)),
+        (
+            "uefi_variables.state",
+            state(MachineVersion::UefiVariables1, variables),
+        ),
     ]
 }
 
@@ -638,6 +645,14 @@ fn calculated_conflicts(old: &[String], new: &[String]) -> Vec<String> {
     old.filter_map(conflict).collect()
 }
 
+/// At the end of the line for a section that most machines do not have.
+const ONLY_SOME: &str = ", only for some machines";
+
+/// Before the name of a section in the list of all.
+fn section_number(line: &str) -> Option<&str> {
+    line.strip_prefix("section ")?.split(':').next()
+}
+
 /// What a line is about: a type or a device.
 fn key<'a>(title: &str, line: &'a str) -> &'a str {
     let ends: &[char] = if title == DEVICES {
@@ -704,6 +719,13 @@ fn conflicts(old: &Description, new: &Description, removed: &[RemovedMachine]) -
         let has_codes = is_section || title == RECORD_TITLE;
         let is_harmless = |line: &str| {
             let is_new = !known.contains(key(title, line));
+            // An older version refuses the machine that has it.
+            if title == "format" {
+                return line.ends_with(ONLY_SOME)
+                    && !lines
+                        .iter()
+                        .any(|old| section_number(old) == section_number(line));
+            }
             let has_more = || lines.iter().any(|old| has_more_features(old, line));
             (has_codes && (is_new || line.contains(" = ")))
                 || (title == DEVICES && (is_new || has_more()))
@@ -1069,12 +1091,26 @@ fn conflicts_with_a_release_are_found() {
     assert_eq!(conflicts(&old, &new), [""; 0]);
     new.get_mut("format").unwrap().1[0] = "section 1: other".into();
     assert_eq!(conflicts(&old, &new).len(), 1);
+
+    // In the same version, there can only be sections that the machines of that version do not have.
+    assert_eq!(
+        with("format", &|_, lines| lines
+            .push(format!("section 99: more{ONLY_SOME}"))),
+        [""; 0]
+    );
+    for line in [
+        "section 99: more",
+        "section 1: more, only for some machines",
+    ] {
+        let found = with("format", &|_, lines| lines.push(line.into()));
+        assert_eq!(found.len(), 1, "{line}: {found:?}");
+    }
 }
 
 /// Two bytes in another order, which no description shows.
 #[test]
 fn other_bytes_of_the_same_version_are_found() {
-    let [(name, state), _] = examples();
+    let [(name, state), ..] = examples();
     let old = state.to_bytes().unwrap();
     assert_eq!(conflicts_of_bytes(name, &old, &old), [""; 0]);
     let mut at = HEADER_LEN;
@@ -1096,7 +1132,8 @@ fn other_bytes_of_the_same_version_are_found() {
         assert_eq!(conflicts_of_bytes(name, &old, &new), [""; 0]);
         at += 8 + len;
     }
-    assert_eq!(number, Contents::TYPES.len());
+    let required = Contents::TYPES.iter().filter(|t| !t.is_optional);
+    assert_eq!(number, required.count());
     let mut new = old.clone();
     new[16] ^= 1;
     assert_eq!(conflicts_of_bytes(name, &old, &new).len(), 1);

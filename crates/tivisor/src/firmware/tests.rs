@@ -463,7 +463,7 @@ fn a_host_without_read_only_memory_restores_no_vm_with_firmware() {
             other.lose_read_only_memory();
         }
         let mut config = config(Vec::new(), 2);
-        config.boot = BootSource::SavedFirmware;
+        config.boot = BootSource::SavedFirmware { variables: None };
         let saved = SavedVm {
             state,
             ram: &ram,
@@ -497,6 +497,7 @@ fn impossible_boot_orders_are_refused() {
             image: vec![0xf4; IMAGE].into(),
             boot_order: slots.clone(),
             variables: None,
+            info: Arc::default(),
         });
         match Machine::new(host(), config) {
             Ok(_) => assert!(is_possible, "{slots:?}"),
@@ -535,7 +536,7 @@ fn disks_behind_root_ports_can_be_in_the_order() {
 #[test]
 fn a_new_vm_has_no_saved_firmware() {
     let mut config = config(vec![0xf4; IMAGE], 1);
-    config.boot = BootSource::SavedFirmware;
+    config.boot = BootSource::SavedFirmware { variables: None };
     let error = Machine::new(host(), config).unwrap_err();
     assert!(matches!(error, MachineError::NoSavedFirmware), "{error}");
 }

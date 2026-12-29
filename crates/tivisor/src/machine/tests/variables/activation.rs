@@ -6,19 +6,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tivisor_common::variables::{Note, Outcome, Refusal};
 
 use super::*;
-use crate::uefi_variables::tests::peer::generation;
 
 /// Long enough for a guest that wrongly runs to do something.
 const MOMENT: Duration = Duration::from_millis(100);
 
 /// The other process waits for the test before it answers.
-struct Held {
-    asked: Receiver<()>,
+pub(super) struct Held {
+    pub(super) asked: Receiver<()>,
     answer: Sender<()>,
 }
 
 /// `reply` gets the usual answer.
-fn held(reply: impl FnOnce(Reply) -> Reply + Send + 'static) -> (Activate, Held) {
+pub(super) fn held(reply: impl FnOnce(Reply) -> Reply + Send + 'static) -> (Activate, Held) {
     let (sender, asked) = channel();
     let (answer, wait) = channel::<()>();
     let activate = move |usual| {
@@ -30,11 +29,11 @@ fn held(reply: impl FnOnce(Reply) -> Reply + Send + 'static) -> (Activate, Held)
 }
 
 impl Held {
-    fn wait_until_asked(&self) {
+    pub(super) fn wait_until_asked(&self) {
         self.asked.recv_timeout(TIMEOUT).expect("it is asked");
     }
 
-    fn answer(&self) {
+    pub(super) fn answer(&self) {
         self.answer.send(()).unwrap();
     }
 }
@@ -73,7 +72,7 @@ fn assert_fault(result: &Result<End, MachineError>, expected: VariablesFault) {
     assert!(is_expected, "{result:?}");
 }
 
-fn resets(requests: &[Request]) -> usize {
+pub(super) fn resets(requests: &[Request]) -> usize {
     let is_reset = |request: &&Request| matches!(request, Request::Reset);
     requests.iter().filter(is_reset).count()
 }

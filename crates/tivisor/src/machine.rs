@@ -28,7 +28,8 @@ use crate::control::{
 };
 use crate::devices::{Devices, Health};
 use crate::ending::{END_TIMEOUT, Ending};
-use crate::firmware::{AttachedFirmware, Firmware};
+use crate::firmware::info::{Info, Kind, Problem};
+use crate::firmware::{AttachedFirmware, Firmware, OtherFirmware};
 use crate::host::Host;
 use crate::host_work::{PausingDisks, UnfinishedIo};
 use crate::limit::Limit;
@@ -98,7 +99,12 @@ pub enum BootSource {
     Firmware(Firmware),
     /// Starts the firmware of the saved VM. This is only for [`Machine::restore`]: the saved data have
     /// the firmware, so nobody needs its image again.
-    SavedFirmware,
+    SavedFirmware {
+        /// The connection to the process that keeps the UEFI variables, if the saved VM had one
+        /// ([`MachineVersion::has_variables`]). That process must have got the saved variables already
+        /// ([`VariablesState::to_load`](crate::saved::VariablesState::to_load)).
+        variables: Option<Variables>,
+    },
 }
 
 impl BootSource {
@@ -107,17 +113,22 @@ impl BootSource {
         match self {
             Self::Kernel(kernel) => Ok(Start::Kernel(kernel)),
             Self::Firmware(firmware) => Ok(Start::Firmware(firmware)),
-            Self::SavedFirmware => Err(MachineError::NoSavedFirmware),
+            Self::SavedFirmware { .. } => Err(MachineError::NoSavedFirmware),
         }
     }
 
     /// The start of a saved VM, for its resets.
     fn of_saved_vm(self, state: &SavedState) -> Result<Start, MachineError> {
-        match (self, state.machine, &state.contents.firmware) {
-            (Self::Kernel(kernel), MachineVersion::DirectBoot3, _) => Ok(Start::Kernel(kernel)),
-            (Self::SavedFirmware, MachineVersion::Uefi1, Some(firmware)) => {
-                Ok(Start::Firmware(firmware.into()))
-            }
+        match (self, state.machine) {
+            (Self::Kernel(kernel), MachineVersion::DirectBoot3) => Ok(Start::Kernel(kernel)),
+            (
+                Self::SavedFirmware { variables },
+                MachineVersion::Uefi1 | MachineVersion::UefiVariables1,
+            ) => match Firmware::of_saved(&state.contents, variables) {
+                Ok(Some(firmware)) => Ok(Start::Firmware(firmware)),
+                Ok(None) => Err(MachineError::OtherStart),
+                Err(OtherFirmware) => Err(MachineError::OtherVariables),
+            },
             _ => Err(MachineError::OtherStart),
         }
     }
@@ -144,6 +155,13 @@ impl Start {
                 if !Firmware::is_possible_order(&firmware.boot_order) {
                     let slots = firmware.boot_order.clone();
                     return Err(MachineError::BootOrder { slots });
+                }
+                // With another image, the firmware would not use the device. Nobody looks at the list
+                // of tested images here, so that an old one can still be restored.
+                if firmware.variables.is_some() {
+                    let info = Info::parse(&firmware.info);
+                    let is_right = info.and_then(|i| i.check(&firmware.image, Kind::Variables));
+                    is_right.map_err(MachineError::FirmwareInfo)?;
                 }
             }
         }
@@ -174,14 +192,14 @@ impl Start {
         }
     }
 
-    /// How a VM with this start is saved. `None` if that is not possible yet.
-    fn saved_as(&self) -> Option<MachineVersion> {
+    /// How a VM with this start is saved.
+    fn saved_as(&self) -> MachineVersion {
         match self {
-            Self::Kernel(_) => Some(MachineVersion::DirectBoot3),
-            Self::Firmware(firmware) => firmware
-                .variables
-                .is_none()
-                .then_some(MachineVersion::Uefi1),
+            Self::Kernel(_) => MachineVersion::DirectBoot3,
+            Self::Firmware(firmware) if firmware.variables.is_some() => {
+                MachineVersion::UefiVariables1
+            }
+            Self::Firmware(_) => MachineVersion::Uefi1,
         }
     }
 
@@ -394,6 +412,12 @@ pub enum MachineError {
     /// The saved VM was not started in the way of [`Config::boot`]. One with firmware needs
     /// [`BootSource::SavedFirmware`].
     OtherStart,
+    /// The saved VM had a process that keeps its UEFI variables, and [`BootSource::SavedFirmware`] has
+    /// none, or the other way round.
+    OtherVariables,
+    /// [`Firmware::info`] does not belong to an image that lets another process keep the UEFI variables
+    /// ([`Firmware::variables`]).
+    FirmwareInfo(Problem),
     /// The saved VM has not the vCPUs of [`Config::topology`].
     OtherTopology {
         /// Those of the saved VM.
@@ -458,6 +482,8 @@ impl fmt::Display for MachineError {
             }
             Self::NoSavedFirmware => write!(f, "a new VM has no saved firmware"),
             Self::OtherStart => write!(f, "the saved VM was started in another way"),
+            Self::OtherVariables => VmNotRestored::OtherVariables.fmt(f),
+            Self::FirmwareInfo(e) => e.fmt(f),
             Self::OtherTopology { saved, expected } => {
                 let [saved, expected] = [saved.vcpus(), expected.vcpus()];
                 write!(
@@ -522,9 +548,11 @@ impl Error for MachineError {
             Self::VariablesFailed(e) => Some(e),
             Self::Clocks(e) => Some(e),
             Self::NotRestored(e) => Some(e),
+            Self::FirmwareInfo(e) => Some(e),
             Self::BootOrder { .. }
             | Self::NoSavedFirmware
             | Self::OtherStart
+            | Self::OtherVariables
             | Self::OtherTopology { .. }
             | Self::OtherRam { .. }
             | Self::SavedVmIsGone
@@ -751,6 +779,7 @@ impl Stage {
     fn limits(&mut self) -> Option<&mut Limits> {
         match self {
             Self::Built(built) => Some(&mut built.kept.limits),
+            Self::Prepared(prepared) => Some(prepared.limits()),
             other => other.kept().map(|kept| &mut kept.limits),
         }
     }
@@ -945,6 +974,9 @@ struct State {
     /// Whether the devices of a restored VM may have continued, or the vCPUs of any VM. Then the
     /// disks can have changed. The devices come before `started`.
     has_continued: bool,
+    /// The same without the UEFI variables: `has_continued` also becomes true when the process that
+    /// keeps them is asked to begin, and that alone changes no disk.
+    has_run: bool,
     /// Of the VM that runs or ends.
     progress: Option<Progress>,
     /// What [`Machine::run`] returns, or has returned last.
@@ -1016,6 +1048,7 @@ impl State {
         // They never run any more if they have to end.
         if !vcpus.is_ending() {
             self.has_continued = true;
+            self.has_run = true;
         }
         vcpus.run();
     }
@@ -1067,7 +1100,7 @@ impl State {
     /// and no other VM. If that is not certain, for example because the VM is about to be reset or has
     /// failed, this is `None`.
     fn unchanged_since(&self) -> Option<u64> {
-        if self.end {
+        if self.end || self.ends_by_variables {
             return self.unchanged_at_end;
         }
         match &self.phase {
@@ -1210,6 +1243,7 @@ impl Shared {
                 runner: None,
                 started: false,
                 has_continued: false,
+                has_run: false,
                 progress: None,
                 result: None,
                 powered_off: false,
@@ -1368,7 +1402,6 @@ impl Shared {
                 state_since: None,
                 busy_since: state.operating.as_ref().map(|o| o.since),
                 variables_have_failed: state.variables_fault.is_some(),
-                machine_is_not_saveable: state.has_variables,
                 tsc_is_unknown: false,
                 devices: Vec::new(),
             };
@@ -1812,6 +1845,7 @@ impl<'a> Operation<'a> {
             }
             // If it was reset before it continued, nothing has said so yet.
             state.has_continued = true;
+            state.has_run = true;
             drop(state);
             drop(stopped);
         };
@@ -2000,6 +2034,14 @@ impl MachineHandle {
     /// disks, or a guest. As long as this is false, saved data can be restored again.
     pub fn has_continued(&self) -> bool {
         self.0.lock().has_continued
+    }
+
+    /// Whether [`Self::has_continued`] is only true because the process that keeps the UEFI variables was
+    /// asked to begin. No device of the VM has continued and no guest has run, so the disks are as they
+    /// were. The variables can have changed.
+    pub fn has_only_begun_variables(&self) -> bool {
+        let state = self.0.lock();
+        state.has_continued && !state.has_run
     }
 
     /// Whether nothing of the VM has continued since this save, so the saved data are its newest
@@ -2297,6 +2339,14 @@ impl MachineHandle {
         Ok(())
     }
 
+    /// See [`Machine::use_variables`].
+    pub fn use_variables(&self, generation: Generation) {
+        let mut state = self.0.lock();
+        if let Activation::NotPrepared = state.activation {
+            state.activation = Activation::Prepared(generation);
+        }
+    }
+
     /// Whether another process keeps the UEFI variables ([`Firmware::variables`]).
     pub fn keeps_variables(&self) -> bool {
         self.0.lock().has_variables
@@ -2341,7 +2391,8 @@ impl MachineHandle {
         self.0.lock().powered_off
     }
 
-    /// Whether the error in [`Self::result`] is [`MachineError::NotRestored`]. Only then, the
+    /// Whether the error in [`Self::result`] is [`MachineError::NotRestored`], or
+    /// [`MachineError::VariablesFailed`] of a restored VM before anything had continued. Only then, the
     /// saved data can be used again. Otherwise the guest or its devices may have continued.
     pub fn was_not_restored(&self) -> bool {
         self.0.lock().not_restored
@@ -2682,11 +2733,11 @@ impl Machine {
     ///
     /// The machine lets that process use it ([`Request::Activate`]) once, just before the first device
     /// or guest runs, also after resets and pauses. Until that has succeeded, nothing of the VM runs.
+    ///
+    /// A restored VM can also get it in [`Self::before_continuing`], through
+    /// [`MachineHandle::use_variables`].
     pub fn use_variables(&self, generation: Generation) {
-        let mut state = self.shared.lock();
-        if let Activation::NotPrepared = state.activation {
-            state.activation = Activation::Prepared(generation);
-        }
+        self.handle().use_variables(generation);
     }
 
     /// Sends [`Event::VariablesNote`] if the process that keeps the UEFI variables has said something that
@@ -2742,8 +2793,10 @@ impl Machine {
             state.not_restored = false;
             state.unchanged_at_end = None;
             state.disks_at_end = None;
-            // Nobody prepares them for a VM that has to end before it runs.
+            // Nobody prepares them for a VM that has to end before it runs. A restored one can still
+            // get them when it continues.
             if let Activation::NotPrepared = state.activation
+                && !matches!(self.stage, Stage::Prepared(_))
                 && !state.end
                 && state.variables_fault.is_none()
             {
@@ -2822,8 +2875,13 @@ impl Machine {
         // Whatever comes next tells it, and this has the lock until then.
         state.next_vm_failed = false;
         let known = state.progress.as_ref().and_then(Progress::result);
+        // Without its UEFI variables, a restored VM does not even begin to continue. Afterwards, the
+        // other process was asked and can have changed something.
+        let was_not_asked = self.plan.origin.is_some()
+            && !state.has_continued
+            && matches!(error, MachineError::VariablesFailed(_));
         // A reset would start another guest than the one that has to continue.
-        if matches!(error, MachineError::NotRestored(_)) {
+        if was_not_asked || matches!(error, MachineError::NotRestored(_)) {
             state.result = Some(Err(text));
             state.not_restored = true;
             state.over = true;
@@ -2912,7 +2970,7 @@ impl Machine {
             let end = if let Stage::Prepared(_) = self.stage {
                 match self.run_prepared()? {
                     Some(end) => end,
-                    None => return Ok(End::Requested),
+                    None => return self.end_without_vm(),
                 }
             } else {
                 let since = Instant::now();
@@ -3220,23 +3278,10 @@ impl Machine {
         tests::hook::reach(tests::hook::Point::Announced);
         // The devices come before the vCPUs (S-L2). Without the lock, because this can take long. A
         // VM that has to end or to be reset at once does not need them.
-        if let Some(waiting) = waiting {
-            let mut state = self.shared.lock();
-            // Its devices would continue without the generation. No saved VM has variables yet, so this
-            // is a defect, but it must not go unnoticed.
-            if state.waits_for_variables() {
-                state.variables_have_failed(VariablesFault::NotPrepared);
-            }
-            let continues = !state.ends_before_its_start(is_restored);
-            // Whoever wants the end from now on has to ask the guest, or what the devices have not
-            // written yet would be lost. They have used up the saved data.
-            if continues {
-                state.has_continued = true;
-            }
-            drop(state);
-            if continues {
-                waiting.resume(&control);
-            }
+        if let Some(waiting) = waiting
+            && self.shared.begin_devices(&threads.handle())
+        {
+            waiting.resume(&control);
         }
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Restored);

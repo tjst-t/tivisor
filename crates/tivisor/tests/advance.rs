@@ -330,6 +330,7 @@ fn the_clocks_of_the_guest_follow_the_real_time() {
 fn how_far_clocks_are_behind(saved: &SavedState, files: &Files) -> Duration {
     let state = stopped_for(saved, LIMIT);
     let config = RestoreConfig {
+        variables: None,
         ram: &files.ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: RAM,

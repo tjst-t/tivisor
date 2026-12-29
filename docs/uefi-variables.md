@@ -3,7 +3,6 @@
 **This is experimental.** Without the argument `--variables-with`, a VM does not keep its UEFI variables: each start begins with those of the firmware image. With it, another process, `tivisor-variables`, keeps them in a directory, the *store* of the VM. What is missing:
 
 - **There is no Secure Boot.** No command can set its keys yet, and the guest cannot enroll any.
-- **Such a VM cannot be saved or restored**, so nothing below about saved data applies to it yet.
 - `tivisor-variables` is not in the archive of a release, and the examples for systemd do not use it.
 - Only Linux guests were tested.
 
@@ -44,6 +43,38 @@ tivisor run \
 - Every change is written to the disk before the guest continues. So the store needs a file system that keeps its promise after `fsync`, and a slow one makes the guest wait. After 15 seconds, the VM ends.
 - **`BootOrder`:** a new order that the guest sets stays, but the firmware sorts it at each start: the disks of the command line come first, in that order. TiVisor cannot turn this off yet.
 - **Before you start the VM from an older copy of its disks, read [Start from the disks](#start-from-the-disks).** The store and the record are not a part of the disks.
+
+## Save and restore such a VM
+
+`tivisor save` works as for [every other VM](save-restore.md), and everything on that page applies here too. The saved data contain all UEFI variables. For a restore, start the process with the variables with `--for-restore`:
+
+```sh
+tivisor-variables serve store --socket variables.sock --peer-user "$(id -u)" --for-restore &
+tivisor restore vm1.saved \
+    --variables-with socket=variables.sock \
+    --ownership record --ownership-claim continues \
+    --disk disk.raw
+```
+
+- **Use `--for-restore` only for this.** With it, the VMM can replace all variables, also the keys, until the VM continues. The process waits 30 seconds for `tivisor restore`, and ends with the VM. Start it without this argument the next time.
+- **`continues` is right if nothing has happened since the save.** The store has to have the variables of the save, and nothing about them changes. TiVisor refuses the restore if somebody has changed the store since then.
+- **`rolled-back` is right after you have set all disks back to the moment of the save.** Leave the store and the record as they are. The VM gets the variables of the save, and the store gets them as its newest ones. So changes after the save are lost, also those of the keys and of the revocation list (dbx): make them again.
+- **If `tivisor restore` ends before the VM has continued,** its messages tell what you can do. With the exit code 1, nothing has changed. If it had already asked for the variables, for example because you have pressed Ctrl+C at that moment, the record does not accept these saved data with `continues` any more, although the disks are the same. The message then has the ID of the saved data and tells to use `rolled-back`.
+
+### After a restore that has not run the VM
+
+If `tivisor restore` with `rolled-back` is killed at the wrong moment, or cannot write the record at its end, the record can name the variables of the save although the VM has never run with them. Then `tivisor restore` or the next `tivisor run` warns, and names two generations: the one that the restore has made, and the one from before. What to do depends on the disks:
+
+- **They are from the moment of the save, and you want the saved VM:** use the same `tivisor restore` with `rolled-back` again.
+- **They are from the moment of the save, and you give up what was in the memory of the guest:** use `tivisor run`. The variables of the save are the right ones.
+- **They are newer,** so the restore was a mistake: do not use the saved data. Go back to the variables from before, or the VM has old keys and an old revocation list. **This is only possible before the VM has run.** If it runs already, end it first. If `set-variables` or the next start then refuses the generation, it is gone: start the VM without this step, make all changes of the keys after the save again, and install the updates of the dbx again.
+
+```sh
+tivisor ownership show record                    # prints the line Revision
+tivisor ownership set-variables record --revision REVISION --to GENERATION-FROM-BEFORE
+```
+
+Then start the VM with `tivisor run` and `--ownership-claim continues`.
 
 ## If TiVisor refuses to start a VM
 

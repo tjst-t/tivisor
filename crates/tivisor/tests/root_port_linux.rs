@@ -217,7 +217,7 @@ impl Vm {
 
     fn restore(&self, saved: &Saved) -> Guest {
         let boot = match self.has_firmware {
-            true => BootSource::SavedFirmware,
+            true => BootSource::SavedFirmware { variables: None },
             false => self.kernel(),
         };
         let (state, ram) = (saved.state.clone(), saved.ram.try_clone().unwrap());

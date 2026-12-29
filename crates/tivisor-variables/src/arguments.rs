@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 pub(crate) const USAGE: &str = "\
 Keeps the UEFI variables of one VM, for tivisor run --variables-with. This is experimental: no keys
-for Secure Boot can be set yet, and such a VM cannot be saved or restored.
+for Secure Boot can be set yet.
 
 Usage:
   tivisor-variables create STORE --template none

@@ -320,6 +320,7 @@ fn a_list_needs_enough_bytes_before_it_gets_memory() {
         kind: 1,
         version: 1,
         name: "words",
+        is_optional: false,
     }];
     let read = |count: u8| {
         let data = section(1, 1, &[count, 0, 0, 0, 1, 0, 2, 0]);
@@ -469,10 +470,25 @@ fn another_list_of_sections_has_another_version() {
         (3, &[1, 2, 3, 4, 5, 6, 7, 8, 9]),
         (4, &[10, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
     ];
+    // Those that only some machines have need no other version: a program that does not know the section
+    // refuses the machine. They were added with it, and this list never gets shorter either.
+    const OPTIONAL: &[(u16, MachineVersion)] = &[(11, MachineVersion::UefiVariables1)];
     for (line, (version, _)) in (1..).zip(HISTORY) {
         assert_eq!(*version, line);
     }
-    let kinds: Vec<_> = Contents::TYPES.iter().map(|t| t.kind).collect();
+    let kinds = |is_optional| -> Vec<u16> {
+        let types = Contents::TYPES.iter();
+        types
+            .filter(|t| t.is_optional == is_optional)
+            .map(|t| t.kind)
+            .collect()
+    };
+    let optional: Vec<_> = OPTIONAL.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds(true), optional);
+    for (_, machine) in OPTIONAL {
+        assert!(machine.has_variables());
+    }
+    let kinds = kinds(false);
     assert_eq!(HISTORY.last(), Some(&(VERSION, &kinds[..])));
 }
 
@@ -669,6 +685,7 @@ fn real_vms_can_be_saved() {
                 serial: serial.state(),
                 pci: control.pci_state().unwrap(),
                 firmware: None,
+                variables: None,
             },
         };
         let data = state.to_bytes().unwrap();
