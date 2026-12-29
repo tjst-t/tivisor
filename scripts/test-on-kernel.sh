@@ -227,8 +227,10 @@ cp -r crates/tivisor/src "$image$root/crates/tivisor/"
         [ ! -f ".tmp/firmware/$file" ] || cp ".tmp/firmware/$file" "$image$root/.tmp/firmware/"
     done
 }
-# `sha256sum` is for the script that builds the firmware. The last lines are for that for systemd.
+# The first ones after `setpriv` are for the script that builds the firmware, and the last lines for
+# that for systemd.
 for program in sh cp mktemp sleep stty true timeout mke2fs setpriv \
+    bash cut dirname env head nproc tail truncate wc \
     cat chmod chown cmp date flock grep id install ln ls mkdir mv readlink rm rmdir sed \
     sha256sum stat sync touch; do
     # Not `command -v`, because some of them are also part of the shell.

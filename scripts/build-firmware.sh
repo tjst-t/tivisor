@@ -86,7 +86,7 @@ fail() {
 }
 
 missing=
-for tool in bash env flock g++ gcc git iasl ld make nasm objcopy python3 sha256sum; do
+for tool in bash cmp env flock g++ gcc git iasl ld make nasm objcopy python3 sha256sum; do
     command -v "$tool" >/dev/null || missing="$missing $tool"
 done
 # A header for the tools of the build.
@@ -163,11 +163,13 @@ describe() {
 }
 if is_expected "$image" ||
     { [ -f "$image" ] && [ "$(record)" = "$(cat "$built" 2>/dev/null)" ]; }; then
-    # An image can be copied without the information.
-    [ "$(describe "$image")" = "$(cat "$info" 2>/dev/null)" ] || {
-        describe "$image" >"$target/partial-info"
+    # An image can be copied without the information. All bytes count, as for TiVisor.
+    describe "$image" >"$target/partial-info"
+    if cmp -s "$target/partial-info" "$info"; then
+        rm -f "$target/partial-info"
+    else
         mv "$target/partial-info" "$info"
-    }
+    fi
     echo "already present: $image"
     exit
 fi
