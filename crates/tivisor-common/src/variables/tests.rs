@@ -2,10 +2,12 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::socket::Socket;
 use super::*;
 use crate::codec::Error;
 use crate::filter::Evaluate;
@@ -2297,4 +2299,59 @@ fn the_process_for_tests_does_what_a_test_wants() {
     let result = client.call(Request::Reset, Some(limit));
     assert_eq!(result, Err(Fault::TimedOut));
     assert_eq!(service.end().0, Fault::Closed);
+}
+
+/// The other process sends and ends at once, while this one looks for a packet. The VMM and the process
+/// with the variables receive in the same way.
+#[test]
+fn the_last_packet_comes_before_the_end() {
+    const PACKET: &[u8] = b"the last one";
+    for number in 0..20_000 {
+        let (ours, theirs) = pair();
+        let mut ours = Socket::new(ours).unwrap();
+        let (is_ready, is_there) = (AtomicBool::new(false), &AtomicBool::new(false));
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let theirs = Socket::new(theirs).unwrap();
+                is_ready.store(true, Relaxed);
+                while !is_there.load(Relaxed) {
+                    std::hint::spin_loop();
+                }
+                theirs.send(PACKET).unwrap();
+            });
+            while !is_ready.load(Relaxed) {
+                std::hint::spin_loop();
+            }
+            is_there.store(true, Relaxed);
+            loop {
+                match ours.receive() {
+                    Ok(None) => {}
+                    Ok(Some(packet)) => return Ok(packet.to_vec()),
+                    Err(fault) => return Err(fault),
+                }
+            }
+        });
+        assert_eq!(result, Ok(PACKET.to_vec()), "{number}");
+        assert_eq!(ours.receive(), Err(Fault::Closed));
+    }
+}
+
+/// They look like the end. One before another packet is ignored, but never two, so nobody can go on with
+/// them.
+#[test]
+fn only_one_empty_packet_is_ignored() {
+    for (count, expected) in [
+        (0, Ok(Some(&b"a"[..]))),
+        (1, Ok(Some(b"a"))),
+        (2, Err(Fault::Closed)),
+    ] {
+        let (ours, theirs) = pair();
+        let mut ours = Socket::new(ours).unwrap();
+        let theirs = Socket::new(theirs).unwrap();
+        for _ in 0..count {
+            theirs.send(b"").unwrap();
+        }
+        theirs.send(b"a").unwrap();
+        assert_eq!(ours.receive(), expected, "{count}");
+    }
 }

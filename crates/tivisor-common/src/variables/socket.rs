@@ -77,7 +77,26 @@ impl Socket {
     }
 
     /// The next packet, if there is one.
+    ///
+    /// After the end of the connection was seen, a packet that has arrived can still be there, if the
+    /// other process has sent it and ended at this moment. So this looks once more, and only once.
+    /// Nothing can be added after the end.
     pub(super) fn receive(&mut self) -> Result<Option<&[u8]>, Fault> {
+        let len = match self.receive_once()? {
+            Some(0) => self.receive_once()?.unwrap_or(0),
+            Some(len) => len,
+            None => return Ok(None),
+        };
+        // An empty packet looks like the end too, and is just as wrong. With another packet after it,
+        // it is ignored. That does no harm, and the two cannot be told apart.
+        match len {
+            0 => Err(Fault::Closed),
+            len => Ok(Some(&self.buffer[..len])),
+        }
+    }
+
+    /// Puts the next packet into the buffer. Its length is 0 at the end.
+    fn receive_once(&mut self) -> Result<Option<usize>, Fault> {
         let mut data = libc::iovec {
             iov_base: self.buffer.as_mut_ptr().cast(),
             iov_len: self.buffer.len(),
@@ -94,10 +113,6 @@ impl Socket {
         let Some(len) = is_ready(received)? else {
             return Ok(None);
         };
-        // An empty packet looks like this too, and is just as wrong.
-        if len == 0 {
-            return Err(Fault::Closed);
-        }
         if message.msg_flags & libc::MSG_TRUNC != 0 {
             return Err("a packet is too long".into());
         }
@@ -105,7 +120,7 @@ impl Socket {
         if message.msg_flags & libc::MSG_CTRUNC != 0 {
             return Err("there is something besides the data of a packet".into());
         }
-        Ok(Some(&self.buffer[..len]))
+        Ok(Some(len))
     }
 }
 
