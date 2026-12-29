@@ -1040,12 +1040,24 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
             process.signal(libc::SIGCONT);
             let used = most_memory(&process);
             let (result, output, errors) = process.finish();
-            assert_eq!((result, &*errors), (Some(code), message));
-            assert_eq!(output, "");
+            assert_eq!(result, Some(code), "{errors}");
+            // This number is not exact either.
+            let is_late = used > (RAM_MIB << 10) / 16 * 15;
+            if is_preparing && !is_late {
+                assert_eq!((&*output, &*errors), ("", message));
+            } else {
+                // All of the RAM was there before the signal had an effect. So there can be the
+                // warning about its pages, and the guest can have run.
+                assert!("ready\n".starts_with(&output), "{output}");
+                let warning = errors.strip_suffix(message).expect(&errors);
+                assert!(
+                    warning.is_empty() || warning.starts_with("warning: the host gave 2 MiB pages"),
+                    "{errors}"
+                );
+            }
             if is_preparing {
                 checks += 1;
-                // This number is not exact either.
-                if used > (RAM_MIB << 10) / 16 * 15 {
+                if is_late {
                     late.push(used);
                 }
             }
