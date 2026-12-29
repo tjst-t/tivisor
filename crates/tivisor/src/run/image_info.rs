@@ -3,6 +3,7 @@
 //!
 //! It finds an image of the wrong kind. It does not protect the image.
 
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -21,7 +22,8 @@ pub(super) enum InfoSource {
     /// The user has given this file, so it has to be there.
     Given(PathBuf),
     /// Next to the image, where `scripts/build-firmware.sh` writes it. An image that somebody else has
-    /// built does not have it.
+    /// built does not have it. If the path of the image is a symbolic link, the file can also be next to
+    /// the image itself.
     NextToImage(PathBuf),
     /// Nobody knows: the image is an inherited descriptor, and has no name.
     Nowhere,
@@ -32,11 +34,7 @@ impl InfoSource {
         match given {
             Some(path) => Self::Given(path.into()),
             None if descriptor_of(image).is_some() => Self::Nowhere,
-            None => {
-                let mut path = image.as_os_str().to_owned();
-                path.push(".info");
-                Self::NextToImage(path.into())
-            }
+            None => Self::NextToImage(name_of_info(image.as_os_str())),
         }
     }
 
@@ -48,21 +46,37 @@ impl InfoSource {
         }
     }
 
-    /// Finds the file, before the process closes what it has inherited. The error is a message for the
-    /// user.
-    pub(super) fn find(&self) -> Result<InfoFile, String> {
+    /// Finds the file of this image, before the process closes what it has inherited. The error is a
+    /// message for the user.
+    pub(super) fn find(&self, image: &ArgumentFile) -> Result<InfoFile, String> {
         Ok(match self {
             Self::Given(path) => {
                 let file = ArgumentFile::find(path).map_err(|e| cannot_read(NAME, path, &e))?;
                 InfoFile::Given(file)
             }
-            Self::NextToImage(path) => match ArgumentFile::find(path) {
-                Ok(file) => InfoFile::NextToImage(file),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => InfoFile::Missing,
-                Err(e) => InfoFile::Unusable(cannot_use(path, &e.to_string())),
+            Self::NextToImage(path) => match find_next_to_image(path) {
+                // Without a name, nobody can find the file. That is no error, as without the file.
+                InfoFile::Missing => image.real_path().map_or(InfoFile::Missing, |image| {
+                    find_next_to_image(&name_of_info(image.as_os_str()))
+                }),
+                found => found,
             },
             Self::Nowhere => InfoFile::Missing,
         })
+    }
+}
+
+fn name_of_info(image: &OsStr) -> PathBuf {
+    let mut path = image.to_owned();
+    path.push(".info");
+    path.into()
+}
+
+fn find_next_to_image(path: &Path) -> InfoFile {
+    match ArgumentFile::find(path) {
+        Ok(file) => InfoFile::NextToImage(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => InfoFile::Missing,
+        Err(e) => InfoFile::Unusable(cannot_use(path, &e.to_string())),
     }
 }
 
@@ -143,7 +157,7 @@ impl InfoData {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use tivisor_common::sha256::sha256;
 
@@ -156,6 +170,7 @@ mod tests {
             let name = format!("tivisor-firmware-info-{name}-{}", std::process::id());
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
+            fs::write(path.join("image"), "image").unwrap();
             Self(path)
         }
 
@@ -167,11 +182,15 @@ mod tests {
             self.0.join("image.info")
         }
 
-        fn check(&self, given: Option<&Path>) -> Result<Option<String>, String> {
+        fn read(&self, image: &Path, given: Option<&Path>) -> Result<InfoData, String> {
             let given = given.map(|path| path.as_os_str().to_owned());
-            let source = InfoSource::new(&self.image(), given);
-            let data = source.find()?.read(&[])?;
-            data.check_without_variables(b"image")
+            let source = InfoSource::new(image, given);
+            source.find(&ArgumentFile::find(image).unwrap())?.read(&[])
+        }
+
+        fn check(&self, given: Option<&Path>) -> Result<Option<String>, String> {
+            self.read(&self.image(), given)?
+                .check_without_variables(b"image")
         }
     }
 
@@ -239,6 +258,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_file_is_also_next_to_what_a_link_means() {
+        let files = Files::new("link");
+        fs::create_dir(files.0.join("links")).unwrap();
+        let link = files.0.join("links/image");
+        symlink(files.image(), &link).unwrap();
+        let read = || files.read(&link, None).unwrap();
+        assert_eq!(read(), InfoData::Missing);
+        fs::write(files.info(), "next to the image").unwrap();
+        let next_to_image = InfoData::Read {
+            path: fs::canonicalize(files.info()).unwrap(),
+            data: "next to the image".into(),
+        };
+        assert_eq!(read(), next_to_image);
+        let path = files.0.join("links/image.info");
+        fs::write(&path, "next to the link").unwrap();
+        let data = "next to the link".into();
+        assert_eq!(read(), InfoData::Read { path, data });
+    }
+
+    /// It can be any file, so it must not fill the memory.
+    #[test]
+    fn a_file_that_is_too_long_is_not_read_to_its_end() {
+        let files = Files::new("long");
+        let info = fs::File::create(files.info()).unwrap();
+        info.set_len(1 << 40).unwrap();
+        let read = files.read(&files.image(), None).unwrap();
+        let InfoData::Read { data, .. } = read else {
+            panic!("it can be read");
+        };
+        assert_eq!(data.len(), Info::MAX_LEN + 1);
+    }
+
     /// Nobody has asked for it, so it cannot prevent a start that worked before.
     #[test]
     fn a_file_that_cannot_be_read_is_a_warning() {
@@ -248,6 +300,12 @@ mod tests {
         assert!(warning.contains("it is no regular file"), "{warning}");
         files.check(Some(&files.info())).unwrap_err();
         fs::remove_dir(files.info()).unwrap();
+
+        symlink(files.info(), files.info()).unwrap();
+        let warning = files.check(None).unwrap().unwrap();
+        assert!(warning.contains("symbolic links"), "{warning}");
+        files.check(Some(&files.info())).unwrap_err();
+        fs::remove_file(files.info()).unwrap();
 
         fs::write(files.info(), "").unwrap();
         fs::set_permissions(files.info(), fs::Permissions::from_mode(0o000)).unwrap();

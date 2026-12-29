@@ -328,13 +328,20 @@ fn a_refusal_ends_the_vm() {
 /// The note arrives also if there is no VM at that moment, and then only once.
 #[test]
 fn a_note_with_the_answer_is_told() {
-    // Whether there is a reset meanwhile, and whether another VM can be built then.
-    for (is_reset, can_be_built) in [(false, true), (true, true), (true, false)] {
+    // Whether there is a reset meanwhile, whether another VM can be built then, and whether the machine
+    // waits for the operator if not.
+    for (is_reset, can_be_built, waits) in [
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+        (true, false, true),
+    ] {
         let (activate, held) = held(|_| Reply::Activated {
             note: Note::new("a file is damaged"),
         });
         let guest = Options {
             activate,
+            failure_timeout: if waits { Duration::MAX } else { Duration::ZERO },
             ..Options::default()
         }
         .start();
@@ -349,9 +356,16 @@ fn a_note_with_the_answer_is_told() {
         }
         held.answer();
         let note = Event::VariablesNote(Note::new("a file is damaged"));
-        if can_be_built {
-            // Not only at the end.
+        // Not only at the end.
+        let is_early = can_be_built || waits;
+        if is_early {
             while guest.events.recv_timeout(TIMEOUT).unwrap() != note {}
+        }
+        if waits {
+            assert!(guest.result.try_recv().is_err());
+            guest.handle.end();
+        }
+        if can_be_built {
             guest.assert_works();
             guest.handle.end();
             assert_requested(&guest.result);
@@ -359,7 +373,7 @@ fn a_note_with_the_answer_is_told() {
             assert!(guest.result().is_err());
         }
         let others = guest.events.try_iter().filter(|e| *e == note).count();
-        assert_eq!(others, usize::from(!can_be_built));
+        assert_eq!(others, usize::from(!is_early));
         guest.end();
     }
 }

@@ -44,6 +44,15 @@ impl ArgumentFile {
         self.metadata.is_file()
     }
 
+    /// The path of the file itself, if the one of the argument has symbolic links. `None` if the file has
+    /// no name, or nobody can find it out.
+    pub fn real_path(&self) -> Option<PathBuf> {
+        let found = self.find_again().ok()?;
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", found.file.as_raw_fd())).ok()?;
+        // Pipes and other files without a name only have a description.
+        path.is_absolute().then_some(path)
+    }
+
     /// Finds the file again, to open it. If the path means another one now, that one is not even
     /// opened for access, so this has no effect on it.
     pub fn find_again(&self) -> io::Result<FoundFile> {

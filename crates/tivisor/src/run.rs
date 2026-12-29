@@ -608,10 +608,11 @@ impl Arguments {
                         .map(|path| find("--initramfs", path))
                         .transpose()?,
                 },
-                Boot::Firmware { image, info } => BootFiles::Firmware {
-                    image: find("--firmware", image)?,
-                    info: info.find()?,
-                },
+                Boot::Firmware { image, info } => {
+                    let image = find("--firmware", image)?;
+                    let info = info.find(&image)?;
+                    BootFiles::Firmware { image, info }
+                }
                 Boot::SavedFirmware => BootFiles::SavedFirmware,
             },
             disks: disks.collect::<Result<_, _>>()?,

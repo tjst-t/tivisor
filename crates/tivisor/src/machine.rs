@@ -2843,6 +2843,8 @@ impl Machine {
             }
             if let Some(kept) = self.stage.kept() {
                 kept.limits.report_late_failures();
+                // The answer can come after the VM that has asked for it.
+                kept.limits.report_variables_note();
             }
             let mut state = shared.lock();
             if state.must_not_start() {

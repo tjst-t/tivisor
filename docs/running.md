@@ -184,6 +184,7 @@ A program that starts `tivisor` can open the files itself and pass the descripto
 | What | Argument | Open it for |
 |---|---|---|
 | Kernel, initramfs, firmware | `/dev/fd/N` as the file | reading |
+| Information about the firmware | `--firmware-info /dev/fd/N`. Without this argument, TiVisor does not check the kind of a firmware image that it gets as `/dev/fd/N`, because it does not know where the `.info` file is | reading |
 | Disk | `--disk-with OPTIONS,fd=N` instead of `file=FILE`, for example `--disk-with read-only,fd=5` | reading and writing, or only reading with `read-only`. Not with `O_APPEND` |
 | Network interface | `--nic-with mac=MAC,mtu=MTU,fd=N`. All three are necessary, and `fd=` is the last | reading and writing. `TUNSETIFF` is already done, with `IFF_TAP`, `IFF_NO_PI` and `IFF_VNET_HDR`. Each tap is only for one network interface |
 

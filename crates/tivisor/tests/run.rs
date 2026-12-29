@@ -554,7 +554,7 @@ fn linux_boots_and_turns_the_power_off() {
 /// The saved data are those of a VM that has just been built, with a kernel that has done nothing.
 #[test]
 fn linux_boots_from_a_save_before_its_first_instruction() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let kernel = files.file("kernel", &kernel());
     let initramfs = files.file("initramfs", &cpio("init", &elf(linux_init())));
     let [socket, saved] = ["api", "saved"].map(|name| files.0.join(name));
@@ -3082,6 +3082,21 @@ fn the_kind_of_the_firmware_is_checked() {
     let info = files.file("image.info", wrong.as_bytes());
     let errors = start(&with_path);
     assert!(is_refused(&errors), "{errors}");
+    // Also if the record would refuse the start: the message is about what the user has to change first.
+    let without_record = files.0.join("record");
+    fs::create_dir(&without_record).unwrap();
+    let with_ownership = |command: &mut Command| {
+        with_path(command);
+        command.arg("--ownership").arg(&without_record);
+        command.arg("--ownership-claim=continues");
+    };
+    let errors = start(&with_ownership);
+    assert!(is_refused(&errors), "{errors}");
+    fs::write(&info, firmware_info("plain", content)).unwrap();
+    let errors = start(&with_ownership);
+    assert!(errors.contains("--ownership "), "{errors}");
+    assert!(!is_too_small(&errors), "{errors}");
+    fs::write(&info, &wrong).unwrap();
     // Nobody knows the name of a descriptor, so the kind has to be given.
     for is_given in [false, true] {
         let errors = start(&|command| {
