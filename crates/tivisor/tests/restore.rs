@@ -37,7 +37,7 @@ use tivisor::saved::{Contents, CpuidEntry, SavedId, SavedState};
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr, RestoreError, StateError, VcpuState};
 use tivisor::vcpu_threads::VcpuThreads;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::VirtioPci;
 use tivisor::vm::{CpuidMismatch, RamAllocation, Vm, VmError};
 use tivisor::vmgenid::OnRestore;
 
@@ -894,7 +894,7 @@ fn try_changed(
             Device::Works | Device::Refused => SLOT,
         };
         let device = Refusing {
-            device: VirtioPci::rng(vm, &DeviceThread::new()?)?,
+            device: VirtioPci::rng(vm)?,
             refuses: around.device == Device::Refused,
             works: Arc::clone(&works),
         };
@@ -943,7 +943,7 @@ fn check_machine(state: SavedState, ram: &File, around: Around, step: Step) {
             Device::Works | Device::Refused => SLOT,
         };
         let device = Refusing {
-            device: VirtioPci::rng(vm, &DeviceThread::new()?)?,
+            device: VirtioPci::rng(vm)?,
             refuses: device == Device::Refused,
             works: Arc::clone(&for_devices),
         };
@@ -1618,7 +1618,7 @@ fn without_new_threads() -> Result<(), Box<dyn Error>> {
         serial: Box::new(output.clone()),
         add_devices: &mut |vm, root, _| {
             let device = Refusing {
-                device: VirtioPci::rng(vm, &DeviceThread::new()?)?,
+                device: VirtioPci::rng(vm)?,
                 refuses: false,
                 works: Arc::clone(&works),
             };

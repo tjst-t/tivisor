@@ -33,7 +33,7 @@ use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::stop::{self, SignalCheckError};
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci, WriteErrors};
+use tivisor::virtio::{OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 
 use crate::disk_file::{self, DiskArgument, MOST_IO_THREADS};
@@ -1211,16 +1211,15 @@ fn create(
         #[cfg(test)]
         defects::add_device(_editor)?;
         // Every VM has this device (S-W5).
-        let thread = DeviceThread::with_nics(&nics)?;
-        let rng = VirtioPci::rng(vm, &thread)?;
+        let rng = VirtioPci::rng(vm)?;
         #[cfg(test)]
         let rng = defects::watch(rng);
         root.add(RNG_SLOT, rng)?;
         for (&slot, disk) in disk_slots.iter().zip(&disks) {
-            root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
+            root.add(slot, VirtioPci::disk(vm, disk)?)?;
         }
         for (&slot, nic) in nic_slots.iter().zip(&nics) {
-            root.add(slot, VirtioPci::nic(vm, &thread, nic)?)?;
+            root.add(slot, VirtioPci::nic(vm, nic)?)?;
         }
         Ok(())
     });

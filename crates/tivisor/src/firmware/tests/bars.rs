@@ -88,7 +88,7 @@ fn config_with(
     let devices = devices.to_vec();
     let disk = empty_disk();
     config.add_devices = Box::new(move |vm, root, _| {
-        root.add(DISK, VirtioPci::disk(vm, &DeviceThread::new()?, &disk)?)?;
+        root.add(DISK, VirtioPci::disk(vm, &disk)?)?;
         let mut ports = std::collections::BTreeMap::<u8, Vec<Arc<dyn PciFunction>>>::new();
         for (slot, device) in &devices {
             let device = Arc::<TestDevice>::clone(device);
@@ -502,7 +502,7 @@ fn a_restored_vm_can_be_reset_on_a_host_with_more_bits() {
         config.boot = boot;
         let disk = disk.clone();
         config.add_devices = Box::new(move |vm, root, _| {
-            let device = VirtioPci::disk(vm, &DeviceThread::new()?, &disk)?;
+            let device = VirtioPci::disk(vm, &disk)?;
             sender.send(Arc::clone(&device))?;
             root.add(DISK, device)?;
             Ok(())

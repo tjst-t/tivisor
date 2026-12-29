@@ -294,8 +294,7 @@ fn after_the_end_of_a_vm_its_interface_is_free() {
         let file = nic.file_for_test();
         let (_events, mut machine) =
             super::super::machine::machine(Box::new(move |vm, root, _| {
-                let thread = DeviceThread::with_nics([&nic])?;
-                root.add(SLOT, VirtioPci::nic(vm, &thread, &nic)?)?;
+                root.add(SLOT, VirtioPci::nic(vm, &nic)?)?;
                 Ok(())
             }));
         machine.wait_until_unused(TIMEOUT).unwrap();
@@ -315,8 +314,7 @@ fn linux_guests_exchange_data() {
     let guests = [(SERVER, &nics[0]), (CLIENT, &nics[1])].map(|(role, nic)| {
         let nic = nic.clone();
         let add_devices = Box::new(move |vm: &_, root: &mut PciRoot, _: &mut _| {
-            let thread = DeviceThread::with_nics([&nic])?;
-            root.add(SLOT, VirtioPci::nic(vm, &thread, &nic)?)?;
+            root.add(SLOT, VirtioPci::nic(vm, &nic)?)?;
             Ok(())
         });
         Guest::start(role, add_devices)
@@ -339,8 +337,7 @@ fn linux_guests_exchange_data() {
 pub(super) fn add_nic(nic: &Nic) -> AddDevices {
     let nic = nic.clone();
     Box::new(move |vm, root, _| {
-        let thread = DeviceThread::with_nics([&nic])?;
-        root.add(SLOT, VirtioPci::nic(vm, &thread, &nic)?)?;
+        root.add(SLOT, VirtioPci::nic(vm, &nic)?)?;
         Ok(())
     })
 }
@@ -485,9 +482,8 @@ fn linux_from_firmware_keeps_its_connections() {
     let add_devices = |nic: &Nic| -> AddDevices {
         let (nic, disk) = (nic.clone(), disk.clone());
         Box::new(move |vm, root, _| {
-            let thread = DeviceThread::with_nics([&nic])?;
-            root.add(DISK_SLOT, VirtioPci::disk(vm, &thread, &disk)?)?;
-            root.add(NIC_SLOT, VirtioPci::nic(vm, &thread, &nic)?)?;
+            root.add(DISK_SLOT, VirtioPci::disk(vm, &disk)?)?;
+            root.add(NIC_SLOT, VirtioPci::nic(vm, &nic)?)?;
             Ok(())
         })
     };
@@ -539,9 +535,8 @@ fn firmware_does_not_use_the_network() {
         let (sender, devices) = std::sync::mpsc::channel();
         let own = nic.clone();
         config.add_devices = Box::new(move |vm, root, _| {
-            let thread = DeviceThread::with_nics([&own])?;
-            root.add(2, VirtioPci::disk(vm, &thread, &disk)?)?;
-            let device = VirtioPci::nic(vm, &thread, &own)?;
+            root.add(2, VirtioPci::disk(vm, &disk)?)?;
+            let device = VirtioPci::nic(vm, &own)?;
             sender.send(Arc::clone(&device))?;
             root.add(NIC_SLOT, device)?;
             Ok(())

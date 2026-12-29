@@ -45,7 +45,7 @@ mod wait;
 use boot::{has_no_problems, has_no_problems_with_firmware, program_output};
 use net_guest::{SECOND_CLIENT, WORKS};
 use tivisor::save::SaveFiles;
-use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
+use tivisor::virtio::{OffloadLimit, VirtioPci};
 
 const MAC: &str = "52:54:00:01:02:03";
 const OTHER_MAC: &str = "52:54:00:01:02:04";
@@ -254,9 +254,8 @@ fn a_connection_survives_a_restore_host_tap() {
     let nic = nic.open(&[], limit, false).unwrap();
     // The places are those of `tivisor run`.
     let add_devices = Box::new(move |vm: &_, root: &mut tivisor::pci::PciRoot, _: &mut _| {
-        let thread = DeviceThread::with_nics(std::slice::from_ref(&nic))?;
-        root.add(1, VirtioPci::rng(vm, &thread)?)?;
-        root.add(31, VirtioPci::nic(vm, &thread, &nic)?)?;
+        root.add(1, VirtioPci::rng(vm)?)?;
+        root.add(31, VirtioPci::nic(vm, &nic)?)?;
         Ok(())
     });
     let guest = net_guest::Guest::start(SECOND_CLIENT, add_devices);

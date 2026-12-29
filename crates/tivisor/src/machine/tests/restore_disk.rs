@@ -22,7 +22,7 @@ use crate::saved::SavedState;
 use crate::virtio::tests::disk::{
     Call, DIRECT, FakeHost, THREAD_COUNTS, options, options_with, unblock_at_the_end,
 };
-use crate::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci, WriteErrors};
+use crate::virtio::{Disk, DiskOptions, VirtioPci, WriteErrors};
 use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -160,8 +160,7 @@ fn with_disk(host: &Arc<FakeHost>, disk: &Disk) -> (Config, View) {
         let view = view.clone();
         Box::new(move |vm, root, _| {
             view.creations.lock().unwrap().push(host.lock().calls.len());
-            let thread = DeviceThread::new()?;
-            let device = VirtioPci::disk(vm, &thread, &disk)?;
+            let device = VirtioPci::disk(vm, &disk)?;
             *view.device.lock().unwrap() = Arc::downgrade(&device);
             root.add(SLOT, device)?;
             Ok(())

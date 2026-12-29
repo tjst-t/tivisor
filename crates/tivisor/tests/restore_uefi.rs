@@ -19,7 +19,7 @@ use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci};
+use tivisor::virtio::{Disk, DiskOptions, VirtioPci};
 use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
@@ -108,8 +108,7 @@ impl Vm {
         let topology = Topology::one_package(self.vcpus);
         let mut config = Config::new(topology, self.ram, boot, Duration::ZERO);
         config.add_devices = Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
-            root.add(DISK, VirtioPci::disk(vm, &thread, &disk)?)?;
+            root.add(DISK, VirtioPci::disk(vm, &disk)?)?;
             Ok(())
         });
         let input = SerialInput::new();

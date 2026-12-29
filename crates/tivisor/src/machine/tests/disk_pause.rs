@@ -26,7 +26,7 @@ use crate::virtio::tests::OnDrop;
 use crate::virtio::tests::disk::{
     Call, DIRECT, FakeHost, THREAD_COUNTS, options_with, unblock_at_the_end,
 };
-use crate::virtio::{DeviceThread, DiskOptions, VirtioPci, WriteErrors};
+use crate::virtio::{DiskOptions, VirtioPci, WriteErrors};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Longer than anything that must not happen would need.
@@ -968,8 +968,7 @@ impl Writer {
             let _ = sender.send(event);
         });
         config.add_devices = Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
-            root.add(2, VirtioPci::disk(vm, &thread, &disk)?)?;
+            root.add(2, VirtioPci::disk(vm, &disk)?)?;
             Ok(())
         });
         let machine = Machine::new(Host::open().unwrap(), config).unwrap();

@@ -15,7 +15,7 @@ use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, Machine};
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::VirtioPci;
 
 #[macro_use]
 mod common;
@@ -195,8 +195,7 @@ fn config(with_firmware: bool, vcpus: u32, ram: u64, identity: &SystemIdentity) 
     if with_firmware {
         let linux = disk(|path| efi::create_linux_disk(path, &kernel(), &initramfs, COMMAND_LINE));
         config.add_devices = Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
-            root.add(2, VirtioPci::disk(vm, &thread, &linux)?)?;
+            root.add(2, VirtioPci::disk(vm, &linux)?)?;
             Ok(())
         });
     }

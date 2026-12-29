@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::machine::End;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::VirtioPci;
 
 #[macro_use]
 mod common;
@@ -36,7 +36,7 @@ fn resets_are_possible_and_leave_no_descriptors() {
         assert_eq!(error.raw_os_error(), Some(libc::EACCES));
 
         let extra: remote::Extra = Box::new(|vm, root, _| {
-            root.add(1, VirtioPci::rng(vm, &DeviceThread::new()?)?)?;
+            root.add(1, VirtioPci::rng(vm)?)?;
             Ok(())
         });
         let mut guest = Remote::start(Remote::create_on(host, 2, extra, |_| {}));

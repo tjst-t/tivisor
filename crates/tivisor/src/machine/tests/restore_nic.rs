@@ -11,7 +11,7 @@ use crate::pci::PciFunction;
 use crate::save::SaveFiles;
 use crate::saved::{DeviceKind, SavedState};
 use crate::virtio::tests::net::unused_nic;
-use crate::virtio::{DeviceThread, Nic, VirtioPci};
+use crate::virtio::{Nic, VirtioPci};
 use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -27,8 +27,7 @@ fn with_nic(nic: &Nic) -> (Config, Text, NewestDevice) {
     config.add_devices = {
         let (nic, newest) = (nic.clone(), Arc::clone(&newest));
         Box::new(move |vm, root, _| {
-            let thread = DeviceThread::with_nics([&nic])?;
-            let device = VirtioPci::nic(vm, &thread, &nic)?;
+            let device = VirtioPci::nic(vm, &nic)?;
             *newest.lock().unwrap() = Arc::downgrade(&device);
             root.add(2, device)?;
             Ok(())

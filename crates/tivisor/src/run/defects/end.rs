@@ -2281,10 +2281,9 @@ fn save_vm(directory: &Path, guest: Guest) -> SavedId {
     let disk = options.open(directory.join("disk")).ok();
     let disk = disk.map(|file| Disk::new(file.into(), DiskOptions::default()).unwrap());
     config.add_devices = Box::new(move |vm, root, _| {
-        let thread = DeviceThread::new()?;
-        root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
+        root.add(RNG_SLOT, VirtioPci::rng(vm)?)?;
         if let Some(disk) = &disk {
-            root.add(RNG_SLOT + 1, VirtioPci::disk(vm, &thread, disk)?)?;
+            root.add(RNG_SLOT + 1, VirtioPci::disk(vm, disk)?)?;
         }
         Ok(())
     });

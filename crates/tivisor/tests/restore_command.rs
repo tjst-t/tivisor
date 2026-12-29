@@ -24,7 +24,7 @@ use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, DeviceSlot, FirmwareState, SavedState};
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci};
+use tivisor::virtio::{Disk, DiskOptions, VirtioPci};
 
 #[macro_use]
 mod common;
@@ -271,10 +271,9 @@ impl Saved {
         let disks: Vec<_> = disks.collect();
         config.add_devices = Box::new(move |vm, root, _| {
             // The places are those of `tivisor run`.
-            let thread = DeviceThread::new()?;
-            root.add(1, VirtioPci::rng(vm, &thread)?)?;
+            root.add(1, VirtioPci::rng(vm)?)?;
             for (slot, disk) in (2..).zip(&disks) {
-                root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
+                root.add(slot, VirtioPci::disk(vm, disk)?)?;
             }
             Ok(())
         });

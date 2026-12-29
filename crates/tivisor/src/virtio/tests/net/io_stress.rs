@@ -725,10 +725,9 @@ impl Running {
         let flushed = Arc::clone(&drive);
         config.add_devices = Box::new(move |vm, root, editor| {
             of_vm.attach(vm, editor, state.take())?;
-            let thread = DeviceThread::with_nics([&nic])?;
             editor.add_ports(FLUSHED, 4, Arc::new(Flushed(Arc::clone(&flushed))))?;
-            root.add(DISK_SLOT, VirtioPci::disk(vm, &thread, &disk)?)?;
-            root.add(NIC_SLOT, VirtioPci::nic(vm, &thread, &nic)?)?;
+            root.add(DISK_SLOT, VirtioPci::disk(vm, &disk)?)?;
+            root.add(NIC_SLOT, VirtioPci::nic(vm, &nic)?)?;
             Ok(())
         });
         let (sender, events) = mpsc::channel();

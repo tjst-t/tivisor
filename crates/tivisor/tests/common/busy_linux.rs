@@ -23,7 +23,7 @@ use tivisor::machine::{
 };
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::VirtioPci;
 use tivisor::vm::Vm;
 
 use super::boot::{cpio_files, elf, has_no_problems, kernel, program_output, virtio_rng_module};
@@ -165,8 +165,7 @@ impl Device for Orders {
 
 /// Adds the only device that the guest needs.
 pub fn add_rng(vm: &Vm, root: &mut PciRoot) -> Result<(), DeviceError> {
-    let thread = DeviceThread::new()?;
-    root.add(SLOT, VirtioPci::rng(vm, &thread)?)?;
+    root.add(SLOT, VirtioPci::rng(vm)?)?;
     Ok(())
 }
 

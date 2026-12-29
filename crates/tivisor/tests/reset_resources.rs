@@ -14,7 +14,7 @@ use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, End, Machine};
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::VirtioPci;
 use tivisor::vm::{RamAllocation, Vm};
 
 #[macro_use]
@@ -190,7 +190,7 @@ fn resets_do_not_use_more_and_more_resources() {
     let _alone = alone();
     const RESETS: usize = 200;
     let extra = Box::new(|vm: &Vm, root: &mut PciRoot, _: &mut _| {
-        root.add(1, VirtioPci::rng(vm, &DeviceThread::new()?)?)?;
+        root.add(1, VirtioPci::rng(vm)?)?;
         vm.write_ram(0x100_0000 + 0x10_0000, &vec![1; 1 << 20])?;
         Ok(())
     });

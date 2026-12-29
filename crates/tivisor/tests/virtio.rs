@@ -26,7 +26,7 @@ use tivisor::range_map::AddressRange;
 use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::VirtioPci;
 use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
@@ -403,9 +403,8 @@ fn linux_reads_random_numbers() {
     let mut config = Config::new(Topology::one_package(2), 256 << 20, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
     config.add_devices = Box::new(move |vm, root, _| {
-        let thread = DeviceThread::new()?;
         for (slot, counts) in (3..).zip(&for_devices) {
-            let device = VirtioPci::rng(vm, &thread)?;
+            let device = VirtioPci::rng(vm)?;
             let counts = Arc::clone(counts);
             root.add(slot, Arc::new(Watched { device, counts }))?;
         }
@@ -748,16 +747,15 @@ fn linux_reads_random_numbers_after_moves() {
     let bits = Host::open().unwrap().guest_address_bits().unwrap();
     let map = AddressMap::direct_boot(MOVING_RAM, bits).unwrap();
     config.add_devices = Box::new(move |vm, root, _| {
-        let thread = DeviceThread::new()?;
         let mut devices = devices.lock().unwrap();
         devices.clear();
         for slot in 3..5 {
             let device = Arc::new(Moving {
                 slot,
-                device: Mutex::new(VirtioPci::rng(vm, &thread)?),
+                device: Mutex::new(VirtioPci::rng(vm)?),
                 others: Mutex::new(
                     (0..=MOVES)
-                        .map(|_| VirtioPci::rng(vm, &thread))
+                        .map(|_| VirtioPci::rng(vm))
                         .collect::<Result<_, _>>()?,
                 ),
                 range: Mutex::default(),
@@ -968,7 +966,7 @@ fn a_device_that_needs_a_reset_does_not_prevent_a_save() {
         1,
         0,
         Box::new(|vm, root, _| {
-            let device = VirtioPci::rng(vm, &DeviceThread::new()?)?;
+            let device = VirtioPci::rng(vm)?;
             root.add(3, device)?;
             Ok(())
         }),
@@ -1007,7 +1005,7 @@ fn a_wrong_position_of_a_saved_queue_only_stops_its_device() {
     let extra = || -> remote::Extra {
         Box::new(|vm, root, _| {
             for (slot, _) in BARS {
-                root.add(slot as u8, VirtioPci::rng(vm, &DeviceThread::new()?)?)?;
+                root.add(slot as u8, VirtioPci::rng(vm)?)?;
             }
             Ok(())
         })
@@ -1090,9 +1088,8 @@ fn notifications_follow_the_bar() {
         1,
         0,
         Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
             for (slot, counts) in (3..).zip(&for_devices) {
-                let device = VirtioPci::rng(vm, &thread)?;
+                let device = VirtioPci::rng(vm)?;
                 let counts = Arc::clone(counts);
                 root.add(slot, Arc::new(Watched { device, counts }))?;
             }

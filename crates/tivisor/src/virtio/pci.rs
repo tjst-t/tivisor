@@ -828,7 +828,8 @@ impl fmt::Debug for VirtioPci {
 
 impl VirtioPci {
     /// A device that gives the guest random numbers of the host.
-    pub fn rng(vm: &Vm, thread: &Arc<DeviceThread>) -> io::Result<Arc<Self>> {
+    pub fn rng(vm: &Vm) -> io::Result<Arc<Self>> {
+        let thread = &DeviceThread::new()?;
         Self::new(Host::of(vm), thread, &Rng::description(), |signal, _| {
             Ok(Box::new(Rng::new(signal)?))
         })
@@ -836,25 +837,23 @@ impl VirtioPci {
 
     /// A disk. Nobody else may use it at the same time, also not the last VM: see
     /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused).
-    pub fn disk(vm: &Vm, thread: &Arc<DeviceThread>, disk: &Disk) -> io::Result<Arc<Self>> {
+    pub fn disk(vm: &Vm, disk: &Disk) -> io::Result<Arc<Self>> {
+        let thread = &DeviceThread::new()?;
         disk.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
     }
 
     /// The same as a function of a device behind a root port
     /// ([`PciRoot::add_behind_port`](crate::pci::PciRoot::add_behind_port)).
-    pub fn disk_behind_port(
-        vm: &Vm,
-        thread: &Arc<DeviceThread>,
-        disk: &Disk,
-    ) -> io::Result<Arc<Self>> {
+    pub fn disk_behind_port(vm: &Vm, disk: &Disk) -> io::Result<Arc<Self>> {
+        let thread = &DeviceThread::new()?;
         disk.connect(|description, create| {
             Self::new(Host::behind_port(vm), thread, description, create)
         })
     }
 
-    /// A network interface. As with a disk, only one VM may use it at a time. The thread must
-    /// have been created for it ([`DeviceThread::with_nics`]).
-    pub fn nic(vm: &Vm, thread: &Arc<DeviceThread>, nic: &Nic) -> io::Result<Arc<Self>> {
+    /// A network interface. As with a disk, only one VM may use it at a time.
+    pub fn nic(vm: &Vm, nic: &Nic) -> io::Result<Arc<Self>> {
+        let thread = &DeviceThread::with_nics([nic])?;
         nic.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
     }
 

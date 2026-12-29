@@ -18,7 +18,7 @@ use crate::save::SaveFiles;
 use crate::saved::{MachineVersion, SavedState};
 use crate::smbios::Uuid;
 use crate::topology::Topology;
-use crate::virtio::{DeviceThread, VirtioPci};
+use crate::virtio::VirtioPci;
 use crate::vm::VmError;
 use crate::vmgenid::{self, GenerationId, OnRestore};
 
@@ -94,7 +94,7 @@ fn no_other_device_can_have_the_slot_of_the_bridge() {
     for (slot, is_free) in [(lpc::SLOT - 1, true), (lpc::SLOT, false)] {
         let mut config = config(vec![0; IMAGE], 1);
         config.add_devices = Box::new(move |vm, root, _| {
-            root.add(slot, VirtioPci::rng(vm, &DeviceThread::new()?)?)?;
+            root.add(slot, VirtioPci::rng(vm)?)?;
             Ok(())
         });
         match Machine::new(host(), config) {
@@ -201,7 +201,7 @@ fn placed_by_firmware(host: Host) -> Placed {
     config.add_devices = Box::new(move |vm, root, _| {
         let (_, bridge) = root.functions().next().unwrap();
         let bridge = Arc::clone(bridge);
-        let device = VirtioPci::disk(vm, &DeviceThread::new()?, &disk)?;
+        let device = VirtioPci::disk(vm, &disk)?;
         sender.send((bridge, Arc::clone(&device)))?;
         root.add(DISK, device)?;
         Ok(())

@@ -19,7 +19,7 @@ use tivisor::pci::{PciFunction, PciSlot};
 use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, SavedState};
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci};
+use tivisor::virtio::{Disk, DiskOptions, VirtioPci};
 use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
@@ -183,9 +183,8 @@ impl Vm {
         let topology = Topology::one_package(self.vcpus);
         let mut config = Config::new(topology, self.ram, boot, Duration::ZERO);
         config.add_devices = Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
             let [boot, other, last] = disks.each_ref().map(|disk| {
-                VirtioPci::disk_behind_port(vm, &thread, disk)
+                VirtioPci::disk_behind_port(vm, disk)
                     .map(|function| function as std::sync::Arc<dyn PciFunction>)
             });
             root.add_behind_port(PORTS[0], vec![boot?, other?])?;

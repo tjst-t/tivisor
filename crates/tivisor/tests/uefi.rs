@@ -14,7 +14,7 @@ use tivisor::isolation::{Isolation, Uses};
 use tivisor::machine::{BootSource, Config, Machine, MachineError, VmState};
 use tivisor::pci::{PciFunction, PciSlot};
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, Disk, VirtioPci};
+use tivisor::virtio::{Disk, VirtioPci};
 use tivisor::vmgenid::GenerationId;
 
 #[macro_use]
@@ -60,9 +60,8 @@ fn config_with(firmware: Firmware, vcpus: u32, ram: u64, disks: Vec<(u8, Disk)>)
     let boot = BootSource::Firmware(firmware);
     let mut config = Config::new(Topology::one_package(vcpus), ram, boot, Duration::ZERO);
     config.add_devices = Box::new(move |vm, root, _| {
-        let thread = DeviceThread::new()?;
         for (slot, disk) in &disks {
-            root.add(*slot, VirtioPci::disk(vm, &thread, disk)?)?;
+            root.add(*slot, VirtioPci::disk(vm, disk)?)?;
         }
         Ok(())
     });
@@ -739,13 +738,12 @@ fn the_firmware_boots_from_the_chosen_function() {
         });
         let empty_disk = empty_disk();
         config.add_devices = Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
             let [bus_0, first, second, other] = &disks;
             let behind_port = |disk| -> Result<Arc<dyn PciFunction>, std::io::Error> {
-                Ok(VirtioPci::disk_behind_port(vm, &thread, disk)?)
+                Ok(VirtioPci::disk_behind_port(vm, disk)?)
             };
-            root.add(DISK, VirtioPci::disk(vm, &thread, bus_0)?)?;
-            root.add(empty.device(), VirtioPci::disk(vm, &thread, &empty_disk)?)?;
+            root.add(DISK, VirtioPci::disk(vm, bus_0)?)?;
+            root.add(empty.device(), VirtioPci::disk(vm, &empty_disk)?)?;
             root.add_behind_port(4, vec![behind_port(first)?, behind_port(second)?])?;
             root.add_behind_port(9, vec![behind_port(other)?])?;
             Ok(())

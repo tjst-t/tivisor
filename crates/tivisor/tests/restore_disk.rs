@@ -26,7 +26,7 @@ use tivisor::restore::VmNotRestored;
 use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, SavedState};
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci, WriteErrors};
+use tivisor::virtio::{Disk, DiskOptions, VirtioPci, WriteErrors};
 use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
@@ -184,9 +184,8 @@ fn config(disk: Disk, output: &Output) -> Config {
     let mut config = Config::new(Topology::one_package(VCPUS), RAM, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
     config.add_devices = Box::new(move |vm, root, _| {
-        let thread = DeviceThread::new()?;
-        root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
-        root.add(SLOT, VirtioPci::disk(vm, &thread, &disk)?)?;
+        root.add(RNG_SLOT, VirtioPci::rng(vm)?)?;
+        root.add(SLOT, VirtioPci::disk(vm, &disk)?)?;
         Ok(())
     });
     config.on_event = Box::new(|_, event| {

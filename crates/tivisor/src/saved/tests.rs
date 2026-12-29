@@ -579,7 +579,7 @@ fn real_vms_can_be_saved() {
     use crate::power::PowerManagement;
     use crate::rtc::Rtc;
     use crate::serial::Serial;
-    use crate::virtio::{DeviceThread, VirtioPci};
+    use crate::virtio::VirtioPci;
     use crate::vm::VmBuilder;
     use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 
@@ -602,11 +602,9 @@ fn real_vms_can_be_saved() {
         let power = PowerManagement::attach(interrupts, &mut editor).unwrap();
         let rtc = Rtc::attach(&mut editor, 0).unwrap();
         let serial = Serial::new(io::sink(), interrupts.line(crate::serial::COM1_IRQ));
-        let thread = DeviceThread::new().unwrap();
         let mut root = PciRoot::new();
         for slot in 1..=devices {
-            root.add(slot, VirtioPci::rng(&vm, &thread).unwrap())
-                .unwrap();
+            root.add(slot, VirtioPci::rng(&vm).unwrap()).unwrap();
         }
         root.configure(&map).unwrap();
         root.attach(&mut editor).unwrap();

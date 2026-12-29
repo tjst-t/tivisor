@@ -385,7 +385,7 @@ fn the_thread_of_the_api_can_free_the_devices() {
     let (vms, all) = mpsc::channel();
     let (events, mut machine) = machine(Box::new(move |vm, root, _| {
         let thread = DeviceThread::new()?;
-        root.add(SLOT, VirtioPci::rng(vm, &thread)?)?;
+        root.add(SLOT, VirtioPci::rng(vm)?)?;
         let device = disk.connect(|description, create| {
             VirtioPci::new(pci::Host::of(vm), &thread, description, create)
         })?;
