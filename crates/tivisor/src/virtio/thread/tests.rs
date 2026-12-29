@@ -1,5 +1,6 @@
 use std::sync::Weak;
-use std::time::Duration;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::filter::Evaluate;
@@ -91,6 +92,37 @@ impl Work for Looks {
         let all_open = self.files.iter().all(is_open);
         self.all_open.store(all_open, Ordering::SeqCst);
         false
+    }
+}
+
+/// Counts its turns.
+struct Counts(AtomicUsize);
+
+impl Work for Counts {
+    fn run(&self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+}
+
+/// Nobody reads the signals, so the thread must not wake up for an old one again.
+#[test]
+fn each_signal_wakes_the_thread_only_once() {
+    let (signal, device) = (
+        Signal::new().unwrap(),
+        Arc::new(Counts(AtomicUsize::new(0))),
+    );
+    let thread = DeviceThread::start(Arc::clone(&device) as _, signal.clone(), None, None);
+    let _thread = thread.unwrap();
+    for turns in 1..=3 {
+        signal.send();
+        let start = Instant::now();
+        while device.0.load(Ordering::SeqCst) < turns {
+            assert!(start.elapsed() < Duration::from_secs(60), "{turns}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(device.0.load(Ordering::SeqCst), turns);
     }
 }
 

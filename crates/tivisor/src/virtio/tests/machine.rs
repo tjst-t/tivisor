@@ -347,7 +347,8 @@ fn a_vm_that_gets_too_few_threads_leaves_its_devices() {
                     let starts = |event: Result<_, ()>| matches!(event, Ok(Event::Started { .. }));
                     while !starts(events.recv_timeout(TIMEOUT).map_err(|_| ())) {}
                     if is_reset {
-                        wait_until("a reset", || handle.reset().is_ok());
+                        // Right after the event, the first VM still counts as the new one.
+                        wait_until("a reset", || handle.reset().is_ok_and(|boot| boot > 0));
                         wait_until("the next VM", || {
                             thread.is_finished() || starts(events.try_recv().map_err(|_| ()))
                         });
@@ -374,6 +375,20 @@ fn a_vm_that_gets_too_few_threads_leaves_its_devices() {
         missing.dedup();
         assert_eq!(missing, ["virtio", "disk", "virtio", "nic", "virtio-nic"]);
     }
+}
+
+/// The check itself has its tests in `net/socket.rs`.
+#[test]
+fn a_second_device_for_an_interface_is_refused() {
+    let (nic, refused) = (super::net::unused_nic(), Arc::new(OnceLock::new()));
+    let result = Arc::clone(&refused);
+    let (_events, _machine) = machine(Box::new(move |vm, root, _| {
+        root.add(SLOT, VirtioPci::nic(vm, &nic)?)?;
+        let second = VirtioPci::nic(vm, &nic).map(drop);
+        result.set(second.unwrap_err().kind()).unwrap();
+        Ok(())
+    }));
+    assert_eq!(refused.get(), Some(&io::ErrorKind::AlreadyExists));
 }
 
 /// The request to end is for `run`, which has not been called yet.
