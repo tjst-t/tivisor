@@ -438,33 +438,43 @@ mod tests {
     #[test]
     fn no_rule_accepts_more_than_intended() {
         const ALL: u32 = u32::MAX;
-        // Leaf, subleaf, register, bits that the guest may have lacked, and bits that do not count.
+        const NUMBER: u32 = ALL >> 1;
+        // Leaf, subleaf, register, bits that the guest may have lacked, bits that do not count, and
+        // bits that the guest may have had if the host has the next higher one instead. The last ones
+        // are those of numbers and those that do not count, but no features.
         let expected = [
-            (0x0, 0, 0, ALL, 0),
-            (0x1, 0, 2, ALL, 1 << 27),
-            (0x1, 0, 3, !(1 << 28), 0),
-            (0x7, 0, 0, ALL, 0),
-            (0x7, 0, 1, !(1 << 6 | 1 << 13), 0),
-            (0x7, 0, 2, ALL, 1 << 4),
-            (0x7, 0, 3, ALL, 0),
-            (0xd, 0, 0, ALL, 0),
-            (0xd, 0, 1, ALL, ALL),
-            (0xd, 0, 2, ALL, 0),
-            (0xd, 0, 3, ALL, 0),
-            (0xd, 1, 0, ALL, 0),
-            (0xd, 1, 1, ALL, ALL),
-            (0xd, 1, 2, ALL, 0),
-            (0xd, 1, 3, ALL, 0),
-            (0x4000_0000, 0, 0, ALL, 0),
-            (0x8000_0000, 0, 0, ALL, 0),
-            (0x8000_0001, 0, 2, !(1 << 1), 0),
-            (0x8000_0001, 0, 3, ALL, 0),
-            (0x8000_0008, 0, 0, 0x00ff_ffff, 0x00ff_0000),
-            (0x8000_0008, 0, 1, ALL, 0),
-            (0x8000_0021, 0, 0, !(1 << 0 | 1 << 1 | 1 << 9 | 1 << 14), 0),
-            (0x8000_0021, 0, 1, ALL, 0),
-            (0x8000_0021, 0, 2, ALL, 0),
-            (0x8000_0021, 0, 3, ALL, 0),
+            (0x0, 0, 0, ALL, 0, NUMBER),
+            (0x1, 0, 2, ALL, 1 << 27, 1 << 27),
+            (0x1, 0, 3, !(1 << 28), 0, 0),
+            (0x7, 0, 0, ALL, 0, NUMBER),
+            (0x7, 0, 1, !(1 << 6 | 1 << 13), 0, 0),
+            (0x7, 0, 2, ALL, 1 << 4, 1 << 4),
+            (0x7, 0, 3, ALL, 0, 0),
+            (0xd, 0, 0, ALL, 0, 0),
+            (0xd, 0, 1, ALL, ALL, ALL),
+            (0xd, 0, 2, ALL, 0, NUMBER),
+            (0xd, 0, 3, ALL, 0, 0),
+            (0xd, 1, 0, ALL, 0, 0),
+            (0xd, 1, 1, ALL, ALL, ALL),
+            (0xd, 1, 2, ALL, 0, 0),
+            (0xd, 1, 3, ALL, 0, 0),
+            (0x4000_0000, 0, 0, ALL, 0, NUMBER),
+            (0x8000_0000, 0, 0, ALL, 0, NUMBER),
+            (0x8000_0001, 0, 2, !(1 << 1), 0, 0),
+            (0x8000_0001, 0, 3, ALL, 0, 0),
+            (0x8000_0008, 0, 0, 0x00ff_ffff, 0x00ff_0000, 0x007f_7f7f),
+            (0x8000_0008, 0, 1, ALL, 0, 0),
+            (
+                0x8000_0021,
+                0,
+                0,
+                !(1 << 0 | 1 << 1 | 1 << 9 | 1 << 14),
+                0,
+                0,
+            ),
+            (0x8000_0021, 0, 1, ALL, 0, 0),
+            (0x8000_0021, 0, 2, ALL, 0, 0),
+            (0x8000_0021, 0, 3, ALL, 0, 0),
         ];
         let only_features = [
             (0x6, 0),
@@ -500,7 +510,8 @@ mod tests {
                 } else {
                     0
                 };
-                let expected = line.map_or((all, 0), |(.., fewer, any)| (*fewer, *any));
+                let expected =
+                    line.map_or((all, 0, 0), |(.., fewer, any, less)| (*fewer, *any, *less));
                 let rule = rules(leaf, index)[register];
                 let bits = |accepts: &dyn Fn(u32) -> bool| {
                     let bits = (0..32).map(|bit| 1 << bit).filter(|bit| accepts(*bit));
@@ -509,6 +520,7 @@ mod tests {
                 let found = (
                     bits(&|bit| rule.accepts(0, bit)),
                     bits(&|bit| rule.accepts(bit, 0)),
+                    bits(&|bit| rule.accepts(bit, bit << 1)),
                 );
                 assert_eq!(found, expected, "{leaf:#x}.{index}, register {register}");
             }

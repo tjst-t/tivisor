@@ -194,7 +194,7 @@ If the command itself was killed, and the VM is still there, save it again too, 
        echo "the old version is in $old"
    ```
 
-   **Only go on if the last line is `the old version is in …`.** After any error, correct the reason, and delete what is not complete with `sudo rm -r /usr/local/lib/tivisor-before-update.part`. Then run the commands again. If `mv` says that the directory is not empty, `tivisor-before-update` exists already. **If you have made it during this update, keep it, delete only the `.part`, and go on:** it is the old version. If it is from an earlier update, delete it too, but only if no saved VM needs that version any more.
+   **Only go on if the last line is `the old version is in …`.** After any error, correct the reason, and delete what is not complete with `sudo rm -r /usr/local/lib/tivisor-before-update.part`. Then run the commands again. If `mv` says that the directory is not empty, `tivisor-before-update` exists already. **If you have made it during this update, keep it, delete only the `.part`, and go on:** it is the old version. If it is from an earlier update, delete it too, but only if neither a saved nor a running VM needs that version any more.
 3. [Install the new files](#set-up-a-vm), and continue or start the VMs.
 4. **If `continue` says that the guest has not run, and you cannot correct the reason, put the old version back.** Do not use `start-from-disk`, which gives the saved VM up:
 
@@ -214,7 +214,7 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
    - Shut the guest down, and start the VM with `sudo systemctl start tivisor@vm1`. It uses the new version from then on.
    - To keep what is in its memory, put the old version back first, and save and continue the VM with it.
-5. Delete `/usr/local/lib/tivisor-before-update` when all VMs run with the new version. Keep it as long as one runs with the old version.
+5. Delete `/usr/local/lib/tivisor-before-update` when neither a saved nor a running VM needs the old version any more. Keep it as long as one runs with the old version, or was saved by it.
 
 ## Limits
 

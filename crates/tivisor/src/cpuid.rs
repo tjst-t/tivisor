@@ -263,6 +263,10 @@ pub(crate) mod tests {
     /// The CPUID of a host that has everything that a guest sees in version 0.1.0, besides the vendor
     /// and the caches. The registers with features have the bits for exactly these.
     ///
+    /// Numbers that a later version could limit, such as the highest leaf, are larger than what the
+    /// guest sees needs. Otherwise a new limit would change nothing here, but refuse guests that were
+    /// saved on such a host. The leaves 0x1f and 0x80000026 are here because the guest must not see them.
+    ///
     /// **After a release, nobody may change these values or those of [`OLD_HOST`]:** the results for
     /// them are compared with those of the release. Only add what a later version shows. If a guest of
     /// the release could not be restored then, a test fails.
@@ -288,14 +292,17 @@ pub(crate) mod tests {
         (0xd, 9, [0x8, 0xa80, 0x0, 0x0]),
         (0x15, 0, [0x2, 0xa8, 0x016e_3600, 0x1]),
         (0x16, 0, [0xc80, 0xfa0, 0x64, 0x1]),
-        (0x24, 0, [0x0, 0x0007_0001, 0x0, 0x0]),
+        (0x1f, 0, [0x1, 0x2, 0x100, 0x55]),
+        (0x1f, 1, [0x4, 0x10, 0x201, 0x55]),
+        (0x1f, 2, [0x0, 0x0, 0x2, 0x55]),
+        (0x24, 0, [0x0, 0x0007_0002, 0x0, 0x0]),
         (
             0x4000_0000,
             0,
             [0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d],
         ),
         (0x4000_0001, 0, [0x0100_7efb, 0x0, 0x0, 0x0]),
-        (0x8000_0000, 0, [0x8000_0022, 0x1, 0x2, 0x3]),
+        (0x8000_0000, 0, [0x8000_0040, 0x1, 0x2, 0x3]),
         (
             0x8000_0001,
             0,
@@ -333,6 +340,9 @@ pub(crate) mod tests {
         (0x8000_001e, 0, [0x55, 0x55, 0x55, 0x55]),
         (0x8000_0021, 0, [0x7898_cf67, 0x0, 0x6, 0x0]),
         (0x8000_0022, 0, [0x1, 0xf, 0x0, 0x0]),
+        (0x8000_0026, 0, [0x1, 0x2, 0x100, 0x55]),
+        (0x8000_0026, 1, [0x4, 0x10, 0x201, 0x55]),
+        (0x8000_0026, 2, [0x0, 0x0, 0x2, 0x55]),
     ];
 
     /// Where a host with fewer features differs from [`HOST`]. It shows what TiVisor adds itself, and
@@ -342,8 +352,11 @@ pub(crate) mod tests {
         (0x1, 0, [0x000a_0f11, 0xffff_ffff, 0x7efa_320b, 0x0f8b_fbff]),
         // Without the bits that a restored guest must find as they were.
         (0x7, 0, [0x9, 0xfdbf_4fbb, 0x1b41_5f7f, 0xbc81_451c]),
+        // Only x87 and SSE, which have no leaves of their own.
+        (0xd, 0, [0x3, 0x240, 0x240, 0x0]),
         // The frequency is not known.
         (0x15, 0, [0x2, 0xa8, 0x0, 0x0]),
+        (0x8000_0000, 0, [0x8000_0022, 0x1, 0x2, 0x3]),
         // Without 1 GiB pages, and the bit for several threads of AMD.
         (
             0x8000_0001,
@@ -354,12 +367,21 @@ pub(crate) mod tests {
         (0x8000_0008, 0, [0x0030_3034, 0x770f_d205, 0xffff_ffff, 0x0]),
         (0x8000_0021, 0, [0x7898_8d64, 0x0, 0x6, 0x0]),
     ];
-    /// These leaves are missing there. The highest basic one is 0x15.
-    const NOT_ON_OLD_HOST: &[u32] = &[0x16, 0x24];
+
+    /// The highest basic leaf of [`OLD_HOST`] is 0x15, and there are no XSAVE components.
+    fn is_on_old_host(leaf: u32, index: u32) -> bool {
+        !matches!(
+            (leaf, index),
+            (0xd, 2..) | (0x16 | 0x1f | 0x24 | 0x8000_0026, _)
+        )
+    }
 
     fn host(vendor: &[u8; 12], is_old: bool) -> CpuId {
         let entry = |function, index, [eax, ebx, ecx, edx]: [u32; 4]| {
-            let has_index = matches!(function, 0x4 | 0x7 | 0xb | 0xd | 0x24 | 0x8000_001d);
+            let has_index = matches!(
+                function,
+                0x4 | 0x7 | 0xb | 0xd | 0x1f | 0x24 | 0x8000_001d | 0x8000_0026
+            );
             kvm_cpuid_entry2 {
                 function,
                 index,
@@ -372,12 +394,15 @@ pub(crate) mod tests {
             }
         };
         let mut leaves = vec![kvm_cpuid_entry2 {
-            eax: if is_old { 0x15 } else { 0x24 },
+            eax: if is_old { 0x15 } else { 0x40 },
             ..vendor_leaf(vendor)
         }];
-        // Data, instructions, level 2, level 3, and the end.
-        for (index, kind) in (0..).zip([0x121, 0x122, 0x143, 0x163, 0]) {
-            let eax = if kind == 0 { 0 } else { 0xfc00_0000 | kind };
+        // Data, instructions, level 2, level 3, level 4 on the new host, and the end.
+        let kinds = [0x121, 0x122, 0x143, 0x163, 0x183, 0].into_iter();
+        let kinds = kinds.filter(|kind| !is_old || *kind != 0x183);
+        for (index, kind) in (0..).zip(kinds) {
+            // Also for the end, where the guest does not see these bits.
+            let eax = 0xfc00_0000 | kind;
             for leaf in [0x4, 0x8000_001d] {
                 // On the old host, 4 threads share each cache, and there are 8 cores.
                 let sharing = if is_old && kind != 0 {
@@ -390,7 +415,7 @@ pub(crate) mod tests {
             }
         }
         for &(leaf, index, values) in HOST {
-            if is_old && NOT_ON_OLD_HOST.contains(&leaf) {
+            if is_old && !is_on_old_host(leaf, index) {
                 continue;
             }
             let mut others = OLD_HOST.iter().filter(|_| is_old);
