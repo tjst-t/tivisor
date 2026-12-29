@@ -6,6 +6,8 @@
 mod features;
 mod saved;
 
+#[cfg(test)]
+pub(crate) use features::shown;
 pub use features::{HiddenFeature, HiddenFeatures};
 pub use saved::CpuidMismatch;
 pub(crate) use saved::{check_kept, check_saved};

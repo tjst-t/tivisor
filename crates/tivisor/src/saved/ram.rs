@@ -23,7 +23,7 @@ use crate::vm::VmError;
 
 const MAGIC: [u8; 8] = *b"TVRAM\0\0\0";
 /// Changes whenever anything in the file changes.
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 1;
 /// The header has a page for itself.
 const HEADER_LEN: usize = PAGE;
 const CHECKSUM_AT: usize = HEADER_LEN - 4;
@@ -231,6 +231,13 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+/// The start of the file for RAM with these addresses, and the length of the file.
+#[cfg(test)]
+pub(super) fn start_of_file(map: &AddressMap, id: SavedId) -> ([u8; HEADER_LEN], u64) {
+    let layout = Layout::new(map.ram_ranges()).unwrap();
+    (layout.header(id), layout.len)
 }
 
 /// Replaces the content of `file` by the RAM, and returns when it is on the disk.

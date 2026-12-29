@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::pci::SLOTS;
-use crate::saved::format::{Item, ItemError, Reader};
+use crate::saved::format::{Item, ItemError, Layout, Reader};
 
 /// The most functions that a device can have.
 pub(crate) const FUNCTIONS: usize = 8;
@@ -112,6 +112,14 @@ impl Item<ItemError> for PciSlot {
         // The same rules as for a write.
         slot.write(&mut Vec::new())?;
         Ok(slot)
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        let lines = [
+            "PciSlot: u8, the number of the device on bus 0, plus 128 behind a root port",
+            "PciSlot behind a root port: then u8, the number of the function",
+        ];
+        layout.add("PciSlot", lines.map(String::from).to_vec())
     }
 }
 

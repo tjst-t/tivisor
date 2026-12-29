@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::format::{Item, ItemError, Reader, record};
+use super::format::{Item, ItemError, Layout, Reader, record};
 use crate::firmware::Firmware;
 use crate::fw_cfg::{FwCfgState, ItemChecksum};
 use crate::pci::{MAX_FUNCTIONS, PciSlot};
@@ -68,5 +68,9 @@ impl Item<ItemError> for FirmwareImage {
 
     fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
         Ok(Self(input.bytes(Self::MIN_LEN)?.into()))
+    }
+
+    fn layout(_: &mut Layout) -> String {
+        format!("{} bytes", Self::MIN_LEN)
     }
 }

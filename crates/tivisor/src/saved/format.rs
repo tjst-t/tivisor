@@ -10,7 +10,9 @@ use std::cell::Cell;
 use std::fmt;
 
 use tivisor_common::codec;
-pub(crate) use tivisor_common::codec::{Item, LIST_MIN_LEN, Reader, read_list, write_list};
+pub(crate) use tivisor_common::codec::{
+    Item, LIST_MIN_LEN, Layout, Reader, list, read_list, write_list,
+};
 
 use super::{MachineVersion, SavedId};
 use crate::device_state::InvalidState;
@@ -260,6 +262,10 @@ pub(crate) trait Sections: Sized {
 
     fn write(&self, out: &mut Vec<u8>) -> Result<(), FormatError>;
     fn read(found: &FoundSections<'_>) -> Result<Self, FormatError>;
+
+    /// What each section contains, and the types in there.
+    #[cfg(test)]
+    fn layouts() -> Vec<(SectionType, String, Layout)>;
 }
 
 /// Makes each field of a struct a section. The types are as in [`record`].
@@ -301,6 +307,23 @@ macro_rules! sections {
                         Ok($crate::saved::format::record!(@read input, $item $(, $max)?))
                     })?),+
                 })
+            }
+
+            #[cfg(test)]
+            fn layouts() -> Vec<(
+                $crate::saved::format::SectionType,
+                String,
+                $crate::saved::format::Layout,
+            )> {
+                let mut types = Self::TYPES.iter();
+                vec![$({
+                    let mut layout = $crate::saved::format::Layout::default();
+                    let types_of_section = &mut layout;
+                    let content = $crate::saved::format::record!(
+                        @layout types_of_section, $item $(, $max)?
+                    );
+                    (*types.next().expect("there is a type for each field"), content, layout)
+                }),+]
             }
         }
     };

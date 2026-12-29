@@ -10,7 +10,7 @@ use kvm_bindings::kvm_lapic_state;
 
 use crate::clock::VcpuClock;
 use crate::saved::ItemError;
-use crate::saved::format::{Item, Reader};
+use crate::saved::format::{Item, Layout, Reader};
 
 /// Offsets of the registers. Those with 256 bits have 32 bits at every 16 bytes.
 const TASK_PRIORITY: usize = 0x80;
@@ -66,6 +66,10 @@ impl Item<ItemError> for LapicState {
 
     fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
         Item::read(input).map(Self)
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        <[u8; 1024] as Item<ItemError>>::layout(layout)
     }
 }
 

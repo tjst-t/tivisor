@@ -8,7 +8,9 @@ use std::fmt;
 
 use crate::range_map::{AddressRange, RangeError, RangeMap};
 use crate::saved::ItemError;
-use crate::saved::format::{Item, LIST_MIN_LEN, Reader, codes, read_list, record, write_list};
+use crate::saved::format::{
+    Item, LIST_MIN_LEN, Layout, Reader, codes, list, read_list, record, write_list,
+};
 
 pub(crate) const PAGE_SIZE: u64 = 0x1000;
 const MIB: u64 = 1 << 20;
@@ -552,6 +554,10 @@ impl Item<ItemError> for AddressMap {
         } else {
             Err(WRONG)
         }
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        list(&SavedRegion::layout(layout), MAX_REGIONS)
     }
 }
 

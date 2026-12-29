@@ -1,0 +1,513 @@
+[CPUID]
+0x00000000 EAX: 0xffffffff
+0x00000000 EBX: 0xffffffff
+0x00000000 ECX: 0xffffffff
+0x00000000 EDX: 0xffffffff
+0x00000001 EAX: 0xffffffff
+0x00000001 EBX: 0xffffffff
+0x00000001 ECX: 0xfffa320b
+0x00000001 EDX: 0x1f8bfbff
+0x00000002 EAX: 0xffffffff
+0x00000002 EBX: 0xffffffff
+0x00000002 ECX: 0xffffffff
+0x00000002 EDX: 0xffffffff
+0x00000004 EAX: 0xffffffff
+0x00000004 EBX: 0xffffffff
+0x00000004 ECX: 0xffffffff
+0x00000004 EDX: 0xffffffff
+0x00000006 EAX: 0x00000004
+0x00000006 EBX: 0x00000000
+0x00000006 ECX: 0x00000000
+0x00000006 EDX: 0x00000000
+0x00000007.0 EAX: 0xffffffff
+0x00000007.0 EBX: 0xfdbf6ffb
+0x00000007.0 ECX: 0x1b415f7f
+0x00000007.0 EDX: 0xbc81451c
+0x00000007.1 EAX: 0x848c1cff
+0x00000007.1 EBX: 0x00000000
+0x00000007.1 ECX: 0x00000020
+0x00000007.1 EDX: 0x00084430
+0x00000007.2 EAX: 0x00000000
+0x00000007.2 EBX: 0x00000000
+0x00000007.2 ECX: 0x00000000
+0x00000007.2 EDX: 0x000000bf
+0x0000000a EAX: 0xffffffff
+0x0000000a EBX: 0xffffffff
+0x0000000a ECX: 0xffffffff
+0x0000000a EDX: 0xffffffff
+0x0000000d.0 EAX: 0x000002ff
+0x0000000d.0 EBX: 0xffffffff
+0x0000000d.0 ECX: 0xffffffff
+0x0000000d.0 EDX: 0x00000000
+0x0000000d.1 EAX: 0x0000000f
+0x0000000d.1 EBX: 0xffffffff
+0x0000000d.1 ECX: 0x00000000
+0x0000000d.1 EDX: 0x00000000
+0x00000015 EAX: 0xffffffff
+0x00000015 EBX: 0xffffffff
+0x00000015 ECX: 0xffffffff
+0x00000015 EDX: 0xffffffff
+0x00000016 EAX: 0xffffffff
+0x00000016 EBX: 0xffffffff
+0x00000016 ECX: 0xffffffff
+0x00000016 EDX: 0xffffffff
+0x00000024.0 EAX: 0x00000000
+0x00000024.0 EBX: 0xffffffff
+0x00000024.0 ECX: 0x00000000
+0x00000024.0 EDX: 0x00000000
+0x40000000 EAX: 0xffffffff
+0x40000000 EBX: 0xffffffff
+0x40000000 ECX: 0xffffffff
+0x40000000 EDX: 0xffffffff
+0x40000001 EAX: 0x01007efb
+0x40000001 EBX: 0x00000000
+0x40000001 ECX: 0x00000000
+0x40000001 EDX: 0x00000000
+0x80000000 EAX: 0xffffffff
+0x80000000 EBX: 0xffffffff
+0x80000000 ECX: 0xffffffff
+0x80000000 EDX: 0xffffffff
+0x80000001 EAX: 0xffffffff
+0x80000001 EBX: 0xffffffff
+0x80000001 ECX: 0x00e309f3
+0x80000001 EDX: 0xefd3fbff
+0x80000002 EAX: 0xffffffff
+0x80000002 EBX: 0xffffffff
+0x80000002 ECX: 0xffffffff
+0x80000002 EDX: 0xffffffff
+0x80000003 EAX: 0xffffffff
+0x80000003 EBX: 0xffffffff
+0x80000003 ECX: 0xffffffff
+0x80000003 EDX: 0xffffffff
+0x80000004 EAX: 0xffffffff
+0x80000004 EBX: 0xffffffff
+0x80000004 ECX: 0xffffffff
+0x80000004 EDX: 0xffffffff
+0x80000005 EAX: 0xffffffff
+0x80000005 EBX: 0xffffffff
+0x80000005 ECX: 0xffffffff
+0x80000005 EDX: 0xffffffff
+0x80000006 EAX: 0xffffffff
+0x80000006 EBX: 0xffffffff
+0x80000006 ECX: 0xffffffff
+0x80000006 EDX: 0xffffffff
+0x80000007 EAX: 0x00000000
+0x80000007 EBX: 0x00000001
+0x80000007 ECX: 0x00000000
+0x80000007 EDX: 0x00000100
+0x80000008 EAX: 0xffffffff
+0x80000008 EBX: 0x770fd205
+0x80000008 ECX: 0x0000f0ff
+0x80000008 EDX: 0x00000000
+0x80000019 EAX: 0xffffffff
+0x80000019 EBX: 0xffffffff
+0x80000019 ECX: 0x00000000
+0x80000019 EDX: 0x00000000
+0x8000001a EAX: 0xffffffff
+0x8000001a EBX: 0x00000000
+0x8000001a ECX: 0x00000000
+0x8000001a EDX: 0x00000000
+0x8000001d EAX: 0xffffffff
+0x8000001d EBX: 0xffffffff
+0x8000001d ECX: 0xffffffff
+0x8000001d EDX: 0xffffffff
+0x8000001e EAX: 0xffffffff
+0x8000001e EBX: 0xffffffff
+0x8000001e ECX: 0xffffffff
+0x8000001e EDX: 0xffffffff
+0x80000021 EAX: 0x7898cf67
+0x80000021 EBX: 0x00000000
+0x80000021 ECX: 0x00000006
+0x80000021 EDX: 0x00000000
+0x80000022 EAX: 0x00000001
+0x80000022 EBX: 0x0000000f
+0x80000022 ECX: 0x00000000
+0x80000022 EDX: 0x00000000
+
+[devices]
+host bridge: registers 0x4054cf33, BARs [0, 0, 0, 0, 0, 0]
+virtio-rng: registers 0x74fb7fab, BARs [10000, 0, 0, 0, 0, 0]
+virtio-rng: queues [8], 2 vectors, configuration [0, 0, 0, 0]
+virtio-blk: registers 0x38c54d1a, BARs [10000, 0, 0, 0, 0, 0]
+virtio-blk: queues [256], 2 vectors, configuration [0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+virtio-net: registers 0xaeea565f, BARs [10000, 0, 0, 0, 0, 0]
+virtio-net: queues [256, 256, 64], 4 vectors, configuration [52, 54, 0, 1, 2, 3, 1, 0, 1, 0, dc, 5]
+root port: registers 0xb2057f1a, BARs [0, 0, 0, 0, 0, 0]
+virtio-blk behind a root port: registers 0x1451d00c, BARs [10000, 0, 0, 0, 0, 0]
+virtio-blk behind a root port: queues [256], 2 vectors, configuration [0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+LPC bridge: registers 0x794d6f23, BARs [0, 0, 0, 0, 0, 0]
+
+[file of the RAM, version 1]
+direct, 2 MiB: 4194304 bytes, start 0x3c2608b2
+direct, 5 GiB: 5370806272 bytes, start 0x4edddbaf
+UEFI, 1100 GiB: 1181118103552 bytes, start 0x7df7d70d
+
+[format, version 3]
+section 1: configuration
+section 2: vcpus
+section 3: clocks
+section 4: ioapic
+section 5: rtc
+section 6: power
+section 7: serial
+section 8: pci
+section 9: firmware
+
+[machine 1 of version 3]
+small, address ranges: 0x7994c77c
+small, ACPI: 0x85971599
+small, SMBIOS: 0x2e1575d4
+small, zero page: 0x0c75ffaf
+medium, address ranges: 0x2eb26e04
+medium, ACPI: 0xb55d157d
+medium, SMBIOS: 0xf91937ab
+medium, zero page: 0xc6a0bdfb
+large, address ranges: 0x3684fe9e
+large, ACPI: 0xe5e43aac
+large, SMBIOS: 0x97399cbb
+large, zero page: 0xd02cd52c
+
+[machine 2 of version 1]
+small, address ranges: 0x2c8bb979
+small, fw_cfg 0x0000: 0x7a726cc3
+small, fw_cfg 0x0001: 0x33f170f2
+small, fw_cfg 0x0005: 0x58c223be
+small, fw_cfg 0x000f: 0x58c223be
+small, fw_cfg 0x0019: 0xd03658b8
+small, fw_cfg 0x0020: 0xe76fbd8e
+small, fw_cfg 0x0021: 0x0d504c88
+small, fw_cfg 0x0022: 0x1d5afd70
+small, fw_cfg 0x0023: 0x67aa281f
+small, fw_cfg 0x0024: 0x0a248957
+small, fw_cfg 0x0025: 0xbd695d12
+small, fw_cfg 0x0026: 0x4e893c1e
+medium, address ranges: 0xf59a057c
+medium, fw_cfg 0x0000: 0x7a726cc3
+medium, fw_cfg 0x0001: 0x33f170f2
+medium, fw_cfg 0x0005: 0xed6c5df3
+medium, fw_cfg 0x000f: 0xed6c5df3
+medium, fw_cfg 0x0019: 0xe8334dca
+medium, fw_cfg 0x0020: 0x1ba40e26
+medium, fw_cfg 0x0021: 0x7245cfbd
+medium, fw_cfg 0x0022: 0x9fbdfc5c
+medium, fw_cfg 0x0023: 0x67aa281f
+medium, fw_cfg 0x0024: 0x0a248957
+medium, fw_cfg 0x0025: 0x002bb4b7
+medium, fw_cfg 0x0026: 0x5be4a9df
+large, address ranges: 0x778cf066
+large, fw_cfg 0x0000: 0x7a726cc3
+large, fw_cfg 0x0001: 0x33f170f2
+large, fw_cfg 0x0005: 0xd2fdef8d
+large, fw_cfg 0x000f: 0xd2fdef8d
+large, fw_cfg 0x0019: 0x326c663a
+large, fw_cfg 0x0020: 0xe74aa091
+large, fw_cfg 0x0021: 0x5ec50afc
+large, fw_cfg 0x0022: 0xa85ed55d
+large, fw_cfg 0x0023: 0x67aa281f
+large, fw_cfg 0x0024: 0x0a248957
+large, fw_cfg 0x0025: 0x831be561
+large, fw_cfg 0x0026: 0x0fd9bb54
+
+[section 1, version 4]
+content: Configuration
+Topology #1 packages: u32
+Topology #2 cores_per_package: u32
+Topology #3 threads_per_core: u32
+CpuidEntry #1 function: u32
+CpuidEntry #2 index: u32
+CpuidEntry #3 flags: u32
+CpuidEntry #4 eax: u32
+CpuidEntry #5 ebx: u32
+CpuidEntry #6 ecx: u32
+CpuidEntry #7 edx: u32
+VcpuConfiguration #1 cpuid: up to 256 of CpuidEntry
+RegionKind: one of these u8
+RegionKind = 1: Ram
+RegionKind = 2: LegacyRam
+RegionKind = 3: PciWindow
+RegionKind = 4: PciConfig
+RegionKind = 5: IoApic
+RegionKind = 6: Tpm
+RegionKind = 7: LocalApic
+RegionKind = 8: IdentityMap
+RegionKind = 9: Tss
+RegionKind = 10: HostReserved
+RegionKind = 11: Firmware
+RegionKind = 12: UefiVariables
+SavedRegion #1 start: u64
+SavedRegion #2 len: u64
+SavedRegion #3 kind: RegionKind
+PciSlot: u8, the number of the device on bus 0, plus 128 behind a root port
+PciSlot behind a root port: then u8, the number of the function
+DeviceKind: one of these u16
+DeviceKind = 1: VirtioRng
+DeviceKind = 2: VirtioDisk
+DeviceKind = 3: VirtioNic
+DeviceKind = 4: RootPort
+DeviceSlot #1 slot: PciSlot
+DeviceSlot #2 kind: DeviceKind
+Uuid #1 bytes: [u8; 16]
+SerialNumber #1 text: up to 255 of u8
+SystemIdentity #1 uuid: optional Uuid
+SystemIdentity #2 serial_number: optional SerialNumber
+Configuration #1 topology: Topology
+Configuration #2 vcpus: up to 255 of VcpuConfiguration
+Configuration #3 addresses: up to 32 of SavedRegion
+Configuration #4 devices: up to 280 of DeviceSlot
+Configuration #5 identity: SystemIdentity
+
+[section 2, version 1]
+content: up to 255 of VcpuState
+kvm_regs #1 rax: u64
+kvm_regs #2 rbx: u64
+kvm_regs #3 rcx: u64
+kvm_regs #4 rdx: u64
+kvm_regs #5 rsi: u64
+kvm_regs #6 rdi: u64
+kvm_regs #7 rsp: u64
+kvm_regs #8 rbp: u64
+kvm_regs #9 r8: u64
+kvm_regs #10 r9: u64
+kvm_regs #11 r10: u64
+kvm_regs #12 r11: u64
+kvm_regs #13 r12: u64
+kvm_regs #14 r13: u64
+kvm_regs #15 r14: u64
+kvm_regs #16 r15: u64
+kvm_regs #17 rip: u64
+kvm_regs #18 rflags: u64
+kvm_segment #1 base: u64
+kvm_segment #2 limit: u32
+kvm_segment #3 selector: u16
+kvm_segment #4 type_: u8
+kvm_segment #5 present: u8
+kvm_segment #6 dpl: u8
+kvm_segment #7 db: u8
+kvm_segment #8 s: u8
+kvm_segment #9 l: u8
+kvm_segment #10 g: u8
+kvm_segment #11 avl: u8
+kvm_segment #12 unusable: u8
+kvm_segment #13 padding: u8
+kvm_dtable #1 base: u64
+kvm_dtable #2 limit: u16
+kvm_dtable #3 padding: [u16; 3]
+kvm_sregs2 #1 cs: kvm_segment
+kvm_sregs2 #2 ds: kvm_segment
+kvm_sregs2 #3 es: kvm_segment
+kvm_sregs2 #4 fs: kvm_segment
+kvm_sregs2 #5 gs: kvm_segment
+kvm_sregs2 #6 ss: kvm_segment
+kvm_sregs2 #7 tr: kvm_segment
+kvm_sregs2 #8 ldt: kvm_segment
+kvm_sregs2 #9 gdt: kvm_dtable
+kvm_sregs2 #10 idt: kvm_dtable
+kvm_sregs2 #11 cr0: u64
+kvm_sregs2 #12 cr2: u64
+kvm_sregs2 #13 cr3: u64
+kvm_sregs2 #14 cr4: u64
+kvm_sregs2 #15 cr8: u64
+kvm_sregs2 #16 efer: u64
+kvm_sregs2 #17 apic_base: u64
+kvm_sregs2 #18 flags: u64
+kvm_sregs2 #19 pdptrs: [u64; 4]
+kvm_debugregs #1 db: [u64; 4]
+kvm_debugregs #2 dr6: u64
+kvm_debugregs #3 dr7: u64
+kvm_debugregs #4 flags: u64
+kvm_debugregs #5 reserved: [u64; 9]
+Msr #1 index: u32
+Msr #2 value: u64
+kvm_vcpu_events__bindgen_ty_1 #1 injected: u8
+kvm_vcpu_events__bindgen_ty_1 #2 nr: u8
+kvm_vcpu_events__bindgen_ty_1 #3 has_error_code: u8
+kvm_vcpu_events__bindgen_ty_1 #4 pending: u8
+kvm_vcpu_events__bindgen_ty_1 #5 error_code: u32
+kvm_vcpu_events__bindgen_ty_2 #1 injected: u8
+kvm_vcpu_events__bindgen_ty_2 #2 nr: u8
+kvm_vcpu_events__bindgen_ty_2 #3 soft: u8
+kvm_vcpu_events__bindgen_ty_2 #4 shadow: u8
+kvm_vcpu_events__bindgen_ty_3 #1 injected: u8
+kvm_vcpu_events__bindgen_ty_3 #2 pending: u8
+kvm_vcpu_events__bindgen_ty_3 #3 masked: u8
+kvm_vcpu_events__bindgen_ty_3 #4 pad: u8
+kvm_vcpu_events__bindgen_ty_4 #1 smm: u8
+kvm_vcpu_events__bindgen_ty_4 #2 pending: u8
+kvm_vcpu_events__bindgen_ty_4 #3 smm_inside_nmi: u8
+kvm_vcpu_events__bindgen_ty_4 #4 latched_init: u8
+kvm_vcpu_events__bindgen_ty_5 #1 pending: u8
+kvm_vcpu_events #1 exception: kvm_vcpu_events__bindgen_ty_1
+kvm_vcpu_events #2 interrupt: kvm_vcpu_events__bindgen_ty_2
+kvm_vcpu_events #3 nmi: kvm_vcpu_events__bindgen_ty_3
+kvm_vcpu_events #4 sipi_vector: u32
+kvm_vcpu_events #5 flags: u32
+kvm_vcpu_events #6 smi: kvm_vcpu_events__bindgen_ty_4
+kvm_vcpu_events #7 triple_fault: kvm_vcpu_events__bindgen_ty_5
+kvm_vcpu_events #8 reserved: [u8; 26]
+kvm_vcpu_events #9 exception_has_payload: u8
+kvm_vcpu_events #10 exception_payload: u64
+VcpuState #1 id: u32
+VcpuState #2 mp_state: u32
+VcpuState #3 general: kvm_regs
+VcpuState #4 special: kvm_sregs2
+VcpuState #5 xsave: up to 65536 of u8
+VcpuState #6 xcr0: u64
+VcpuState #7 debug: kvm_debugregs
+VcpuState #8 lapic: [u8; 1024]
+VcpuState #9 msrs: up to 1024 of Msr
+VcpuState #10 tsc_deadline: u64
+VcpuState #11 events: kvm_vcpu_events
+VcpuState #12 discarded_smi: bool
+VcpuState #13 discarded_shadow: bool
+
+[section 3, version 2]
+content: ClockState
+ClockState #1 kvmclock: u64
+ClockState #2 tsc: up to 255 of u64
+ClockState #3 tsc_khz: u32
+ClockState #4 host_khz: u32
+ClockState #5 tsc_was_scaled: bool
+ClockState #6 pm_timer: u64
+ClockState #7 real_time: u64
+ClockState #8 stopped: u64
+ClockState #9 tsc_offsets: up to 255 of u64
+ClockState #10 was_common: bool
+ClockState #11 error: u64
+
+[section 4, version 1]
+content: IoapicState
+Msi #1 address: u64
+Msi #2 data: u32
+PinState #1 entry: u64
+PinState #2 remote_irr: bool
+PinState #3 route: optional Msi
+IoapicState #1 selected: u8
+IoapicState #2 id: u8
+IoapicState #3 pins: [PinState; 24]
+
+[section 5, version 1]
+content: RtcState
+Time: one of these u8
+Time = 1: Running
+Time = 2: Stopped, then i64
+Time = 3: Written, then [u8; 8]
+RtcState #1 index: u8
+RtcState #2 a: u8
+RtcState #3 b: u8
+RtcState #4 time: Time
+RtcState #5 offset: i128
+RtcState #6 memory: [u8; 128]
+RtcState #7 host_time: i128
+
+[section 6, version 1]
+content: PowerState
+Pm1State #1 status: u16
+Pm1State #2 enable: u16
+Pm1State #3 control: u16
+GeneralEventState #1 status: u16
+GeneralEventState #2 enable: u16
+PowerState #1 pm1: Pm1State
+PowerState #2 general: GeneralEventState
+
+[section 7, version 2]
+content: SerialState
+SerialState #1 divisor: [u8; 2]
+SerialState #2 interrupt_enable: u8
+SerialState #3 fifo_enabled: bool
+SerialState #4 trigger: u8
+SerialState #5 line_control: u8
+SerialState #6 modem_control: u8
+SerialState #7 scratch: u8
+SerialState #8 transmitter_event: bool
+SerialState #9 received: up to 16 of u8
+SerialState #10 overrun: bool
+
+[section 8, version 4]
+content: PciState
+PciSlot: u8, the number of the device on bus 0, plus 128 behind a root port
+PciSlot behind a root port: then u8, the number of the function
+BarPlacement: one of these u8
+BarPlacement = 1: Disabled
+BarPlacement = 2: Visible
+BarPlacement = 3: Hidden
+BarPlacement = 4: Failed
+PciBarState #1 size: u64
+PciBarState #2 placement: BarPlacement
+QueueRegistersState #1 max_size: u16
+QueueRegistersState #2 size: u16
+QueueRegistersState #3 vector: u16
+QueueRegistersState #4 descriptors: u64
+QueueRegistersState #5 available: u64
+QueueRegistersState #6 used: u64
+QueueRegistersState #7 enabled: bool
+RegistersState #1 offered_features: u64
+RegistersState #2 driver_features: u64
+RegistersState #3 device_feature_select: u32
+RegistersState #4 driver_feature_select: u32
+RegistersState #5 status: u8
+RegistersState #6 config_vector: u16
+RegistersState #7 queue_select: u16
+RegistersState #8 queues: up to 127 of QueueRegistersState
+RegistersState #9 isr: u8
+RegistersState #10 config: up to 4096 of u8
+RegistersState #11 generation: u8
+RegistersState #12 generation_read: bool
+Position #1 next_available: u16
+Position #2 next_used: u16
+QueueState #1 position: Position
+QueueState #2 put_back: up to 32768 of u16
+QueueState #3 ended: up to 32768 of (u16, u32)
+MsixVector #1 address: u64
+MsixVector #2 data: u32
+MsixVector #3 masked: bool
+MsixVector #4 pending: bool
+WrittenBlocks #1 first: u64
+WrittenBlocks #2 last: u64
+RecordedBlock #1 block: u64
+RecordedBlock #2 checksum: u32
+DiskContent #1 recent: up to 128 of WrittenBlocks
+DiskContent #2 flushed: up to 8 of WrittenBlocks
+DiskContent #3 chosen: u32
+DiskContent #4 blocks: up to 363 of RecordedBlock
+DiskState #1 id: up to 20 of u8
+DiskState #2 flush_error: optional u32
+DiskState #3 content: DiskContent
+NicState #1 checksum: bool
+NicState #2 tcp4: bool
+NicState #3 tcp6: bool
+NicState #4 queue_pairs: u16
+BackendState: one of these u16
+BackendState = 1: Empty
+BackendState = 2: Disk, then DiskState
+BackendState = 3: Nic, then NicState
+VirtioState #1 registers: RegistersState
+VirtioState #2 config_changed: bool
+VirtioState #3 running: bool
+VirtioState #4 rings: up to 127 of optional QueueState
+VirtioState #5 vectors: up to 128 of MsixVector
+VirtioState #6 backend: BackendState
+DeviceState: one of these u16
+DeviceState = 1: Empty
+DeviceState = 2: Virtio, then VirtioState
+PciFunctionState #1 slot: PciSlot
+PciFunctionState #2 registers: up to 4096 of u8
+PciFunctionState #3 bars: [optional PciBarState; 6]
+PciFunctionState #4 device: DeviceState
+PciState #1 config_address: u32
+PciState #2 reset_control: u8
+PciState #3 functions: up to 280 of PciFunctionState
+
+[section 9, version 1]
+content: optional FirmwareState
+PciSlot: u8, the number of the device on bus 0, plus 128 behind a root port
+PciSlot behind a root port: then u8, the number of the function
+ItemChecksum #1 key: u16
+ItemChecksum #2 checksum: u32
+FwCfgState #1 key: u16
+FwCfgState #2 position: u32
+FwCfgState #3 dma_high: u32
+FwCfgState #4 loader_selected: bool
+FirmwareState #1 image: 4194304 bytes
+FirmwareState #2 boot_order: up to 280 of PciSlot
+FirmwareState #3 items: up to 64 of ItemChecksum
+FirmwareState #4 device: FwCfgState

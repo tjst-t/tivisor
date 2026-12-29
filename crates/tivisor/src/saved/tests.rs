@@ -3,8 +3,8 @@
 use std::cell::{Cell, RefCell};
 
 use super::format::{
-    FoundSections, Item, ItemError, Reader, SectionType, Sections, VERSION, codes, crc32, decode,
-    encode, memory_for, read_all, record, sections,
+    FoundSections, Item, ItemError, Layout, Reader, SectionType, Sections, VERSION, codes, crc32,
+    decode, encode, memory_for, read_all, record, sections,
 };
 use super::*;
 use crate::smbios::SystemIdentity;
@@ -12,6 +12,8 @@ use crate::topology::Topology;
 
 #[path = "../../tests/common/saved_state.rs"]
 mod example;
+#[cfg(not(miri))]
+mod formats;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Color {
@@ -282,6 +284,9 @@ fn what_could_not_be_read_is_not_written() {
         }
         fn read(_: &FoundSections<'_>) -> Result<Self, FormatError> {
             Ok(Self)
+        }
+        fn layouts() -> Vec<(SectionType, String, Layout)> {
+            Vec::new()
         }
     }
     let error = FormatError::Length((64 << 20) + 4);

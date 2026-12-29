@@ -12,9 +12,8 @@ use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState, Pci
 use tivisor::range_map::AddressRange;
 use tivisor::rtc::Time;
 use tivisor::saved::{
-    Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareImage, FirmwareState,
-    FormatError, FwCfgState, ItemChecksum, ItemError, MachineVersion, SavedId, SavedState,
-    SavedStateError,
+    Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareState, FormatError,
+    ItemChecksum, ItemError, MachineVersion, SavedId, SavedState, SavedStateError,
 };
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr};
@@ -25,64 +24,7 @@ use tivisor::virtio::{
 #[path = "common/saved_state.rs"]
 mod example;
 
-use example::entry;
-
-/// The width of the addresses in [`uefi_contents`].
-const UEFI_BITS: u32 = 39;
-
-/// The example for a VM that starts from firmware, with a network interface and a disk. Slot 31
-/// has the bridge.
-fn uefi_contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
-    let mut contents = example::contents(vcpus, leaves, ram);
-    let leaf = |function, eax, edx| CpuidEntry {
-        index: 0,
-        flags: 0,
-        eax,
-        edx,
-        ..entry(function)
-    };
-    for vcpu in &mut contents.configuration.vcpus {
-        // Pages of 1 GiB, and the width for the guest.
-        vcpu.cpuid.push(leaf(0x8000_0001, 0, 1 << 26));
-        vcpu.cpuid
-            .push(leaf(0x8000_0008, UEFI_BITS << 16 | 0x302e, 0));
-    }
-    contents.configuration.addresses = AddressMap::uefi(ram, UEFI_BITS).unwrap();
-    contents.configuration.devices.remove(0);
-    contents.pci.functions.remove(1);
-    for (i, slot) in [(0, 2), (1, 30)] {
-        contents.configuration.devices[i].slot = slot.into();
-        contents.pci.functions[i + 1].slot = slot.into();
-    }
-    contents.pci.functions.push(PciFunctionState {
-        slot: 31.into(),
-        registers: vec![0xa1, 0xa2],
-        bars: [None; 6],
-        device: DeviceState::Empty,
-    });
-    let image: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 251) as u8).collect();
-    contents.firmware = Some(FirmwareState {
-        image: FirmwareImage(image.into()),
-        boot_order: vec![2.into()],
-        items: vec![
-            ItemChecksum {
-                key: 5,
-                checksum: 0x0102_0304,
-            },
-            ItemChecksum {
-                key: 0x20,
-                checksum: 0x0506_0708,
-            },
-        ],
-        device: FwCfgState {
-            key: 0x1112,
-            position: 0x1314_1516,
-            dma_high: 0x1718_191a,
-            loader_selected: true,
-        },
-    });
-    contents
-}
+use example::{entry, uefi_contents};
 
 /// Counts what each thread has allocated.
 struct Counting;

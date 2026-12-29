@@ -154,7 +154,7 @@ impl Items {
     }
 
     /// All items, with the directory.
-    fn finish(mut self) -> BTreeMap<u16, Box<[u8]>> {
+    pub(crate) fn finish(mut self) -> BTreeMap<u16, Box<[u8]>> {
         let count = (self.files.len() as u32).to_be_bytes();
         let directory = [&count, self.files.as_flattened()].concat();
         self.insert(KEY_DIRECTORY, &directory);

@@ -43,7 +43,7 @@ use crate::serial::SerialState;
 use crate::vcpu_state::VcpuState;
 pub(crate) use configuration::MAX_VCPUS;
 use file::{FromStart, Target};
-use format::{HEADER_LEN, Header, Item, Reader, decode, encode, sections};
+use format::{HEADER_LEN, Header, Item, Layout, Reader, decode, encode, sections};
 
 /// Connects a saved state with the file of its RAM. It is different each time a VM is saved.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,10 @@ impl Item<ItemError> for SavedId {
 
     fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
         <[u8; 16]>::read(input).map(Self)
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        <[u8; 16] as Item<ItemError>>::layout(layout)
     }
 }
 
@@ -97,6 +101,9 @@ pub enum MachineVersion {
 macro_rules! machines {
     ($($machine:ident = $kind:literal, version $version:literal);+ $(;)?) => {
         impl MachineVersion {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$machine),+];
+
             /// The type and the version.
             fn numbers(self) -> (u16, u16) {
                 match self {

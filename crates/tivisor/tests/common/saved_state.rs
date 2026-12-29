@@ -13,7 +13,8 @@ use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState, Pci
 use tivisor::power::{GeneralEventState, Pm1State, PowerState};
 use tivisor::rtc::{RtcState, Time};
 use tivisor::saved::{
-    Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration,
+    Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FirmwareImage, FirmwareState,
+    FwCfgState, ItemChecksum, VcpuConfiguration,
 };
 use tivisor::serial::SerialState;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
@@ -359,4 +360,63 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
         pci,
         firmware: None,
     }
+}
+
+/// The width of the addresses in [`uefi_contents`].
+#[allow(dead_code, reason = "not all tests need it")]
+pub const UEFI_BITS: u32 = 39;
+
+/// The example for a VM that starts from firmware, with a network interface and a disk. Slot 31
+/// has the bridge.
+#[allow(dead_code, reason = "not all tests need it")]
+pub fn uefi_contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
+    let mut contents = contents(vcpus, leaves, ram);
+    let leaf = |function, eax, edx| CpuidEntry {
+        index: 0,
+        flags: 0,
+        eax,
+        edx,
+        ..entry(function)
+    };
+    for vcpu in &mut contents.configuration.vcpus {
+        // Pages of 1 GiB, and the width for the guest.
+        vcpu.cpuid.push(leaf(0x8000_0001, 0, 1 << 26));
+        vcpu.cpuid
+            .push(leaf(0x8000_0008, UEFI_BITS << 16 | 0x302e, 0));
+    }
+    contents.configuration.addresses = AddressMap::uefi(ram, UEFI_BITS).unwrap();
+    contents.configuration.devices.remove(0);
+    contents.pci.functions.remove(1);
+    for (i, slot) in [(0, 2), (1, 30)] {
+        contents.configuration.devices[i].slot = slot.into();
+        contents.pci.functions[i + 1].slot = slot.into();
+    }
+    contents.pci.functions.push(PciFunctionState {
+        slot: 31.into(),
+        registers: vec![0xa1, 0xa2],
+        bars: [None; 6],
+        device: DeviceState::Empty,
+    });
+    let image: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 251) as u8).collect();
+    contents.firmware = Some(FirmwareState {
+        image: FirmwareImage(image.into()),
+        boot_order: vec![2.into()],
+        items: vec![
+            ItemChecksum {
+                key: 5,
+                checksum: 0x0102_0304,
+            },
+            ItemChecksum {
+                key: 0x20,
+                checksum: 0x0506_0708,
+            },
+        ],
+        device: FwCfgState {
+            key: 0x1112,
+            position: 0x1314_1516,
+            dma_high: 0x1718_191a,
+            loader_selected: true,
+        },
+    });
+    contents
 }

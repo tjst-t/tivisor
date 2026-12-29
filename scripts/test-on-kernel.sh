@@ -220,6 +220,9 @@ cp -r .tmp/test-kernel "$image$root/.tmp/"
 cp -r docs examples "$image$root/"
 # One compares the source with its own lists.
 cp -r crates/tivisor/src "$image$root/crates/tivisor/"
+# The formats of the saved data, and saved data of the releases.
+mkdir "$image$root/crates/tivisor/tests"
+cp -r crates/tivisor/tests/saved_formats "$image$root/crates/tivisor/tests/"
 # From scripts/build-firmware.sh. Without it, the tests that need it fail and say so.
 [ ! -f .tmp/firmware/OVMF.fd ] || {
     mkdir "$image$root/.tmp/firmware"

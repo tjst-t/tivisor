@@ -608,6 +608,18 @@ pub(crate) mod tests {
         image
     }
 
+    /// The zero page for a VM with these addresses, whose kernel is [`image`].
+    pub(crate) fn zero_page(map: &AddressMap) -> [u8; PAGE_SIZE as usize] {
+        let source = LinuxBoot {
+            kernel: &image(),
+            initramfs: b"initramfs",
+            command_line: b"console=ttyS0",
+            generation_id: GenerationId::from_bytes([1; 16]),
+            identity: &NO_IDENTITY,
+        };
+        Plan::new(map, &source).unwrap().zero_page
+    }
+
     fn plan<'a>(
         ram: u64,
         kernel: &'a [u8],

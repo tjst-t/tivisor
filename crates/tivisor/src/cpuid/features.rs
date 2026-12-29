@@ -96,6 +96,12 @@ const LEAVES: &[(u32, Option<u32>, [u32; 4])] = &[
     (0x8000_0022, None, [1 << 0, bits(0, 3), 0, 0]),
 ];
 
+/// [`LEAVES`], for a comparison with older versions.
+#[cfg(test)]
+pub(crate) fn shown() -> &'static [(u32, Option<u32>, [u32; 4])] {
+    LEAVES
+}
+
 /// SSE3, PCLMULQDQ, MONITOR, SSSE3, FMA, CMPXCHG16B, PCID, then without a gap: SSE4.1,
 /// SSE4.2, x2APIC, MOVBE, POPCNT, TSC deadline, AES, XSAVE, OSXSAVE, AVX, F16C, RDRAND,
 /// hypervisor.

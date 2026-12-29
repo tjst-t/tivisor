@@ -195,7 +195,7 @@ impl AttachedFirmware {
 }
 
 /// What the firmware can read. The order of the files decides their keys, so it must stay.
-fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[PciSlot]) -> Items {
+pub(crate) fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[PciSlot]) -> Items {
     let map = hardware.map;
     // `MAX_VCPUS` is smaller.
     let vcpus = (apic_ids.len() as u16).to_le_bytes();

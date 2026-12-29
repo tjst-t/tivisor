@@ -13,6 +13,10 @@
 //! Numbers are little endian. A list begins with the number of its items, as a `u32`. The format of
 //! saved states is made of these values, so a change here is a change of that format.
 
+mod layout;
+
+pub use layout::{Layout, list};
+
 /// What is wrong with the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -102,6 +106,14 @@ pub trait Item<E>: Sized {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), E>;
     /// Does not trust the data.
     fn read(input: &mut Reader<'_>) -> Result<Self, E>;
+
+    /// Returns the words for what [`Self::write`] writes, and adds the types in there to `layout`.
+    /// Only tests of a format call this. The macros implement it. If the format of a type written
+    /// by hand has such a test, it needs an implementation too.
+    fn layout(layout: &mut Layout) -> String {
+        let _ = layout;
+        panic!("{} does not say its layout", std::any::type_name::<Self>())
+    }
 }
 
 macro_rules! integers {
@@ -116,6 +128,10 @@ macro_rules! integers {
 
             fn read(input: &mut Reader<'_>) -> Result<Self, E> {
                 Ok(<$type>::from_le_bytes(input.array()?))
+            }
+
+            fn layout(_: &mut Layout) -> String {
+                stringify!($type).into()
             }
         }
     )+};
@@ -136,6 +152,10 @@ impl<E: From<Error>> Item<E> for bool {
             _ => Err(Error::Value("a flag that is neither 0 nor 1").into()),
         }
     }
+
+    fn layout(_: &mut Layout) -> String {
+        "bool".into()
+    }
 }
 
 /// A flag, and the value only if the flag is 1.
@@ -152,6 +172,10 @@ impl<E: From<Error>, T: Item<E>> Item<E> for Option<T> {
             .then(|| T::read(input))
             .transpose()
     }
+
+    fn layout(layout: &mut Layout) -> String {
+        format!("optional {}", T::layout(layout))
+    }
 }
 
 /// Only the value.
@@ -167,6 +191,10 @@ impl<E: From<Error>, T: Item<E>> Item<E> for Box<T> {
         input.memory = left.ok_or(Error::Memory)?;
         T::read(input).map(Self::new)
     }
+
+    fn layout(layout: &mut Layout) -> String {
+        T::layout(layout)
+    }
 }
 
 /// One value after the other.
@@ -180,6 +208,10 @@ impl<E: From<Error>, A: Item<E>, B: Item<E>> Item<E> for (A, B) {
 
     fn read(input: &mut Reader<'_>) -> Result<Self, E> {
         Ok((A::read(input)?, B::read(input)?))
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        format!("({}, {})", A::layout(layout), B::layout(layout))
     }
 }
 
@@ -196,6 +228,10 @@ impl<E: From<Error>, T: Item<E>, const N: usize> Item<E> for [T; N] {
         // The vector does not stay.
         input.memory += N * size_of::<T>();
         values.try_into().map_err(|_| Error::Truncated.into())
+    }
+
+    fn layout(layout: &mut Layout) -> String {
+        format!("[{}; {N}]", T::layout(layout))
     }
 }
 
@@ -283,6 +319,19 @@ macro_rules! record {
     ($error:path; @read $input:ident, $type:ty, $max:expr) => {
         $crate::codec::read_list::<_, $error>($input, $max)?
     };
+    ($error:path; @layout $layout:ident, $type:ty) => {
+        <$type as $crate::codec::Item<$error>>::layout($layout)
+    };
+    ($error:path; @layout $layout:ident, $type:ty, $max:expr) => {{
+        // The type is `Vec<T>`.
+        fn item<T: $crate::codec::Item<$error>>(
+            _: std::marker::PhantomData<Vec<T>>,
+            layout: &mut $crate::codec::Layout,
+        ) -> String {
+            T::layout(layout)
+        }
+        $crate::codec::list(&item(std::marker::PhantomData::<$type>, $layout), $max)
+    }};
     ($error:path; $record:ty {
         $($field:ident: $type:ty $([$max:expr])?),+ $(,)?
     } $(check $check:expr)?) => {
@@ -303,6 +352,14 @@ macro_rules! record {
                 };
                 $($check(&record).map_err(<$error>::from)?;)?
                 Ok(record)
+            }
+
+            fn layout(layout: &mut $crate::codec::Layout) -> String {
+                let fields = [$((
+                    stringify!($field),
+                    $crate::record!($error; @layout layout, $type $(, $max)?),
+                )),+];
+                layout.record(stringify!($record), &fields)
             }
         }
     };
@@ -344,6 +401,18 @@ macro_rules! codes {
                     ))?),)+
                     _ => Err($crate::codec::Error::Value($name).into()),
                 }
+            }
+
+            fn layout(layout: &mut $crate::codec::Layout) -> String {
+                let codes = [$((
+                    $code,
+                    stringify!($variant),
+                    None $(.or(Some(<$item as $crate::codec::Item<$error>>::layout(layout))))?,
+                )),+];
+                layout.codes(stringify!($type), stringify!($int), &codes, |data| {
+                    let mut input = $crate::codec::Reader::new(data, usize::MAX);
+                    <Self as $crate::codec::Item<$error>>::read(&mut input).is_err()
+                })
             }
         }
     };
@@ -430,6 +499,48 @@ mod tests {
         assert_eq!(with(18, 4), Err(too_many));
         // The number is compared with the rest of the data before there is memory for it.
         assert_eq!(with(12, 255), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn the_layout_has_every_part() {
+        #[derive(Debug, PartialEq)]
+        enum Kind {
+            Small,
+            Large(Lines),
+        }
+        codes!(Error; Kind: u16 as "a kind" { Small = 1, Large(lines: Lines) = 0x102 });
+        struct All {
+            kinds: Vec<Kind>,
+            pair: (u8, [Option<bool>; 3]),
+        }
+        record!(Error; All { kinds: Vec<Kind> [7], pair: (u8, [Option<bool>; 3]) });
+        let mut layout = Layout::default();
+        assert_eq!(All::layout(&mut layout), "All");
+        let expected = [
+            "Lines #1 list: up to 3 of u16",
+            "Kind: one of these u16",
+            "Kind = 1: Small",
+            "Kind = 258: Large, then Lines",
+            "All #1 kinds: up to 7 of Kind",
+            "All #2 pair: (u8, [optional bool; 3])",
+        ];
+        assert_eq!(layout.lines().collect::<Vec<_>>(), expected);
+        // Again, this adds nothing.
+        All::layout(&mut layout);
+        assert_eq!(layout.lines().count(), expected.len());
+    }
+
+    #[test]
+    #[should_panic = "accepts the unknown number 7"]
+    fn a_number_that_is_not_refused_is_found() {
+        let codes = [(1, "One", None)];
+        Layout::default().codes("Number", "u8", &codes, |data| data[0] != 7);
+    }
+
+    #[test]
+    #[should_panic = "does not say its layout"]
+    fn a_layout_cannot_be_forgotten() {
+        <Vec<u16> as Item<Error>>::layout(&mut Layout::default());
     }
 
     #[test]
