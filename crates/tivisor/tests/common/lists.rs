@@ -23,7 +23,7 @@ fn name(call: libc::c_long) -> String {
         SYS_read SYS_readlink SYS_readv SYS_recvmsg SYS_renameat SYS_restart_syscall SYS_rseq
         SYS_rt_sigaction SYS_rt_sigprocmask SYS_rt_sigreturn SYS_rt_sigtimedwait
         SYS_sched_getaffinity SYS_sched_yield SYS_seccomp SYS_sendto SYS_set_robust_list
-        SYS_sigaltstack SYS_statx SYS_tgkill SYS_unlink SYS_unlinkat SYS_write SYS_writev
+        SYS_setsockopt SYS_shutdown SYS_sigaltstack SYS_statx SYS_tgkill SYS_unlink SYS_unlinkat SYS_write SYS_writev
     );
     let known = names.iter().find(|(number, _)| *number == call);
     known.map_or_else(|| call.to_string(), |(_, name)| name[4..].into())

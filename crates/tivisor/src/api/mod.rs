@@ -20,7 +20,8 @@
 //! - `status`: what the VM is doing, and how that is written
 //! - `events`: what has happened to the VM, for those that subscribe to it
 //! - `console`: the serial port, and the thread for its input
-//! - `descriptors`: receives descriptors, and closes them on a thread of their own
+//! - `stream`: the socket of one connection, with the descriptors that come with the data
+//! - `descriptors`: closes the files of clients on a thread of their own
 //! - [`client`]: the other side, for the commands of `tivisor`
 //! - `rate`: how many requests are allowed in a time
 
@@ -39,6 +40,7 @@ mod save;
 mod server;
 mod socket;
 mod status;
+mod stream;
 
 #[cfg(test)]
 mod tests;

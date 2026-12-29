@@ -2,14 +2,15 @@
 //! `Subscribe`, it only sends events. After `OpenConsole`, it carries the bytes of the serial port.
 
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
 use super::console::{Grant, Holds, INPUT, PART, Read, TAKEN_OVER};
-use super::descriptors::{Closer, Descriptor, receive};
+use super::descriptors::{Closer, Descriptor};
 use super::events::{Events, Reply};
 use super::rate::Rate;
 use super::request::{Answer, Asked};
+use super::stream::{Closing, Received, Stream};
 use crate::json::MESSAGE_SIZE;
 
 /// How long a client may take, and how much it may ask for.
@@ -47,6 +48,10 @@ pub(super) const PAUSE: Duration = Duration::from_millis(10);
 /// How long further output of the guest is collected after some was sent. A UART gives out single
 /// bytes, and each would need system calls. The first one after a pause does not wait.
 pub(super) const COLLECT: Duration = Duration::from_millis(5);
+
+/// How long a connection waits before it looks again whether there is room in [`Closer`]. The thread
+/// that closes the files does not tell it, because that would need one more system call there.
+pub(super) const ROOM_PAUSE: Duration = Duration::from_millis(50);
 
 /// What all connections share.
 pub(super) struct Shared {
@@ -99,7 +104,7 @@ impl Next {
     }
 }
 
-/// The connection has to be closed, which happens when it is dropped.
+/// The connection has to be closed, with [`Connection::close`].
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Closed;
 
@@ -107,6 +112,8 @@ pub(super) struct Closed;
 enum State {
     Receiving {
         deadline: Instant,
+        /// A request has begun, but there is no room yet for its descriptors.
+        waits_for_room: bool,
     },
     /// There is a complete request, but there were too many before it.
     Delayed {
@@ -121,6 +128,8 @@ enum State {
     },
     Subscribed(Subscription),
     Console(Console),
+    /// Only the socket is left, if at all.
+    Closing,
 }
 
 /// The serial port. There is no limit for the time, because a client that does not read costs
@@ -154,9 +163,16 @@ struct Subscription {
     deadline: Instant,
 }
 
+/// What [`Connection::receive_more`] has got.
+enum More {
+    Data,
+    Nothing,
+    NoRoom,
+}
+
 #[derive(Debug)]
 pub(super) struct Connection {
-    socket: OwnedFd,
+    stream: Stream,
     /// The first `filled` bytes were received. The first of them begins a request.
     input: Box<[u8]>,
     filled: usize,
@@ -171,14 +187,14 @@ pub(super) struct Connection {
 
 impl AsFd for Connection {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.socket.as_fd()
+        self.stream.as_fd()
     }
 }
 
 impl Connection {
-    pub(super) fn new(socket: OwnedFd, limits: &Limits, now: Instant) -> Self {
+    pub(super) fn new(stream: Stream, limits: &Limits, now: Instant) -> Self {
         Self {
-            socket,
+            stream,
             input: vec![0; MESSAGE_SIZE].into(),
             filled: 0,
             searched: 0,
@@ -186,6 +202,7 @@ impl Connection {
             rate: Rate::new(limits.requests, limits.requests, now),
             state: State::Receiving {
                 deadline: now + limits.idle,
+                waits_for_room: false,
             },
         }
     }
@@ -203,8 +220,30 @@ impl Connection {
             State::Asking(_) => Ok(Next::Answered),
             State::Sending { .. } => self.send(shared, now),
             State::Subscribed(_) => self.publish(shared, now),
-            State::Console(_) => self.exchange(shared, now),
+            State::Console(_) => self.exchange(now),
+            State::Closing => Err(Closed),
         }
+    }
+
+    /// Closes the connection, or does a part of that, without waiting. Returns when this has to be
+    /// called again, or `None` if it is done. `epoll` must not have the connection any more.
+    pub(super) fn close(&mut self, now: Instant) -> Option<Next> {
+        if !self.is_closing() {
+            // This also gives up the console.
+            self.state = State::Closing;
+            self.descriptors = Vec::new();
+            self.input = Box::default();
+            (self.filled, self.searched) = (0, 0);
+        }
+        match self.stream.close() {
+            Closing::Done => None,
+            Closing::Unfinished => Some(Next::Now),
+            Closing::NoRoom => Some(Next::At(now + ROOM_PAUSE)),
+        }
+    }
+
+    pub(super) fn is_closing(&self) -> bool {
+        matches!(self.state, State::Closing)
     }
 
     /// What another thread has to answer. Returns it only once.
@@ -266,7 +305,7 @@ impl Connection {
     /// Whether something that the client has asked for is not finished, and can be soon.
     pub(super) fn is_answering(&self, events: &Events) -> bool {
         match &self.state {
-            State::Receiving { .. } | State::Delayed { .. } => false,
+            State::Receiving { .. } | State::Delayed { .. } | State::Closing => false,
             State::Asking(_) | State::Sending { .. } => true,
             State::Subscribed(subscription) => {
                 !subscription.has_begun || !subscription.message.is_empty() || events.is_over()
@@ -286,7 +325,11 @@ impl Connection {
     fn receive(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
         if self.request_length().is_none() {
             let was_empty = self.filled == 0;
-            let has_received = self.receive_more(&shared.closer)?;
+            let has_received = match self.receive_more()? {
+                More::Data => true,
+                More::Nothing => false,
+                More::NoRoom => return self.wait_for_room(&shared.limits, now),
+            };
             if self.request_length().is_none() {
                 if self.filled == self.input.len() {
                     // Longer than a request may be.
@@ -296,7 +339,7 @@ impl Connection {
                     self.begin_receiving(&shared.limits, now);
                 }
                 return match self.state {
-                    State::Receiving { deadline } if now < deadline => Ok(match has_received {
+                    State::Receiving { deadline, .. } if now < deadline => Ok(match has_received {
                         true => Next::At(now + PAUSE),
                         false => Next::Readable(deadline),
                     }),
@@ -323,34 +366,57 @@ impl Connection {
         };
         self.state = State::Receiving {
             deadline: now + limit,
+            waits_for_room: false,
         };
     }
 
-    /// Receives once. Returns whether there was anything. Fails if the client has closed its side
-    /// or breaks a rule.
-    fn receive_more(&mut self, closer: &Closer) -> Result<bool, Closed> {
-        let received = match receive(&self.socket, &mut self.input[self.filled..], closer) {
-            Ok(received) => received,
-            Err(e) if is_temporary(&e) => return Ok(false),
-            Err(_) => return Err(Closed),
+    /// The first part of a request has descriptors, and stays unread until there is room for them. The
+    /// others go on.
+    fn wait_for_room(&mut self, limits: &Limits, now: Instant) -> Result<Next, Closed> {
+        let deadline = match self.state {
+            State::Receiving {
+                deadline,
+                waits_for_room: true,
+            } => deadline,
+            _ => now + limits.request,
         };
-        // From here on, the descriptors are closed wherever this ends.
-        if received.is_truncated || received.length == 0 {
-            return Err(Closed);
+        self.state = State::Receiving {
+            deadline,
+            waits_for_room: true,
+        };
+        match now < deadline {
+            true => Ok(Next::At(deadline.min(now + ROOM_PAUSE))),
+            false => Err(Closed),
         }
-        let new = &self.input[self.filled..][..received.length];
-        if !received.descriptors.is_empty() {
-            // The kernel can return the descriptors together with bytes that were sent before
-            // or after them. They only belong to a request for sure if there is no other one
-            // that they could belong to (5.1).
-            let is_only_request = !new[..new.len() - 1].contains(&0);
-            if self.filled != 0 || !is_only_request {
-                return Err(Closed);
+    }
+
+    /// Receives once. Fails if the client has closed its side or breaks a rule.
+    fn receive_more(&mut self) -> Result<More, Closed> {
+        // The kernel can return the descriptors together with bytes that were sent before
+        // or after them. They only belong to a request for sure if there is no other one
+        // that they could belong to (5.1).
+        let is_first = self.filled == 0;
+        let is_only_request = |new: &[u8]| match new.split_last() {
+            Some((_, start)) => is_first && !start.contains(&0),
+            None => false,
+        };
+        let new = &mut self.input[self.filled..];
+        match self.stream.receive(new, is_only_request) {
+            Ok(Received::Data {
+                length,
+                descriptors,
+            }) => {
+                if !descriptors.is_empty() {
+                    self.descriptors = descriptors;
+                }
+                self.filled += length;
+                Ok(More::Data)
             }
-            self.descriptors = received.descriptors;
+            Ok(Received::NoRoom) => Ok(More::NoRoom),
+            Ok(Received::End | Received::Refused) => Err(Closed),
+            Err(e) if is_temporary(&e) => Ok(More::Nothing),
+            Err(_) => Err(Closed),
         }
-        self.filled += received.length;
-        Ok(true)
     }
 
     /// Does what the first request asks for. All of it has to be there.
@@ -388,7 +454,7 @@ impl Connection {
         else {
             return Err(Closed);
         };
-        match send(&self.socket, &reply[*sent..]) {
+        match send(&self.stream, &reply[*sent..]) {
             Ok(length) => *sent += length,
             Err(e) if is_temporary(&e) => {}
             // Usually, the client is gone.
@@ -428,7 +494,7 @@ impl Connection {
                 deadline: now + shared.limits.events,
             };
         }
-        match send(&self.socket, &subscription.message[subscription.sent..]) {
+        match send(&self.stream, &subscription.message[subscription.sent..]) {
             Ok(0) => {}
             Ok(length) => {
                 subscription.sent += length;
@@ -453,7 +519,7 @@ impl Connection {
 
 impl Connection {
     /// Moves bytes between the client and the serial port, once in each direction.
-    fn exchange(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
+    fn exchange(&mut self, now: Instant) -> Result<Next, Closed> {
         let State::Console(console) = &mut self.state else {
             return Err(Closed);
         };
@@ -461,7 +527,7 @@ impl Connection {
             Holds::Yes => {}
             Holds::TakenOver if console.has_reply => {
                 // Only once, whether there is room or not.
-                let _ = send(&self.socket, TAKEN_OVER);
+                let _ = send(&self.stream, TAKEN_OVER);
                 return Err(Closed);
             }
             Holds::TakenOver | Holds::Failed => return Err(Closed),
@@ -478,7 +544,7 @@ impl Connection {
         }
         let mut has_more = false;
         if !console.message.is_empty() {
-            match send(&self.socket, &console.message[console.sent..]) {
+            match send(&self.stream, &console.message[console.sent..]) {
                 Ok(length) => console.sent += length,
                 Err(e) if is_temporary(&e) => {}
                 Err(_) => return Err(Closed),
@@ -513,17 +579,15 @@ impl Connection {
                 let mut buffer = [0; INPUT];
                 let room = console.grant.room();
                 if room > 0 {
-                    match receive(&self.socket, &mut buffer[..room], &shared.closer) {
-                        Ok(received) => {
-                            // Nobody wants a descriptor here.
-                            if received.is_truncated || !received.descriptors.is_empty() {
-                                return Err(Closed);
-                            }
-                            // The output continues without the other direction.
-                            console.is_read = received.length > 0;
-                            // Only this thread adds input, so there is still room.
-                            console.grant.send(&buffer[..received.length]);
+                    // Nobody wants a descriptor here.
+                    match self.stream.receive(&mut buffer[..room], |_| false) {
+                        // Only this thread adds input, so there is still room.
+                        Ok(Received::Data { length, .. }) => {
+                            console.grant.send(&buffer[..length]);
                         }
+                        // The output continues without the other direction.
+                        Ok(Received::End) => console.is_read = false,
+                        Ok(Received::NoRoom | Received::Refused) => return Err(Closed),
                         Err(e) if is_temporary(&e) => {}
                         Err(_) => return Err(Closed),
                     }
@@ -546,11 +610,11 @@ impl Connection {
 pub(super) const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
 
 /// Sends as much as there is room for.
-fn send(socket: &OwnedFd, data: &[u8]) -> io::Result<usize> {
+fn send(stream: &Stream, data: &[u8]) -> io::Result<usize> {
     // SAFETY: the buffer is valid for the given length.
     let length = unsafe {
         libc::send(
-            socket.as_raw_fd(),
+            stream.as_fd().as_raw_fd(),
             data.as_ptr().cast(),
             data.len(),
             SEND_FLAGS,

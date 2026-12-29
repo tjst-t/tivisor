@@ -9,15 +9,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use std::{fmt, io, mem, ptr};
 
-use super::connection::{Connection, Limits, Next, SEND_FLAGS, Shared, is_temporary};
+use super::connection::{Connection, Limits, Next, ROOM_PAUSE, SEND_FLAGS, Shared, is_temporary};
 use super::console;
 use super::control::{Answered, Asking, Reply};
-use super::descriptors::{Closer, RECEIVE_FLAGS};
+use super::descriptors::Closer;
 use super::rate::Rate;
 use super::request::{self, Question};
 use super::save;
 use super::socket::BACKLOG;
 use super::status::Operator;
+use super::stream::{Closing, PEEK_FLAGS, RECEIVE_FLAGS, Stream};
 use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
 use crate::virtio::Signal;
 
@@ -64,8 +65,16 @@ fn add_transfers(allowed: &mut Allowed) {
         Argument::Is(2, libc::SO_PEERCRED as u32),
     ];
     allowed.add(libc::SYS_getsockopt, peer);
-    let flags = Argument::Is(2, RECEIVE_FLAGS as u32);
-    allowed.add(libc::SYS_recvmsg, [flags]);
+    let in_line = [
+        Argument::Is(1, libc::SOL_SOCKET as u32),
+        Argument::Is(2, libc::SO_OOBINLINE as u32),
+    ];
+    allowed.add(libc::SYS_setsockopt, in_line);
+    for flags in [RECEIVE_FLAGS, PEEK_FLAGS] {
+        allowed.add(libc::SYS_recvmsg, [Argument::Is(2, flags as u32)]);
+    }
+    let both = Argument::Is(1, libc::SHUT_RDWR as u32);
+    allowed.add(libc::SYS_shutdown, [both]);
     let without_address = [Argument::Is(3, SEND_FLAGS as u32), Argument::LongIs(4, 0)];
     allowed.add(libc::SYS_sendto, without_address);
 }
@@ -163,6 +172,7 @@ impl Server {
             Limits::DEFAULT,
             answer,
             operator,
+            Closer::new()?,
             on_failure,
         )
     }
@@ -174,6 +184,7 @@ impl Server {
         limits: Limits,
         answer: fn(&[u8], usize) -> request::Answer,
         operator: Arc<dyn Operator + Send + Sync>,
+        closer: Closer,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         // The connection can be gone when `accept4` is called.
@@ -203,7 +214,7 @@ impl Server {
             accepts: Accepts::At(now),
             shared: Shared {
                 rate: Rate::new(limits.all_requests, limits.all_requests, now),
-                closer: Closer::new()?,
+                closer,
                 limits,
                 answer,
                 events,
@@ -398,7 +409,7 @@ impl Serving {
             _ => false,
         };
         if is_gone {
-            self.clients[id] = None;
+            self.close(id);
             return;
         }
         let is_next = match client.next {
@@ -409,6 +420,10 @@ impl Serving {
             Next::Answered => false,
         };
         if !is_next {
+            return;
+        }
+        if client.connection.is_closing() {
+            self.close(id);
             return;
         }
         let step = client.connection.step(&mut self.shared, now);
@@ -434,8 +449,29 @@ impl Serving {
         });
         // At the end, because a connection that waits for an answer must not be closed.
         if !(is_open && self.ask(id)) {
-            // This also removes it from `epoll`, because nobody else has the descriptor.
-            self.clients[id] = None;
+            self.close(id);
+        }
+    }
+
+    /// Begins to close a connection, or continues that. It keeps its place until that is done, because
+    /// the number of files that other threads have to close has a limit.
+    fn close(&mut self, id: usize) {
+        let Some(client) = &mut self.clients[id] else {
+            return;
+        };
+        if !client.connection.is_closing() {
+            // Its end would be reported again and again. If this fails, that only costs time.
+            let old = mem::replace(&mut client.events, 0);
+            let file = client.connection.as_fd();
+            let _ = self.epoll.change(file, id as u64, old, 0);
+            // Nobody waits for it any more, and others can have what it had.
+            client.is_awaited = false;
+            client.is_lasting = false;
+            client.is_console = false;
+        }
+        match client.connection.close(Instant::now()) {
+            Some(next) => client.next = next,
+            None => self.clients[id] = None,
         }
     }
 
@@ -477,11 +513,13 @@ impl Serving {
             return true;
         }
         for (id, is_gone) in self.epoll.wait(Some(Duration::ZERO)) {
+            let id = id as usize;
             // Not the listener and the signal.
-            if let Some(client) = self.clients.get_mut(id as usize)
+            if let Some(Some(client)) = self.clients.get(id)
                 && is_gone
+                && client.is_lasting
             {
-                client.take_if(|client| client.is_lasting);
+                self.close(id);
             }
         }
         count(&self.clients) < MAX_LASTING
@@ -507,7 +545,7 @@ impl Serving {
                 client.connection.continue_without_reply(limits, now);
             }
             Reply::Close => {
-                self.clients[connection] = None;
+                self.close(connection);
                 return;
             }
         }
@@ -524,8 +562,11 @@ impl Serving {
         if !is_next {
             return;
         }
-        let accepts = match accept(&self.listener) {
-            Ok(socket) => {
+        // The next one could have to be closed at once, by the other thread.
+        let has_room = self.shared.closer.has_room(1);
+        let accepts = match has_room.then(|| accept(&self.listener)) {
+            None => Accepts::At(now + ROOM_PAUSE),
+            Some(Ok(socket)) => {
                 self.add(socket, now);
                 // It counts like a request. Otherwise a new connection for each one would avoid
                 // the limits.
@@ -534,10 +575,10 @@ impl Serving {
                     wait => Accepts::At(now + wait),
                 }
             }
-            Err(e) if is_temporary(&e) || e.raw_os_error() == Some(libc::ECONNABORTED) => {
+            Some(Err(e)) if is_temporary(&e) || e.raw_os_error() == Some(libc::ECONNABORTED) => {
                 Accepts::WhenConnected
             }
-            Err(_) => Accepts::At(now + PAUSE),
+            Some(Err(_)) => Accepts::At(now + PAUSE),
         };
         let events = |accepts: &Accepts| match accepts {
             Accepts::WhenConnected => libc::EPOLLIN as u32,
@@ -554,18 +595,21 @@ impl Serving {
 
     /// Begins to serve a new connection. If that is not possible or not allowed, it is closed.
     fn add(&mut self, socket: OwnedFd, now: Instant) {
-        if !peer(&socket).is_ok_and(|user| self.users.has(user)) {
-            return;
-        }
-        if let Some(free) = self.clients.iter_mut().find(|client| client.is_none()) {
+        let mut stream = Stream::new(socket, &self.shared.closer);
+        let is_allowed = peer(stream.socket()).is_ok_and(|user| self.users.has(user));
+        let free = self.clients.iter_mut().find(|client| client.is_none());
+        if let Some(free) = free.filter(|_| is_allowed) {
             *free = Some(Client {
-                connection: Connection::new(socket, &self.shared.limits, now),
+                connection: Connection::new(stream, &self.shared.limits, now),
                 next: Next::Now,
                 events: 0,
                 is_awaited: false,
                 is_lasting: false,
                 is_console: false,
             });
+        } else if stream.close() != Closing::Done {
+            // The other thread does the rest. There is room, or this would not have been accepted.
+            drop(stream);
         }
     }
 }

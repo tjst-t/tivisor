@@ -8,13 +8,14 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io, thread};
 
 use super::connection::{
-    Closed, Connection, Limits, Next, PAUSE as PART_PAUSE, SEND_FLAGS, Shared,
+    Closed, Connection, Limits, Next, PAUSE as PART_PAUSE, ROOM_PAUSE, SEND_FLAGS, Shared,
 };
-use super::descriptors::{Closer, RECEIVE_FLAGS};
+use super::descriptors::Closer;
 use super::events::Events;
 use super::rate::Rate;
 use super::request::{Answer, answer};
 use super::server::{MAX_CONNECTIONS, Server, Users, allowed, milliseconds, peer};
+use super::stream::{PEEK_FLAGS, RECEIVE_FLAGS, Stream};
 use super::{Operator, socket};
 use crate::directory::Directory;
 use crate::filter::Evaluate;
@@ -29,6 +30,7 @@ mod descriptors;
 mod events;
 mod operations;
 mod save;
+mod stream;
 mod vm;
 use descriptors::send_descriptors;
 use vm::Fake;
@@ -321,14 +323,18 @@ struct Pair {
 
 impl Pair {
     fn new() -> Self {
+        let (closer, closing) = Closer::stuck();
+        Self::with(closer, closing)
+    }
+
+    fn with(closer: Closer, closing: Receiver<OwnedFd>) -> Self {
         let (client, server) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         let now = Instant::now();
         let limits = Limits::DEFAULT;
-        let (closer, closing) = Closer::stuck();
         Self {
             client,
-            connection: Connection::new(server.into(), &limits, now),
+            connection: Connection::new(Stream::new(server.into(), &closer), &limits, now),
             shared: Shared {
                 limits,
                 rate: Rate::new(limits.all_requests, limits.all_requests, now),
@@ -343,6 +349,13 @@ impl Pair {
 
     fn step(&mut self) -> Result<Next, Closed> {
         self.connection.step(&mut self.shared, self.now)
+    }
+
+    /// Closes the connection as the server does. Returns how many files the other thread had to close
+    /// until now, with those of the requests.
+    fn close(&mut self) -> usize {
+        while self.connection.close(self.now).is_some() {}
+        self.closing.try_iter().count()
     }
 
     /// Does everything that is possible at this time, without the pause after a part of a request.
@@ -615,7 +628,7 @@ fn a_rate_allows_a_burst_and_then_has_an_order() {
     assert_eq!(waits.count(), 200);
 }
 
-/// Every descriptor is either refused by the kernel or arrives at the thread that closes them.
+/// Every descriptor arrives at the thread that closes them, some of them with the connection.
 #[test]
 fn descriptors_are_closed_and_belong_to_one_request() {
     let file = fs::File::open("/dev/null").unwrap();
@@ -631,7 +644,8 @@ fn descriptors_are_closed_and_belong_to_one_request() {
             Some(reply(UNKNOWN)),
             4,
         ),
-        ("too many", &[(&save, 5)], None, 4),
+        // The copies, and the connection with the others.
+        ("too many", &[(&save, 5)], None, 5),
         (
             "in parts",
             &[(&save[..1], 2), (&save[1..], 0)],
@@ -669,8 +683,7 @@ fn descriptors_are_closed_and_belong_to_one_request() {
         }
         assert_eq!(result.is_ok(), expected.is_some(), "{name}");
         assert_eq!(pair.received(), expected.unwrap_or_default(), "{name}");
-        drop(pair.connection);
-        assert_eq!(pair.closing.try_iter().count(), count, "{name}");
+        assert_eq!(pair.close(), count, "{name}");
     }
 
     // The kernel can return both requests with the descriptors of the second one.
@@ -678,7 +691,7 @@ fn descriptors_are_closed_and_belong_to_one_request() {
     pair.send(&save);
     pair.send_with(&save, &files[..1]);
     assert_eq!(pair.work(), Err(Closed));
-    assert_eq!(pair.closing.try_iter().count(), 1);
+    assert_eq!(pair.close(), 1);
 
     // The connection ends in the request, or the rest does not come.
     for is_late in [false, true] {
@@ -691,33 +704,13 @@ fn descriptors_are_closed_and_belong_to_one_request() {
             pair.client.shutdown(std::net::Shutdown::Both).unwrap();
         }
         assert_eq!(pair.work(), Err(Closed));
-        drop(pair.connection);
-        assert_eq!(pair.closing.try_iter().count(), 1);
+        assert_eq!(pair.close(), 1);
     }
-}
-
-#[test]
-fn nobody_can_send_descriptors_while_too_many_have_to_be_closed() {
-    let file = fs::File::open("/dev/null").unwrap();
-    let mut pair = Pair::new();
-    for _ in 0..16 {
-        pair.send_with(&terminated(UNKNOWN), &[file.as_raw_fd(); 4]);
-        pair.work().unwrap();
-    }
-    assert_eq!(pair.received(), reply(UNKNOWN).repeat(16));
-    // This one still works without any.
-    pair.send(&terminated(UNKNOWN));
-    pair.work().unwrap();
-    assert_eq!(pair.received(), reply(UNKNOWN));
-    pair.send_with(&terminated(UNKNOWN), &[file.as_raw_fd()]);
-    assert_eq!(pair.work(), Err(Closed));
-    assert_eq!(pair.closing.try_iter().count(), 64);
 }
 
 #[test]
 fn another_thread_closes_the_descriptors() {
-    let mut pair = Pair::new();
-    pair.shared.closer = Closer::new().unwrap();
+    let mut pair = Pair::with(Closer::new().unwrap(), mpsc::channel().1);
     for _ in 0..40 {
         // Not a pipe, because reading that has no time limit.
         let (reader, writer) = UnixStream::pair().unwrap();
@@ -726,7 +719,7 @@ fn another_thread_closes_the_descriptors() {
         drop(writer);
         // Otherwise there is no room for them.
         let start = Instant::now();
-        while !pair.shared.closer.has_room() {
+        while !pair.shared.closer.has_room(4) {
             assert!(start.elapsed() < TIMEOUT);
             thread::yield_now();
         }
@@ -782,6 +775,17 @@ impl Running {
         answer: fn(&[u8], usize) -> Answer,
         operator: impl Operator + Send + Sync + 'static,
     ) -> Self {
+        let closer = Closer::new().unwrap();
+        Self::with_closer(user_offset, limits, answer, operator, closer)
+    }
+
+    fn with_closer(
+        user_offset: u32,
+        limits: Limits,
+        answer: fn(&[u8], usize) -> Answer,
+        operator: impl Operator + Send + Sync + 'static,
+        closer: Closer,
+    ) -> Self {
         let directory = Directory::for_sockets();
         let path = directory.0.join("api");
         let listener = UnixListener::bind(&path).unwrap();
@@ -791,8 +795,10 @@ impl Running {
         let (sender, failure) = mpsc::channel();
         let on_failure = move || sender.send(()).unwrap();
         let operator = Arc::new(operator);
-        let server =
-            Server::start_with(listener, users, limits, answer, operator, on_failure).unwrap();
+        let server = Server::start_with(
+            listener, users, limits, answer, operator, closer, on_failure,
+        )
+        .unwrap();
         Self {
             path,
             server: Some(server),
@@ -1041,6 +1047,7 @@ fn the_thread_can_only_make_the_calls_of_a_server() {
     let allowed: Allowed = allowed(&listener, &epoll, &wake);
     let [socket, peer] = [libc::SOL_SOCKET as u64, libc::SO_PEERCRED as u64];
     let [receive, send] = [RECEIVE_FLAGS as u64, SEND_FLAGS as u64];
+    let (peek, in_line) = (PEEK_FLAGS as u64, libc::SO_OOBINLINE as u64);
     let [closed, waits_not] = [libc::SOCK_CLOEXEC as u64, libc::SOCK_NONBLOCK as u64];
     let both = closed | waits_not;
     let upper = 1 << 32;
@@ -1058,7 +1065,21 @@ fn the_thread_can_only_make_the_calls_of_a_server() {
         (libc::SYS_getsockopt, [3, socket, peer + 1, 0, 0], false),
         (libc::SYS_getsockopt, [3, socket + 1, peer, 0, 0], false),
         (libc::SYS_recvmsg, [3, 1, receive, 0, 0], true),
+        (libc::SYS_recvmsg, [3, 1, peek, 0, 0], true),
         (libc::SYS_recvmsg, [3, 1, 0, 0, 0], false),
+        (
+            libc::SYS_shutdown,
+            [3, libc::SHUT_RDWR as u64, 0, 0, 0],
+            true,
+        ),
+        // The client could still send something.
+        (
+            libc::SYS_shutdown,
+            [3, libc::SHUT_WR as u64, 0, 0, 0],
+            false,
+        ),
+        (libc::SYS_setsockopt, [3, socket, in_line, 0, 0], true),
+        (libc::SYS_setsockopt, [3, socket + 1, in_line, 0, 0], false),
         (
             libc::SYS_recvmsg,
             [3, 1, libc::MSG_DONTWAIT as u64, 0, 0],

@@ -274,7 +274,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `interrupt-timer`、`signals`、`output`、`backtraces` | どれも短い。`output` の `write` と `poll` は、受け取り側の記述子と、1 つの記述子を期限なしで待つ形に限る |
 | `virtio`、`virtio-nic`、`disk`、`nic` | 前からの一覧を使う。装置ごとにスレッドを分けたとき（#331）に、`virtio` の一覧の記述子を、その装置のものに限った（D-35）。`nic` には、復元した VM に限り `TUNSETVNETHDRSZ` を足す（#85、#243） |
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
-| `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
+| `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり。`setsockopt`（`SO_OOBINLINE` だけ）、`recvmsg` の `MSG_PEEK`、`shutdown`（両方向だけ）は、クライアントのファイルをこのスレッドで閉じないために使う（#179） |
 | `api-close`、`ram` | 共通の一覧だけ |
 | `console` | 共通の一覧に、`Allowed::add_serial_input`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）を足す。シリアルの入力をゲストに渡すだけで、ソケットには触れない |
 | `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。`tgkill` のシグナルは、SIGUSR1 と、`signals` に終了を頼む SIGUSR2 である。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |

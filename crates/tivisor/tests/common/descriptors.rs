@@ -10,6 +10,16 @@ pub fn send_descriptors(
     data: &[u8],
     descriptors: &[RawFd],
 ) -> io::Result<usize> {
+    send_with_flags(socket, data, descriptors, 0)
+}
+
+/// The same, with more flags of `sendmsg`.
+pub fn send_with_flags(
+    socket: &UnixStream,
+    data: &[u8],
+    descriptors: &[RawFd],
+    flags: libc::c_int,
+) -> io::Result<usize> {
     let size = size_of_val(descriptors) as u32;
     // SAFETY: these only calculate.
     let (space, length) = unsafe { (libc::CMSG_SPACE(size), libc::CMSG_LEN(size)) };
@@ -37,6 +47,6 @@ pub fn send_descriptors(
         }
     }
     // SAFETY: the message points to buffers with the given lengths.
-    let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &message, libc::MSG_NOSIGNAL) };
+    let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &message, libc::MSG_NOSIGNAL | flags) };
     usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }

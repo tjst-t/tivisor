@@ -655,12 +655,15 @@ fn a_client_that_only_receives_still_gets_the_output() {
 #[test]
 fn descriptors_end_the_console() {
     let file = fs::File::open("/dev/null").unwrap();
-    for (count, closed) in [(1, 1), (5, 4)] {
+    for count in [1, 5] {
         let console = unconnected();
         let mut pair = connected(&console);
         pair.send_with(b"a", &[file.as_raw_fd(); 5][..count]);
         assert_eq!(pair.work_on_console(), Err(Closed));
-        assert_eq!(pair.closing.try_iter().count(), closed);
+        // Nobody has received them.
+        assert_eq!(pair.close(), 1);
+        // The next client can have it at once.
+        assert!(console.grant(false, 0).is_ok());
     }
 }
 

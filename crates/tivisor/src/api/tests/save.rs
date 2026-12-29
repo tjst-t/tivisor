@@ -10,10 +10,11 @@ use super::*;
 use crate::api::Status;
 use crate::api::Vm;
 use crate::api::control::{Answering, Next, Reply};
-use crate::api::descriptors::{Descriptor, receive};
+use crate::api::descriptors::Descriptor;
 use crate::api::jobs::MAX_JOBS;
 use crate::api::records::KEPT;
 use crate::api::request::{Asked, Question, SAVE_TIMEOUT};
+use crate::api::stream::{Closing, Received, Stream};
 use crate::blockers::{Blocker, Code};
 use crate::devices::{NotStopped, Unfinished};
 use crate::json::Value;
@@ -50,8 +51,14 @@ fn sent_to(files: &[&File], closer: &Closer) -> Vec<Descriptor> {
     let (client, server) = UnixStream::pair().unwrap();
     let numbers: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
     send_descriptors(&client, b"a", &numbers).unwrap();
-    let received = receive(&server.into(), &mut [0], closer).unwrap();
-    received.descriptors
+    let mut stream = Stream::new(server.into(), closer);
+    let received = stream.receive(&mut [0], |_| true).unwrap();
+    // The other thread does not get the connection.
+    assert_eq!(stream.close(), Closing::Done);
+    match received {
+        Received::Data { descriptors, .. } => descriptors,
+        received => panic!("{received:?}"),
+    }
 }
 
 fn two_files() -> Vec<Descriptor> {
