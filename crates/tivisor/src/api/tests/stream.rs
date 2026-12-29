@@ -34,6 +34,20 @@ impl Probe {
     }
 }
 
+/// Nobody has them open any more. Other tests start processes, which have copies of all descriptors of this
+/// one until they execute their program. So this can take a moment, but whatever this process itself
+/// keeps stays open.
+#[track_caller]
+fn assert_closed<'a>(probes: impl IntoIterator<Item = &'a Probe>, about: &dyn std::fmt::Debug) {
+    let start = Instant::now();
+    for probe in probes {
+        while probe.is_open() {
+            assert!(start.elapsed() < TIMEOUT, "still open: {about:?}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 fn send_file(client: &UnixStream, data: &[u8]) -> io::Result<Probe> {
     let (probe, file) = Probe::new();
     send_descriptors(client, data, &[file.as_raw_fd()]).map(|_| probe)
@@ -137,7 +151,7 @@ fn whatever_was_sent_no_file_is_closed_with_the_connection() {
                 assert!(is_closed(&mut { client }), "{ways:?} {end:?}");
             }
             drop(sockets);
-            assert!(!probes.iter().any(Probe::is_open), "{ways:?} {end:?}");
+            assert_closed(&probes, &(&ways, end));
         }
     }
 }
@@ -235,7 +249,7 @@ fn only_descriptors_are_refused() {
     assert_eq!(pair.work(), Err(Closed));
     assert!(probe.is_open());
     assert_eq!(pair.close(), 1);
-    assert!(!probe.is_open());
+    assert_closed([&probe], &"");
 }
 
 /// Then nobody knows whether everything can be seen.
@@ -356,7 +370,7 @@ fn a_request_waits_until_there_is_room_for_its_files() {
             assert_eq!(pair.connection.close(pair.now), None);
             assert!(probe.is_open());
             assert_eq!(pair.closing.try_iter().count(), MAX_KEPT + 1);
-            assert!(!probe.is_open());
+            assert_closed([&probe], &"");
         }
     }
 }

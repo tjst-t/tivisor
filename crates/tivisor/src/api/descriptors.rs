@@ -32,12 +32,17 @@ pub(super) fn allowed() -> Allowed {
 
 impl Closer {
     pub(super) fn new() -> io::Result<Self> {
+        Self::with(drop)
+    }
+
+    fn with(close: impl Fn(OwnedFd) + Send + 'static) -> io::Result<Self> {
         let (queue, descriptors) = mpsc::channel::<OwnedFd>();
         let count = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&count);
         seccomp::spawn("api-close", allowed(), move || {
             for descriptor in descriptors {
-                drop(descriptor);
+                close(descriptor);
+                // Not earlier, because this one can take long.
                 counter.fetch_sub(1, Ordering::Release);
             }
         })?;
@@ -93,7 +98,62 @@ impl Drop for Descriptor {
     fn drop(&mut self) {
         if let Some(file) = self.file.take() {
             // The thread only ends early if it has a defect. Then this closes the descriptor.
-            let _ = self.closer.queue.send(file.into());
+            if self.closer.queue.send(file.into()).is_err() {
+                self.closer.count.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn file() -> OwnedFd {
+        File::open("/dev/null").unwrap().into()
+    }
+
+    #[test]
+    fn a_file_counts_until_it_is_closed() {
+        let (begins, begun) = mpsc::channel();
+        let (go_on, waits) = mpsc::channel();
+        let closer = Closer::with(move |file| {
+            begins.send(()).unwrap();
+            waits.recv().unwrap();
+            drop(file);
+        })
+        .unwrap();
+        let kept = [(); MAX_KEPT].map(|()| closer.keep(file()));
+        assert!(!closer.has_room(1));
+        drop(kept);
+        for closed in 0..MAX_KEPT {
+            begun.recv_timeout(TIMEOUT).unwrap();
+            // The one before is closed, and this one is not.
+            assert!(closer.has_room(closed));
+            assert!(!closer.has_room(closed + 1));
+            go_on.send(()).unwrap();
+        }
+        let start = Instant::now();
+        while !closer.has_room(MAX_KEPT) {
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::yield_now();
+        }
+    }
+
+    /// Otherwise there would be no room for new connections any more, although nothing is open.
+    #[test]
+    fn without_the_thread_a_file_does_not_count_for_ever() {
+        let (closer, ends) = Closer::stuck();
+        drop(ends);
+        for _ in 0..2 {
+            let kept = [(); MAX_KEPT].map(|()| closer.keep(file()));
+            assert!(!closer.has_room(1));
+            drop(kept);
+            assert!(closer.has_room(MAX_KEPT));
         }
     }
 }

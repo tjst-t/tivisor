@@ -711,7 +711,8 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
         const HINT: &str = "hint: first check the path, and whether its file system is mounted. If this VM \
 has run with an ownership record before, do not create another one: look for its record, also on the host \
 where it ran last. With another record, TiVisor cannot notice that the VM runs on another host, and two VMs \
-with the same disks destroy them. If it never had one, tivisor ownership create creates it. \"If the record \
+with the same disks destroy them. If it never had one, tivisor ownership create creates it, but \
+only while the VM is stopped, not saved, and cannot run on another host. \"If the record \
 is not found\" in docs/save-restore.md tells more";
         let id = SavedId::random().unwrap();
         let text = |case: Case| {

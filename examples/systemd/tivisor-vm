@@ -350,7 +350,8 @@ claim_rollback() {
     trap 'rm -f "$once"' EXIT
     [ "$record" = yes ] || return 0
     # Without it, TiVisor would refuse the start, and the saved VM would already have another name.
-    [ -f "$files/ownership/record" ] ||
+    # TiVisor refuses a link, and everything else that is no file.
+    { [ -f "$files/ownership/record" ] && [ ! -L "$files/ownership/record" ]; } ||
         fail "there is no ownership record in $files/ownership, so nothing was changed. First check whether its file system is mounted. If the record is really lost, \"If the record refuses a saved VM\" in docs/systemd.md tells how to go on"
     echo "TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back" >"$once" ||
         fail "$once could not be written, so nothing was changed. Correct the reason, and try it again"

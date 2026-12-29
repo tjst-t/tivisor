@@ -9,6 +9,7 @@ use tivisor_common::variables::Note;
 use super::vm::{VM, asked, at, check, decide, fields, read as read_reply, running, status, text};
 use super::*;
 use crate::api::control::Reply;
+use crate::api::descriptors::{Closer, MAX_KEPT};
 use crate::api::events::{MAX_EVENTS, MAX_SIZE};
 use crate::api::request::{Asked, Question};
 use crate::api::server::MAX_LASTING;
@@ -823,6 +824,10 @@ fn only_what_a_subscriber_gets_soon_is_waited_for() {
 /// A server whose VM has these events. The time for a subscriber that takes nothing is longer than
 /// usual, because the host can be busy.
 fn serve(events: &Events) -> Running {
+    serve_with(events, Closer::new().unwrap())
+}
+
+fn serve_with(events: &Events, closer: Closer) -> Running {
     let events = events.clone();
     let sequence = events.clone();
     let mut operator = Fake::new(move || crate::api::Status {
@@ -834,7 +839,7 @@ fn serve(events: &Events) -> Running {
         events: TIMEOUT,
         ..Limits::DEFAULT
     };
-    Running::with_operator(0, limits, answer, operator)
+    Running::with_closer(0, limits, answer, operator, closer)
 }
 
 /// The next reply of a subscriber.
@@ -933,6 +938,27 @@ fn a_subscriber_that_is_gone_makes_room_for_others() {
             leave(&client);
         }
     }
+}
+
+/// Such a connection can wait for as long as other files need to be closed. The others do not.
+#[test]
+fn a_subscriber_that_waits_for_its_end_makes_room_for_others() {
+    let (closer, files) = Closer::stuck();
+    let events = Events::default();
+    let server = serve_with(&events, closer.clone());
+    let mut other = server.connect();
+    assert_eq!(call(&mut other, INFO).unwrap(), Some(reply(INFO)));
+    let clients = [0; MAX_LASTING].map(|_| follow(&server));
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let kept = [(); MAX_KEPT].map(|()| closer.keep(file.try_clone().unwrap().into()));
+    // The connection has a file that nobody has taken, so there is no room for its end.
+    send_descriptors(&clients[0], b"more", &[file.as_raw_fd()]).unwrap();
+    leave(&clients[0]);
+    let first = call(&mut other, SUBSCRIBE).unwrap().unwrap();
+    assert_eq!(take_apart(&first).0, received([], 0));
+    // It really waits.
+    assert_eq!(files.try_iter().count(), 0);
+    drop(kept);
 }
 
 /// However many follow the events, an operator can still ask for something else.

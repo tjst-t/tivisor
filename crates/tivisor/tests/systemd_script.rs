@@ -497,7 +497,11 @@ impl Host {
                     found.push((path.clone(), String::new()));
                     add(&path, found);
                 } else {
-                    let content = fs::read(&path).unwrap_or_default();
+                    // To open a pipe would wait for a writer.
+                    let content = match kind.is_file() || kind.is_symlink() {
+                        true => fs::read(&path).unwrap_or_default(),
+                        false => Vec::new(),
+                    };
                     found.push((path, String::from_utf8_lossy(&content).into()));
                 }
             }
@@ -917,6 +921,38 @@ fn a_record_that_is_not_there() {
     let before = host.all();
     host.check("start-from-disk", 1, text);
     assert_eq!(host.all(), before);
+    // The user has to read this first, because another record would let the VM run twice.
+    let text_about_loss = "If the record is really lost, \"If the record refuses a saved VM\" in \
+                           docs/systemd.md tells how to go on";
+    host.check("start-from-disk", 1, text_about_loss);
+    // TiVisor would refuse these, after the saved VM has got another name.
+    let path = record.join("record");
+    fs::write(host.file("elsewhere"), &found).unwrap();
+    let make: [&dyn Fn(); 4] = [
+        &|| std::os::unix::fs::symlink(host.file("elsewhere"), &path).unwrap(),
+        &|| std::os::unix::fs::symlink("/nowhere", &path).unwrap(),
+        &|| fs::create_dir(&path).unwrap(),
+        &|| {
+            let made = Command::new("mkfifo").arg(&path).status().unwrap();
+            assert!(made.success());
+        },
+    ];
+    for (i, make) in make.iter().enumerate() {
+        make();
+        let before = host.all();
+        host.check("start-from-disk", 1, text);
+        assert_eq!(host.all(), before, "{i}");
+        assert!(
+            host.file("saved").exists() && !host.claims_a_rollback(),
+            "{i}"
+        );
+        if path.is_dir() {
+            fs::remove_dir(&path).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    fs::remove_file(host.file("elsewhere")).unwrap();
     fs::remove_dir(&record).unwrap();
     let before = host.all();
     host.check("start-from-disk", 1, text);

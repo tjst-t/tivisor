@@ -1404,7 +1404,9 @@ fn no_message_has_the_control_characters_of_a_path() {
     assert_eq!(code, Some(1), "{errors:?}");
     assert!(!errors.contains('\u{1b}'), "{errors:?}");
     let advice = "If there is no file record in it, perhaps its file system is not mounted. Only if you are \
-                  certain that the VM never had a record, create it in another directory\n";
+                  certain that the VM never had a record, create it in another directory. \
+                  If its record is lost, first read \"If the record is not found\" in \
+                  docs/save-restore.md\n";
     assert!(errors.ends_with(advice), "{errors:?}");
 }
 
@@ -1414,9 +1416,13 @@ fn the_help_does_not_tell_to_replace_a_missing_record() {
     let text = String::from_utf8(output.stdout).unwrap();
     let words: Vec<_> = text.split_whitespace().collect();
     let text = words.join(" ");
-    let expected = "ownership create creates it, once for each VM, while it is stopped. Never create it \
+    let expected = "ownership create creates it, once for each VM, while it is stopped and not saved. Never create it \
                     again only because it is not found: it may be on a file system that is not mounted, or \
                     on another host.";
+    assert!(text.contains(expected), "{text}");
+    // Both places say the same.
+    let expected = "Create the ownership record of a VM, for the argument --ownership of run and restore: \
+                    once for each VM, while it is stopped, not saved, and cannot run on another host.";
     assert!(text.contains(expected), "{text}");
 }
 

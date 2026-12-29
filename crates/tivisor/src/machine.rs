@@ -2749,9 +2749,9 @@ impl Machine {
             {
                 state.variables_fault = Some(VariablesFault::NotPrepared);
             }
-            // Also if that was after the end of the last call. If somebody has asked for the end, that is
-            // the reason.
-            state.ends_by_variables = state.variables_fault.is_some() && !state.end;
+            // Also if that was after the end of the last call. If somebody has asked for the end before
+            // that, this is the reason. `variables_have_failed` has seen it then.
+            state.ends_by_variables |= state.variables_fault.is_some() && !state.end;
         }
         let result = self.run_vms();
         #[cfg(test)]

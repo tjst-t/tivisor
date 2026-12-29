@@ -1,4 +1,5 @@
 use super::*;
+use crate::uefi_variables::request::AFTER_HEADER;
 
 /// Every row of the table in 3.4, and which one wins if several apply.
 #[test]
@@ -171,8 +172,36 @@ fn the_debug_output_has_no_secrets() {
     service.end();
 }
 
+/// Another vCPU changes the header just after the device has copied it. What was checked is what is sent.
+#[test]
+fn a_header_that_changes_after_its_copy_does_not_matter() {
+    let first = variable(3, &[1; 60]);
+    for later in [
+        variable(3, &[1; 5]),
+        message(VARIABLE, &[1; 70]),
+        message(VARIABLE, &[1; 3]),
+        message(POLICY, &[1; 30]),
+        message(END_OF_DXE, &[]),
+        message([9; 16], &[1; 30]),
+        [&VARIABLE[..], &[0xff; 8]].concat(),
+    ] {
+        let (setup, service) = Setup::usual();
+        let (memory, header) = (Arc::clone(&setup.memory), later[..24].to_vec());
+        AFTER_HEADER.set(Some(Box::new(move || memory.guest_write(BUFFER, &header))));
+        assert!(setup.begin(&first));
+        assert!(AFTER_HEADER.take().is_none(), "nothing has changed it");
+        assert_eq!(setup.device.wait(|| false), Waited::Done);
+        assert_eq!(setup.status(), SUCCESS);
+        let requests = setup.end(service);
+        let [Request::Guest(request)] = &requests[..] else {
+            panic!("{requests:?}");
+        };
+        assert_eq!(request.bytes(), first);
+    }
+}
+
 /// Another vCPU changes the header again and again while the device looks at it. What was checked is what
-/// is sent.
+/// is sent. This proves nothing on a host with a single CPU, where the test above still does.
 #[test]
 fn the_guest_cannot_change_a_request_after_its_check() {
     const SIZE: u32 = 100;
@@ -237,7 +266,8 @@ fn the_guest_cannot_change_a_request_after_its_check() {
     assert_eq!(setup.end(service).len(), ENOUGH);
 }
 
-/// A vCPU that sees the success also sees the whole reply.
+/// A vCPU that sees the success also sees the whole reply. This proves nothing on a host with a single
+/// CPU, because nobody looks while the reply is written.
 #[test]
 fn the_reply_comes_before_the_success() {
     let (setup, service) = Setup::new(Timeouts::USUAL, |request, _, _| {

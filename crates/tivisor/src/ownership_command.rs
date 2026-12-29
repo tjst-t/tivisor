@@ -153,7 +153,7 @@ pub const MISSING: &str = "hint: first check the path, and whether its file syst
     has run with an ownership record before, do not create another one: look for its record, also on the \
     host where it ran last. With another record, TiVisor cannot notice that the VM runs on another host, \
     and two VMs with the same disks destroy them. If it never had one, tivisor ownership create creates \
-    it. \"If the record is not found\" in docs/save-restore.md tells more";
+    it, but only while the VM is stopped, not saved, and cannot run on another host. \"If the record is not found\" in docs/save-restore.md tells more";
 
 /// In addition for a VM with `--variables-with`.
 pub const MISSING_WITH_VARIABLES: &str = "If the VM keeps its UEFI variables, \"If TiVisor refuses to start \
@@ -267,7 +267,8 @@ pub fn create(directory: &Path, variables: Option<Generation>) -> Result<(), Str
                 "{}\nhint: each VM has one record for as long as it exists. If this is the one of \
                  the VM, use it. If there is no file record in it, perhaps its file system is not \
                  mounted. Only if you are certain that the VM never had a record, create it in \
-                 another directory",
+                 another directory. If its record is lost, first read \"If the record is not \
+                 found\" in docs/save-restore.md",
                 failed(&e)
             ),
             _ => failed(&e),

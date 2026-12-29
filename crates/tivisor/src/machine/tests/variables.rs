@@ -576,8 +576,9 @@ fn the_wait_does_not_grow_with_the_vcpus() {
         // takes its time.
         drop(release);
         let resumed = guest.handle.resume(TIMEOUT);
-        let variables = guest.handle.status().variables;
-        assert_eq!(resumed, Ok(()), "{vcpus}: {variables:?}");
+        let status = guest.handle.status();
+        let reasons = (status.variables, status.error);
+        assert_eq!(resumed, Ok(()), "{vcpus}: {reasons:?}");
         // With others, the vCPU can already see the status of the next request.
         if vcpus == 1 {
             wait_until("the guest has the reply", || guest.done() == 1);
@@ -938,6 +939,37 @@ fn a_fault_is_not_why_a_vcpu_has_not_ended_before() {
         drop(blocked);
         guest.end();
     }
+}
+
+/// Somebody has asked for the end before the variables fail, so the fault is not the reason either.
+#[test]
+fn a_fault_after_the_end_was_asked_for_is_not_why_a_vcpu_has_not_ended() {
+    let guest = Options {
+        end_timeout: Some(Duration::from_secs(3)),
+        ..Options::default()
+    }
+    .start();
+    guest.assert_works();
+    guest.order(IDLE);
+    let blocked = guest.block();
+    guest.handle.end();
+    guest.cut_and_wait();
+    // Otherwise, this would be the same as the test above.
+    assert!(
+        !guest.handle.0.lock().next_vm_failed,
+        "the host is too slow"
+    );
+    let result = guest.result();
+    let Err(MachineError::NotEnded(e)) = &result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(e.variables, None);
+    let error = result.unwrap_err().to_string();
+    assert!(error.starts_with("cannot end the VM: "), "{error}");
+    assert_eq!(guest.handle.status().error, Some(error));
+    guest.assert_no_other_vm();
+    drop(blocked);
+    guest.end();
 }
 
 /// The guest can still run for a moment. A power-off then is not why the machine ends.

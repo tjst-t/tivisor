@@ -18,7 +18,8 @@ use super::rules::empty;
 use super::*;
 use crate::log::Log;
 use crate::rate::{PERIOD, Rate};
-use crate::serve::{End, serve_with};
+use crate::serve::{End, describe_error, serve_with};
+use crate::store::Damage;
 
 use super::variable_peer::{Packet, Raw, pair};
 
@@ -843,6 +844,45 @@ fn many_changes_wait_but_never_for_long() {
     vmm.finish();
     assert!(start.elapsed() < limit);
     assert_eq!(service.end().0, End::Finished);
+}
+
+/// What the user can lose depends on this: a file that cannot be read now can be good the next time, but
+/// going back removes it.
+#[test]
+fn the_advice_about_damaged_variables_is_right() {
+    let name = Name::Generation(number(1, 2), Kind::Valid);
+    let unreadable = || Damage::Unreadable("Input/output error".into());
+    let wrong = || Damage::Number(number(1, 3));
+    const NEWEST: &str = "the newest UEFI variables (FILE) are damaged: DAMAGE. Older ones are not used \
+        by themselves, because changes of the keys would get lost. ";
+    const RECORDED: &str = "the UEFI variables for the next start (FILE) are damaged: DAMAGE. If you go \
+        back to the ones before, changes of the keys may get lost. ";
+    const KEEP: &str = "Keep the store as it is";
+    for (error, about, advice) in [
+        (
+            OpenError::NewestDamaged(name, unreadable()),
+            NEWEST,
+            "Check the disk first: if it can be read again, nothing is lost",
+        ),
+        (
+            OpenError::RecordedDamaged(name, unreadable()),
+            RECORDED,
+            "Check the disk first, and start again: if it can be read then, nothing is lost. If you go \
+             back, it is removed, even if it is good",
+        ),
+        (OpenError::NewestDamaged(name, wrong()), NEWEST, KEEP),
+        (OpenError::RecordedDamaged(name, wrong()), RECORDED, KEEP),
+    ] {
+        let damage = match advice {
+            KEEP => "it belongs to the number 0000000000000001-0000000000000003",
+            _ => "it cannot be read: Input/output error",
+        };
+        let file = "0000000000000001-0000000000000002.valid";
+        let expected = about.replace("FILE", file).replace("DAMAGE", damage) + advice;
+        let why = describe_error(&error);
+        assert_eq!(why.note, expected);
+        assert_eq!(why.log, expected);
+    }
 }
 
 fn wait(client: &Client) {

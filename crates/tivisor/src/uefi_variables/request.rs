@@ -117,6 +117,13 @@ impl Place {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What another vCPU does when the next request of this thread has its header copied.
+    pub(super) static AFTER_HEADER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Copies the request from the buffer and checks the copy. The guest can change its RAM at any time, so
 /// every byte is read at most once, and nothing is read after this.
 ///
@@ -137,6 +144,10 @@ pub(super) fn read(
     memory
         .read(address, &mut header)
         .ok_or(Status::UnknownError)?;
+    #[cfg(test)]
+    if let Some(act) = AFTER_HEADER.take() {
+        act();
+    }
     let (guid, len) = header.split_at(16);
     let len = u64::from_le_bytes(len.try_into().expect("the header has 24 bytes"));
     let len = usize::try_from(len).map_err(|_| Status::WrongSize)?;

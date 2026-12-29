@@ -522,6 +522,8 @@ const CASES: &[Case] = &[
     case(("Prepare", Waits), (AtRequest, INT), 130, Same),
     case(("Prepare", Waits), (AtRequest, Terminate), 0, Same),
     // It ends after somebody has asked for the end, but before the VM could begin. The first one counts.
+    // Nothing here controls when the VMM notices it, so these only show the usual exit codes. The unit
+    // tests in `machine/tests/variables/activation.rs` have both orders, and find a wrong one.
     case(("Prepare", EndsLater), (AtRequest, TERM), 143, Same),
     case(("Prepare", EndsLater), (AtRequest, INT), 130, Same),
     case(("Prepare", EndsLater), (AtRequest, Terminate), 0, Same),

@@ -219,9 +219,9 @@ fn finish(server: &mut Server, last: Option<Generation>) -> Result<Infallible, S
 /// Why something was refused.
 pub(crate) struct Why {
     /// For the VMM, which shows it to the user.
-    note: String,
+    pub(crate) note: String,
     /// For the log. Only this one can have names that anybody can have chosen.
-    log: String,
+    pub(crate) log: String,
 }
 
 impl From<String> for Why {
@@ -259,7 +259,7 @@ fn open(store: Store, recorded: Recorded) -> Result<Opened, Why> {
 
 /// The reason, and what to look at. How to go on is only in `docs/uefi-variables.md`, because it depends
 /// on the disks, the record and the saved data, too. An older copy can be the wrong one.
-fn describe_error(error: &OpenError) -> Why {
+pub(crate) fn describe_error(error: &OpenError) -> Why {
     let advice = match error {
         OpenError::Empty => "Check the path, and whether its file system is mounted",
         OpenError::NotEmpty(_) => "Use another directory",

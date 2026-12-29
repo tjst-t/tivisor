@@ -48,8 +48,9 @@ Commands:
   terminate
            End a running VM at once, like a power cut
   ownership create DIR
-           Create the ownership record for a new VM, for the argument --ownership of run and
-           restore. With --variables GENERATION, which is experimental, it is for a VM with
+           Create the ownership record of a VM, for the argument --ownership of run and
+           restore: once for each VM, while it is stopped, not saved, and cannot run on another
+           host. With --variables GENERATION, which is experimental, it is for a VM with
            --variables-with. tivisor-variables create prints the generation.
   ownership show DIR
            Show what the record says: whether the VM was stopped, and which saved VM continues it
@@ -172,7 +173,8 @@ Arguments of run:
                       causes a warning. See the exit code 159.
   --ownership DIR     The ownership record of the VM (optional). It refuses to run the same VM
                       twice at the same time on this host, and to use the same saved VM twice.
-                      ownership create creates it, once for each VM, while it is stopped.
+                      ownership create creates it, once for each VM, while it is stopped and
+                      not saved.
                       Never create it again only because it is not found: it may be on a file
                       system that is not mounted, or on another host. Only what uses this argument
                       is protected, so give it to every run and restore of the VM. The host must

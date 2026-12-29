@@ -702,6 +702,30 @@ fn a_fault_after_the_end_was_asked_for_is_not_the_reason() {
     }
 }
 
+/// The other way round: the fault is the reason, although somebody asks for the end before the machine runs.
+#[test]
+fn a_fault_before_the_end_was_asked_for_is_the_reason() {
+    for is_prepared in [false, true] {
+        let mut waiting = None;
+        let guest = Options {
+            is_prepared,
+            ..Options::default()
+        }
+        .start_with(|machine, result| waiting = Some((machine, result)));
+        guest.cut_and_wait();
+        guest.handle.end();
+        let (mut machine, result) = waiting.unwrap();
+        thread::spawn(move || result.send(machine.run()));
+        let result = guest.result();
+        assert!(
+            matches!(result, Err(MachineError::VariablesFailed(_))),
+            "{result:?}"
+        );
+        guest.assert_has_not_run();
+        assert!(!guest.handle.has_continued());
+    }
+}
+
 /// All of it at random moments. The guest itself checks that nothing runs too early.
 #[test]
 fn random_operations_before_the_answer() {
