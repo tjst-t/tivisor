@@ -98,7 +98,7 @@ Skill `plain-it-japanese` に従う。日本の IT エンジニアがふだん�
 | `disk` | ディスク・NIC | virtio-blk、virtio-net、`--disk` と `--nic` |
 | `mem` | メモリ | ゲスト RAM、アドレスマップ、変更したページの記録 |
 | `save` | 保存・実行権 | VM の保存と復元の手順、保存データの形式、RAM のファイル、装置の状態の型、実行権の記録 |
-| `fw` | ファームウェア | UEFI のファームウェアからの起動、fw_cfg、LPC ブリッジ、SMBIOS |
+| `fw` | ファームウェア | UEFI のファームウェアからの起動、fw_cfg、LPC ブリッジ、SMBIOS、UEFI 変数の保存 |
 | `api` | 管理 API・端末 | `--api` のソケット、JSON、`tivisor status` などのコマンド、終了処理、端末の部品 |
 | `spec` | 仕様・設計 | `docs/spec/`、`docs/plan/` |
 | `base` | 開発基盤・文書 | 上のどれにも入らないもの |

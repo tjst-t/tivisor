@@ -23,10 +23,10 @@
       <div class="dayhead-date">12/28<small>2026 年・月曜日</small></div>
       <div>
         <h1>ディスクの容量不足で VM を止めて待ち、公開の準備を進めた</h1>
-        <div class="counts">main へのコミット 65、追加された機能 8、修正されたバグ 8、設計の決定 4</div>
+        <div class="counts">main へのコミット 70、追加された機能 11、修正されたバグ 8、設計の決定 4</div>
       </div>
     </div>
-    <p class="lede">ホストの空き容量がなくなったとき、ゲストにエラーを見せずに VM を止め、直してから続けられるようになった。ディスクごとの設定、開いた記述子での起動、systemd 用の操作のスクリプトも加わった。保存と復元では、案内の誤りを多く直した。最初のリリースのための文書とビルドのスクリプトを用意し、装置の直接割り当てと UEFI 変数の設計案を書いた。</p>
+    <p class="lede">ホストの空き容量がなくなったとき、ゲストにエラーを見せずに VM を止め、直してから続けられるようになった。ディスクごとの設定、開いた記述子での起動、systemd 用の操作のスクリプトも加わった。保存と復元では、案内の誤りを多く直した。最初のリリースのための文書とビルドのスクリプトを用意し、装置の直接割り当てと UEFI 変数の設計案を書き、その準備としてルートポートと共通のクレートを作った。</p>
     <div class="strata" aria-hidden="true"></div>
     <nav class="toc" aria-label="この日の内容">
       <div><h4>追加された機能</h4><ul>
@@ -36,6 +36,9 @@
         <li><a href="#f-fd">開いた記述子を受け取る起動</a></li>
         <li><a href="#f-ram">RAM の事前確保の高速化</a></li>
         <li><a href="#f-vfio">直接割り当ての部品</a></li>
+        <li><a href="#f-port">固定のルートポート</a></li>
+        <li><a href="#f-owner">実行権の記録の表示</a></li>
+        <li><a href="#f-common">共通のクレート</a></li>
         <li><a href="#f-release">公開の準備</a></li>
         <li><a href="#f-hosts">動作環境の確認</a></li>
       </ul></div>
@@ -94,8 +97,8 @@
     <p class="refs"><span class="area-tag" data-area="disk"></span><span>commit <span class="hash">bab5d73</span>、<span class="hash">f017e07</span></span><span>Backlog #294、#330</span><span>S-J8、<code>docs/spec/04-devices/06-queues.md</code> の 3.3 と 4.1</span></p>
     <dl class="why">
       <dt>引数</dt><dd><code>--disk-with OPTIONS,file=FILE</code> に、<code>read-only</code>、<code>discard</code>、<code>io-threads=N</code> をカンマで並べる。<code>--disk</code> と <code>--read-only-disk</code> は、短い書き方として残した。</dd>
-      <dt>`discard`</dt><dd>ゲストの <code>fstrim</code> で、使わなくなった領域をホストに返せる。先に領域を確保したディスクで確保を失わせないように、指定したときだけ使える。ホストが対応していなければ、<code>fstrim</code> が成功しても領域は減らないことがある。</dd>
-      <dt>`io-threads`</dt><dd>ディスクに同時に出る I/O は、スレッドの数が上限になる。8（既定）から 64 まで選べる。VM 全体では 256 まで。保存データには入らないので、復元先で変えてよい。</dd>
+      <dt><code>discard</code></dt><dd>ゲストの <code>fstrim</code> で、使わなくなった領域をホストに返せる。先に領域を確保したディスクで確保を失わせないように、指定したときだけ使える。ホストが対応していなければ、<code>fstrim</code> が成功しても領域は減らないことがある。</dd>
+      <dt><code>io-threads</code></dt><dd>ディスクに同時に出る I/O は、スレッドの数が上限になる。8（既定）から 64 まで選べる。VM 全体では 256 まで。保存データには入らないので、復元先で変えてよい。</dd>
       <dt>効果</dt><dd>ext4 のディスクに 4 KiB のランダムな読みを 128 個同時に出すと、64 本では 8 本の約 4.1 倍になった。ホストのほかの処理が動いている状態での値である。同時の数が 8 個以下のときと、連続した読み書きでは、はっきりした差はなかった。</dd>
       <dt>注意</dt><dd>遅いディスクで本数を増やすと、VM の停止が期限の 30 秒を過ぎやすくなる。</dd>
     </dl>
@@ -222,6 +225,50 @@
         <text x="380" y="116" text-anchor="middle" class="t-s">本物でも模擬でも、同じ検査のコードを通る</text>
       </svg>
     </figure>
+  </article>
+
+  <article class="entry c-pci" id="f-port">
+    <h3>PCI Express のルートポートを、起動時に固定で置く</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">3fa514c</span>、<span class="hash">78d2975</span></span><span>Backlog #317</span><span>S-E1、S-E4、S-E7、S-E8</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>装置の直接割り当てと、実行中の装置の追加には、装置を PCI Express のルートポートの下に置く必要がある。これまでは、すべての装置をバス 0 に置いていた。</dd>
+      <dt>仕組み</dt><dd><code>PciRoot::add_behind_port</code> で、ポートの下に装置を 1 つ（機能は 8 個まで）置く。構成は起動時に決まり、後から変えられない。装置の場所は <code>PciSlot</code> で表す。</dd>
+      <dt>番号と窓</dt><dd>下のバスの番号はゲストが決める。BAR は、ポートの窓と VM の窓の両方に入る場所だけで応答する。</dd>
+      <dt>I/O の停止</dt><dd>ポートと装置の両方で許したときだけ、装置は RAM を読み書きできる。ポートで止めた vCPU は、下の全機能の I/O が終わるまで待つ。</dd>
+      <dt>いまの範囲</dt><dd>ルートポートを使う引数はまだない。Windows では確かめていない。ルートポートのない VM の保存データは変わらない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 130" role="img" aria-label="バス 0 のルートポートの下に、別のバスがあり、装置が 1 つ付く">
+        <g class="pci"><rect class="tint" x="10" y="30" width="170" height="52" rx="4"/><text x="95" y="53.0" text-anchor="middle" class="t-b">バス 0</text><text x="95" y="70.0" text-anchor="middle" class="t-s">これまでの装置</text></g>
+        <path class="ln" d="M180,56 H226" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="230" y="30" width="190" height="52" rx="4"/><text x="325" y="53.0" text-anchor="middle" class="t-b">ルートポート</text><text x="325" y="70.0" text-anchor="middle" class="t-s">窓と、I/O を許すビット</text></g>
+        <path class="ln" d="M420,56 H496" marker-end="url(#ah)"/>
+        <text x="458" y="48" text-anchor="middle" class="t-s">バス 1〜</text>
+        <g class="pci"><rect class="tint" x="500" y="30" width="250" height="52" rx="4"/><text x="625" y="53.0" text-anchor="middle" class="t-b">装置（機能は 8 個まで）</text><text x="625" y="70.0" text-anchor="middle" class="t-s">4,096 バイトの設定空間</text></g>
+        <text x="325" y="108" text-anchor="middle" class="t-s">番号も窓も、ゲストが書いた値に従う</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-save" id="f-owner">
+    <h3>実行権の記録で、UEFI 変数の世代を扱う準備をし、内容を表示する</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">8c97451</span></span><span>Backlog #338</span><span>実行権の記録の仕様 4.6、5.2</span></p>
+    <dl class="why">
+      <dt>表示</dt><dd><code>tivisor ownership show DIR</code> で、記録の内容を見られる。使用中か停止か、最後の保存データの ID、所有者の番号を表示する。何も変えず、ロックも取らない。</dd>
+      <dt>変数の世代</dt><dd>UEFI 変数を保存する VM のために、停止中に変えた鍵が黙って消える起動を断る判定を加えた。この時点では、使う機種がない。</dd>
+      <dt>手順の分割</dt><dd>起動の手順を、記録を読む <code>read</code> と、判定する <code>Current::prepare</code> に分けた。途中で記録が変わったら起動しない。</dd>
+      <dt>確認</dt><dd>変数を使わない VM の判定は、変更前の関数と約 1,393 万通りの組み合わせで比べ、すべて一致した。</dd>
+    </dl>
+  </article>
+
+  <article class="entry c-vm" id="f-common">
+    <h3>2 つの実行ファイルで使う部品を、共通のクレートに移す</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">badd7b7</span>、<span class="hash">d1c328c</span></span><span>Backlog #335</span><span>隔離の設計 2.5</span></p>
+    <dl class="why">
+      <dt>理由</dt><dd>UEFI 変数を扱う <code>tivisor-variables</code> は、VMM とは別の実行ファイルにする。隔離や検査の部品を、両方で使えるようにした。</dd>
+      <dt>内容</dt><dd>seccomp のフィルター、Landlock、ケイパビリティ、SHA-256、数値の読み書きを <code>crates/tivisor-common</code> に移した。依存は <code>libc</code> だけで、動作と保存データの形式は変わらない。</dd>
+      <dt>誤りの防止</dt><dd>共通の一覧にシステムコールを足すと、VMM の全スレッドの権限が増える。気付けるように、各スレッドの一覧を固定の値と比べるテストを加えた。</dd>
+    </dl>
   </article>
 
   <article class="entry c-base" id="f-release">
@@ -569,12 +616,12 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>65 件の一覧（時刻は日本時間）</summary>
+    <summary>70 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">9d6dcf3</span><span class="time">00:04</span><span>開発の履歴を 12/27 の変更に合わせて更新（#20）</span></li>
       <li><span class="hash">f62a97e</span><span class="time">00:21</span><span>起動に失敗したときの、保存データについての誤った警告を修正（#287）</span></li>
-      <li><span class="hash">c2c743e</span><span class="time">00:30</span><span>復元の直後に電源ボタンを押すテストを修正</span></li>
       <li><span class="hash">7213560</span><span class="time">00:30</span><span>動かない VM のために実行権の記録を使わない（#287）</span></li>
+      <li><span class="hash">c2c743e</span><span class="time">00:30</span><span>復元の直後に電源ボタンを押すテストを修正</span></li>
       <li><span class="hash">c5d370c</span><span class="time">00:43</span><span><code>--api-user</code> のテストを root で実行する（#160）</span></li>
       <li><span class="hash">76bee82</span><span class="time">00:53</span><span>保存データを使えるかどうかの案内を修正（#287）</span></li>
       <li><span class="hash">4abb13d</span><span class="time">00:54</span><span>タイマーの遅れの判定を、混んだホストでも正しくする（#285）</span></li>
@@ -588,14 +635,14 @@
       <li><span class="hash">419f0d6</span><span class="time">04:50</span><span>systemd の設定例で実行権の記録を使えるようにする（#278）</span></li>
       <li><span class="hash">1cb5088</span><span class="time">06:22</span><span>ホストが書き込めないときに VM を止めて待つ（#116）</span></li>
       <li><span class="hash">d6dbcf4</span><span class="time">07:03</span><span>文書の組み替え、リリースのファイル、<code>try-ubuntu.sh</code> の保存と復元（#295）</span></li>
-      <li><span class="hash">11db3ea</span><span class="time">07:32</span><span>Linux 6.12、root、コンテナ、ブロックデバイスでの動作を確認（#171）</span></li>
       <li><span class="hash">63c0d32</span><span class="time">07:32</span><span>UUID の警告の漏れなどを修正（#225）</span></li>
+      <li><span class="hash">11db3ea</span><span class="time">07:32</span><span>Linux 6.12、root、コンテナ、ブロックデバイスでの動作を確認（#171）</span></li>
       <li><span class="hash">bab5d73</span><span class="time">07:36</span><span>ゲストがディスクの領域を返せるようにする（#294）</span></li>
       <li><span class="hash">f4d84df</span><span class="time">08:09</span><span>実行権の記録の案内で、合う保存データを特定する（#297）</span></li>
       <li><span class="hash">aa056ae</span><span class="time">08:12</span><span>リセットで失われた書き込みを、VM の終わりに知らせる（#299）</span></li>
       <li><span class="hash">e3d5bae</span><span class="time">09:29</span><span>書き込みの結果がすべて出るまで、再開の応答を待つ（#300）</span></li>
-      <li><span class="hash">58c1c33</span><span class="time">09:55</span><span>記録に断られた保存データの使い方と、起動の途中の失敗を修正（#296）</span></li>
       <li><span class="hash">3abbdba</span><span class="time">09:55</span><span>空き容量がなくて止まった VM を <code>tivisor-vm</code> で再開する（#298）</span></li>
+      <li><span class="hash">58c1c33</span><span class="time">09:55</span><span>記録に断られた保存データの使い方と、起動の途中の失敗を修正（#296）</span></li>
       <li><span class="hash">35e316e</span><span class="time">10:24</span><span>時計の記録の抜けと、広すぎる許容幅を見つける（#293）</span></li>
       <li><span class="hash">471c287</span><span class="time">11:11</span><span>復元が動かずに終わった後、合わない保存データを知らせる（#302）</span></li>
       <li><span class="hash">5a81fa6</span><span class="time">11:24</span><span>使われていない実行権の記録を知らせる（#303）</span></li>
@@ -604,8 +651,8 @@
       <li><span class="hash">f18946b</span><span class="time">12:26</span><span>入れ替えられた要求を結果として数える（#309）</span></li>
       <li><span class="hash">239781c</span><span class="time">12:32</span><span>動かずに終わったときの警告を、ディスクを戻していない場合にも正しくする（#308）</span></li>
       <li><span class="hash">e26024f</span><span class="time">13:11</span><span>コンテナの設定の組み合わせについての説明を修正（#307）</span></li>
-      <li><span class="hash">3160db9</span><span class="time">13:20</span><span>時計を進める上限のテストから、待ち時間をなくす（#304）</span></li>
       <li><span class="hash">a0cfc73</span><span class="time">13:20</span><span>シグナルを送れない環境では、VM を作る前に断る（#307）</span></li>
+      <li><span class="hash">3160db9</span><span class="time">13:20</span><span>時計を進める上限のテストから、待ち時間をなくす（#304）</span></li>
       <li><span class="hash">eb9a00c</span><span class="time">13:23</span><span>リリースの準備のレビューの指摘を修正（#311）</span></li>
       <li><span class="hash">f31c0af</span><span class="time">13:33</span><span><code>cargo doc</code> の警告を修正（#130）</span></li>
       <li><span class="hash">cf07a94</span><span class="time">13:36</span><span>仕様書の食い違いを直し、設計判断の一覧を追加（#141）</span></li>
@@ -616,17 +663,19 @@
       <li><span class="hash">f13ccd9</span><span class="time">14:23</span><span>続けて 2 つのシグナルで終わるときも案内を出す（#314）</span></li>
       <li><span class="hash">2f73407</span><span class="time">14:25</span><span>増設用の予約を、増設の機能と一緒に足すと決める（#141）</span></li>
       <li><span class="hash">92a0b9b</span><span class="time">14:53</span><span>ブロックデバイスを、再起動で変わる名前に書き戻させない</span></li>
-      <li><span class="hash">d41e2b1</span><span class="time">15:09</span><span>ブロックデバイスのコピーと書き戻しを試験する（#315）</span></li>
       <li><span class="hash">aa0c14d</span><span class="time">15:09</span><span>記録にあった前の保存データも知らせる（#315）</span></li>
+      <li><span class="hash">d41e2b1</span><span class="time">15:09</span><span>ブロックデバイスのコピーと書き戻しを試験する（#315）</span></li>
       <li><span class="hash">f3dad0a</span><span class="time">15:18</span><span>直接割り当ての仕様と設計案（#140）</span></li>
       <li><span class="hash">c918a81</span><span class="time">15:24</span><span>直接割り当ての設計に、レビューの指摘を反映（#140）</span></li>
       <li><span class="hash">d19877e</span><span class="time">15:26</span><span>直接割り当ての終了の手順と、断るリセットの方法を修正（#140）</span></li>
       <li><span class="hash">f923fa1</span><span class="time">16:26</span><span>virtio の性能の測定と、並列にする単位の提案（#139）</span></li>
+      <li><span class="hash">3fa514c</span><span class="time">16:59</span><span>装置の場所を <code>PciSlot</code> で表す（#317）</span></li>
       <li><span class="hash">f1b6035</span><span class="time">17:00</span><span>VFIO と iommufd の部品と、模擬の装置（#320）</span></li>
       <li><span class="hash">f017e07</span><span class="time">17:02</span><span>I/O 用のスレッドの数をディスクごとに選ぶ（#330）</span></li>
       <li><span class="hash">0488ce8</span><span class="time">17:03</span><span>ブロックデバイスのコピーを試験済みと記載（#315）</span></li>
-      <li><span class="hash">95a1444</span><span class="time">18:38</span><span>直接割り当ての隔離を、設定空間の仲介に頼らない形に見直す（#333）</span></li>
       <li><span class="hash">0d39251</span><span class="time">18:38</span><span>RAM の事前確保を、複数のスレッドで速くする（#319）</span></li>
+      <li><span class="hash">95a1444</span><span class="time">18:38</span><span>直接割り当ての隔離を、設定空間の仲介に頼らない形に見直す（#333）</span></li>
+      <li><span class="hash">78d2975</span><span class="time">18:41</span><span>起動時に固定で置くルートポート（#317）</span></li>
       <li><span class="hash">1d8fb81</span><span class="time">19:18</span><span>記録の案内と、ディスクの設定のレビューの指摘を修正（#332）</span></li>
       <li><span class="hash">dda66a1</span><span class="time">20:36</span><span>使い捨ての VM で、systemd 用のスクリプトのテストを動かす</span></li>
       <li><span class="hash">658600b</span><span class="time">21:03</span><span>起動した側が開いたファイルを、記述子で受け取る（#173）</span></li>
@@ -636,6 +685,9 @@
       <li><span class="hash">f9c2c5d</span><span class="time">22:08</span><span>変数の装置についてのレビューの指摘を反映（#161）</span></li>
       <li><span class="hash">161204c</span><span class="time">22:19</span><span>変数の保存、記録、復元についてのレビューの指摘を反映（#161）</span></li>
       <li><span class="hash">c836edc</span><span class="time">22:28</span><span>変数の設計案に、再確認の指摘を反映（#161）</span></li>
+      <li><span class="hash">8c97451</span><span class="time">23:01</span><span>記録で変数の世代を扱う判定と、表示のコマンド（#338）</span></li>
+      <li><span class="hash">d1c328c</span><span class="time">23:37</span><span>共通のクレートの説明（#335）</span></li>
+      <li><span class="hash">badd7b7</span><span class="time">23:37</span><span>隔離などの部品を共通のクレートに移す（#335）</span></li>
     </ol>
   </details>
 

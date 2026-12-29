@@ -65,7 +65,7 @@
   <header>
     <div class="top-head">
       <h1>いま持っている機能</h1>
-      <div class="asof">基準 2026-12-28<br>main の <span class="hash">658600b</span></div>
+      <div class="asof">基準 2026-12-29<br>main の <span class="hash">075b624</span></div>
     </div>
     <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードを読んで確認した。コマンドからは使えず、ライブラリだけにある機能も含む。</p>
 
@@ -105,7 +105,7 @@
       </article>
       <article class="feat">
         <h3>1 台を動かすコマンド</h3>
-        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT か SIGTERM を受けると、書き込めるディスクがあれば電源ボタンを押し、最大 30 秒待つ。一時停止中なら、待たずに終わる。<code>--paused</code> を付けると、再開を受けるまでゲストを動かさない。引数は仮のもの。、<a data-day="2026-12-27">2026-12-27</a></p>
+        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT か SIGTERM を受けると、書き込めるディスクがあれば電源ボタンを押し、最大 30 秒待つ。一時停止中なら、待たずに終わる。<code>--paused</code> を付けると、再開を受けるまでゲストを動かさない。引数は仮のもの。</p>
         <ul class="keys"><li><code>tivisor run</code></li><li><code>--cpus</code></li><li><code>--memory-mib</code></li><li><code>--paused</code></li></ul>
         <p class="fref">管理 API の設計案 3.2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
@@ -322,16 +322,16 @@
     <div class="feat-grid">
       <article class="feat partial">
         <h3>PCI の設定空間<span class="badge">一部</span></h3>
-        <p>I/O ポート（<code>0xCF8</code>）と MMCONFIG の両方からアクセスできる。装置はバス 0 に置く。</p>
-        <p class="rest">残り：ルートポートと、実行中の装置の追加と取り外し。</p>
-        <ul class="keys"><li><code>PciRoot</code></li><li><code>ConfigSpace</code></li><li><code>PciFunction</code></li></ul>
-        <p class="fref">S-E1、S-E2・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p>I/O ポート（<code>0xCF8</code>）と MMCONFIG の両方からアクセスできる。装置はバス 0 か、起動時に固定で置くルートポートの下に置く。</p>
+        <p class="rest">残り：ルートポートを使う引数と、実行中の装置の追加と取り外し。</p>
+        <ul class="keys"><li><code>PciRoot</code></li><li><code>ConfigSpace</code></li><li><code>add_behind_port</code></li></ul>
+        <p class="fref">S-E1、S-E2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a></p>
       </article>
       <article class="feat">
         <h3>BAR の配置</h3>
-        <p>全装置のレジスターから、BAR の配置を毎回計算する。重なりや範囲外の BAR は見えなくし、管理側に知らせる。最初の番地も割り当て、収まらなければ起動を拒否する。UEFI では、ファームウェアが割り当てなかった BAR を知らせる。</p>
+        <p>全装置のレジスターから、BAR の配置を毎回計算する。重なりや範囲外の BAR は見えなくし、管理側に知らせる。VM を動かす前に計算し、収まらなければ起動を拒否する。直接起動では最初の番地も割り当てる。UEFI では、ファームウェアが割り当てなかった BAR を知らせる。</p>
         <ul class="keys"><li><code>BarId</code></li><li><code>BarsDoNotFit</code></li><li><code>BarsNotAssigned</code></li></ul>
-        <p class="fref">S-E3〜S-E6、S-F4、D-27・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-27">2026-12-27</a></p>
+        <p class="fref">S-E3〜S-E6、S-F4、D-27・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-29">2026-12-29</a></p>
       </article>
       <article class="feat">
         <h3>I/O の完了待ち</h3>
@@ -347,9 +347,9 @@
       </article>
       <article class="feat">
         <h3>virtio-pci の共通部分</h3>
-        <p>状態の管理、キューの開始、ioeventfd による通知、リセット、故障の扱いを全装置で共有する。全装置のキューを 1 つのスレッドで処理する。</p>
+        <p>状態の管理、キューの開始、ioeventfd による通知、リセット、故障の扱いを全装置で共有する。キューは、装置ごとに 1 つのスレッドで処理する。</p>
         <ul class="keys"><li><code>VirtioPci</code></li><li><code>DeviceThread</code></li></ul>
-        <p class="fref">S-Q1〜S-Q5、D-35・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p class="fref">S-Q1〜S-Q5、D-35・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-29">2026-12-29</a></p>
       </article>
       <article class="feat">
         <h3>virtio-rng</h3>
@@ -477,10 +477,16 @@
       </article>
       <article class="feat partial">
         <h3>実行権の記録<span class="badge">一部</span></h3>
-        <p>VM が使用中か停止か、最後の状態を持つ保存データはどれかを記録し、二重の起動と二重の復元を断る。使うときだけ引数で指定する。1 台のホストの中で有効。</p>
-        <p class="rest">残り：複数のホスト用の実装、UEFI 変数と TPM の世代の管理。</p>
-        <ul class="keys"><li><code>tivisor ownership create</code></li><li><code>--ownership</code></li><li><code>--ownership-claim</code></li></ul>
-        <p class="fref">S-R4、D-20・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a></p>
+        <p>VM が使用中か停止か、最後の状態を持つ保存データはどれかを記録し、二重の起動と二重の復元を断る。UEFI 変数を保存する VM では、変数の世代も調べる。使うときだけ引数で指定する。1 台のホストの中で有効。</p>
+        <p class="rest">残り：複数のホスト用の実装、TPM の世代の管理。</p>
+        <ul class="keys"><li><code>tivisor ownership create</code></li><li><code>ownership show</code></li><li><code>--ownership</code></li><li><code>--ownership-claim</code></li></ul>
+        <p class="fref">S-R4、D-20・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a></p>
+      </article>
+      <article class="feat">
+        <h3>保存データの表示</h3>
+        <p>保存データの ID、保存した時刻、起動の方法、RAM の大きさを、復元せずに表示する。2 つのファイルが同じ保存のものかも調べる。</p>
+        <ul class="keys"><li><code>tivisor saved show</code></li></ul>
+        <p class="fref">S-R4・<a data-day="2026-12-29">2026-12-29</a></p>
       </article>
     </div>
   </section>
@@ -494,9 +500,16 @@
       <article class="feat partial">
         <h3>UEFI からの起動<span class="badge">一部</span></h3>
         <p>EDK II のファームウェアを実行し、指定した順にディスクのブートローダーを探して Linux を起動する。RAM は 256 MiB 以上が必要。</p>
-        <p class="rest">残り：UEFI 変数の保存、Secure Boot、TPM、ネットワークからの起動。</p>
+        <p class="rest">残り：Secure Boot、TPM、ネットワークからの起動。</p>
         <ul class="keys"><li><code>--firmware</code></li><li><code>BootSource::Firmware</code></li></ul>
         <p class="fref">S-F1、S-F4、S-B1・<a data-day="2026-12-26">2026-12-26</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>UEFI 変数の保存<span class="badge">一部</span></h3>
+        <p>起動の順序などの UEFI 変数を、別のプロセスが検査して保存する。このプロセスが故障したら、VM を終える。試験段階で、ソースからのビルドが必要。</p>
+        <p class="rest">残り：署名の要る変数、この VM の保存と復元、リリース用のファイルへの追加。</p>
+        <ul class="keys"><li><code>--variables-with</code></li><li><code>tivisor-variables</code></li></ul>
+        <p class="fref">UEFI 変数の処理の設計・<a data-day="2026-12-29">2026-12-29</a></p>
       </article>
       <article class="feat">
         <h3>fw_cfg</h3>
@@ -506,9 +519,9 @@
       </article>
       <article class="feat">
         <h3>ファームウェアのビルド</h3>
-        <p>バージョンを固定した公式のソースから、起動用のイメージを作る。画面は 80×25 文字に固定する。イメージはリポジトリに入れない。</p>
-        <ul class="keys"><li><code>scripts/build-firmware.sh</code></li></ul>
-        <p class="fref">UEFI の設計 4.2・<a data-day="2026-12-26">2026-12-26</a></p>
+        <p>バージョンを固定した公式のソースから、起動用のイメージを作る。画面は 80×25 文字に固定する。種類を書いたファイルも作り、VM に合わないイメージは起動前に断る。イメージはリポジトリに入れない。</p>
+        <ul class="keys"><li><code>scripts/build-firmware.sh</code></li><li><code>--firmware-info</code></li></ul>
+        <p class="fref">UEFI の設計 4.2・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-29">2026-12-29</a></p>
       </article>
       <article class="feat">
         <h3>SMBIOS</h3>
@@ -576,7 +589,7 @@
   </section>
 
   <h2 id="todo">これから</h2>
-  <p class="prose">再起動しても残る UEFI 変数、Secure Boot、TPM は未実装である。この先の順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+  <p class="prose">Secure Boot と TPM は未実装である。UEFI 変数の保存は試験段階で、その VM の保存と復元はまだできない。この先の順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
 </main>
 <script src="../assets/config.js"></script>
 <script src="../assets/page.js"></script>

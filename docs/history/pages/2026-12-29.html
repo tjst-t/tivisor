@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2026-12-29：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+</head>
+<body data-date="2026-12-29">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"/></marker>
+    <marker id="ah-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+    <marker id="ah-bug" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--bug)"/></marker>
+  </defs>
+</svg>
+<main class="page">
+
+  <header>
+    <div class="dayhead">
+      <div class="dayhead-date">12/29<small>2026 年・火曜日</small></div>
+      <div>
+        <h1>UEFI 変数を保存する VM が、試験段階で動いた</h1>
+        <div class="counts">main へのコミット 53、追加された機能 8、修正されたバグ 6</div>
+      </div>
+    </div>
+    <p class="lede">再起動しても UEFI 変数が残る VM を、試験段階として起動できるようになった。変数は VMM とは別のプロセスが検査して保存し、このプロセスが故障したら VM を止める。virtio の装置は 1 台ごとに別のスレッドで処理するようになり、忙しい装置がほかを待たせなくなった。実行権の記録を書けないときの案内など、終わり際の誤りも直した。</p>
+    <div class="strata" aria-hidden="true"></div>
+    <nav class="toc" aria-label="この日の内容">
+      <div><h4>追加された機能</h4><ul>
+        <li><a href="#f-run">UEFI 変数を保存する VM</a></li>
+        <li><a href="#f-process">変数を保存するプロセス</a></li>
+        <li><a href="#f-device">変数の装置と通信</a></li>
+        <li><a href="#f-guide">合わない組を断る案内</a></li>
+        <li><a href="#f-image">像の種類の検査</a></li>
+        <li><a href="#f-thread">装置ごとのスレッド</a></li>
+        <li><a href="#f-bars">BAR が収まるかの検査</a></li>
+        <li><a href="#f-saved">保存データの ID の表示</a></li>
+      </ul></div>
+      <div><h4>修正されたバグ</h4><ul>
+        <li><a href="#b-record">記録を書けないときの案内</a></li>
+        <li><a href="#b-order">終わりの記録より早い通知</a></li>
+        <li><a href="#b-panic">装置用スレッドの異常</a></li>
+        <li><a href="#b-last">最後の応答の取りこぼし</a></li>
+        <li><a href="#b-minor">そのほかの修正</a></li>
+        <li><a href="#b-tests">テストの見逃しと誤った失敗</a></li>
+      </ul></div>
+    </nav>
+  </header>
+
+  <h2>追加された機能</h2>
+
+  <article class="entry c-fw" id="f-run">
+    <h3>UEFI 変数を保存する VM を起動し、終える（試験段階）</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">075b624</span>、<span class="hash">59a05dd</span>、<span class="hash">026892d</span>、<span class="hash">593cad3</span>、<span class="hash">b84720a</span></span><span>Backlog #344</span><span><code>docs/uefi-variables.md</code></span><span>UEFI 変数の処理の設計 7 章</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>ファームウェアの設定や起動の順序などの UEFI 変数は、VM を起動するたびに像の初期値に戻っていた。</dd>
+      <dt>仕組み</dt><dd><code>tivisor run --variables-with socket=PATH</code>（または <code>fd=N</code>）で、別プロセスの <code>tivisor-variables</code> につなぐ。変数はこのプロセスが保存する。VMM は変数の中身を解析しない。</dd>
+      <dt>要るもの</dt><dd>変数を保存する専用の像、その <code>.info</code>、実行権の記録（<code>--ownership</code>）。<code>--isolation off</code> とは同時に使えない。</dd>
+      <dt>順序</dt><dd>変数の処理が新しい世代を準備し、実行権の記録に書き、最後に <code>Activate</code> で使い始める。<code>Activate</code> に成功と答えるまで、装置も vCPU も動かさない。頼むのはプロセスで 1 回だけで、リセットの後は頼み直さない。</dd>
+      <dt>失敗したとき</dt><dd><code>Activate</code> を頼む前の失敗は終了コード 1、頼んだ後の故障は 3 とする。相手が「何も変えていない」と答えても、VMM には確かめられないため、頼んだ後は 3 にする。</dd>
+      <dt>測定</dt><dd>試作で Linux を起動すると、1 回あたり約 430 の要求があり、保存先への書き込みは、初回が 35 回、2 回目からは 14〜15 回だった。</dd>
+      <dt>まだできないこと</dt><dd>Secure Boot の鍵の設定と、この VM の保存と復元はできない。リリース用のファイルと systemd の設定例にも入れていない。試したゲストは Linux だけである。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 190" role="img" aria-label="起動の順序。変数の処理の準備、記録の書き換え、Activate の後に、ゲストを動かす">
+        <g class="fw"><rect class="tint" x="10" y="40" width="130" height="52" rx="4"/><text x="75" y="63.0" text-anchor="middle" class="t-b">Open</text><text x="75" y="80.0" text-anchor="middle" class="t-s">保存先を調べる</text></g>
+        <path class="ln" d="M140,66 H156" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="160" y="40" width="130" height="52" rx="4"/><text x="225" y="63.0" text-anchor="middle" class="t-b">記録の判定</text><text x="225" y="80.0" text-anchor="middle" class="t-s">起動してよいか</text></g>
+        <path class="ln" d="M290,66 H306" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="310" y="40" width="130" height="52" rx="4"/><text x="375" y="63.0" text-anchor="middle" class="t-b">Prepare</text><text x="375" y="80.0" text-anchor="middle" class="t-s">新しい世代を作る</text></g>
+        <path class="ln" d="M440,66 H456" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="460" y="40" width="130" height="52" rx="4"/><text x="525" y="63.0" text-anchor="middle" class="t-b">記録を書く</text><text x="525" y="80.0" text-anchor="middle" class="t-s">「使用中」と世代</text></g>
+        <path class="ln" d="M590,66 H606" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="610" y="40" width="140" height="52" rx="4"/><text x="680" y="63.0" text-anchor="middle" class="t-b">Activate</text><text x="680" y="80.0" text-anchor="middle" class="t-s">世代を使い始める</text></g>
+        <path class="ln" d="M680,92 V124" marker-end="url(#ah)"/>
+        <g class="vcpu"><rect class="tint" x="610" y="128" width="140" height="34" rx="4"/><text x="680" y="149.5" text-anchor="middle" class="t-b">ゲストを動かす</text></g>
+        <path class="ln-soft" d="M600,24 V170"/>
+        <text x="590" y="150" text-anchor="end" class="t-s">ここまでの失敗は終了コード 1</text>
+      </svg>
+      <figcaption><code>Open</code>、<code>Prepare</code>、<code>Activate</code> は、変数の処理（<code>tivisor-variables</code>）に頼む。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-fw" id="f-process">
+    <h3>変数を検査して保存する、別のプロセスを作る</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">e2b5121</span>、<span class="hash">319593b</span>、<span class="hash">c3cf8e2</span>、<span class="hash">f9b8333</span>、<span class="hash">79600f9</span></span><span>Backlog #337、#339、#361</span><span>UEFI 変数の処理の設計 6 章、8 章</span></p>
+    <dl class="why">
+      <dt>分ける理由</dt><dd>変数はゲストが自由に送れる入力で、将来は Secure Boot の鍵も入る。VMM が乗っ取られても守れるように、解析、検査、保存を別のプロセスで行う（<a data-day="2026-12-28">前日</a>の設計）。</dd>
+      <dt>コマンド</dt><dd><code>tivisor-variables create</code> で保存先を作り、<code>serve</code> で 1 台の VM に応じる。<code>serve</code> は VM と一緒に終わる。</dd>
+      <dt>保存の形式</dt><dd>変数の全体を、世代ごとに 1 つのファイルに書く。書き終えてから名前を変えるので、途中で止まっても、直前か直後の世代が残る。</dd>
+      <dt>古い世代を断る</dt><dd>保存先で最も新しい有効な世代より古いものは、記録が指していても使わない。記録は VM のユーザーが書けるため、信用しない。</dd>
+      <dt>隔離</dt><dd>VMM の接続を受けてから、最初のメッセージを読む前に、ケイパビリティ、Landlock、seccomp で自分を制限する。制限を外す引数はない。</dd>
+      <dt>いまの範囲</dt><dd>署名の検査がまだないので、署名の要る変数への変更はすべて断る。そのような変数のある保存先も断る。</dd>
+      <dt>確認</dt><dd>強制終了、ディスクのエラー、書き換えられた記録を総当たりで試す。停電は、使い捨ての VM の中で再現する。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 170" role="img" aria-label="変数の世代を書く手順。別の名前で書き、永続化し、名前を変え、使い始める">
+        <g class="fw"><rect class="tint" x="10" y="40" width="160" height="52" rx="4"/><text x="90" y="63.0" text-anchor="middle" class="t-b">別の名前で書く</text><text x="90" y="80.0" text-anchor="middle" class="t-s">変数の全体</text></g>
+        <path class="ln" d="M170,66 H196" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="200" y="40" width="150" height="52" rx="4"/><text x="275" y="63.0" text-anchor="middle" class="t-b">fsync</text><text x="275" y="80.0" text-anchor="middle" class="t-s">内容を永続化</text></g>
+        <path class="ln" d="M350,66 H376" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="380" y="40" width="170" height="52" rx="4"/><text x="465" y="63.0" text-anchor="middle" class="t-b">.prepared</text><text x="465" y="80.0" text-anchor="middle" class="t-s">まだ使っていない世代</text></g>
+        <path class="ln" d="M550,66 H616" marker-end="url(#ah)"/>
+        <text x="583" y="58" text-anchor="middle" class="t-s">Activate</text>
+        <g class="fw"><rect class="tint" x="620" y="40" width="130" height="52" rx="4"/><text x="685" y="63.0" text-anchor="middle" class="t-b">使用中の世代</text><text x="685" y="80.0" text-anchor="middle" class="t-s">古い世代は断る</text></g>
+        <path class="ln-soft" d="M90,92 V120" marker-end="url(#ah-soft)"/>
+        <path class="ln-soft" d="M465,92 V120" marker-end="url(#ah-soft)"/>
+        <text x="90" y="140" text-anchor="middle" class="t-s">ここで止まれば、前の世代</text>
+        <text x="465" y="140" text-anchor="middle" class="t-s">記録が指していなければ、次の起動で消す</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-fw" id="f-device">
+    <h3>変数の要求をゲストから受け取り、故障したら VM を止める</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">0146ab9</span>、<span class="hash">f67a57e</span>、<span class="hash">a4e6e6b</span>、<span class="hash">3ecaaaa</span></span><span>Backlog #336、#343、#363</span><span>UEFI 変数の処理の設計 3〜5 章</span></p>
+    <dl class="why">
+      <dt>装置</dt><dd>ファームウェアは、<code>0xFEF10000</code> の装置に要求の番地を書く。VMM は要求を RAM から 1 回だけコピーし、応答は、そのとき検査した番地にだけ書く。変数を保存しない VM の構成は変わらない。</dd>
+      <dt>スレッド</dt><dd>変数の処理との接続は、スレッド <code>variables</code> だけが使う。待つのは要求した vCPU だけで、ほかの vCPU は動き続ける。</dd>
+      <dt>通信</dt><dd>VMM の側（<code>Client</code>）も変数の処理の側（<code>Server</code>）も、相手を信用しない。長さと数はメモリを確保する前に調べ、順序は両方で調べる。応答を小さく分けて送られても、期限は延びない。</dd>
+      <dt>故障</dt><dd>変数の処理が終わるか、期限までに答えなければ、VM をすぐに終え、リセットも断る。変数が守られないまま、ゲストが進まないようにするためである。</dd>
+      <dt>順序</dt><dd>故障は、待っている vCPU に伝えるより先に、VM の状態に記録する。逆にすると、その間にゲストが進み得る。</dd>
+      <dt>管理 API</dt><dd><code>tivisor status</code> に変数の状態（<code>uefi_variables</code>）、イベントに故障と遅れを足した。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 230" role="img" aria-label="要求の流れと、故障したときの順序">
+        <g class="vcpu"><rect class="tint" x="20" y="14" width="130" height="34" rx="4"/><text x="85" y="35.5" text-anchor="middle" class="t-b">vCPU</text></g>
+        <g class="fw"><rect class="tint" x="220" y="14" width="150" height="34" rx="4"/><text x="295" y="35.5" text-anchor="middle" class="t-b">variables スレッド</text></g>
+        <g class="fw"><rect class="tint" x="440" y="14" width="160" height="34" rx="4"/><text x="520" y="35.5" text-anchor="middle" class="t-b">tivisor-variables</text></g>
+        <g class="vm"><rect class="tint" x="640" y="14" width="100" height="34" rx="4"/><text x="690" y="35.5" text-anchor="middle" class="t-b">VM の状態</text></g>
+        <path class="life" d="M85,48 V215"/>
+        <path class="life" d="M295,48 V215"/>
+        <path class="life" d="M520,48 V215"/>
+        <path class="life" d="M690,48 V215"/>
+        <path class="ln" d="M85,76 H291" marker-end="url(#ah)"/>
+        <text x="190" y="70" text-anchor="middle" class="t-s">要求</text>
+        <path class="ln" d="M295,92 H516" marker-end="url(#ah)"/>
+        <text x="407" y="86" text-anchor="middle" class="t-s">検査した要求</text>
+        <path class="ln" d="M520,116 H299" marker-end="url(#ah)"/>
+        <text x="407" y="110" text-anchor="middle" class="t-s">応答</text>
+        <path class="ln" d="M295,130 H89" marker-end="url(#ah)"/>
+        <text x="190" y="124" text-anchor="middle" class="t-s">応答</text>
+        <path class="ln-bug" d="M508,150 L532,174 M532,150 L508,174"/>
+        <text x="540" y="167" text-anchor="start" class="t-s">故障</text>
+        <path class="ln-bug" d="M295,186 H686" marker-end="url(#ah-bug)"/>
+        <text x="407" y="180" text-anchor="middle" class="t-s">1. 先に故障を記録</text>
+        <path class="ln-bug" d="M295,206 H89" marker-end="url(#ah-bug)"/>
+        <text x="190" y="200" text-anchor="middle" class="t-s">2. vCPU を止める</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-save" id="f-guide">
+    <h3>ディスク、変数、記録が合わなければ断り、手順を示す</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">2df3468</span>、<span class="hash">c085ea4</span>、<span class="hash">5fe03d0</span>、<span class="hash">cd7e6d1</span></span><span>Backlog #353、#357、#364、#369</span><span>実行権の記録の仕様 4.6</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>別の VM の保存先や古いコピーを渡すと、別の VM の鍵で起動したり、停止中に変えた鍵が黙って消えたりするおそれがあった。変数を保存する機種を使えるようにする前に直した。</dd>
+      <dt>世代の表し方</dt><dd>世代を、保存先ごとの乱数の識別子、番号、ハッシュ値の 3 つで表す。識別子が記録と違えば断る。停止中に選んだ世代は、次の起動で完全に一致しなければ断る。</dd>
+      <dt>警告</dt><dd>断った理由とは別に、別の保存先、古い記録、2 つに分かれた履歴を調べて警告する（<code>ownership::evidence</code>）。先に見つかった理由が、もっと大事な事実を隠さないようにするためである。</dd>
+      <dt>手順</dt><dd>短いメッセージには操作を書かず、<code>docs/uefi-variables.md</code> の表を示す。何を戻してよいかは、利用者が条件を確かめて選ぶ。</dd>
+      <dt>確認</dt><dd>文書の手順に従う利用者の模型を作り、どの状態からでも、古いメモリを新しいディスクに重ねず、新しい鍵を警告なしに失わないことを調べる。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 150" role="img" aria-label="起動の判定。識別子、番号、選んだ世代を調べ、合わなければ警告と手順を示す">
+        <g class="fw"><rect class="tint" x="10" y="40" width="150" height="52" rx="4"/><text x="85" y="63.0" text-anchor="middle" class="t-b">保存先の世代</text><text x="85" y="80.0" text-anchor="middle" class="t-s">識別子、番号、値</text></g>
+        <path class="ln" d="M160,66 H206" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="210" y="40" width="170" height="52" rx="4"/><text x="295" y="63.0" text-anchor="middle" class="t-b">実行権の記録と比べる</text><text x="295" y="80.0" text-anchor="middle" class="t-s">選んだ世代も調べる</text></g>
+        <path class="ln" d="M380,54 H480 V34 H526" marker-end="url(#ah)"/>
+        <path class="ln-bug" d="M380,78 H480 V98 H526" marker-end="url(#ah-bug)"/>
+        <text x="500" y="26" text-anchor="middle" class="t-s">合う</text>
+        <text x="494" y="116" text-anchor="middle" class="t-s">合わない</text>
+        <g class="vcpu"><rect class="tint" x="530" y="17" width="220" height="34" rx="4"/><text x="640" y="38.5" text-anchor="middle" class="t-b">起動する</text></g>
+        <g class="bugc"><rect class="tint" x="530" y="76" width="220" height="52" rx="4"/><text x="640" y="99.0" text-anchor="middle" class="t-b">断る</text><text x="640" y="116.0" text-anchor="middle" class="t-s">警告、事実、手順の場所</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-fw" id="f-image">
+    <h3>起動できない種類の UEFI の像を、VM を作る前に断る</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">450760a</span>、<span class="hash">38c0b43</span>、<span class="hash">6b0c6ed</span>、<span class="hash">593cad3</span></span><span>Backlog #340、#344、#363</span><span>UEFI 変数の処理の設計 10.1</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd><code>scripts/build-firmware.sh variables</code> で、変数を保存する像を作れるようにした。これを変数の装置のない VM で起動すると、何も表示せずに CPU を 1 つ使い続ける。</dd>
+      <dt>仕組み</dt><dd>像と一緒に、種類、EDK II のバージョン、SHA-256 を書いた <code>.info</code> を作る。<code>tivisor run</code> は、これを読んで種類が違えば終了コード 1 で断る。場所は <code>--firmware-info</code> で指定でき、省けば像の隣を探す。</dd>
+      <dt>ないとき</dt><dd>指定していない <code>.info</code> がないか、読めないときは、これまでどおり起動する。変数を保存する VM では必須である。</dd>
+      <dt>制限</dt><dd>防ぐのは取り違えだけである。<code>.info</code> に署名はなく、改ざんは防がない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 130" role="img" aria-label="像と情報のファイルから種類を調べ、合えば起動し、違えば断る">
+        <g class="fw"><rect class="tint" x="10" y="10" width="170" height="34" rx="4"/><text x="95" y="31.5" text-anchor="middle" class="t-b">像（.fd）</text></g>
+        <g class="fw"><rect class="tint" x="10" y="56" width="170" height="34" rx="4"/><text x="95" y="77.5" text-anchor="middle" class="t-b">情報（.info）</text></g>
+        <path class="ln" d="M180,27 H226 V44 H256" marker-end="url(#ah)"/>
+        <path class="ln" d="M180,73 H226 V58 H256" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="260" y="25" width="190" height="52" rx="4"/><text x="355" y="48.0" text-anchor="middle" class="t-b">種類と SHA-256</text><text x="355" y="65.0" text-anchor="middle" class="t-s">起動の方法に合うか</text></g>
+        <path class="ln" d="M450,40 H526 V27 H556" marker-end="url(#ah)"/>
+        <path class="ln-bug" d="M450,62 H526 V77 H556" marker-end="url(#ah-bug)"/>
+        <g class="vm"><rect class="tint" x="560" y="10" width="190" height="34" rx="4"/><text x="655" y="31.5" text-anchor="middle" class="t-b">VM を作る</text></g>
+        <g class="bugc"><rect class="tint" x="560" y="60" width="190" height="34" rx="4"/><text x="655" y="81.5" text-anchor="middle" class="t-b">断る（終了コード 1）</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-pci" id="f-thread">
+    <h3>virtio の装置ごとに 1 つのスレッドでキューを処理する</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">d8be74a</span>、<span class="hash">46de21d</span>、<span class="hash">2fe144f</span>、<span class="hash">5c94342</span>、<span class="hash">e3477ca</span>、<span class="hash">98294fd</span></span><span>Backlog #331</span><span><code>docs/spec/04-devices/06-queues.md</code> の 4.2、D-35</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>全装置のキューを 1 つのスレッドで処理していた。1 台の処理が長いと、ほかのディスクや NIC も待たされた。</dd>
+      <dt>仕組み</dt><dd><code>VirtioPci</code> が装置ごとに <code>DeviceThread</code> を 1 つ作り、破棄するときに終わりを待つ。停止、リセット、保存の手順は変わらない。</dd>
+      <dt>隔離</dt><dd>使えるシステムコールも、自分の装置の記述子だけに狭めた。ディスクのスレッドは tap を使えず、NIC のスレッドは自分の tap だけを使える。</dd>
+      <dt>効果</dt><dd>NIC が 2 台の VM で、1 台が受信中のとき、もう 1 台の往復の遅延は、中央値が 405 µs から 67 µs になった。2 台の合計の速さは、中央値で約 1.3〜1.6 倍になった。</dd>
+      <dt>代わりに増えるもの</dt><dd>4 台のディスクのランダムな読みでは、1 回あたりの CPU が約 23 % 増えた。スレッドも増え、最大の構成で 581 本になる。systemd の設定例の <code>TasksMax=</code> を 600 から 1024 に上げた。</dd>
+      <dt>測定の限界</dt><dd>ほかの処理も動いているホストで測ったので、ばらつきが大きい。1 台だけの受信で 1 割程度遅くなっていないとは、言い切れない。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="変更前。全装置を 1 つのスレッドで処理する">
+        <text x="10" y="18" text-anchor="start" class="t-b">変更前</text>
+        <g class="disk"><rect class="tint" x="10" y="36" width="90" height="34" rx="4"/><text x="55" y="57.5" text-anchor="middle" class="t-b">ディスク</text></g>
+        <g class="disk"><rect class="tint" x="10" y="80" width="90" height="34" rx="4"/><text x="55" y="101.5" text-anchor="middle" class="t-b">NIC 1</text></g>
+        <g class="disk"><rect class="tint" x="10" y="124" width="90" height="34" rx="4"/><text x="55" y="145.5" text-anchor="middle" class="t-b">NIC 2</text></g>
+        <path class="ln" d="M100,53 H140 V90 H196" marker-end="url(#ah)"/>
+        <path class="ln" d="M100,97 H196" marker-end="url(#ah)"/>
+        <path class="ln" d="M100,141 H140 V104 H196" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="200" y="71" width="150" height="52" rx="4"/><text x="275" y="94.0" text-anchor="middle" class="t-b">DeviceThread</text><text x="275" y="111.0" text-anchor="middle" class="t-s">全装置で 1 本</text></g>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="変更後。装置ごとに別のスレッドで処理する">
+        <text x="10" y="18" text-anchor="start" class="t-b">変更後</text>
+        <g class="disk"><rect class="tint" x="10" y="36" width="90" height="34" rx="4"/><text x="55" y="57.5" text-anchor="middle" class="t-b">ディスク</text></g>
+        <g class="disk"><rect class="tint" x="10" y="80" width="90" height="34" rx="4"/><text x="55" y="101.5" text-anchor="middle" class="t-b">NIC 1</text></g>
+        <g class="disk"><rect class="tint" x="10" y="124" width="90" height="34" rx="4"/><text x="55" y="145.5" text-anchor="middle" class="t-b">NIC 2</text></g>
+        <path class="ln" d="M100,53 H196" marker-end="url(#ah)"/>
+        <path class="ln" d="M100,97 H196" marker-end="url(#ah)"/>
+        <path class="ln" d="M100,141 H196" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="200" y="36" width="150" height="34" rx="4"/><text x="275" y="57.5" text-anchor="middle" class="t-b">スレッド</text></g>
+        <g class="pci"><rect class="tint" x="200" y="80" width="150" height="34" rx="4"/><text x="275" y="101.5" text-anchor="middle" class="t-b">スレッド</text></g>
+        <g class="pci"><rect class="tint" x="200" y="124" width="150" height="34" rx="4"/><text x="275" y="145.5" text-anchor="middle" class="t-b">スレッド</text></g>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry c-pci" id="f-bars">
+    <h3>UEFI の VM でも、BAR が収まるかを動かす前に調べる</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">1624ace</span>、<span class="hash">714fbac</span></span><span>Backlog #318、#362</span><span>S-F4</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>BAR がアドレスの窓に入りきらなくても、VMM にはファームウェアからエラーが返らない。大きな BAR を持つ装置を直接割り当てると、起動した後で初めて、装置やディスクが使えないと分かる。</dd>
+      <dt>仕組み</dt><dd>直接起動と同じ計算（<code>bars::assign</code>）を、UEFI の VM でも装置を足した後に行う。収まらなければ <code>MachineError::Bars</code> で断る。番地を決めるのは、これまでどおりファームウェアである。</dd>
+      <dt>案内</dt><dd>足りない量と、最も多く使う装置を示す。RAM を減らせば収まるときだけ、収まる最大の RAM の量も示す。</dd>
+      <dt>修正</dt><dd>I/O ポートの BAR は、当初 60 KiB まで許していたが、ファームウェアが使う 40 KiB に合わせた。いまの製品に、I/O ポートの BAR を持つ装置はない。</dd>
+      <dt>確認</dt><dd>乱数で作った 400 通りの構成を実際に起動し、計算とファームウェアの割り当てが、すべて一致した。</dd>
+      <dt>残り</dt><dd>オプション ROM、SR-IOV、ホットプラグの予約は、計算に入れていない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 120" role="img" aria-label="装置を足した後に計算し、収まれば起動し、収まらなければ断る">
+        <g class="pci"><rect class="tint" x="10" y="30" width="150" height="52" rx="4"/><text x="85" y="53.0" text-anchor="middle" class="t-b">装置を足す</text><text x="85" y="70.0" text-anchor="middle" class="t-s">BAR の大きさが決まる</text></g>
+        <path class="ln" d="M160,56 H206" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="210" y="30" width="190" height="52" rx="4"/><text x="305" y="53.0" text-anchor="middle" class="t-b">bars::assign</text><text x="305" y="70.0" text-anchor="middle" class="t-s">窓に並べてみる</text></g>
+        <path class="ln" d="M400,44 H480 V27 H526" marker-end="url(#ah)"/>
+        <path class="ln-bug" d="M400,68 H480 V83 H526" marker-end="url(#ah-bug)"/>
+        <g class="fw"><rect class="tint" x="530" y="10" width="220" height="34" rx="4"/><text x="640" y="31.5" text-anchor="middle" class="t-b">ファームウェアが割り当てる</text></g>
+        <g class="bugc"><rect class="tint" x="530" y="66" width="220" height="34" rx="4"/><text x="640" y="87.5" text-anchor="middle" class="t-b">断る（足りない量を示す）</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-save" id="f-saved">
+    <h3>保存データの ID を、復元せずに確かめる</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">f34398a</span></span><span>Backlog #371</span><span><code>docs/save-restore.md</code></span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>保存データの ID を見る方法が <code>tivisor restore</code> しかなかった。復元は答えを待たずに VM を動かすので、ディスクに合う保存データかを先に確かめられなかった。</dd>
+      <dt>仕組み</dt><dd><code>tivisor saved show DIR</code> が、ID、保存した時刻、起動の方法、RAM の大きさを表示する。2 つのファイルが同じ保存のものかも調べる。VM、ディスク、記録には触れない。</dd>
+      <dt>使い方</dt><dd><code>tivisor ownership show</code> の <code>Last saved VM</code> と、この ID を比べる。</dd>
+      <dt>隔離</dt><dd>保存データは他人が作ったものかもしれないので、中身を読む前に、プロセスを、読むことと表示することだけに制限する。</dd>
+      <dt>制限</dt><dd>時刻は、保存したホストの時計の値である。どちらの保存が新しいかの証明にはならない。RAM の内容の変化も調べない。</dd>
+    </dl>
+  </article>
+
+  <h2>修正されたバグ</h2>
+
+  <article class="entry c-save bug" id="b-record">
+    <h3>記録を書けなかったときの案内が、消えたり 2 回出たりする</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">dd79d34</span>、<span class="hash">2df614f</span>、<span class="hash">5f0c7e6</span>、<span class="hash">0470742</span>、<span class="hash">8cabb99</span></span><span>Backlog #334、#359、#363、#368、#369</span><span>実行権の記録の仕様 5.1</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>実行権の記録を書けないまま VM が終わるとき、どの保存データがディスクに合うかの案内が、どのスレッドからも出ないことがあった。逆に、同じ警告が 2 回出ることもあった。案内を見落として合わない保存データを復元すると、ファイルシステムが壊れ得る。</dd>
+      <dt>原因</dt><dd>メインのスレッドは、書き込みに失敗すると、エラーの文で伝える前提で案内を取り下げていた。その前後に 2 回目のシグナルが届くと、シグナルのスレッドがプロセスを終えるので、エラーの文が表示されず、案内も残っていなかった。</dd>
+      <dt>修正</dt><dd>内容を決め終えるまで、終わり方を決めるロックを持つ。伝えたことも記録し、2 回目は、記録が最後にどうなったかだけを伝える。</dd>
+      <dt>記録を変えられていたとき</dt><dd>ほかの人が記録を変えたことが原因なら、保存データは案内せず、変えられたことだけを伝える。</dd>
+      <dt>再発の防止</dt><dd>書き込みの前後の 3 つの時点に別のスレッドの動作を入れ、案内が 1 回だけ出ることをテストする。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 190" role="img" aria-label="修正前。間に終わりが決まると、どちらのスレッドからも案内が出ない">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="vm"><rect class="tint" x="20" y="30" width="130" height="34" rx="4"/><text x="85" y="51.5" text-anchor="middle" class="t-b">メイン</text></g>
+        <g class="api"><rect class="tint" x="210" y="30" width="130" height="34" rx="4"/><text x="275" y="51.5" text-anchor="middle" class="t-b">signals</text></g>
+        <path class="life" d="M85,64 V154"/>
+        <path class="life" d="M275,64 V154"/>
+        <g class="bugc"><rect class="tint" x="25" y="76" width="120" height="34" rx="4"/><text x="85" y="97.5" text-anchor="middle" class="t-b">書き込みに失敗</text></g>
+        <path class="ln-bug" d="M275,128 H89" marker-end="url(#ah-bug)"/>
+        <text x="182" y="122" text-anchor="middle" class="t-s">終わりを決める</text>
+        <text x="85" y="170" text-anchor="middle" class="t-s">エラーは出ない</text>
+        <text x="275" y="170" text-anchor="middle" class="t-s">案内は取り下げ済み</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 190" role="img" aria-label="修正後。ロックの中で内容まで決め、一方が必ず案内する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="vm"><rect class="tint" x="20" y="30" width="130" height="34" rx="4"/><text x="85" y="51.5" text-anchor="middle" class="t-b">メイン</text></g>
+        <g class="api"><rect class="tint" x="210" y="30" width="130" height="34" rx="4"/><text x="275" y="51.5" text-anchor="middle" class="t-b">signals</text></g>
+        <path class="life" d="M85,64 V154"/>
+        <path class="life" d="M275,64 V154"/>
+        <g class="save"><rect class="tint" x="15" y="76" width="140" height="56" rx="4"/><text x="85" y="101.0" text-anchor="middle" class="t-b">失敗と内容を記録</text><text x="85" y="118.0" text-anchor="middle" class="t-s">ロックの中</text></g>
+        <path class="ln" d="M275,150 H89" marker-end="url(#ah)"/>
+        <text x="182" y="144" text-anchor="middle" class="t-s">終わりを決める</text>
+        <text x="85" y="172" text-anchor="middle" class="t-s">1 回だけ案内</text>
+        <text x="275" y="172" text-anchor="middle" class="t-s">案内済みと分かる</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry c-vm bug" id="b-order">
+    <h3>次の VM を作れないのに、リセットや再開を受け付ける</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">2c051f3</span>、<span class="hash">3cda215</span></span><span>Backlog #274、#355</span><span>S-L1、S-L5</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>次の VM を作れなくなったとき、短い間、API のリセットや再開に成功と答えることがあった。実際には行われない。</dd>
+      <dt>原因</dt><dd>イベントを送ってから「次の VM を作らない」と記録していた。イベントの受け手が遅いと、その間に届いた操作を、前の状態で判定した。</dd>
+      <dt>修正</dt><dd>記録を先に、イベントを後にする。I/O が終わらない、BAR を外せない、vCPU を止めるシグナルを送れない、のどの場合も同じ順序にした。リセットを断る判定には、次の VM の作成に失敗したことも含めた。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="修正前。イベントの間に届いたリセットを受け付ける">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <path class="ln-soft" d="M10,64 H350"/>
+        <g class="io"><rect class="tint" x="14" y="47" width="150" height="34" rx="4"/><text x="89" y="68.5" text-anchor="middle" class="t-b">イベントを送る</text></g>
+        <g class="vm"><rect class="tint" x="236" y="47" width="110" height="34" rx="4"/><text x="291" y="68.5" text-anchor="middle" class="t-b">終わりを記録</text></g>
+        <path class="ln-bug" d="M200,124 V68" marker-end="url(#ah-bug)"/>
+        <text x="200" y="142" text-anchor="middle" class="t-s">リセットに「受け付けた」</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="修正後。先に記録するので、リセットを断る">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <path class="ln-soft" d="M10,64 H350"/>
+        <g class="vm"><rect class="tint" x="14" y="47" width="110" height="34" rx="4"/><text x="69" y="68.5" text-anchor="middle" class="t-b">終わりを記録</text></g>
+        <g class="io"><rect class="tint" x="160" y="47" width="150" height="34" rx="4"/><text x="235" y="68.5" text-anchor="middle" class="t-b">イベントを送る</text></g>
+        <path class="ln" d="M142,124 V68" marker-end="url(#ah)"/>
+        <text x="142" y="142" text-anchor="middle" class="t-s">リセットを断る</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry c-pci bug" id="b-panic">
+    <h3>装置用スレッドがパニックすると、停止とリセットが終わらない</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">6980abe</span></span><span>Backlog #331</span><span><code>crates/tivisor/src/virtio/pci.rs</code></span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>キューや割り込みの処理の中でパニックが起きると、装置用スレッドが黙って終わった。VM の停止は期限まで待って失敗し、装置のリセットは終わらなかった。</dd>
+      <dt>原因</dt><dd>停止やリセットの完了を知らせるのも、同じスレッドだった。</dd>
+      <dt>修正</dt><dd>パニックを受け止めて、その装置だけの故障として知らせる。スレッドは続け、待っている停止とリセットを終わらせる。リセットの途中だったときは、VM をリセットするまで故障のままにする。</dd>
+      <dt>再発の防止</dt><dd>次のリセットでパニックさせるテスト用の指定を足し、停止とリセットが終わることを確かめる。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。スレッドが終わり、停止が待ち続ける">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="bugc"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75" y="67.0" text-anchor="middle" class="t-b">パニック</text><text x="75" y="84.0" text-anchor="middle" class="t-s">スレッドが終わる</text></g>
+        <path class="ln-bug" d="M140,70 H206" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="210" y="44" width="140" height="52" rx="4"/><text x="280" y="67.0" text-anchor="middle" class="t-b">停止、リセット</text><text x="280" y="84.0" text-anchor="middle" class="t-s">完了が来ない</text></g>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。故障として知らせ、停止を終わらせる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="pci"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75" y="67.0" text-anchor="middle" class="t-b">パニック</text><text x="75" y="84.0" text-anchor="middle" class="t-s">受け止めて続ける</text></g>
+        <path class="ln" d="M140,70 H206" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="210" y="44" width="140" height="52" rx="4"/><text x="280" y="67.0" text-anchor="middle" class="t-b">停止、リセット</text><text x="280" y="84.0" text-anchor="middle" class="t-s">完了を知らせる</text></g>
+        <path class="ln-soft" d="M75,96 V116" marker-end="url(#ah-soft)"/>
+        <text x="75" y="134" text-anchor="middle" class="t-s">その装置の故障を通知</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry c-fw bug" id="b-last">
+    <h3>相手がすぐに終わると、最後の応答を捨てる</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">38e91e7</span></span><span>Backlog #370</span><span>UEFI 変数の処理の設計 3 章</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>変数の処理が断った理由や、<code>Finish</code> の成功が、VMM に届かないことがあった。すべてのテストの実行で、1 回失敗して見つかった。</dd>
+      <dt>原因</dt><dd>相手が最後のメッセージを送ってすぐ終わると、接続の終わりが見えた時点で、まだ読んでいないメッセージが残っていることがある。VMM は、終わりだけを見て捨てていた。</dd>
+      <dt>修正</dt><dd>接続の終わりが見えたら、もう一度だけ受信する。終わった後にメッセージは増えないので、残っていれば必ず見つかる。期限は延ばさない。変数の処理が受け取る側も同じにした。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 170" role="img" aria-label="相手が応答を送って終わる。VMM は接続の終わりを見た後、もう一度受信して応答を得る">
+        <g class="fw"><rect class="tint" x="60" y="14" width="200" height="34" rx="4"/><text x="160" y="35.5" text-anchor="middle" class="t-b">tivisor-variables</text></g>
+        <g class="vm"><rect class="tint" x="500" y="14" width="200" height="34" rx="4"/><text x="600" y="35.5" text-anchor="middle" class="t-b">VMM</text></g>
+        <path class="life" d="M160,48 V160"/>
+        <path class="life" d="M600,48 V160"/>
+        <path class="ln" d="M160,72 H596" marker-end="url(#ah)"/>
+        <text x="380" y="66" text-anchor="middle" class="t-s">最後の応答</text>
+        <path class="ln-soft" d="M160,98 H596" marker-end="url(#ah-soft)"/>
+        <text x="380" y="92" text-anchor="middle" class="t-s">接続の終わり</text>
+        <text x="610" y="102" text-anchor="start" class="t-s">終わりを見る</text>
+        <text x="610" y="136" text-anchor="start" class="t-s">もう一度受信する</text>
+        <path class="ln" d="M600,112 V128" marker-end="url(#ah)"/>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry bug c-base" id="b-minor">
+    <h3>そのほかの修正</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">2221473</span>、<span class="hash">6b0c6ed</span>、<span class="hash">f67a57e</span>、<span class="hash">0470742</span>、<span class="hash">026892d</span>、<span class="hash">6980abe</span></span><span>Backlog #350、#363、#368、#344、#331</span></p>
+    <dl class="why">
+      <dt>MTU の案内</dt><dd>tap を記述子で受け取った VM の復元で、MTU が違うときは、tap ではなく <code>--nic-with</code> の <code>mtu=</code> を直すように案内する。前の案内に従っても、断られ続けた。</dd>
+      <dt>像の情報</dt><dd><code>.info</code> の末尾に余分な改行があると、<code>scripts/build-firmware.sh</code> は正しいとみなし、TiVisor は断った。バイト列のまま比べ、違えば作り直す。</dd>
+      <dt>変数の処理との通信</dt><dd>記述子の付いたメッセージで期限を超えて待たないように、使えるカーネルでは、記述子の受け取りを断る。世代が前より古くなる応答も断る。</dd>
+      <dt>知らせの文</dt><dd><code>Activate</code> の応答と VM の終わりが重なると、変数の処理からの知らせが消えることがあった。伝えるまで残し、1 回だけ出す。</dd>
+      <dt>NIC の登録</dt><dd>NIC の装置を作れなかったら、VM への登録を消す。残っていると、同じ NIC を足し直せなかった。</dd>
+    </dl>
+  </article>
+
+  <article class="entry bug c-base" id="b-tests">
+    <h3>テストの見逃しと、環境の違いによる失敗を直す</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">71854a8</span>、<span class="hash">be41d8a</span>、<span class="hash">77dc3dd</span>、<span class="hash">f94685b</span>、<span class="hash">5f6f3a5</span>、<span class="hash">3f4e9c7</span>、<span class="hash">29018b5</span>、<span class="hash">4b8ab14</span>、<span class="hash">47ef6b4</span>、<span class="hash">236d3cd</span>、<span class="hash">e8fddcc</span>、<span class="hash">714fbac</span>、<span class="hash">023e872</span></span><span>Backlog #335、#351、#352、#354、#356、#358、#362、#363</span></p>
+    <dl class="why">
+      <dt>一覧の比較の漏れ</dt><dd>スレッドごとのシステムコールの一覧を固定の値と比べるテストに、比べていないスレッドがあった。すべてのスレッドを比べ、比較を消したときも失敗するようにした。</dd>
+      <dt>割り込みの途中の保存</dt><dd>Linux の保存と復元のテストは、電源ボタンの割り込みの途中を一度も捉えなくても成功していた。1 回おきに一時停止してから保存し、1 回以上捉えることを条件に加えた。</dd>
+      <dt>装置を外すテスト</dt><dd>ドライバーを外した後に、先に送った割り込みが vCPU に残っていて、まれに失敗した。割り込みを受け取る vCPU の上で外す。リセットの後に余分に送る誤りは、別のテストで見つける。</dd>
+      <dt>終わらないテスト</dt><dd>検査が失敗すると、残ったスレッドを待ち続けるテストがあった。失敗しても終わるように、6 つのテストを直した。</dd>
+      <dt>遅いホスト</dt><dd>決まった時間だけ待っていたテストを、条件が整うのを待つ形にした。カーネルを替えて行うテストでは、VM の中にソースとループバックがないための失敗を直した。</dd>
+    </dl>
+  </article>
+
+  <h2>この日のコミット</h2>
+  <details class="commits">
+    <summary>53 件の一覧（時刻は日本時間）</summary>
+    <ol>
+      <li><span class="hash">d2f069f</span><span class="time">00:01</span><span>開発の履歴を 12/28 の変更に合わせて更新（#20）</span></li>
+      <li><span class="hash">71854a8</span><span class="time">00:38</span><span>スレッドの一覧をすべて固定の値と比べる（#335）</span></li>
+      <li><span class="hash">2221473</span><span class="time">01:02</span><span>記述子での起動と RAM の確保の、案内とテストを補う（#350）</span></li>
+      <li><span class="hash">79600f9</span><span class="time">01:10</span><span>変数の設計に、記録の側で終わった範囲を記載（#338）</span></li>
+      <li><span class="hash">2c051f3</span><span class="time">01:20</span><span>前の VM の vCPU が終わらないとき、再開を成功にしない（#274）</span></li>
+      <li><span class="hash">77dc3dd</span><span class="time">01:29</span><span>メインのパニックを確かめるテストで、終わりを逃さない（#351）</span></li>
+      <li><span class="hash">be41d8a</span><span class="time">01:33</span><span>スレッドの一覧を比べていないことを、テストで見つける（#354）</span></li>
+      <li><span class="hash">2df3468</span><span class="time">02:34</span><span>変数の保存先に識別子を付け、合わない起動を断る（#353）</span></li>
+      <li><span class="hash">f94685b</span><span class="time">03:01</span><span>装置を外すテストを、割り込みを受ける vCPU の上で行う（#352）</span></li>
+      <li><span class="hash">3cda215</span><span class="time">03:45</span><span>次の VM を作らないと決めたら、通知より先に記録する（#355）</span></li>
+      <li><span class="hash">e2b5121</span><span class="time">04:25</span><span>世代の型とファイルの部品を、共通のクレートに移す（#337）</span></li>
+      <li><span class="hash">dd79d34</span><span class="time">04:37</span><span>記録に書けなくても、保存データの案内を必ず 1 回出す（#334）</span></li>
+      <li><span class="hash">5f6f3a5</span><span class="time">05:05</span><span>ルートポートのテストを補い、キューの数を検査する（#356）</span></li>
+      <li><span class="hash">319593b</span><span class="time">05:53</span><span>UEFI 変数の保存先（#337）</span></li>
+      <li><span class="hash">1624ace</span><span class="time">06:25</span><span>UEFI の VM でも、BAR が収まるかを動かす前に調べる（#318）</span></li>
+      <li><span class="hash">3f4e9c7</span><span class="time">06:58</span><span>Linux の保存と復元のテストで、割り込みの途中を必ず捉える（#358）</span></li>
+      <li><span class="hash">2df614f</span><span class="time">07:19</span><span>遅れて記録を書けたとき、案内を繰り返さない（#359）</span></li>
+      <li><span class="hash">0146ab9</span><span class="time">08:04</span><span>VMM と変数の処理の通信形式と、テスト用の相手（#336）</span></li>
+      <li><span class="hash">c085ea4</span><span class="time">08:09</span><span>断ったときの次の操作を示し、選んだ世代を使い回さない（#357）</span></li>
+      <li><span class="hash">450760a</span><span class="time">08:52</span><span>変数を保存する像と、像の種類を調べる部品（#340）</span></li>
+      <li><span class="hash">c3cf8e2</span><span class="time">09:43</span><span>親を読めない場所でも保存先を作り、読めない世代を残す（#361）</span></li>
+      <li><span class="hash">a4e6e6b</span><span class="time">10:13</span><span>UEFI 変数の装置と、担当のスレッド（#343）</span></li>
+      <li><span class="hash">29018b5</span><span class="time">10:56</span><span>ホストの速さで失敗する、変数のテストを修正（#363）</span></li>
+      <li><span class="hash">f67a57e</span><span class="time">11:02</span><span>記述子による待ちを防ぎ、誤った最後の世代を断る（#363）</span></li>
+      <li><span class="hash">5f0c7e6</span><span class="time">11:02</span><span>警告の後に、記録がどうなったかを伝える（#363）</span></li>
+      <li><span class="hash">6b0c6ed</span><span class="time">11:02</span><span>像の情報が 1 バイトでも違えば作り直す（#363）</span></li>
+      <li><span class="hash">f9b8333</span><span class="time">11:27</span><span>変数の処理の本体を、署名の要らない変数まで作る（#339）</span></li>
+      <li><span class="hash">3ecaaaa</span><span class="time">11:47</span><span>変数の装置を VM につなぎ、故障したら VM を止める（#343）</span></li>
+      <li><span class="hash">5fe03d0</span><span class="time">12:03</span><span>復元を断った案内で、VM を先に起動させない（#364）</span></li>
+      <li><span class="hash">47ef6b4</span><span class="time">12:03</span><span>ルートポートのテストで、書き換えの途中の値を比べない（#363）</span></li>
+      <li><span class="hash">d8be74a</span><span class="time">13:06</span><span>装置用スレッドを、装置の関数が作る形にする（#331）</span></li>
+      <li><span class="hash">46de21d</span><span class="time">13:28</span><span>装置ごとに 1 つのスレッドでキューを処理する（#331）</span></li>
+      <li><span class="hash">236d3cd</span><span class="time">13:34</span><span>テスト用の VM でループバックを使えるようにする（#363）</span></li>
+      <li><span class="hash">2fe144f</span><span class="time">14:08</span><span>忙しい装置の隣の遅延と、NIC 2 台を測る（#331）</span></li>
+      <li><span class="hash">4b8ab14</span><span class="time">14:08</span><span>カーネルを替えたテストの、環境の違いによる失敗を修正</span></li>
+      <li><span class="hash">5c94342</span><span class="time">14:22</span><span>装置ごとのスレッドの設計、測定、必要な数を記載（#331）</span></li>
+      <li><span class="hash">e3477ca</span><span class="time">14:38</span><span>tap の測定で、負荷を 1 つだけ選べるようにする（#331）</span></li>
+      <li><span class="hash">e8fddcc</span><span class="time">15:24</span><span>変数の要求が登録されてから、テストを進める（#363）</span></li>
+      <li><span class="hash">98294fd</span><span class="time">15:43</span><span>装置のスレッドのテストと測定結果を追加（#331）</span></li>
+      <li><span class="hash">59a05dd</span><span class="time">15:44</span><span>ゲストを動かす直前に、変数の世代を使い始めるよう頼む（#344）</span></li>
+      <li><span class="hash">b84720a</span><span class="time">16:24</span><span>実際の像が送る変数の要求の測定結果（#344）</span></li>
+      <li><span class="hash">0470742</span><span class="time">17:25</span><span>警告の後に記録の状態を伝え、世代の後戻りを断る（#368）</span></li>
+      <li><span class="hash">026892d</span><span class="time">17:47</span><span>変数の処理からの知らせを、VM の終わりと重なっても伝える（#344）</span></li>
+      <li><span class="hash">cd7e6d1</span><span class="time">18:21</span><span>断った理由と別に、合わない証拠を警告する（#369）</span></li>
+      <li><span class="hash">38c0b43</span><span class="time">18:24</span><span>起動できない種類の像を、VM を作る前に断る（#344）</span></li>
+      <li><span class="hash">023e872</span><span class="time">18:42</span><span>RAM の準備の後にシグナルが届いた回を、失敗にしない</span></li>
+      <li><span class="hash">8cabb99</span><span class="time">18:43</span><span>終わりが決まった後でも、記録が変えられたことを伝える（#369）</span></li>
+      <li><span class="hash">38e91e7</span><span class="time">19:26</span><span>応答の直後に相手が終わっても、最後の応答を受け取る（#370）</span></li>
+      <li><span class="hash">714fbac</span><span class="time">20:45</span><span>I/O ポートの BAR の上限を直し、復元のテストを補う（#362）</span></li>
+      <li><span class="hash">075b624</span><span class="time">21:16</span><span>UEFI 変数を保存する VM の起動と終了（#344）</span></li>
+      <li><span class="hash">593cad3</span><span class="time">21:16</span><span>像がリンクのときも種類を調べ、待つ間も知らせを出す（#344）</span></li>
+      <li><span class="hash">6980abe</span><span class="time">21:46</span><span>装置用スレッドの誤りを、その装置だけの故障にする（#331）</span></li>
+      <li><span class="hash">f34398a</span><span class="time">22:27</span><span>保存データを復元せずに確かめるコマンド（#371）</span></li>
+    </ol>
+  </details>
+
+  <nav class="pager" aria-label="前後の日"></nav>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/days.js"></script>
+<script src="../assets/page.js"></script>
+</body>
+</html>

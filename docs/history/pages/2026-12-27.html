@@ -332,10 +332,10 @@
     <h3>停止したままの起動と、管理するプログラムのための引数</h3>
     <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">7f91e97</span>、<span class="hash">9b3a7e5</span></span><span>Backlog #160</span><span>VMM のソケットの設計 3 章、10.1</span></p>
     <dl class="why">
-      <dt>`--paused`</dt><dd>VM を用意し、<code>tivisor resume</code> を受けるまでゲストの命令を 1 つも実行しない。その間に、vCPU のスレッドを使う CPU を決めるなどの準備ができる。<code>tivisor restore</code> でも使える。</dd>
-      <dt>`--failure-timeout`</dt><dd>異常で止まった VM を、指定した秒数だけ残す。その間に状態を調べて、リセットか終了を選べる。上限は 7 日。シグナルを受ければ、すぐに終わる。</dd>
-      <dt>`--api-fd`</dt><dd>起動した側が作った、待ち受け中のソケットを引き継ぐ。前のプロセス宛ての要求が次の VM に届かないように、ほとんどの要求で、相手のプロセスの ID（<code>instance</code>）を必須にする。</dd>
-      <dt>`--api-user`</dt><dd>もう 1 人のユーザーに接続を許す。そのユーザーは、VM に対してすべての操作ができる。</dd>
+      <dt><code>--paused</code></dt><dd>VM を用意し、<code>tivisor resume</code> を受けるまでゲストの命令を 1 つも実行しない。その間に、vCPU のスレッドを使う CPU を決めるなどの準備ができる。<code>tivisor restore</code> でも使える。</dd>
+      <dt><code>--failure-timeout</code></dt><dd>異常で止まった VM を、指定した秒数だけ残す。その間に状態を調べて、リセットか終了を選べる。上限は 7 日。シグナルを受ければ、すぐに終わる。</dd>
+      <dt><code>--api-fd</code></dt><dd>起動した側が作った、待ち受け中のソケットを引き継ぐ。前のプロセス宛ての要求が次の VM に届かないように、ほとんどの要求で、相手のプロセスの ID（<code>instance</code>）を必須にする。</dd>
+      <dt><code>--api-user</code></dt><dd>もう 1 人のユーザーに接続を許す。そのユーザーは、VM に対してすべての操作ができる。</dd>
       <dt>実行権の記録</dt><dd>復元で「使用中」と書くのは、VM を動かすと決まった後にする。<code>restore --paused</code> で待っている間に終えても、同じ保存データをもう一度使える。</dd>
     </dl>
     <figure>
