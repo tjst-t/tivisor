@@ -913,8 +913,11 @@ fn a_repeated_stop_waits_only_for_unfinished_io() {
         let _end = EndIo(machine);
         let stops = [SECOND, port(COMMAND)].map(|place| {
             let stop = scope.spawn(move || machine.write(place, 0));
-            // Its answer comes last.
-            wait_until(|| machine.read(place) & BUS_MASTER == 0);
+            // Its answer comes last. This reads in one way only: between two, the other thread can write.
+            wait_until(|| {
+                let value = u32::from_le_bytes(machine.read_memory(mmconfig_address(place)));
+                value & BUS_MASTER == 0
+            });
             stop
         });
         wait_until(|| !second.io.lock().unwrap().is_empty());
