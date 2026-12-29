@@ -46,7 +46,35 @@ pub(super) fn describe(
             record.map(Record::contents),
             source,
         ),
-        None => without_variables(refusal, request),
+        None => match record.and_then(|r| r.contents().generations.variables.as_ref()) {
+            Some(recorded) => without_connection(refusal, request, recorded),
+            None => without_variables(refusal, request),
+        },
+    }
+}
+
+/// The record is that of a VM with variables, but the command is that of one without. The steps for the
+/// others are wrong here: some of them turn the protection off or give a saved VM up.
+fn without_connection(refusal: &Refusal, request: &StartRequest, recorded: &Generation) -> String {
+    let headline = headline(refusal);
+    let hint = if request.restored.is_some() {
+        "tivisor restore cannot restore a VM that keeps its UEFI variables. If this VM does not keep any, \
+         this is the ownership record of another VM"
+    } else {
+        "the command has no --variables-with. If this VM keeps its UEFI variables, start it with this \
+         argument, its own store and the image of the firmware for it. If it does not keep any, this is \
+         the ownership record of another VM"
+    };
+    format!(
+        "{headline}\nownership record: it is of a VM that keeps its UEFI variables, {recorded}\n\
+         hint: {hint}. Do not try another --ownership-claim because of this message. {STEPS}"
+    )
+}
+
+fn headline(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::NotOwner(_) => OTHER_HOST.into(),
+        _ => refusal.to_string(),
     }
 }
 
@@ -78,11 +106,7 @@ fn with_variables(
     record: Option<&Contents>,
     source: &str,
 ) -> String {
-    let headline = match refusal {
-        Refusal::NotOwner(_) => OTHER_HOST.into(),
-        _ => refusal.to_string(),
-    };
-    let mut lines = vec![headline];
+    let mut lines = vec![headline(refusal)];
     if let Some(record) = record {
         let all = evidence(record, request);
         lines.extend(
@@ -641,6 +665,15 @@ mod tests {
             Case::without_variables("without variables, nothing to discard", DiscardsSaved),
             Case::without_variables("without variables, another host", Continues)
                 .record(|contents| contents.owner.host = HostId::new(b"other").unwrap()),
+            Case::without_variables("without the connection", Continues)
+                .record(|contents| contents.generations.variables = some(5, 16)),
+            Case::without_variables("without the connection, a saved VM", Continues)
+                .record(|contents| contents.generations.variables = some(5, 16))
+                .record(saved),
+            Case::without_variables("without the connection, restore", Continues)
+                .record(|contents| contents.generations.variables = some(5, 16))
+                .record(saved)
+                .restores(id, None),
         ]
     }
 
@@ -931,9 +964,10 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
     }
 
     /// [`Opened::prepare`](super::super::Opened::prepare) never tells a store, whatever is in the
-    /// record.
+    /// record. If the record has variables, the argument is missing or the record is a wrong one, and none
+    /// of the steps for other VMs may be there. Such a start is always refused.
     #[test]
-    fn a_vm_without_a_store_gets_no_hint_about_uefi_variables() {
+    fn a_vm_without_a_store_only_gets_a_hint_about_uefi_variables_if_its_record_has_some() {
         let id = SavedId::random().unwrap();
         let generations = [
             None,
@@ -951,13 +985,29 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
             (Usage::Stopped, None),
             (Usage::Stopped, Some(id)),
         ];
-        let mut refused = 0;
+        let mut refused = [0; 2];
         let mut check = |case: Case| {
             let record = Record::new(case.record.clone()).unwrap();
+            let has_variables = case.record.generations.variables.is_some();
             if decide(Some(&record), &case.request).is_ok() {
+                assert!(!has_variables, "{case:?}");
                 return;
             }
             let text = case.text();
+            refused[usize::from(has_variables)] += 1;
+            if has_variables {
+                assert!(text.contains("keeps its UEFI variables"), "{text}");
+                assert!(text.contains("docs/uefi-variables.md"), "{text}");
+                assert_eq!(
+                    text.contains("has no --variables-with"),
+                    case.request.restored.is_none(),
+                    "{text}"
+                );
+                for word in ["rolled-back", "use tivisor restore", "ownership create"] {
+                    assert!(!text.contains(word), "{word}: {text}");
+                }
+                return;
+            }
             for word in [
                 "tivisor-variables",
                 "set-variables",
@@ -968,7 +1018,6 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
             ] {
                 assert!(!text.contains(word), "{text}");
             }
-            refused += 1;
         };
         for variables in &generations {
             for tpm in &generations {
@@ -1003,6 +1052,6 @@ hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the ste
                 }
             }
         }
-        assert!(refused > 100, "{refused}");
+        assert!(refused.iter().all(|count| *count > 50), "{refused:?}");
     }
 }

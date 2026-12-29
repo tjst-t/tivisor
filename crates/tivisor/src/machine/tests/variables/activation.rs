@@ -681,6 +681,27 @@ fn a_machine_that_ends_before_that_needs_no_generation() {
     }
 }
 
+/// The other process ends after somebody has asked for the end, and before the machine runs. The first
+/// one is the reason.
+#[test]
+fn a_fault_after_the_end_was_asked_for_is_not_the_reason() {
+    for is_prepared in [false, true] {
+        let mut waiting = None;
+        let guest = Options {
+            is_prepared,
+            ..Options::default()
+        }
+        .start_with(|machine, result| waiting = Some((machine, result)));
+        guest.handle.end();
+        guest.cut_and_wait();
+        let (mut machine, result) = waiting.unwrap();
+        thread::spawn(move || result.send(machine.run()));
+        assert_requested(&guest.result);
+        guest.assert_has_not_run();
+        assert!(!guest.handle.has_continued());
+    }
+}
+
 /// All of it at random moments. The guest itself checks that nothing runs too early.
 #[test]
 fn random_operations_before_the_answer() {

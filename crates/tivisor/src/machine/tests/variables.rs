@@ -509,13 +509,19 @@ fn the_guest_gets_its_replies_in_every_vm() {
 #[test]
 fn the_wait_does_not_grow_with_the_vcpus() {
     for vcpus in [1, crate::saved::MAX_VCPUS.min(255) as u32] {
-        let (script, release) = stepwise();
+        let (mut script, release) = stepwise();
+        let (arrived, arrives) = channel();
         let guest = Options {
             vcpus,
-            ..Options::with_script(script)
+            ..Options::with_script(Box::new(move |request, number, reply| {
+                let _ = arrived.send(());
+                script(request, number, reply)
+            }))
         }
         .start();
         guest.order(SEND);
+        // The guest tells that it begins just before that. A pause between them needs no reply.
+        arrives.recv_timeout(TIMEOUT).expect("the request arrives");
         let others = u64::from(vcpus) * 2;
         wait_until("all vCPUs have asked", || {
             guest.orders.begun.load(SeqCst) >= if vcpus == 1 { 1 } else { others }

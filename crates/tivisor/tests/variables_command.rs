@@ -339,10 +339,12 @@ enum Fault {
     Ends,
     /// It answers when the test says so, or when the process has ended.
     Waits,
+    /// It ends when the test says so, without an answer.
+    EndsLater,
     /// Only for the last request.
     Tells(Told),
 }
-use Fault::{Ends, Refuses, Waits};
+use Fault::{Ends, EndsLater, Refuses, Waits};
 
 /// Which generation the last answer has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +366,7 @@ fn earlier() -> Generation {
 /// What the other process says to the user with these answers.
 const PREPARED: &str = "a note about the preparation";
 const ACTIVATED: &str = "a note about the activation";
+const REASON: &str = "the reason of the test";
 
 /// The script, what it waits for, and the names of the requests when they come.
 fn script(at: &'static str, fault: Fault) -> (Script, Sender<()>, Receiver<&'static str>) {
@@ -388,12 +391,16 @@ fn script(at: &'static str, fault: Fault) -> (Script, Sender<()>, Receiver<&'sta
             Fault::None => vec![Step::Reply(answer)],
             Refuses => vec![Step::Reply(Reply::Refused(Refusal {
                 outcome: Outcome::Unchanged,
-                note: Note::new("the reason of the test"),
+                note: Note::new(REASON),
             }))],
             Ends => vec![Step::End],
             Waits => {
                 let waits = waits.take().expect("this comes once");
                 vec![Step::WaitFor(waits), Step::Reply(answer)]
+            }
+            EndsLater => {
+                let waits = waits.take().expect("this comes once");
+                vec![Step::WaitFor(waits), Step::End]
             }
             Fault::Tells(told) => finished(match told {
                 Told::Later => Some(generation(7)),
@@ -514,12 +521,18 @@ const CASES: &[Case] = &[
     case(("Prepare", Waits), (AtRequest, TERM), 143, Same),
     case(("Prepare", Waits), (AtRequest, INT), 130, Same),
     case(("Prepare", Waits), (AtRequest, Terminate), 0, Same),
+    // It ends after somebody has asked for the end, but before the VM could begin. The first one counts.
+    case(("Prepare", EndsLater), (AtRequest, TERM), 143, Same),
+    case(("Prepare", EndsLater), (AtRequest, INT), 130, Same),
+    case(("Prepare", EndsLater), (AtRequest, Terminate), 0, Same),
     // The record tells it, but the other process was not asked to begin.
     case(USUAL, (Paused, TERM), 143, Same),
     case(USUAL, (Paused, INT), 130, Same),
     case(USUAL, (Paused, Terminate), 0, Same),
     case(("Finish", Refuses), (Paused, TERM), 143, Same),
     case(("Finish", Ends), (Paused, TERM), 143, Same),
+    case(("Finish", Waits), (Paused, TERM), 143, Same),
+    case(("Finish", Waits), (Paused, Terminate), 0, Same),
     // It ends while the VM waits. `Prepare` was answered.
     case(("Prepare", Fault::None), (Paused, Nobody), 1, Same),
     // From here on, it can have changed something.
@@ -653,6 +666,13 @@ fn check(case: &Case) {
         }
         (PowerOff, _) => process.send(b"\x04"),
     }
+    if case.fault == EndsLater {
+        // The end was asked for. For a signal, the message says so.
+        if let End::Signal(_) = case.end {
+            process.wait_for_message("the VM");
+        }
+        go_on.send(()).unwrap();
+    }
     if case.fault == Waits && case.at == "Activate" && case.end != Nobody {
         // It is the first answer that comes after the end was asked for, which does not wait for it.
         process.wait_for_message(match case.end {
@@ -674,6 +694,10 @@ fn check(case: &Case) {
     let all = format!("{case:?}: {code}, {output:?}, {requests:?}\n{errors}");
     println!("{all}");
     assert_eq!(code, case.code, "{all}");
+    // Why it did not start. Later, the end of the VM does not depend on what it says.
+    if case.fault == Refuses && matches!(case.at, "Open" | "Prepare") {
+        assert_eq!(errors.matches(REASON).count(), 1, "{all}");
+    }
     // Not only what the other process says.
     let is_about_the_store = case.at == "Open" && case.end == Nobody;
     assert_eq!(
@@ -971,7 +995,14 @@ fn the_image_and_the_arguments_have_to_fit() {
     fs::write(&info, right).unwrap();
 
     // The image needs the connection.
-    fails(1, &|_| {});
+    let errors = fails(1, &|_| {});
+    assert!(errors.contains("--variables-with"), "{errors}");
+    // With an image for other VMs, only the record shows that the argument is missing.
+    fs::write(&info, information("plain", &image)).unwrap();
+    let errors = fails(1, &|_| {});
+    let hint = "the command has no --variables-with";
+    assert_eq!(errors.matches(hint).count(), 1, "{errors}");
+    fs::write(&info, information("variables", &image)).unwrap();
     // Nobody accepts a connection there.
     fails(1, &|command| {
         command.env("TIVISOR_TEST", "");

@@ -131,6 +131,7 @@ A VM needs this number of threads:
 | Each disk | 1, and as many as its `io-threads` (8 by default) |
 | Each network interface | 2 |
 | The random number device, which every VM has | 1 |
+| `--variables-with` | 1 |
 
 For example, a VM with 4 vCPUs, 2 disks and 1 network interface needs 12 + 4 + 2 × 9 + 2 + 1 = 37. The largest possible VM needs about 580. Most of them sleep if the guest does nothing.
 
