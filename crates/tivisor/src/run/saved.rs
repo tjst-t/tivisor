@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tivisor::clock::{ClockError, GuestTime, LONG_STOP};
+use tivisor::clock::{ClockError, GuestTime};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
 use tivisor::machine::MachineError;
@@ -550,9 +550,6 @@ fn describe_partly_compared(slot: PciSlot, content: RecordedContent) -> String {
          {slot}, so another or a changed disk can be unnoticed"
     )
 }
-
-/// The longest stop without `--max-stopped-seconds`, as the help says it.
-const _: () = assert!(LONG_STOP.as_secs() == 600);
 
 #[cfg(test)]
 mod tests {

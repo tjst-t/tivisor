@@ -841,7 +841,7 @@ fn a_host_without_access_to_kvm_has_one_hint() {
     let read_and_write = (libc::O_RDWR | libc::O_CLOEXEC) as u32;
     for (error, hint) in [
         (libc::EACCES, "the group kvm"),
-        (libc::EPERM, "the group kvm"),
+        (libc::EPERM, "whether it allows /dev/kvm"),
         (libc::ENOENT, "turn on the virtualization"),
     ] {
         let mut command = run(&kernel, 1);
@@ -851,6 +851,8 @@ fn a_host_without_access_to_kvm_has_one_hint() {
         assert!(errors.contains("cannot open /dev/kvm"), "{errors}");
         assert_eq!(errors.matches("hint: ").count(), 1, "{errors}");
         assert!(errors.contains(hint), "{errors}");
+        let is_about_the_file = error == libc::EACCES;
+        assert_eq!(errors.contains("group"), is_about_the_file, "{errors}");
     }
 }
 

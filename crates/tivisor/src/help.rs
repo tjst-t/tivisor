@@ -2,11 +2,21 @@
 //!
 //! This is the only place with this text: `tivisor help` lists the commands of [`COMMANDS`], and
 //! `tivisor COMMAND --help` shows one of them. What several commands have in common is a constant, and
-//! each of them shows it. A line has at most 100 characters.
+//! each of them shows it. A line has at most 100 characters. A name such as @LONG_STOP@ is a value of
+//! [`limits`].
+//!
+//! `help.txt` has all of it as users see it, and a test compares both.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 
+use tivisor::api::client::SAVE_TIMEOUT;
+use tivisor::clock::LONG_STOP;
+use tivisor::smbios::SerialNumber;
+use tivisor::virtio::DiskOptions;
+
+use crate::disk_file::MOST_IO_THREADS;
+use crate::run::{MAX_FAILURE_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT};
 use crate::saved_files::{after_later_save, without_later_save};
 
 /// One command.
@@ -80,6 +90,24 @@ const EXIT_CODE_UNKNOWN: &str =
      or the first command with the same --request-id has not finished, or tivisor has a defect
 ";
 
+/// For the commands after which a saved VM can be too old.
+const OLD_SAVE: &str = "\
+Once the VM has run again after a save, the files of that save do not fit to its disks any more. Do
+not use them together: that can destroy the file systems of the guest.
+";
+
+/// For the commands with a directory for the ownership record, in the entry of that argument. The same
+/// as [`crate::ownership_command::MISSING`].
+const RECORD: &str =
+    "                      Never create it again only because it is not found: it may be on a file
+                      system that is not mounted, or on another host. With another record, TiVisor
+                      cannot notice that the VM runs on another host, and two VMs with the same
+                      disks destroy them. \"If the record is not found\" in docs/save-restore.md
+                      tells more.
+                      Put nothing else in DIR: the process can change and delete everything below
+                      it, also after a guest has taken it over.
+";
+
 /// For `run` and `restore`.
 const STREAMS: &str = "\
 Only the standard streams stay open of what the process inherits, and --api-fd, and fd=N, and what a
@@ -92,7 +120,7 @@ The serial port of the guest goes to the standard output. Messages of TiVisor go
 the standard error, and each line begins with the name of the program.
 
 SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first signal presses
-its power button and waits up to 30 seconds, or as --shutdown-timeout says. What the guest has not
+its power button and waits up to @SHUTDOWN_TIMEOUT@ seconds, or as --shutdown-timeout says. What the guest has not
 written to its disks after that is lost. The next signal ends the VM at once, except for the same
 one within a second. A VM that is paused or has failed ends at once, because its guest cannot react.
 If a write to a disk still waited when the VM ended (--write-errors pause), a warning says that data
@@ -175,7 +203,7 @@ Arguments:
                       change for a VM, and TiVisor does not store it.
   --system-serial-number TEXT
                       Serial number of the system, which programs in the guest can read
-                      (optional). Up to 255 printable ASCII characters, without spaces at
+                      (optional). Up to @MAX_SERIAL_NUMBER@ printable ASCII characters, without spaces at
                       the ends. Do not use secrets.
   --initramfs FILE    Initramfs (optional, only with --kernel)
   --disk FILE         Raw disk: a file or a block device. The first one is /dev/vda. This
@@ -193,7 +221,7 @@ Arguments:
                                       allocated in advance, so the host can have too little of it
                                       later: see --write-errors. Not together with read-only.
                         io-threads=N  How many reads and writes the host does at the same time,
-                                      from 8, the default, to 64. All disks of the VM can have 256
+                                      from @MIN_IO_THREADS@, the default, to @MAX_IO_THREADS@. All disks of the VM can have @MOST_IO_THREADS@
                                       together. More helps if the guest has many requests at once
                                       and the storage can do them in parallel. Not for slow storage:
                                       a save, a pause or a restart waits for all of them, and fails
@@ -230,13 +258,13 @@ Arguments:
                       --api-fd)
   --failure-timeout SECONDS
                       How long to wait after a failure for the command reset or terminate, up to
-                      604800 (optional, only with --api or --api-fd). Without it, the process ends
+                      @MAX_FAILURE_TIMEOUT@ (optional, only with --api or --api-fd). Without it, the process ends
                       at once. The exit code is the one of a failure in every case, unless a reset
                       helps. A signal ends the wait. If the VM cannot start at all, the process does
                       not wait.
   --shutdown-timeout SECONDS
                       How long the guest can take to turn its power off after SIGINT or SIGTERM,
-                      from 1 to 86400 (optional, 30 without it). It only matters if the guest can
+                      from 1 to @MAX_SHUTDOWN_TIMEOUT@ (optional, @SHUTDOWN_TIMEOUT@ without it). It only matters if the guest can
                       write to a disk. Whatever sends the signal, for example a service manager,
                       must wait at least 60 seconds longer before it kills the process.
   --write-errors report|pause
@@ -251,11 +279,10 @@ Arguments:
                       twice at the same time on this host, and to use the same saved VM twice.
                       ownership create creates it, once for each VM, while it is stopped and
                       not saved.
-                      Never create it again only because it is not found: it may be on a file
-                      system that is not mounted, or on another host. Only what uses this argument
-                      is protected, so give it to every run and restore of the VM. The host must
-                      support Landlock. Put nothing else in DIR: the process can change and delete
-                      everything below it, also after a guest has taken it over.
+",
+            RECORD,
+            "                      Only what uses this argument is protected, so give it to every run and
+                      restore of the VM. The host must support Landlock.
   --ownership-claim continues|rolled-back|unknown|discards-saved
                       What you know about the disks. It is necessary with --ownership.
                       continues: they are as they were when the VM has ended the last time.
@@ -311,8 +338,8 @@ Arguments. For \"as for run\", see tivisor run --help:
                       by the time since the save, so the clocks of both hosts have to be right.
   --max-stopped-seconds N
                       Only with --time real: the longest time that the guest may miss (optional,
-                      600 without it). The time that it was already stopped before the save counts
-                      too. With more than 600, programs in the guest can read wrong times for a
+                      @LONG_STOP@ without it). The time that it was already stopped before the save counts
+                      too. With more than @LONG_STOP@, programs in the guest can read wrong times for a
                       moment, even smaller ones than before.
   --generation-id new|keep
                       new, the default, gives the VM a new VM Generation ID. Linux then creates new
@@ -325,7 +352,10 @@ Arguments. For \"as for run\", see tivisor run --help:
                       that it has changed since. Set the disks back to the moment of the save before
                       you use rolled-back. TiVisor cannot check whether you did that, and with other
                       disks, the file systems of the guest can be destroyed.
-  --variables-with fd=N|socket=PATH
+                      ownership create creates the record.
+",
+            RECORD,
+            "  --variables-with fd=N|socket=PATH
                       Experimental, and only for a VM that was started with it, which cannot be
                       restored without it. As for run, but tivisor-variables serve has to be started
                       with --for-restore, and no image is necessary. With rolled-back, the VM gets
@@ -451,6 +481,7 @@ Arguments:
             REMEMBERED,
             WAIT,
             PAUSED,
+            OLD_SAVE,
             EXIT_CODES,
             "  3  It has done what it was asked for, but the VM stays paused, or is paused again,
      because the host could not write to a disk or somebody else has paused it. The message tells
@@ -490,6 +521,7 @@ Arguments:
 reset shows the number of the next VM as Boot. The reset is complete with the event started of this
 number or of a higher one.
 ",
+            OLD_SAVE,
             EXIT_CODES,
             EXIT_CODE_UNKNOWN,
         ],
@@ -512,14 +544,16 @@ Arguments:
                       its disks.
   --timeout-seconds N How long the VMM may take to stop the vCPUs and devices, to flush the
                       disks and to record some of their blocks for restore, from 1 to 600 (optional,
-                      60 without it). Writing the RAM is not included.
+                      @SAVE_TIMEOUT@ without it). Writing the RAM is not included.
 ",
             INSTANCE,
             "\
 Without --terminate, the VM stays paused after a success, with its devices, so that its disks can
-be copied. save shows a command that then ends the VM, but only if nobody has continued it. Do not
-use the saved VM with these disks after the VM has run again. If it has done that
-already, there is a warning. If the save fails, the VM is as before.
+be copied. save shows a command that then ends the VM, but only if nobody has continued it.
+",
+            OLD_SAVE,
+            "\
+If the VM has run again already, there is a warning. If the save fails, the VM is as before.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
 paused. Delete them only ",
@@ -581,9 +615,15 @@ Create the ownership record of a VM, for the argument --ownership of run
 and restore: once for each VM, while it is stopped, not saved, and cannot
 run on another host",
         details: &[
-            "\
-With --variables GENERATION, which is experimental, it is for a VM with --variables-with.
-tivisor-variables create prints the generation.
+            "\n\
+Arguments:
+  DIR                 The directory for the record, which this creates. It must not exist yet. Then
+                      give it to every run and restore of the VM as --ownership DIR.
+",
+            RECORD,
+            "  --variables GENERATION
+                      Experimental: the record is for a VM with --variables-with. tivisor-variables
+                      create prints the generation.
 
 Exit codes: 0 after a success, 1 after an error, also if the output cannot be printed, 2 if the
 command line is wrong.
@@ -745,8 +785,27 @@ impl Command {
     fn help(&self) -> String {
         let usage = format!("Usage: tivisor {} {}", self.name, self.arguments);
         let details = self.details.concat();
-        format!("{}\n\n{}.\n{details}", usage.trim_end(), self.summary)
+        let text = format!("{}\n\n{}.\n{details}", usage.trim_end(), self.summary);
+        let replaced = |text: String, (name, value): (&str, u64)| {
+            text.replace(&format!("@{name}@"), &value.to_string())
+        };
+        limits().into_iter().fold(text, replaced)
     }
+}
+
+/// The values that the text has by name, so that both cannot become different.
+fn limits() -> [(&'static str, u64); 9] {
+    [
+        ("SHUTDOWN_TIMEOUT", SHUTDOWN_TIMEOUT.as_secs()),
+        ("MAX_SHUTDOWN_TIMEOUT", MAX_SHUTDOWN_TIMEOUT.as_secs()),
+        ("MAX_FAILURE_TIMEOUT", MAX_FAILURE_TIMEOUT.as_secs()),
+        ("LONG_STOP", LONG_STOP.as_secs()),
+        ("SAVE_TIMEOUT", SAVE_TIMEOUT.as_secs()),
+        ("MIN_IO_THREADS", *DiskOptions::IO_THREADS.start() as u64),
+        ("MAX_IO_THREADS", *DiskOptions::IO_THREADS.end() as u64),
+        ("MOST_IO_THREADS", MOST_IO_THREADS as u64),
+        ("MAX_SERIAL_NUMBER", SerialNumber::MAX_LEN as u64),
+    ]
 }
 
 /// One entry for each command whose name is wanted.
@@ -879,6 +938,23 @@ mod tests {
                 assert!(is_known || !begins, "{} has {argument}", command.name);
             }
         }
+    }
+
+    /// A warning that disappears or changes its meaning is a mistake that users pay for. After a change,
+    /// read all of `help.txt` again.
+    #[test]
+    fn the_help_is_this() {
+        let groups = ["ownership", "saved"].map(|name| (name, Topic::Group(name)));
+        let commands = COMMANDS.iter().map(|c| (c.name, Topic::Command(c.name)));
+        let topics = [("", Topic::All)].into_iter().chain(groups).chain(commands);
+        let found: Vec<_> = topics
+            .map(|(name, topic)| format!("{}\n{}", format!("## {name}").trim_end(), topic.text()))
+            .collect();
+        let expected: Vec<_> = include_str!("help.txt").split("\n\n\n").collect();
+        for (found, expected) in found.iter().zip(&expected) {
+            assert_eq!(found.trim_end(), expected.trim_end());
+        }
+        assert_eq!(found.len(), expected.len());
     }
 
     #[test]

@@ -1385,6 +1385,10 @@ fn a_template_without_the_word_for_the_uuid() {
 }
 
 /// The same command does the rest, or everything was done already. Nothing is lost.
+/// What a VM without its user needs, because another step of `create` or `remove` is missing.
+const REMOVE: &str = "is not complete: there is no user tivisor-vm1. This puts its files aside, and deletes \
+                      none of them: sudo tivisor-vm remove vm1\n";
+
 #[test]
 fn a_remove_that_is_killed() {
     let mut step = 0;
@@ -1402,6 +1406,9 @@ fn a_remove_that_is_killed() {
             let is_over = !host.path("vms/vm1").exists();
             let what = format!("{when} step {step}");
             if is_killed && !is_over {
+                if !host.path("user").exists() {
+                    host.check("status", 1, REMOVE);
+                }
                 host.check("remove", 0, "the files of the VM vm1 are in");
             }
             was_killed |= is_killed;
@@ -1832,7 +1839,19 @@ fn a_wait_for_the_end_is_not_one_for_the_start() {
     let ends = |host: &Host| host.set("vm", "running shutting_down");
     assert_eq!(wait(&new("creating"), &ends), [1, 1]);
 
-    // The same while the VM starts from its disk.
+    // The same while the VM starts from its disk, which is another service.
+    let host = Host::new();
+    host.set("starts", "silent");
+    let child = host.spawn(&["start-from-disk", "vm1"]);
+    host.wait_for_sleeps(1);
+    host.set("units/tivisor@vm1.ActiveState", "deactivating");
+    host.wait_for_sleeps(40);
+    host.crash_vm();
+    let done = end(child);
+    assert_eq!(done.code, Some(1), "{}", done.text);
+    assert_eq!(done.text.matches(END).count(), 1, "{}", done.text);
+    assert!(!done.text.contains(START), "{}", done.text);
+
     let host = Host::new();
     host.set("starts", "running shutting_down");
     let child = host.spawn(&["start-from-disk", "vm1"]);
@@ -1976,6 +1995,11 @@ fn an_interrupted_setup() {
     host.set("block", "");
     let child = host.spawn(&["create", "vm1", "source"]);
     host.wait(|| host.path("blocked").exists());
+    // As long as it has not ended, nobody can follow the advice of another command.
+    host.check("status", 1, REMOVE);
+    let before = host.all();
+    host.check("remove", 1, "another tivisor-vm works on the VM vm1");
+    assert_eq!(host.all(), before);
     signal_group(&child, libc::SIGINT);
     let done = end(child);
     assert_ne!(done.code, Some(0));
@@ -1988,12 +2012,14 @@ fn an_interrupted_setup() {
     fs::remove_file(host.path("block")).unwrap();
     let done = host.run(&["create", "vm1", "source"]);
     assert!(done.text.contains("exists, but not"), "{}", done.text);
-    host.check(
-        "start-from-disk",
-        1,
-        "is not complete: there is no user tivisor-vm1",
-    );
+    host.check("start-from-disk", 1, REMOVE);
+    // Somebody can have put a file there since then.
+    fs::write(host.file("disk.raw"), "another disk").unwrap();
     host.check("remove", 0, "the files of the VM vm1 are in");
+    let removed = fs::read_dir(host.path("vms")).unwrap().next().unwrap();
+    let removed = removed.unwrap().path().join("vm1/disk.raw");
+    assert_eq!(fs::read_to_string(removed).unwrap(), "another disk");
+    assert_eq!(host.get("source"), "disk");
     let done = host.run(&["create", "vm1", "source"]);
     assert_eq!(done.code, Some(0), "{}", done.text);
 }

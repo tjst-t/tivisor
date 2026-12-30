@@ -89,9 +89,15 @@ lock_files() {
 }
 
 # Whether another command has this lock. This takes it for a moment, but shared, so that several can
-# look at the same time.
+# look at the same time. Without an answer, nobody may take it for one of the two states.
 is_locked() {
-    ! flock --shared --nonblock "$1" true
+    answer=0
+    flock --shared --nonblock "$1" true || answer=$?
+    case $answer in
+    0) return 1 ;;
+    1) ;;
+    *) fail "nobody can tell whether the VM runs, because flock cannot use $directory/$1" ;;
+    esac
 }
 
 # Waits until the VM has started, which creates this socket. A start has one of the locks from the

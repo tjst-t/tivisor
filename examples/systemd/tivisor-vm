@@ -230,7 +230,8 @@ put_aside() {
 # Without the user, setpriv would only say that it does not understand the name.
 find_vm() {
     [ -d "$files" ] || fail "there is no VM $name"
-    id "$user" >/dev/null 2>&1 || fail "the VM $name is not complete: there is no user $user"
+    id "$user" >/dev/null 2>&1 ||
+        fail "the VM $name is not complete: there is no user $user. This puts its files aside, and deletes none of them: sudo tivisor-vm remove $name"
 }
 
 enter() {

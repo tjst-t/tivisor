@@ -225,10 +225,14 @@ impl Host {
 
     /// As another terminal that looks whether the VM runs, but for longer.
     fn hold(&self, name: &str) -> File {
+        self.lock(name, libc::LOCK_SH)
+    }
+
+    fn lock(&self, name: &str, kind: libc::c_int) -> File {
         fs::create_dir_all(self.file("")).unwrap();
         let file = File::create(self.file(name)).unwrap();
         // SAFETY: the descriptor is open.
-        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) }, 0);
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), kind) }, 0);
         file
     }
 
@@ -253,6 +257,69 @@ fn a_start_while_others_look_whether_the_vm_runs() {
         host.set("off", "");
         let (code, _, errors) = vm.end();
         assert_eq!((code, &*errors), (Some(0), ""));
+    }
+}
+
+/// Several terminals can look at the same time. None of them may take another one for the VM.
+#[test]
+fn others_that_look_are_not_the_vm() {
+    let host = Host::new();
+    let _held = ["lock", "start.lock"].map(|name| host.hold(name));
+    for command in ["ssh", "console", "save"] {
+        assert_eq!(
+            host.run(&[command]),
+            (Some(1), "".into(), NOT_RUNNING.into())
+        );
+    }
+}
+
+/// A VM that was killed leaves its sockets.
+#[test]
+fn sockets_of_an_earlier_vm() {
+    let host = Host::new();
+    fs::create_dir_all(host.file("api")).unwrap();
+    for name in ["ssh.sock", "api/socket"] {
+        fs::write(host.file(name), "").unwrap();
+    }
+    for command in ["ssh", "console", "save"] {
+        assert_eq!(
+            host.run(&[command]),
+            (Some(1), "".into(), NOT_RUNNING.into())
+        );
+    }
+    // A new start has not removed them yet.
+    let start = host.lock("start.lock", libc::LOCK_EX);
+    let mut waiting = ["ssh", "console"].map(|command| host.spawn(&[command]));
+    thread::sleep(Duration::from_millis(300));
+    for command in &mut waiting {
+        assert!(!command.has_ended());
+    }
+    drop(start);
+    for command in waiting {
+        let expected = format!("{WAITS}{NOT_RUNNING}");
+        assert_eq!(command.end(), (Some(1), "".into(), expected));
+    }
+}
+
+/// This is neither a VM that runs, nor one that does not.
+#[test]
+fn a_lock_that_cannot_be_used() {
+    for lock in ["lock", "start.lock"] {
+        for command in ["ssh", "console", "save"] {
+            let host = Host::new();
+            fs::create_dir_all(host.file("")).unwrap();
+            // Also root cannot open this.
+            symlink("missing/lock", host.file(lock)).unwrap();
+            let (code, output, errors) = host.run(&[command]);
+            assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+            // `save` does not need the other one.
+            let expected = match (command, lock) {
+                ("save", "start.lock") => NOT_RUNNING,
+                _ => "error: nobody can tell whether the VM runs, because flock cannot use",
+            };
+            assert_eq!(errors.matches("error: ").count(), 1, "{errors}");
+            assert!(errors.contains(expected), "{errors}");
+        }
     }
 }
 

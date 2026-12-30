@@ -332,9 +332,16 @@ impl fmt::Display for HostError {
             Self::OpenKvm(e) => {
                 write!(f, "cannot open {}: {e}", KVM_PATH.to_string_lossy())?;
                 f.write_str(match e.errno() {
-                    libc::EACCES | libc::EPERM => {
+                    libc::EACCES => {
                         "\nhint: on most systems, this needs the group kvm: run \
-                         `sudo usermod -aG kvm USER`, log out and log in again"
+                         `sudo usermod -aG kvm USER`, log out and log in again. If the user is in \
+                         this group already, the security settings of the host (an LSM, such as \
+                         AppArmor or SELinux) can be the reason"
+                    }
+                    // The mode of the file causes the other error.
+                    libc::EPERM => {
+                        "\nhint: a service or a container can restrict which devices it uses. Check \
+                         whether it allows /dev/kvm, for example with DeviceAllow= of systemd"
                     }
                     libc::ENOENT | libc::ENODEV | libc::ENXIO => {
                         "\nhint: turn on the virtualization of the CPU (Intel VT-x) in the setup of \
