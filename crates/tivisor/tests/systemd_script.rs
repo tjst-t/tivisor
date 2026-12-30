@@ -7,7 +7,9 @@
 //! change. Saved data have the number of the save. If a restore uses data with another number, the
 //! file `corrupted` appears, as a real guest would lose its file systems.
 
+use std::ffi::CString;
 use std::fs::{self, File};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -926,8 +928,8 @@ fn a_record_that_is_not_there() {
     let record = host.file("ownership");
     let found = fs::read(record.join("record")).unwrap();
     fs::remove_file(record.join("record")).unwrap();
-    let text =
-        "vms/vm1/ownership, so nothing was changed. First check whether its file system is mounted";
+    let text = "vms/vm1/ownership, or it is not a regular file, so nothing was changed. First check \
+                whether its file system is mounted";
     let before = host.all();
     host.check("start-from-disk", 1, text);
     assert_eq!(host.all(), before);
@@ -943,8 +945,10 @@ fn a_record_that_is_not_there() {
         &|| std::os::unix::fs::symlink("/nowhere", &path).unwrap(),
         &|| fs::create_dir(&path).unwrap(),
         &|| {
-            let made = Command::new("mkfifo").arg(&path).status().unwrap();
-            assert!(made.success());
+            // Not with the command, which the VM of scripts/test-on-kernel.sh does not have.
+            let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the name is valid and ends with a zero byte.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         },
     ];
     for (i, make) in make.iter().enumerate() {
