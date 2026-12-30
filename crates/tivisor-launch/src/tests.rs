@@ -85,6 +85,10 @@ fn all_arguments_are_read() {
 
     let arguments = start(&format!("{SEPARATE} --saved /home/op/a=b -- /x restore"));
     assert_eq!(arguments.saved, Some("/home/op/a=b".into()));
+    // The values of arguments are no directories.
+    let restore =
+        "restore --kernel /k --paused --cmdline=x --time saved --disk /d --failure-timeout 9";
+    start(&format!("{SEPARATE} --saved /s -- /x {restore}"));
 
     let arguments = start("--same-user --share-network --api /a -- /x --nic tap0,M");
     assert_eq!(arguments.users, UserNames::Same);
@@ -157,7 +161,24 @@ fn wrong_arguments_are_refused() {
         ("--saved /s --saved=/t -- /x", "--saved is there twice"),
         (
             "--vmm-user a --operator-user b --api /a --saved /s -- /x run --cpus 1",
-            "--saved is for tivisor restore, and not for tivisor run",
+            "--saved is only for the command restore",
+        ),
+        (
+            "--vmm-user a --operator-user b --api /a --saved /s -- /x",
+            "--saved is only for the command restore",
+        ),
+        (
+            "--vmm-user a --operator-user b --api /a --saved /s -- /x --paused restore",
+            "--saved is only for the command restore",
+        ),
+        (
+            "--vmm-user a --operator-user b --api /a --saved /s -- /x restore /s",
+            "restore cannot have \"/s\", because --saved is already",
+        ),
+        (
+            "--vmm-user a --operator-user b --api /a --saved /s -- /x restore --time saved \
+             --paused s --cmdline=x",
+            "restore cannot have \"s\", because --saved is already",
         ),
         (
             "--vmm-user a --operator-user b --api /a -- /x restore --saved-with=ram-fd=3,state-fd=4",

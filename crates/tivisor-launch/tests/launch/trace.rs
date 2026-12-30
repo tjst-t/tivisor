@@ -62,11 +62,15 @@ const NECESSARY: [i64; 5] = [
     libc::SYS_capset,
 ];
 
-/// Whether the last call sets another effective user or group than the process has, which begins as root.
+/// Whether the last call sets another effective user or group than the process has, which begins as root,
+/// or other groups. For those, every call is a change, because the process begins with one of its own.
 fn changes_effective(calls: &[Call]) -> bool {
     let Some((last, before)) = calls.split_last() else {
         return false;
     };
+    if last.number == libc::SYS_setgroups {
+        return true;
+    }
     let mut before = before.iter().rev();
     let old = before.find(|call| call.number == last.number);
     [libc::SYS_setresuid, libc::SYS_setresgid].contains(&last.number)
@@ -262,6 +266,10 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
         .iter()
         .position(|call| call.number == libc::SYS_ioctl && call.second == libc::TUNSETIFF);
     let saved = calls.iter().position(opens_saved);
+    // The earlier ones are for a moment.
+    let groups = calls
+        .iter()
+        .rposition(|call| call.number == libc::SYS_setgroups);
     let steps = [
         Some(first(libc::SYS_close_range)),
         Some(first(libc::SYS_prlimit64)),
@@ -270,7 +278,7 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
         super::is_root().then_some(saved),
         super::is_root().then_some(tap),
         super::is_root().then_some(first(libc::SYS_unshare)),
-        super::is_root().then_some(first(libc::SYS_setgroups)),
+        super::is_root().then_some(groups),
         Some(first(libc::SYS_execve)),
     ];
     let steps: Vec<_> = steps.into_iter().flatten().collect();

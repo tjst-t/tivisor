@@ -271,11 +271,9 @@ impl Boot {
 impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
-        /// The last ones can be repeated.
-        const DISK: usize = 25;
-        const NIC: usize = 28;
-        const NIC_WITH: usize = 29;
-        const NAMES: [&str; 30] = [
+        /// Each of these is there at most once. The order is that of the values below, and the compiler
+        /// compares the numbers.
+        const ONCE: [&str; 25] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -301,13 +299,9 @@ impl Arguments {
             "--shutdown-timeout",
             "--write-errors",
             variables::NAME,
-            DiskArgument::NAMES[0],
-            DiskArgument::NAMES[1],
-            DiskArgument::NAMES[2],
-            "--nic",
-            "--nic-with",
         ];
-        let mut values = [const { None::<OsString> }; DISK];
+        const NICS: [&str; 2] = ["--nic", "--nic-with"];
+        let mut values = [const { None::<OsString> }; ONCE.len()];
         let (mut disks, mut nics) = (Vec::new(), Vec::new());
         let mut directory = None;
         let mut paused = false;
@@ -335,13 +329,13 @@ impl Arguments {
                 }
                 continue;
             }
-            let Some(i) = NAMES.iter().position(|n| n.as_bytes() == name) else {
+            let mut names = ONCE.iter().chain(&DiskArgument::NAMES).chain(&NICS);
+            let Some(&name) = names.find(|n| n.as_bytes() == name) else {
                 return Err(match is_restore {
                     true => saved_files::unknown_argument(argument),
                     false => format!("unknown argument {argument:?}"),
                 });
             };
-            let name = NAMES[i];
             match (is_restore, name) {
                 (true, "--cpus" | "--memory-mib" | "--uuid" | "--system-serial-number") => {
                     let mut text = format!("restore has no {name}, because the VM keeps its own");
@@ -379,13 +373,13 @@ impl Arguments {
                     None => return Err(format!("{name} needs a value")),
                 },
             };
-            if i >= DISK {
-                if i == NIC {
+            let Some(i) = ONCE.iter().position(|n| *n == name) else {
+                if name == "--nic" {
                     let text = value.to_str().ok_or_else(|| {
                         format!("{name} {value:?}: this cannot be the name of a tap")
                     })?;
                     nics.push(NicArgument::parse(text)?);
-                } else if i == NIC_WITH {
+                } else if name == "--nic-with" {
                     let text = value.to_str().ok_or_else(|| {
                         format!("{name} {value:?}: the options have only ASCII characters")
                     })?;
@@ -394,7 +388,7 @@ impl Arguments {
                     disks.push(DiskArgument::parse(name, value)?);
                 }
                 continue;
-            }
+            };
             if values[i].replace(value).is_some() {
                 return Err(format!("{name} is given twice"));
             }

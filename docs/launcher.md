@@ -103,7 +103,7 @@ systemd-run --unit tivisor-vm1 -p MemoryMax=2336M -p MemorySwapMax=0 -p CPUQuota
 
 - Give neither a directory nor `--saved-with` after `--`: `tivisor-launch` adds `--saved-with` itself. What else `restore` needs is in [Restoring a saved VM](save-restore.md#restoring-a-saved-vm).
 - **`--saved` does not make a second restore safe.** Do not use the same saved VM again after the guest has run, and do not let anything start this again automatically. [Restoring a saved VM](save-restore.md#restoring-a-saved-vm) explains when it can be used again.
-- If `tivisor-launch` or `tivisor` refuses the files, the exit code is 1, and nothing has changed.
+- If `tivisor-launch` or `tivisor` refuses the files, the exit code is 1, and the saved VM and the disks have not changed. **If `tivisor` has refused them, the socket is still there,** and stops the next start. See [when you may remove it](#the-socket-stays-after-the-vm).
 
 `tivisor-launch` refuses the saved VM unless all of this is true:
 
@@ -113,13 +113,18 @@ systemd-run --unit tivisor-vm1 -p MemoryMax=2336M -p MemorySwapMax=0 -p CPUQuota
 
 `tivisor save` creates files that only the operator can read. `tivisor-launch` does not check whether others can read them, so keep it like that.
 
-**If you have copied the files as root, they belong to root and are refused.** Give them to the operator, but only if you have made the copy yourself:
+**If you copy the files as root, the copies belong to root and are refused.** So give them to the operator. Do this only with a copy that you make yourself, for example with these commands. `vm1` and all directories above it have to belong to root, and nobody else may be able to write to them. `copy` must not exist yet, and `/backup/saved` is what you copy:
 
 ```sh
-chown -h tiop-vm1:tiop-vm1 DIR DIR/ram DIR/state
-chmod 0700 DIR
-chmod 0600 DIR/ram DIR/state
+mkdir -m 0700 /var/lib/tivisor/vm1/copy
+cp -T /backup/saved/ram /var/lib/tivisor/vm1/copy/ram
+cp -T /backup/saved/state /var/lib/tivisor/vm1/copy/state
+chmod 0600 /var/lib/tivisor/vm1/copy/ram /var/lib/tivisor/vm1/copy/state
+chown -h tiop-vm1:tiop-vm1 /var/lib/tivisor/vm1/copy/ram /var/lib/tivisor/vm1/copy/state
+chown -h tiop-vm1:tiop-vm1 /var/lib/tivisor/vm1/copy
 ```
+
+**Keep this order: the directory is the last one.** As soon as it belongs to the operator, the operator can replace the files in it by links to other files of the host. After that, do not use `chmod`, `chown` or `cp` in it as root.
 
 ## The socket stays after the VM
 

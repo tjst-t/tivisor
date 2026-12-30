@@ -1,6 +1,6 @@
 //! Who the VMM is, and who operates the VM (3.4 and 8.2 of the specification).
 
-use std::fs;
+use std::{fmt, fs, io};
 
 use crate::arguments::UserNames;
 use crate::{check, warn};
@@ -242,40 +242,82 @@ pub(crate) fn find(names: &UserNames, share_network: bool) -> Result<Users, Stri
     Ok(users)
 }
 
-/// Asks the kernel, because a wrong answer here would decide what this process can open.
-fn check_effective(expected: User) -> Result<(), String> {
-    // SAFETY: the calls have no operands.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    match (User { uid, gid }) == expected {
-        true => Ok(()),
-        false => Err(format!(
-            "cannot use another user for a moment (CAP_SETUID, CAP_SETGID): this process has the user \
-             {uid} and the group {gid} instead of {} and {}",
-            expected.uid, expected.gid
-        )),
+/// What decides which files this process can open, apart from its capabilities.
+#[derive(Debug, PartialEq, Eq)]
+struct Effective {
+    user: User,
+    /// The supplementary ones.
+    groups: Vec<u32>,
+}
+
+impl Effective {
+    fn of_this_process() -> io::Result<Self> {
+        // SAFETY: the calls have no operands.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // SAFETY: the kernel writes nothing if the length is 0.
+        let count = check(unsafe { libc::getgroups(0, std::ptr::null_mut()) })?;
+        let mut groups = vec![u32::MAX; count as usize];
+        // SAFETY: the kernel writes at most this many numbers.
+        let count = check(unsafe { libc::getgroups(count as libc::c_int, groups.as_mut_ptr()) })?;
+        groups.truncate(count as usize);
+        let user = User { uid, gid };
+        Ok(Self { user, groups })
+    }
+
+    fn set_groups(&self) -> io::Result<()> {
+        // SAFETY: the list is valid for the call and has this length.
+        check(unsafe { libc::setgroups(self.groups.len(), self.groups.as_ptr()) })?;
+        // SAFETY: the call has no memory operand.
+        check(unsafe { libc::setegid(self.user.gid) })?;
+        Ok(())
+    }
+
+    fn set_user(&self) -> io::Result<()> {
+        // SAFETY: the call has no memory operand.
+        check(unsafe { libc::seteuid(self.user.uid) })?;
+        Ok(())
+    }
+
+    /// Asks the kernel, because a wrong answer here would decide what this process can open.
+    fn check(&self) -> io::Result<()> {
+        let found = Self::of_this_process()?;
+        match found == *self {
+            true => Ok(()),
+            false => Err(io::Error::other(format!(
+                "this process has {found} instead of {self}"
+            ))),
+        }
     }
 }
 
-/// Does something with another effective user and group, as only root can. After an error, this process
-/// may have any of them, and has to end. Its real user is always root.
+impl fmt::Display for Effective {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { user, groups } = self;
+        let User { uid, gid } = user;
+        write!(
+            f,
+            "the user {uid}, the group {gid} and the other groups {groups:?}"
+        )
+    }
+}
+
+/// Does something with another effective user and group, and without other groups, as only root can.
+/// After an error, this process may have any of them, and has to end. Its real user is always root.
 pub(crate) fn with_effective<T>(
     user: User,
     action: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    // SAFETY: the calls have no operands.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    // SAFETY: the calls have no memory operand.
-    let set_group = |gid| check(unsafe { libc::setegid(gid) });
-    // SAFETY: as above.
-    let set_user = |uid| check(unsafe { libc::seteuid(uid) });
     let failed = |e| format!("cannot use another user for a moment (CAP_SETUID, CAP_SETGID): {e}");
-    // Only root can change the group, so the user is the last one here and the first one later.
-    set_group(user.gid)
-        .and_then(|_| set_user(user.uid))
-        .map_err(failed)?;
-    check_effective(user)?;
+    let own = Effective::of_this_process().map_err(failed)?;
+    let other = Effective {
+        user,
+        groups: Vec::new(),
+    };
+    // Only root can change the groups, so the user is the last one here and the first one later.
+    let change = other.set_groups().and_then(|_| other.set_user());
+    change.and_then(|_| other.check()).map_err(failed)?;
     let result = action();
-    set_user(uid).and_then(|_| set_group(gid)).map_err(failed)?;
-    check_effective(User { uid, gid })?;
+    let change = own.set_user().and_then(|_| own.set_groups());
+    change.and_then(|_| own.check()).map_err(failed)?;
     result
 }

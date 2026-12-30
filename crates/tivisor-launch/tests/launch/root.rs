@@ -114,6 +114,21 @@ fn create_saved(directory: &Path) {
     give(directory, OPERATOR);
 }
 
+/// The command `restore` of another program than `tivisor`, which is a script for the shell. The shell gets
+/// the arguments after `restore`.
+fn add_restore(files: &Directory, script: &str, command: &mut Command) {
+    let [code, program] = ["code", "program"].map(|name| files.0.join(name));
+    fs::write(&code, script).unwrap();
+    // The first shell has this file open and sets a variable, and the second one has neither.
+    let start = format!(
+        "#!/bin/sh\nshift; unset PWD; exec /bin/sh -c \"$(cat {})\" show \"$@\"\n",
+        code.display()
+    );
+    fs::write(&program, start).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    command.arg("--").arg(program).arg("restore");
+}
+
 /// Everything that the VMM can get.
 struct Setup {
     files: Directory,
@@ -158,16 +173,16 @@ impl Setup {
         command.args(NO_LIMITS);
     }
 
-    fn add_shell(command: &mut Command) {
-        let used = [
+    fn add_shell(&self, command: &mut Command) {
+        add_restore(&self.files, super::SHOW, command);
+        command.args([
             "--nic-with",
             "mac=M,mtu=@lan,fd=@lan",
             "--disk-with",
             "discard,fd=@data",
             "--disk-with",
             "read-only,fd=@cd",
-        ];
-        super::add_shell(command, &used);
+        ]);
     }
 }
 
@@ -207,7 +222,7 @@ fn nothing_of_root_is_left() {
         }
         command.arg(env!("CARGO_BIN_EXE_tivisor-launch"));
         setup.add_arguments(command.args(arguments));
-        Setup::add_shell(&mut command);
+        setup.add_shell(&mut command);
         before(&mut command, add_key);
         before(&mut command, || {
             fs::write("/proc/self/oom_score_adj", "-500").unwrap();
@@ -317,12 +332,13 @@ fn a_failure_at_any_time_leaves_nothing_unknown() {
     trace::every_failure(&setup.api(), &|| {
         let mut command = launch();
         setup.add_arguments(&mut command);
-        Setup::add_shell(&mut command);
+        setup.add_shell(&mut command);
         // The kernel does not remove these when the user changes, so they show whether the program does.
-        // SAFETY: the closure only makes a system call. The kernel only reads the structures.
+        // SAFETY: the closure only makes system calls. The kernel only reads the structures.
         unsafe {
             command.pre_exec(|| {
                 const HEADER: [u32; 2] = [0x2008_0522, 0];
+                check(libc::setgroups(1, &50_099));
                 let setuid = 1 << 7;
                 let sets = [
                     setuid | 1 << 6 | 1 << 21,
@@ -377,7 +393,7 @@ fn wrong_devices_are_refused() {
     // With these, root would keep its privileges as another user.
     let mut command = launch();
     setup.add_arguments(&mut command);
-    Setup::add_shell(&mut command);
+    setup.add_shell(&mut command);
     let ended = run(before(&mut command, || {
         const NO_SETUID_FIXUP: libc::c_ulong = 1 << 2;
         // SAFETY: the call has no memory operand.
@@ -393,7 +409,7 @@ fn wrong_devices_are_refused() {
     let mut command = Command::new(&program);
     command.uid(STRANGER).gid(STRANGER);
     setup.add_arguments(&mut command);
-    Setup::add_shell(&mut command);
+    setup.add_shell(&mut command);
     run(&mut command).is_refused(2, "must not have the setuid bit");
 
     // The socket would get the group of the directory, or let the VMM connect.
@@ -539,6 +555,7 @@ fn only_saved_data_of_the_operator_are_used() {
     if !is_possible() {
         return;
     }
+    const GROUP: u32 = 50_099;
     let files = Directory::for_sockets();
     fs::set_permissions(&files.0, fs::Permissions::from_mode(0o755)).unwrap();
     let api = files.0.join("api");
@@ -560,8 +577,12 @@ fn only_saved_data_of_the_operator_are_used() {
         command.arg(format!("--operator-user={OPERATOR}:{OPERATOR}"));
         command.arg("--api").arg(&api).arg("--saved").arg(&saved);
         command.args(NO_LIMITS);
-        command.args(["--", "/bin/sh", "-c", &read, "read"]);
-        run(&mut command)
+        add_restore(&files, &read, &mut command);
+        // The groups of root must not help the operator.
+        // SAFETY: the list has this length.
+        run(before(&mut command, || {
+            check(unsafe { libc::setgroups(1, &GROUP) });
+        }))
     };
     let is_accepted = |what: &str| {
         let ended = start();
@@ -616,7 +637,12 @@ fn only_saved_data_of_the_operator_are_used() {
             false => is_refused("belongs to the user 50001, who could replace"),
         }
     }
+    // The operator is not in this group, but root is.
+    std::os::unix::fs::chown(&parent, Some(0), Some(GROUP)).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o750)).unwrap();
+    is_refused("Permission denied");
     give(&parent, OPERATOR);
+    is_accepted("a directory of the operator again");
     // The operator cannot give the VMM what only root can read.
     let secret = files.0.join("secret");
     fs::write(&secret, "secret").unwrap();

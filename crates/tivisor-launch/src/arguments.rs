@@ -254,9 +254,8 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
         }
         .into());
     }
-    // Later, the error would come from tivisor, and leave the socket there.
-    if saved.is_some() && program.get(1).is_some_and(|command| command == "run") {
-        return Err("--saved is for tivisor restore, and not for tivisor run".into());
+    if saved.is_some() {
+        check_restore(&program)?;
     }
     if !program
         .first()
@@ -276,6 +275,28 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
     // Finds all mistakes in the placeholders.
     arguments.fill(&vec![Value::default(); arguments.devices.len()])?;
     Ok(Command::Start(arguments))
+}
+
+/// Refuses what cannot restore the files of `--saved`. Later, the error would come from `tivisor`, and
+/// leave the socket there.
+fn check_restore(program: &[OsString]) -> Result<(), String> {
+    if program.get(1).is_none_or(|command| command != "restore") {
+        return Err("--saved is only for the command restore of tivisor, after --".into());
+    }
+    let mut arguments = program[2..].iter().map(|a| a.as_bytes()).peekable();
+    while let Some(argument) = arguments.next() {
+        if !argument.starts_with(b"-") {
+            return Err(format!(
+                "restore cannot have {:?}, because --saved is already the directory with the saved VM",
+                OsStr::from_bytes(argument)
+            ));
+        }
+        // All others have a value. As for tivisor, it can only begin with -- after an equals sign.
+        if argument != b"--paused" && !argument.contains(&b'=') {
+            arguments.next_if(|value| !value.starts_with(b"--"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_device(argument: &str, value: &OsStr) -> Result<Device, String> {
