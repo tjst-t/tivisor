@@ -91,6 +91,7 @@ fn pool(page: HugePageSize) -> HugePagePool {
         free: number(page, "free_hugepages"),
         reserved: number(page, "resv_hugepages"),
         can_add: 0,
+        added: number(page, "surplus_hugepages"),
     }
 }
 
@@ -409,7 +410,12 @@ fn a_vm_can_use_pages_that_the_kernel_adds() {
         // One more than the kernel may add.
         let (code, errors) = Process::new(page, RAM + page.bytes(), |_| ()).finish();
         assert_eq!(code, Some(1), "{errors}");
-        assert!(errors.contains("did not reserve"), "{errors}");
+        let expected = format!(
+            "needs {} pages of {page}, but the host has only 0 free ones that are not promised to \
+             others, and may add only {needed}",
+            needed + 1
+        );
+        assert!(errors.contains(&expected), "{errors}");
         assert_eq!(number(page, "surplus_hugepages"), 0);
     }
 }
@@ -429,6 +435,149 @@ fn more_pages_than_the_memory_of_the_host_are_refused() {
         "{errors}"
     );
     assert!(start.elapsed() < Duration::from_secs(10), "{errors}");
+}
+
+/// Bytes that the host has available.
+fn available_memory() -> u64 {
+    let text = fs::read_to_string("/proc/meminfo").unwrap();
+    let mut lines = text.lines();
+    let value = lines.find_map(|l| l.strip_prefix("MemAvailable:")).unwrap();
+    let value = value.trim().strip_suffix(" kB").unwrap();
+    value.parse::<u64>().unwrap() << 10
+}
+
+/// Memory that this process uses, so that the host has less.
+struct Used {
+    address: *mut libc::c_void,
+    len: usize,
+}
+
+impl Used {
+    /// Leaves this many bytes available.
+    fn leave(left: u64) -> Self {
+        let len = (available_memory() - left) as usize;
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE;
+        // SAFETY: this creates a mapping where nothing else is.
+        let address = unsafe { libc::mmap(std::ptr::null_mut(), len, access, flags, -1, 0) };
+        assert_ne!(address, libc::MAP_FAILED);
+        Self { address, len }
+    }
+}
+
+impl Drop for Used {
+    fn drop(&mut self) {
+        // SAFETY: the mapping belongs to this value, and nobody has a reference to it.
+        unsafe { libc::munmap(self.address, self.len) };
+    }
+}
+
+/// The kernel uses less memory for its own data about the pages, until this is dropped.
+struct Optimized(String);
+
+impl Optimized {
+    const PATH: &str = "/proc/sys/vm/hugetlb_optimize_vmemmap";
+
+    fn new() -> Self {
+        let before = fs::read_to_string(Self::PATH).unwrap();
+        fs::write(Self::PATH, "1").unwrap();
+        Self(before)
+    }
+}
+
+impl Drop for Optimized {
+    fn drop(&mut self) {
+        let _ = fs::write(Self::PATH, &self.0);
+    }
+}
+
+/// With this setting, the kernel returns the memory of pages that it has added only after some
+/// seconds. A reset that does not wait for it would find too little.
+#[test]
+fn a_reset_waits_until_the_memory_of_its_pages_is_back() {
+    let Some(_pages) = pages_for_root() else {
+        return;
+    };
+    let _added = OnlyAdded::new(TwoMib, 100_000_000).unwrap();
+    let _used = Used::leave(RAM + RAM / 4 * 3);
+    let _optimized = Optimized::new();
+    let mut process = Process::new(TwoMib, RAM, |_| ());
+    process.wait_for_guest();
+    for reset in 0..6 {
+        // The test would otherwise show nothing.
+        let available = available_memory();
+        assert!(available < RAM - (100 << 20), "{} MiB", available >> 20);
+        let start = Instant::now();
+        process.operate(Operation::Reset);
+        process.wait_for_guest();
+        println!("reset {reset}: {:?}", start.elapsed());
+    }
+    // The reset waits for some seconds now. It does not keep the process from ending.
+    process.operate(Operation::Reset);
+    let start = Instant::now();
+    while number(TwoMib, "surplus_hugepages") != 0 {
+        assert!(start.elapsed() < TIMEOUT);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let start = Instant::now();
+    // SAFETY: the call has no memory operand, and the process is a child of this one.
+    let result = unsafe { libc::kill(process.child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(result, 0);
+    let (code, errors) = process.finish();
+    println!("the end: {:?}", start.elapsed());
+    assert_eq!(code, Some(143), "{errors}");
+    assert!(start.elapsed() < Duration::from_secs(2), "{errors}");
+}
+
+/// Reserved pages can be used without their numbers, for example in a container without `/sys`.
+#[test]
+fn pages_whose_number_is_unknown_give_a_warning() {
+    use std::os::unix::process::CommandExt;
+    let Some(_pages) = pages_for_root() else {
+        return;
+    };
+    let hide = || {
+        let (none, all) = (c"none", c"/");
+        let (kind, target) = (c"tmpfs", c"/sys/kernel/mm/hugepages");
+        let null = std::ptr::null();
+        // SAFETY: the names are valid strings, and there are no options. The other processes do not
+        // see the change, because this one has mounts of its own.
+        let result = unsafe {
+            libc::unshare(libc::CLONE_NEWNS)
+                | libc::mount(
+                    none.as_ptr(),
+                    all.as_ptr(),
+                    null,
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    null.cast(),
+                )
+                | libc::mount(
+                    none.as_ptr(),
+                    target.as_ptr(),
+                    kind.as_ptr(),
+                    0,
+                    null.cast(),
+                )
+        };
+        match result {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    let mut process = Process::new(TwoMib, RAM, |command| {
+        // SAFETY: the function only makes system calls.
+        unsafe { command.pre_exec(hide) };
+    });
+    process.wait_for_guest();
+    process.operate(Operation::Reset);
+    process.wait_for_guest();
+    // SAFETY: the call has no memory operand, and the process is a child of this one.
+    let result = unsafe { libc::kill(process.child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(result, 0);
+    let (code, errors) = process.finish();
+    assert_eq!(code, Some(143), "{errors}");
+    let warning = "warning: cannot find out how many reserved pages of 2 MiB the host has";
+    assert_eq!(errors.matches(warning).count(), 1, "{errors}");
 }
 
 /// A cgroup of its own, which is removed at the end.

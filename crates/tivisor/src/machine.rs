@@ -2495,12 +2495,13 @@ struct Plan {
 impl Plan {
     /// Builds a VM up to the point where only its vCPUs have to start. If this fails, the
     /// next stage is returned too. It also fails if `canceled` returns true while the RAM is
-    /// prepared.
+    /// prepared. With `is_after_vm`, it waits for the RAM of the previous VM.
     fn build(
         &mut self,
         kept: Box<Kept>,
         id: GenerationId,
         canceled: &dyn Fn() -> bool,
+        is_after_vm: bool,
     ) -> Result<Built, (MachineError, Stage)> {
         let builder = VmBuilder::with_firmware(
             &self.host,
@@ -2509,6 +2510,7 @@ impl Plan {
             self.ram_allocation,
             canceled,
             self.boot.firmware_image(),
+            is_after_vm,
         );
         let builder = builder.map_err(MachineError::from).and_then(|mut builder| {
             if let Some(origin) = &self.origin {
@@ -2686,7 +2688,7 @@ impl Machine {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
         };
-        let built = plan.build(Box::new(kept), id.value, canceled);
+        let built = plan.build(Box::new(kept), id.value, canceled, false);
         let built = built.map_err(|(e, _)| e)?;
         let ram = built.vm.ram_status().clone();
         let stage = Stage::Built(Box::new(built));
@@ -3163,10 +3165,14 @@ impl Machine {
         let id = self.shared.lock().id.value;
         match std::mem::replace(&mut self.stage, Stage::InUse) {
             Stage::Built(built) => Ok(*built),
-            Stage::Empty(kept) => self.plan.build(kept, id, canceled).map_err(|(e, stage)| {
-                self.stage = stage;
-                e
-            }),
+            Stage::Empty(kept) => {
+                self.plan
+                    .build(kept, id, canceled, true)
+                    .map_err(|(e, stage)| {
+                        self.stage = stage;
+                        e
+                    })
+            }
             stage @ (Stage::Prepared(_) | Stage::Leaving(_) | Stage::InUse) => {
                 self.stage = stage;
                 Err(MachineError::StillInUse)

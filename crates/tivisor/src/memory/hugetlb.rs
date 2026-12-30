@@ -72,6 +72,8 @@ pub struct HugePagePool {
     pub reserved: u64,
     /// How many the kernel may add if it finds memory for them.
     pub can_add: u64,
+    /// How many of all pages the kernel has added. It takes them away when nobody uses them any more.
+    pub added: u64,
 }
 
 impl HugePagePool {
@@ -85,25 +87,24 @@ impl HugePagePool {
         self.free.saturating_sub(self.reserved)
     }
 
-    /// How many pages somebody could get, if the host has this many bytes for those that the kernel
-    /// may add. `memory` is only called if there can be such pages.
+    /// How many bytes somebody could get in these pages, if the host has this much memory for those that
+    /// the kernel may add. `memory` is only called if there can be such pages.
     pub(crate) fn available_with(
         self,
         page: HugePageSize,
         memory: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<u64> {
         if self.can_add == 0 {
-            return Ok(self.unused());
+            return Ok(self.unused().saturating_mul(page.bytes()));
         }
-        let most = memory()? / page.bytes();
-        Ok(self.unused().saturating_add(self.can_add.min(most)))
+        let most = self.can_add.saturating_mul(page.bytes());
+        let unused = self.unused().saturating_mul(page.bytes());
+        Ok(unused.saturating_add(memory()?.min(most)))
     }
 
-    /// How many bytes the kernel would try to find for more pages, if somebody wants this many. It
-    /// also tries that if it cannot add enough of them.
-    pub(super) fn added_for(self, needed: u64, page: HugePageSize) -> u64 {
-        let missing = needed.saturating_sub(self.unused());
-        missing.min(self.can_add).saturating_mul(page.bytes())
+    /// How many pages have to be added for somebody who wants this many.
+    pub(super) fn missing(self, needed: u64) -> u64 {
+        needed.saturating_sub(self.unused())
     }
 }
 
@@ -144,6 +145,7 @@ impl PoolFiles {
             free,
             reserved,
             can_add: most_added.saturating_sub(added),
+            added,
         })
     }
 }
@@ -165,6 +167,16 @@ pub enum HugePageError {
         page: HugePageSize,
         /// The error of the kernel.
         error: io::Error,
+    },
+    /// The host has too few pages, even if the kernel adds all that it may. The kernel was not asked,
+    /// because it would first take the memory of the host for those.
+    TooFewPages {
+        /// The size of the pages.
+        page: HugePageSize,
+        /// How many pages the RAM needs.
+        needed: u64,
+        /// What the host has.
+        pool: HugePagePool,
     },
     /// The host would have to add pages, and has too little memory for them. The kernel was not
     /// asked, because it would end processes until there is enough, and these can be other VMs.
@@ -223,6 +235,13 @@ impl fmt::Display for HugePageError {
             Self::Unsupported { page, error } => {
                 write!(f, "the host has no reserved pages of {page}: {error}")
             }
+            Self::TooFewPages { page, needed, pool } => write!(
+                f,
+                "the guest RAM needs {needed} pages of {page}, but the host has only {} free ones that \
+                 are not promised to others, and may add only {}",
+                pool.unused(),
+                pool.can_add
+            ),
             Self::TooLittleMemory {
                 page,
                 needed,
@@ -234,7 +253,7 @@ impl fmt::Display for HugePageError {
                  are not promised to others. It may add more, but {} MiB are necessary for that, and \
                  only {} MiB of memory are available",
                 pool.unused(),
-                pool.added_for(*needed, *page) >> 20,
+                pool.missing(*needed).saturating_mul(page.bytes()) >> 20,
                 available >> 20
             ),
             Self::NotReserved {
@@ -254,6 +273,7 @@ impl fmt::Display for HugePageError {
                     free,
                     reserved,
                     can_add,
+                    added: _,
                 } = pool;
                 write!(
                     f,
@@ -291,7 +311,7 @@ impl fmt::Display for HugePageError {
 impl std::error::Error for HugePageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Size { .. } | Self::TooLittleMemory { .. } => None,
+            Self::Size { .. } | Self::TooFewPages { .. } | Self::TooLittleMemory { .. } => None,
             Self::Unsupported { error, .. }
             | Self::NotReserved { error, .. }
             | Self::NotAllocated { error, .. } => Some(error),

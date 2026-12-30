@@ -369,11 +369,12 @@ impl VmBuilder {
         allocation: RamAllocation,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmError> {
-        Self::with_firmware(host, map, topology, allocation, canceled, &[])
+        Self::with_firmware(host, map, topology, allocation, canceled, &[], false)
     }
 
     /// As `with_ram`, for a VM that starts from this image of UEFI firmware, for which `map` has a
-    /// place. The guest sees it there and cannot change it. It is empty for other layouts.
+    /// place. The guest sees it there and cannot change it. It is empty for other layouts. With
+    /// `is_after_vm`, this waits for the pages of the previous VM ([`CheckedAllocation::after_vm`]).
     pub(crate) fn with_firmware(
         host: &Host,
         map: &AddressMap,
@@ -381,12 +382,16 @@ impl VmBuilder {
         allocation: RamAllocation,
         canceled: &dyn Fn() -> bool,
         image: &[u8],
+        is_after_vm: bool,
     ) -> Result<Self, VmError> {
         check_firmware(map, image)?;
         let offer = Offer::new(host, &topology)?;
         check_addresses(map, &offer.supported_cpuid)?;
         let ranges = map.ram_ranges();
-        let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
+        let allocation = match is_after_vm {
+            true => CheckedAllocation::after_vm(host.files(), allocation, &ranges, canceled)?,
+            false => CheckedAllocation::new(host.files(), allocation, &ranges)?,
+        };
         let ram = allocation.create(&ranges)?;
         let ram_status = ram.prepare(&allocation, canceled)?;
         Self::with_prepared(host, offer, map, topology, (ram, ram_status), image)

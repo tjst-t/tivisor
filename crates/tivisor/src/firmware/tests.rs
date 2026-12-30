@@ -132,6 +132,7 @@ fn each_vcpu_knows_the_address_bits_of_the_layout() {
             crate::vm::RamAllocation::default(),
             &|| false,
             &image,
+            false,
         );
         for vcpu in builder.unwrap().build().create_vcpus().unwrap() {
             let cpuid = vcpu.fd().get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES);

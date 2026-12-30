@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::*;
 use crate::address_map::AddressMap;
 use crate::host_files::HostFile;
-use crate::memory::sealed_memfd;
+use crate::memory::{HugePagePool, sealed_memfd};
 use crate::range_map::AddressRange;
 use crate::seccomp::tests::{HELPERS, MOST_HELPERS};
 
@@ -938,6 +938,137 @@ fn meminfo_is_understood() {
     for text in ["", "MemAvailable: x kB", "MemAvailable: 5"] {
         assert!(available(text).is_err());
     }
+}
+
+/// Checks RAM of 8 GiB while the host has what `at` says, with a clock that only runs while this waits.
+/// Returns the result and how long it took. `canceled` gets the time.
+fn check_after(
+    is_after_vm: bool,
+    at: impl Fn(Duration) -> Result<Option<Look>, VmError>,
+    canceled: impl Fn(Duration) -> bool,
+) -> (Result<(), VmError>, Duration) {
+    let time = Cell::new(Duration::ZERO);
+    let clock = Clock {
+        now: &|| time.get(),
+        sleep: &|duration| {
+            time.set(time.get() + duration);
+            assert!(time.get() < Duration::from_secs(3600), "this never ends");
+        },
+    };
+    let mut look = || at(time.get());
+    let result = check_pages(
+        8 << 30,
+        is_after_vm,
+        &mut look,
+        &|| canceled(time.get()),
+        &clock,
+    );
+    (result, time.get())
+}
+
+/// The kernel has added pages, and there are this many bytes now.
+fn found(available: u64) -> Result<Option<Look>, VmError> {
+    Ok(Some(Look {
+        available,
+        adds: true,
+        refusal: Some(HugePageError::TooLittleMemory {
+            page: HugePageSize::TwoMib,
+            needed: 4096,
+            pool: HugePagePool {
+                free: 0,
+                reserved: 0,
+                can_add: 4096,
+                added: 0,
+            },
+            available,
+        }),
+    }))
+}
+
+fn is_refused(result: &Result<(), VmError>) -> bool {
+    matches!(
+        result,
+        Err(VmError::HugePages(HugePageError::TooLittleMemory { .. }))
+    )
+}
+
+#[test]
+fn a_reset_waits_for_the_pages_of_the_last_vm() {
+    let seconds = Duration::from_secs;
+    let returns_after = |end: Duration, step: Duration| {
+        move |time: Duration| {
+            let steps = time.as_secs() / step.as_secs();
+            let all = end.as_secs() / step.as_secs();
+            found((8 << 30) * steps.min(all) / all)
+        }
+    };
+    let never = |_| false;
+    // Slower than measured, and with long pauses.
+    for (end, step) in [(1, 1), (20, 1), (100, 1), (200, 20), (232, 29)] {
+        let (result, time) = check_after(true, returns_after(seconds(end), seconds(step)), never);
+        assert!(result.is_ok(), "{end} s: {result:?} after {time:?}");
+        assert!(time >= seconds(end) && time < seconds(end + 1), "{time:?}");
+    }
+    // A new VM has nothing to wait for.
+    let (result, time) = check_after(false, returns_after(seconds(1), seconds(1)), never);
+    assert!(is_refused(&result), "{result:?}");
+    assert_eq!(time, Duration::ZERO);
+
+    // Nothing returns, or not enough. Memory that comes and goes is no progress.
+    let (result, time) = check_after(true, |_| found(1 << 30), never);
+    assert!(is_refused(&result), "{result:?}");
+    assert!(time >= seconds(30) && time < seconds(31), "{time:?}");
+    let some = |time: Duration| found(time.as_secs().min(10) << 20);
+    let (result, time) = check_after(true, some, never);
+    assert!(is_refused(&result), "{result:?}");
+    assert!(time >= seconds(40) && time < seconds(41), "{time:?}");
+    let (result, time) = check_after(true, |time| found((time.as_secs() % 2) << 20), never);
+    assert!(is_refused(&result), "{result:?}");
+    assert!(time >= seconds(31) && time < seconds(32), "{time:?}");
+    // It goes on forever: 30 seconds, and 30 for each GiB.
+    let (result, time) = check_after(true, |time| found(time.as_secs()), never);
+    assert!(is_refused(&result), "{result:?}");
+    assert!(time >= seconds(270) && time < seconds(271), "{time:?}");
+}
+
+#[test]
+fn the_wait_for_pages_ends_at_once_if_that_helps_nobody() {
+    let seconds = Duration::from_secs;
+    let (result, time) = check_after(true, |_| found(0), |time| time >= seconds(3));
+    assert!(matches!(result, Err(VmError::Canceled)), "{result:?}");
+    assert!(time < seconds(3) + Duration::from_millis(100), "{time:?}");
+
+    // The kernel neither adds pages nor takes them away, so it can tell the reason.
+    let fixed = |_| {
+        Ok(Some(Look {
+            available: 0,
+            adds: false,
+            refusal: None,
+        }))
+    };
+    let never = |_| false;
+    // It has added pages for others, or for the last VM.
+    let full = |_| {
+        Ok(Some(Look {
+            available: 0,
+            adds: true,
+            refusal: None,
+        }))
+    };
+    let unknown = || Err(VmError::AvailableMemoryUnknown(io::Error::other("test")));
+    for (result, least) in [
+        (check_after(true, fixed, never), 0),
+        (check_after(true, |_| Ok(None), never), 0),
+        (check_after(true, full, never), 30),
+    ] {
+        let (result, time) = result;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(time.as_secs(), least);
+    }
+    let (result, _) = check_after(true, |_| unknown(), never);
+    assert!(matches!(result, Err(VmError::AvailableMemoryUnknown(_))));
+    // The number of GiB is limited.
+    assert!(return_limit(u64::MAX) > return_limit(1 << 40));
 }
 
 /// Without the number, the RAM could use up the memory of the host.

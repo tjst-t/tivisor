@@ -161,9 +161,10 @@ impl SavedArguments {
 /// Why there is no limit for RAM in these pages.
 fn describe_unknown_pages(page: HugePageSize, error: &io::Error) -> String {
     if error.kind() == io::ErrorKind::NotFound {
-        // A limit of the user would not help.
         return format!(
-            "the host has no pages of {page}, or /sys is missing: {error}\nhint: {}",
+            "the host has no pages of {page}, or their number is not visible here: {error}\n\
+             hint: {}. If the host has such pages and only /sys is missing, for example in a \
+             container, set the largest RAM for the VM with --max-memory-mib",
             super::HUGE_PAGES_ADVICE
         );
     }
@@ -524,7 +525,9 @@ fn advice(
         // The first is about the reservation, and the second about the pages themselves, which only
         // belong to the RAM when its content is read.
         VmNotRestored::Vm(VmError::HugePages(
-            HugePageError::NotReserved { .. } | HugePageError::TooLittleMemory { .. },
+            HugePageError::NotReserved { .. }
+            | HugePageError::TooFewPages { .. }
+            | HugePageError::TooLittleMemory { .. },
         )) => {
             "the administrator of the host can reserve more pages. Otherwise, use \
              --memory-allocation with another value"
@@ -608,7 +611,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_host_without_pages_of_this_size_is_not_a_matter_of_the_limit() {
+    fn a_host_without_pages_of_this_size_has_two_possible_reasons() {
         let describe = |code| {
             let error = io::Error::from_raw_os_error(code);
             describe_unknown_pages(HugePageSize::OneGib, &error)
@@ -619,8 +622,14 @@ mod tests {
             missing.contains("hint: use --memory-allocation"),
             "{missing}"
         );
-        assert!(!missing.contains("--max-memory-mib"), "{missing}");
-        assert!(describe(libc::EACCES).contains("--max-memory-mib"));
+        assert!(
+            missing
+                .contains("only /sys is missing, for example in a container, set the largest RAM"),
+            "{missing}"
+        );
+        let unreadable = describe(libc::EACCES);
+        assert!(unreadable.contains("--max-memory-mib"), "{unreadable}");
+        assert!(!unreadable.contains("--memory-allocation"), "{unreadable}");
     }
 
     #[test]

@@ -179,7 +179,7 @@ The tests of `--memory-allocation hugetlb-2m` and `hugetlb-1g` need pages that t
 HUGE_PAGES_2M=1024 HUGE_PAGES_1G=4 TEST_AS_ROOT=1 TEST_NAME=a_limit_of_the_cgroup_is_an_error_before_the_guest_runs scripts/test-on-kernel.sh 6.12
 ```
 
-The others are `a_vm_can_use_pages_that_the_kernel_adds`, `more_pages_than_the_memory_of_the_host_are_refused`, `a_restore_needs_enough_reserved_pages`, `memory::hugetlb::tests::every_range_gets_its_pages`, `every_reset_returns_the_pages_and_takes_new_ones`, `linux_runs_in_reserved_pages`, `a_reset_without_pages_is_an_error`, `a_guest_continues_in_other_pages`, `memory::hugetlb::tests::ram_gets_all_of_its_pages` and `saved::ram::tests::ram_in_reserved_pages_is_saved_and_read`. Run all of them after changes to `memory/hugetlb.rs` or to how the RAM is allocated or saved.
+The others are `a_reset_waits_until_the_memory_of_its_pages_is_back`, `pages_whose_number_is_unknown_give_a_warning`, `a_vm_can_use_pages_that_the_kernel_adds`, `more_pages_than_the_memory_of_the_host_are_refused`, `a_restore_needs_enough_reserved_pages`, `memory::hugetlb::tests::every_range_gets_its_pages`, `every_reset_returns_the_pages_and_takes_new_ones`, `linux_runs_in_reserved_pages`, `a_reset_without_pages_is_an_error`, `a_guest_continues_in_other_pages`, `memory::hugetlb::tests::ram_gets_all_of_its_pages` and `saved::ram::tests::ram_in_reserved_pages_is_saved_and_read`. Run all of them after changes to `memory/hugetlb.rs` or to how the RAM is allocated or saved.
 
 This one compares the time of `--memory-allocation prepared` with the method before it was made faster. The VM needs 26 GiB for it, and without `TIVISOR_MEASURE` or with too little memory, it only says `NOT MEASURED`:
 

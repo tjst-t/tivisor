@@ -422,15 +422,17 @@ impl Host {
     /// Opens the files that tell how many pages of this size the host has reserved.
     ///
     /// VMs with [`RamAllocation::Reserved`](crate::vm::RamAllocation::Reserved) do not need them,
-    /// but an error can then tell the numbers. If a file cannot be opened, only the numbers are
-    /// missing.
+    /// but an error can then tell the numbers, and RAM is refused if the host would have to add pages
+    /// and has too little memory for that. The error tells why the numbers cannot be read. VMs can still
+    /// be created then.
     ///
     /// # Panics
     ///
     /// If this host has VMs already.
-    pub fn open_huge_page_counters(&mut self, page: HugePageSize) {
+    pub fn open_huge_page_counters(&mut self, page: HugePageSize) -> std::io::Result<()> {
         let files = Arc::get_mut(&mut self.files).expect("no VM uses the files yet");
         files.huge_pages = Some(PoolFiles::open(page));
+        files.huge_page_pool(page).map(|_| ())
     }
 
     /// Bytes that this host could give to a VM in reserved pages of this size now, with those that the
@@ -444,8 +446,7 @@ impl Host {
             let memory = self.available_memory();
             memory.map_err(|e| std::io::Error::other(format!("/proc/meminfo: {e}")))
         };
-        let pages = pool.available_with(page, memory)?;
-        Ok(pages.saturating_mul(page.bytes()))
+        pool.available_with(page, memory)
     }
 
     /// Lets the next VMs use other files.

@@ -57,6 +57,7 @@ fn the_numbers_of_the_host_are_understood() {
         free: 7,
         reserved: 3,
         can_add: 4,
+        added: 1,
     };
     assert_eq!(pool, expected);
     assert_eq!(pool.available(), 8);
@@ -116,11 +117,14 @@ fn pages_for_which_the_host_has_no_memory_are_refused() {
     // Enough for 3 pages.
     MEMINFO.set(Some(|| Ok("MemAvailable: 6144 kB".into())));
     let results = [4, 7].map(|pages| check(&some, pages));
-    let refused = [8, 104, 105].map(|pages| check(&some, pages));
+    let refused = [8, 104].map(|pages| check(&some, pages));
+    let too_many = check(&some, 105);
     // It cannot add any, so it finds that out at once.
     let others = [check(&none, 1000), check(&unknown, 1000)];
     let limit = some.huge_page_pool(TwoMib).unwrap();
     let limit = limit.available_with(TwoMib, || crate::memory::available_memory(&some));
+    MEMINFO.set(Some(|| Ok("MemAvailable: 999999999 kB".into())));
+    let too_many = [too_many, check(&some, 105)];
     MEMINFO.set(Some(|| Err(io::ErrorKind::PermissionDenied.into())));
     let without = [check(&some, 4), check(&none, 5)];
     let not_known = check(&some, 5);
@@ -129,8 +133,8 @@ fn pages_for_which_the_host_has_no_memory_are_refused() {
         result.unwrap();
     }
     assert!(matches!(not_known, Err(VmError::AvailableMemoryUnknown(_))));
-    assert_eq!(limit.unwrap(), 7);
-    for (result, mib) in refused.into_iter().zip([8, 200, 200]) {
+    assert_eq!(limit.unwrap(), 7 * TwoMib.bytes());
+    for (result, mib) in refused.into_iter().zip([8, 200]) {
         let error = result.unwrap_err();
         let VmError::HugePages(HugePageError::TooLittleMemory { .. }) = &error else {
             panic!("{error:?}");
@@ -145,7 +149,22 @@ fn pages_for_which_the_host_has_no_memory_are_refused() {
     // The kernel would say so without a limit: no memory is needed for what cannot be added.
     let pool = none.huge_page_pool(TwoMib).unwrap();
     let limit = pool.available_with(TwoMib, || panic!("nobody needs this"));
-    assert_eq!(limit.unwrap(), 4);
+    assert_eq!(limit.unwrap(), 4 * TwoMib.bytes());
+    // It would take the memory for 100 pages before it finds that out.
+    for result in too_many {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                VmError::HugePages(HugePageError::TooFewPages { .. })
+            ),
+            "{error:?}"
+        );
+        let error = error.to_string();
+        let expected = "needs 105 pages of 2 MiB, but the host has only 4 free ones that are not \
+                        promised to others, and may add only 100";
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 /// Each page of 1 GiB fits to addresses of the guest, so the CPU can use it as a whole.
@@ -215,6 +234,7 @@ fn an_error_tells_what_can_be_the_reason() {
                 free,
                 reserved,
                 can_add,
+                added: 0,
             }),
             error: error(),
         }

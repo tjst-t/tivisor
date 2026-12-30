@@ -926,7 +926,9 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
             }
         },
         MachineError::Vm(VmError::HugePages(
-            HugePageError::NotReserved { .. } | HugePageError::TooLittleMemory { .. },
+            HugePageError::NotReserved { .. }
+            | HugePageError::TooFewPages { .. }
+            | HugePageError::TooLittleMemory { .. },
         )) => {
             "the administrator of the host can reserve more pages. Otherwise, decrease --memory-mib, \
              or use --memory-allocation with another value"
@@ -1118,6 +1120,14 @@ fn check_signal() -> Result<(), String> {
     })
 }
 
+fn describe_unchecked_pages(page: HugePageSize, error: &io::Error) -> String {
+    format!(
+        "warning: cannot find out how many reserved pages of {page} the host has ({error}). If it has \
+         too few and the kernel may add more, it can kill this process or others, for example \
+         another VM, to find the memory"
+    )
+}
+
 /// What [`create`] returns.
 struct Created {
     machine: Machine,
@@ -1139,9 +1149,9 @@ fn create(
     isolation: &Isolation,
 ) -> Result<Created, String> {
     let mut host = Host::open().map_err(|e| e.to_string())?;
-    if let Some(page) = arguments.allocation.reserved_page() {
-        host.open_huge_page_counters(page);
-    }
+    let page = arguments.allocation.reserved_page();
+    let unknown_pages =
+        page.and_then(|page| Some((page, host.open_huge_page_counters(page).err()?)));
     let describe = |e: MachineError| describe(&e, arguments);
     // What this version does not know, for a new VM. A restored one has the features that it had.
     let mut unknown = None;
@@ -1210,6 +1220,9 @@ fn create(
             "warning: cannot find out whether two network interfaces have the same tap ({e}); if they \
              do, each frame reaches only one of them"
         ));
+    }
+    if let Some((page, error)) = unknown_pages {
+        messages.message(&describe_unchecked_pages(page, &error));
     }
     // Whether nobody wants the VM any more.
     let is_over = || lock(interruption).is_over();
