@@ -2498,11 +2498,13 @@ impl Plan {
     /// prepared. With `is_after_vm`, it waits for the RAM of the previous VM.
     fn build(
         &mut self,
-        kept: Box<Kept>,
+        mut kept: Box<Kept>,
         id: GenerationId,
         canceled: &dyn Fn() -> bool,
         is_after_vm: bool,
     ) -> Result<Built, (MachineError, Stage)> {
+        let mut tell = || kept.limits.report_wait_for_memory();
+        let after_vm = is_after_vm.then_some(&mut tell as &mut dyn FnMut());
         let builder = VmBuilder::with_firmware(
             &self.host,
             &self.map,
@@ -2510,7 +2512,7 @@ impl Plan {
             self.ram_allocation,
             canceled,
             self.boot.firmware_image(),
-            is_after_vm,
+            after_vm,
         );
         let builder = builder.map_err(MachineError::from).and_then(|mut builder| {
             if let Some(origin) = &self.origin {

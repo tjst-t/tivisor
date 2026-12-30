@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::address_map::AddressMap;
 use crate::host_files::HostFiles;
+use crate::memory::huge_pages::look_for_pages;
 use crate::memory::huge_pages::tests::{MEMINFO, prepare_ram};
 use crate::memory::{CheckedAllocation, GuestMemory, RamAllocation, place};
 use crate::range_map::AddressRange;
@@ -167,6 +168,33 @@ fn pages_for_which_the_host_has_no_memory_are_refused() {
     }
 }
 
+/// Memory can only come back later if the kernel adds pages, or has added some that it takes away.
+#[test]
+fn a_reset_only_waits_if_the_kernel_adds_pages() {
+    MEMINFO.set(Some(|| Ok("MemAvailable: 6144 kB".into())));
+    let result = [
+        ("0", "0", false),
+        ("5", "0", true),
+        ("5", "2", true),
+        // It has added all that it may, or may not add any more.
+        ("5", "5", true),
+        ("0", "2", true),
+    ]
+    .map(|(most, added, adds)| {
+        let mut files = HostFiles::open();
+        files.huge_pages = Some(PoolFiles {
+            page: TwoMib,
+            files: ["1", "0", most, added].map(file),
+        });
+        let found = look_for_pages(&files, 100, TwoMib);
+        (found.map(|found| found.unwrap().adds), adds, most, added)
+    });
+    MEMINFO.set(None);
+    for (found, adds, most, added) in result {
+        assert_eq!(found.unwrap(), adds, "{added} of {most}");
+    }
+}
+
 /// Each page of 1 GiB fits to addresses of the guest, so the CPU can use it as a whole.
 #[test]
 fn the_ram_of_every_vm_consists_of_whole_pages() {
@@ -236,6 +264,7 @@ fn an_error_tells_what_can_be_the_reason() {
                 can_add,
                 added: 0,
             }),
+            waited: Duration::ZERO,
             error: error(),
         }
         .to_string()
@@ -261,6 +290,7 @@ fn an_error_tells_what_can_be_the_reason() {
         page: OneGib,
         needed: 1,
         pool: None,
+        waited: Duration::from_millis(3999),
         error: error(),
     };
     let unknown = unknown.to_string();
@@ -268,6 +298,9 @@ fn an_error_tells_what_can_be_the_reason() {
         unknown.contains("hugepages-1048576kB does not tell"),
         "{unknown}"
     );
+    let wait = " (after 3 s of waiting for the memory of the last VM); ";
+    assert!(unknown.contains(wait), "{unknown}");
+    assert!(!few.contains("waiting"), "{few}");
     let missing = HugePageError::NotAllocated {
         page: OneGib,
         error: io::Error::from_raw_os_error(libc::EFAULT),

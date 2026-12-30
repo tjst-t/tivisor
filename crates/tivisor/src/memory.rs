@@ -342,6 +342,7 @@ fn allocate_reserved(
             page,
             needed: (len as u64).div_ceil(page.bytes()),
             pool: pool().ok(),
+            waited: std::time::Duration::ZERO,
             error,
         }),
         _ => VmError::AllocateRam(error),

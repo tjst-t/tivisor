@@ -52,6 +52,11 @@ const RETRY: Duration = Duration::from_millis(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 const RETURN_PER_GIB: Duration = Duration::from_secs(30);
 const LOOK_INTERVAL: Duration = Duration::from_millis(50);
+/// More memory only counts as returned if it is at least this much. Other programs change the amount
+/// all the time, too, and the wait would go on because of that.
+const LEAST_RETURN: u64 = 16 << 20;
+/// After this time, the user learns why nothing happens.
+const QUIET_WAIT: Duration = Duration::from_secs(1);
 
 /// How the RAM of a VM is allocated (D-11).
 ///
@@ -188,6 +193,8 @@ pub(crate) struct CheckedAllocation<'a> {
     allocation: RamAllocation,
     /// The size of the RAM.
     len: u64,
+    /// How long this has waited for the memory of the last VM.
+    waited: Duration,
     files: &'a HostFiles,
 }
 
@@ -202,28 +209,30 @@ impl<'a> CheckedAllocation<'a> {
         allocation: RamAllocation,
         ranges: &[AddressRange],
     ) -> Result<Self, VmError> {
-        Self::check(files, allocation, ranges, false, &|| false)
+        Self::check(files, allocation, ranges, None, &|| false)
     }
 
     /// The same after the RAM of the previous VM is gone. The host may need some time until others
-    /// can have its pages, and this waits for them. It gives up with [`VmError::Canceled`] soon after
-    /// `canceled` returns true.
+    /// can have its pages, and this waits for them. If that takes long, it calls `tell` once. It gives
+    /// up with [`VmError::Canceled`] soon after `canceled` returns true.
     pub(crate) fn after_vm(
         files: &'a HostFiles,
         allocation: RamAllocation,
         ranges: &[AddressRange],
+        tell: &mut dyn FnMut(),
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmError> {
-        Self::check(files, allocation, ranges, true, canceled)
+        Self::check(files, allocation, ranges, Some(tell), canceled)
     }
 
     fn check(
         files: &'a HostFiles,
         allocation: RamAllocation,
         ranges: &[AddressRange],
-        is_after_vm: bool,
+        after_vm: Option<&mut dyn FnMut()>,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmError> {
+        let mut waited = Duration::ZERO;
         let len = ranges.iter().map(|r| r.len()).sum();
         if allocation == RamAllocation::Prepared {
             let available = available_memory(files).map_err(VmError::AvailableMemoryUnknown)?;
@@ -239,11 +248,12 @@ impl<'a> CheckedAllocation<'a> {
                 sleep: &thread::sleep,
             };
             let mut look = || look_for_pages(files, len / page.bytes(), page);
-            check_pages(len, is_after_vm, &mut look, canceled, &clock)?;
+            waited = check_pages(len, after_vm, &mut look, canceled, &clock)?;
         }
         Ok(Self {
             allocation,
             len,
+            waited,
             files,
         })
     }
@@ -254,6 +264,7 @@ impl<'a> CheckedAllocation<'a> {
             None => GuestMemory::new(ranges).map_err(VmError::AllocateRam),
             Some(page) => {
                 GuestMemory::in_reserved_pages(ranges, page, &|| self.files.huge_page_pool(page))
+                    .map_err(|e| after_wait(e, self.waited))
             }
         }
     }
@@ -654,11 +665,11 @@ fn not_allocated(page: HugePageSize, error: io::Error) -> VmError {
 }
 
 /// What the host has for RAM in reserved pages at a moment.
-struct Look {
+pub(super) struct Look {
     /// Bytes.
     available: u64,
     /// Whether the kernel may add pages, or has added some that it can take away.
-    adds: bool,
+    pub(super) adds: bool,
     /// Why the RAM is refused. `None` if there seems to be enough.
     refusal: Option<HugePageError>,
 }
@@ -670,7 +681,7 @@ struct Look {
 ///
 /// Like [`check_available`], this is only an estimate. If the numbers of the pages are unknown, there is
 /// no check and this returns `None`, because the pages can be there.
-fn look_for_pages(
+pub(super) fn look_for_pages(
     files: &HostFiles,
     needed: u64,
     page: HugePageSize,
@@ -688,13 +699,19 @@ fn look_for_pages(
     let refusal = if missing == 0 || pool.can_add == 0 {
         None
     } else if missing > pool.can_add {
-        Some(HugePageError::TooFewPages { page, needed, pool })
+        Some(HugePageError::TooFewPages {
+            page,
+            needed,
+            pool,
+            waited: Duration::ZERO,
+        })
     } else if missing.saturating_mul(page.bytes()) > memory {
         Some(HugePageError::TooLittleMemory {
             page,
             needed,
             pool,
             available: memory,
+            waited: Duration::ZERO,
         })
     } else {
         None
@@ -715,45 +732,68 @@ struct Clock<'a> {
 
 /// Refuses RAM in reserved pages if [`look_for_pages`] says so.
 ///
-/// After another VM (`is_after_vm`), its pages may not have returned yet. With
+/// After another VM (with `after_vm`), its pages may not have returned yet. With
 /// `vm.hugetlb_optimize_vmemmap`, the kernel gives the memory of those that it had added back later and
-/// slowly. So this waits as long as that goes on, and refuses the RAM when nothing has returned for
-/// [`LONGEST_PAUSE`] or after [`return_limit`]. It gives up with [`VmError::Canceled`] soon after
-/// `canceled` returns true.
+/// slowly. So this waits as long as that goes on, and refuses the RAM when less than [`LEAST_RETURN`]
+/// has returned for [`LONGEST_PAUSE`] or after [`return_limit`]. After [`QUIET_WAIT`], it calls
+/// `after_vm` once. It gives up with [`VmError::Canceled`] soon after `canceled` returns true.
+///
+/// Returns how long it has waited.
 fn check_pages(
     ram: u64,
-    is_after_vm: bool,
+    mut after_vm: Option<&mut dyn FnMut()>,
     look: &mut dyn FnMut() -> Result<Option<Look>, VmError>,
     canceled: &dyn Fn() -> bool,
     clock: &Clock<'_>,
-) -> Result<(), VmError> {
+) -> Result<Duration, VmError> {
+    let is_after_vm = after_vm.is_some();
     let start = (clock.now)();
-    let (mut most, mut last_return) = (0, start);
+    let (mut most, mut last_return) = (0_u64, start);
     loop {
-        let Some(found) = look()? else {
-            return Ok(());
-        };
-        if found.available >= ram {
-            return Ok(());
-        }
+        let found = look()?;
         let now = (clock.now)();
-        if found.available > most {
+        let waited = now.saturating_sub(start);
+        let Some(found) = found.filter(|found| found.available < ram) else {
+            return Ok(waited);
+        };
+        if found.available >= most.saturating_add(LEAST_RETURN) {
             most = found.available;
             last_return = now;
         }
         let waits = is_after_vm
             && found.adds
             && now.saturating_sub(last_return) < LONGEST_PAUSE
-            && now.saturating_sub(start) < return_limit(ram);
+            && waited < return_limit(ram);
         if !waits {
             // Otherwise the kernel tells that there are too few.
-            return found.refusal.map_or(Ok(()), |e| Err(VmError::HugePages(e)));
+            return match found.refusal {
+                None => Ok(waited),
+                Some(e) => Err(after_wait(VmError::HugePages(e), waited)),
+            };
+        }
+        if waited >= QUIET_WAIT
+            && let Some(tell) = after_vm.take()
+        {
+            tell();
         }
         if canceled() {
             return Err(VmError::Canceled);
         }
         (clock.sleep)(LOOK_INTERVAL);
     }
+}
+
+/// The same error with the time for which this has waited for the memory of the last VM.
+fn after_wait(mut error: VmError, time: Duration) -> VmError {
+    if let VmError::HugePages(
+        HugePageError::TooFewPages { waited, .. }
+        | HugePageError::TooLittleMemory { waited, .. }
+        | HugePageError::NotReserved { waited, .. },
+    ) = &mut error
+    {
+        *waited = time;
+    }
+    error
 }
 
 /// How long to wait at most for the pages of a VM with this much RAM.

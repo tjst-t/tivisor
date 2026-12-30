@@ -96,6 +96,8 @@ impl Content {
             Event::Restored(_) => return None,
             // Nobody could use it: no command takes a value, and the status does not have it.
             Event::NewGenerationId(_) => return None,
+            // The state of the VM says that it is restarting.
+            Event::ResetWaitsForMemory => return None,
             Event::Reset(reason) => Self {
                 code: Some(reset_reason(*reason)),
                 ..new("reset")

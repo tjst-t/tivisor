@@ -941,13 +941,16 @@ fn meminfo_is_understood() {
 }
 
 /// Checks RAM of 8 GiB while the host has what `at` says, with a clock that only runs while this waits.
-/// Returns the result and how long it took. `canceled` gets the time.
+/// Returns the result and how long it took. `canceled` gets the time. This also checks that the user
+/// learns about each wait of a second.
 fn check_after(
     is_after_vm: bool,
     at: impl Fn(Duration) -> Result<Option<Look>, VmError>,
     canceled: impl Fn(Duration) -> bool,
-) -> (Result<(), VmError>, Duration) {
+) -> (Result<Duration, VmError>, Duration) {
     let time = Cell::new(Duration::ZERO);
+    let mut told = Vec::new();
+    let mut tell = || told.push(time.get());
     let clock = Clock {
         now: &|| time.get(),
         sleep: &|duration| {
@@ -958,12 +961,19 @@ fn check_after(
     let mut look = || at(time.get());
     let result = check_pages(
         8 << 30,
-        is_after_vm,
+        is_after_vm.then_some(&mut tell as &mut dyn FnMut()),
         &mut look,
         &|| canceled(time.get()),
         &clock,
     );
-    (result, time.get())
+    let time = time.get();
+    if let Ok(waited) = result {
+        assert_eq!(waited, time);
+    }
+    let second = Duration::from_secs(1);
+    let expected = if time > second { vec![second] } else { vec![] };
+    assert_eq!(told, expected, "{time:?}");
+    (result, time)
 }
 
 /// The kernel has added pages, and there are this many bytes now.
@@ -981,11 +991,12 @@ fn found(available: u64) -> Result<Option<Look>, VmError> {
                 added: 0,
             },
             available,
+            waited: Duration::ZERO,
         }),
     }))
 }
 
-fn is_refused(result: &Result<(), VmError>) -> bool {
+fn is_refused(result: &Result<Duration, VmError>) -> bool {
     matches!(
         result,
         Err(VmError::HugePages(HugePageError::TooLittleMemory { .. }))
@@ -1014,21 +1025,51 @@ fn a_reset_waits_for_the_pages_of_the_last_vm() {
     assert!(is_refused(&result), "{result:?}");
     assert_eq!(time, Duration::ZERO);
 
-    // Nothing returns, or not enough. Memory that comes and goes is no progress.
+    // Nothing returns, or not enough. The error has the time. Memory that comes and goes is no progress.
     let (result, time) = check_after(true, |_| found(1 << 30), never);
     assert!(is_refused(&result), "{result:?}");
     assert!(time >= seconds(30) && time < seconds(31), "{time:?}");
-    let some = |time: Duration| found(time.as_secs().min(10) << 20);
+    let error = result.unwrap_err().to_string();
+    let end = " available (after 30 s of waiting for the memory of the last VM)";
+    assert!(error.ends_with(end), "{error}");
+    let some = |time: Duration| found(time.as_secs().min(10) * LEAST_RETURN);
     let (result, time) = check_after(true, some, never);
     assert!(is_refused(&result), "{result:?}");
     assert!(time >= seconds(40) && time < seconds(41), "{time:?}");
-    let (result, time) = check_after(true, |time| found((time.as_secs() % 2) << 20), never);
+    let (result, time) = check_after(true, |time| found((time.as_secs() % 2) << 30), never);
     assert!(is_refused(&result), "{result:?}");
     assert!(time >= seconds(31) && time < seconds(32), "{time:?}");
     // It goes on forever: 30 seconds, and 30 for each GiB.
-    let (result, time) = check_after(true, |time| found(time.as_secs()), never);
+    let (result, time) = check_after(true, |time| found(time.as_secs() * LEAST_RETURN), never);
     assert!(is_refused(&result), "{result:?}");
     assert!(time >= seconds(270) && time < seconds(271), "{time:?}");
+}
+
+/// Other programs change the available memory a little all the time. That must not make the wait longer.
+#[test]
+fn little_memory_is_no_progress_for_a_reset() {
+    let seconds = Duration::from_secs;
+    let never = |_| false;
+    // A MiB every 2 seconds, which has not become enough for progress after 30.
+    let creeps = |time: Duration| found((1 << 30) + ((time.as_secs() / 2) << 20));
+    let (result, time) = check_after(true, creeps, never);
+    assert!(is_refused(&result), "{result:?}");
+    assert!(time >= seconds(30) && time < seconds(31), "{time:?}");
+    // Small steps are progress as soon as they are enough together.
+    let slow = |time: Duration| found((7 << 30) + (time.as_secs() << 20).min(200 << 20));
+    let (result, time) = check_after(true, slow, never);
+    assert!(is_refused(&result), "{result:?}");
+    assert!(
+        time >= seconds(192 + 30) && time < seconds(192 + 31),
+        "{time:?}"
+    );
+    // If less than that is missing, the RAM is there as soon as it is enough.
+    for missing in [1, LEAST_RETURN - 1, LEAST_RETURN] {
+        let returns = |time| found((8 << 30) - if time < seconds(20) { missing } else { 0 });
+        let (result, time) = check_after(true, returns, never);
+        assert_eq!(result.unwrap(), time);
+        assert_eq!(time, seconds(20));
+    }
 }
 
 #[test]

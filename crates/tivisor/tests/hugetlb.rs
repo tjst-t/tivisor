@@ -527,6 +527,9 @@ fn a_reset_waits_until_the_memory_of_its_pages_is_back() {
     println!("the end: {:?}", start.elapsed());
     assert_eq!(code, Some(143), "{errors}");
     assert!(start.elapsed() < Duration::from_secs(2), "{errors}");
+    // The test took more than a minute, or not.
+    let count = errors.matches("the restart waits until the host has the memory");
+    assert!((1..7).contains(&count.count()), "{errors}");
 }
 
 /// Reserved pages can be used without their numbers, for example in a container without `/sys`.

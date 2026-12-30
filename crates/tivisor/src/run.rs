@@ -1017,6 +1017,9 @@ fn report_events(messages: Output, failure_timeout: Duration) -> impl FnMut(u64,
                     ResetReason::Operator => "the VM restarts".into(),
                 }
             }
+            Event::ResetWaitsForMemory => {
+                "the restart waits until the host has the memory of the last VM back".into()
+            }
             Event::IoNotFinished { slot } => {
                 format!(
                     "warning: the host has still not finished an operation for the device in PCI \
@@ -1914,6 +1917,21 @@ mod tests {
         );
     }
 
+    /// It is no warning, because the VM is as usual after it.
+    #[test]
+    fn a_restart_that_waits_for_memory_says_so() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+        report_events(messages.clone(), Duration::ZERO)(1, Event::ResetWaitsForMemory);
+        assert_eq!(messages.finish(crate::test_process::TIMEOUT), 0);
+        let mut text = [0; 1000];
+        let len = reader.read(&mut text).unwrap();
+        assert_eq!(
+            str::from_utf8(&text[..len]).unwrap(),
+            "tivisor: the restart waits until the host has the memory of the last VM back\n"
+        );
+    }
+
     #[test]
     fn only_unknown_cpu_features_are_news() {
         let feature = |bits, name| HiddenFeature {
@@ -1988,6 +2006,7 @@ mod tests {
             VmError::HugePages(HugePageError::NotReserved {
                 page,
                 needed: 8,
+                waited: Duration::ZERO,
                 pool: None,
                 error: error(),
             })

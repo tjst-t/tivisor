@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::io;
+use std::time::Duration;
 
 use crate::host_files::HostFile;
 
@@ -177,6 +178,8 @@ pub enum HugePageError {
         needed: u64,
         /// What the host has.
         pool: HugePagePool,
+        /// How long a reset has waited for the memory of the last VM.
+        waited: Duration,
     },
     /// The host would have to add pages, and has too little memory for them. The kernel was not
     /// asked, because it would end processes until there is enough, and these can be other VMs.
@@ -189,6 +192,8 @@ pub enum HugePageError {
         pool: HugePagePool,
         /// Bytes of memory that the host has available for more pages.
         available: u64,
+        /// How long a reset has waited for the memory of the last VM.
+        waited: Duration,
     },
     /// The host did not reserve the pages. Nothing was allocated.
     NotReserved {
@@ -198,6 +203,8 @@ pub enum HugePageError {
         needed: u64,
         /// What the host had after the failure. `None` if that is unknown.
         pool: Option<HugePagePool>,
+        /// How long a reset has waited for the memory of the last VM.
+        waited: Duration,
         /// The error of the kernel.
         error: io::Error,
     },
@@ -235,36 +242,46 @@ impl fmt::Display for HugePageError {
             Self::Unsupported { page, error } => {
                 write!(f, "the host has no reserved pages of {page}: {error}")
             }
-            Self::TooFewPages { page, needed, pool } => write!(
+            Self::TooFewPages {
+                page,
+                needed,
+                pool,
+                waited,
+            } => write!(
                 f,
                 "the guest RAM needs {needed} pages of {page}, but the host has only {} free ones that \
-                 are not promised to others, and may add only {}",
+                 are not promised to others, and may add only {}{}",
                 pool.unused(),
-                pool.can_add
+                pool.can_add,
+                Waited(*waited)
             ),
             Self::TooLittleMemory {
                 page,
                 needed,
                 pool,
                 available,
+                waited,
             } => write!(
                 f,
                 "the guest RAM needs {needed} pages of {page}, but the host has only {} free ones that \
                  are not promised to others. It may add more, but {} MiB are necessary for that, and \
-                 only {} MiB of memory are available",
+                 only {} MiB of memory are available{}",
                 pool.unused(),
                 pool.missing(*needed).saturating_mul(page.bytes()) >> 20,
-                available >> 20
+                available >> 20,
+                Waited(*waited)
             ),
             Self::NotReserved {
                 page,
                 needed,
                 pool,
+                waited,
                 error,
             } => {
                 write!(
                     f,
-                    "the host did not reserve {needed} pages of {page} for the guest RAM: {error}"
+                    "the host did not reserve {needed} pages of {page} for the guest RAM: {error}{}",
+                    Waited(*waited)
                 )?;
                 let Some(pool) = pool else {
                     return write!(f, "; {} does not tell how many it has", page.directory());
@@ -303,6 +320,21 @@ impl fmt::Display for HugePageError {
                  of them: {error}. Possible reasons are the limits {}.max and memory.max of the \
                  cgroup, or a NUMA policy or cpuset that does not allow the nodes with free pages",
                 page.limit()
+            ),
+        }
+    }
+}
+
+/// The part of an error about a wait, if that was long enough to notice.
+struct Waited(Duration);
+
+impl fmt::Display for Waited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.as_secs() {
+            0 => Ok(()),
+            seconds => write!(
+                f,
+                " (after {seconds} s of waiting for the memory of the last VM)"
             ),
         }
     }

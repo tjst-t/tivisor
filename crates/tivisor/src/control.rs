@@ -606,6 +606,10 @@ pub enum Event {
         /// What happened, with the registers of the vCPU if one has failed.
         error: String,
     },
+    /// The next VM cannot start yet: the host does not have enough memory for its RAM, because that of
+    /// the last one has not come back. This is sent after a second, and at most once a minute. There is
+    /// no event at the end of the wait.
+    ResetWaitsForMemory,
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
     ///
     /// If the new one cannot be created, [`Self::DeviceFailed`], [`Self::DiskError`] and
@@ -690,6 +694,8 @@ pub(crate) struct Limits {
     variables_note: NoteSlot,
     /// When [`Event::VariablesDelayed`] was last sent.
     delay_event: Option<Instant>,
+    /// When [`Event::ResetWaitsForMemory`] was last sent.
+    memory_event: Option<Instant>,
     /// Why the VM is paused, as far as the events say it.
     pause_reasons: PauseReasons,
     /// The value of the last [`Event::NewGenerationId`].
@@ -723,6 +729,7 @@ impl Limits {
             variables_event: false,
             variables_note: NoteSlot::default(),
             delay_event: None,
+            memory_event: None,
             pause_reasons: PauseReasons::default(),
             generation_id: None,
         }
@@ -744,6 +751,16 @@ impl Limits {
         };
         if !std::mem::replace(sent, true) {
             self.send(event(status.clone()));
+        }
+    }
+
+    /// Reports that a reset waits for the memory of the last VM.
+    pub(crate) fn report_wait_for_memory(&mut self) {
+        let now = Instant::now();
+        let last = self.memory_event;
+        if last.is_none_or(|last| now >= last + EVENT_INTERVAL) {
+            self.memory_event = Some(now);
+            self.send(Event::ResetWaitsForMemory);
         }
     }
 
@@ -2339,6 +2356,22 @@ mod tests {
     fn send(handle: &ControlHandle, change: ConfigChange) -> mpsc::Receiver<Outcome> {
         let handle = handle.clone();
         spawn(move || handle.request(change))
+    }
+
+    /// The guest can cause many resets.
+    #[test]
+    fn a_reset_that_waits_for_memory_is_reported_once_a_minute() {
+        let (sender, events) = mpsc::channel();
+        let mut limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
+        limits.report_wait_for_memory();
+        limits.report_wait_for_memory();
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [Event::ResetWaitsForMemory]
+        );
+        limits.memory_event = Instant::now().checked_sub(EVENT_INTERVAL);
+        limits.report_wait_for_memory();
+        assert_eq!(events.try_iter().count(), 1);
     }
 
     /// The host can refuse a BAR after many operations, and the device then reverts them.

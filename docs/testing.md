@@ -24,7 +24,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` | That `tivisor` gives up the privileges of root | 5 minutes | The same |
 | The tests of `tivisor-launch` [below](#tivisor-launch), with `scripts/test-on-kernel.sh 6.12` | The start of the VMM as another user, its devices, and the limits | 5 minutes | The same, and `scripts/build-firmware.sh` |
 | `TEST_NAME=linux_does_not_notice_that_the_host_had_no_space scripts/test-on-kernel.sh 6.12` | `--write-errors pause` on a full file system | 5 minutes | The same |
-| `HUGE_PAGES_2M=1024 HUGE_PAGES_1G=4 TEST_AS_ROOT=1 TEST_NAME=NAME scripts/test-on-kernel.sh 6.12`, for each NAME [below](#the-tests-one-by-one) | RAM in reserved pages (hugetlb) | 3 minutes each | The same |
+| `HUGE_PAGES_2M=1024 HUGE_PAGES_1G=4 TEST_AS_ROOT=1 TEST_NAME=NAME scripts/test-on-kernel.sh 6.12`, for each NAME [below](#the-tests-one-by-one) | RAM in reserved pages (hugetlb) | up to 5 minutes each | The same |
 | The commands of [the README](../README.md#get-tivisor) and [Try TiVisor with Ubuntu](try-ubuntu.md), on a fresh Debian 13, once with the source and once with the archive | What a new user does | 1 hour | A VM |
 
 These are not covered by any test: AMD CPUs, physical hosts with a kernel other than Linux 7.0, and a power failure of a host.
