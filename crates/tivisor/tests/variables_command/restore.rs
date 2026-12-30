@@ -846,3 +846,59 @@ fn the_api_answers_while_the_variables_are_not_ready() {
         }
     }
 }
+
+/// `--shutdown-timeout` counts for such a VM too. After it, and after a power off that would have been
+/// too late without it, the other process is asked to finish as usual.
+#[test]
+fn the_user_decides_how_long_the_restored_guest_can_take_to_end() {
+    const USUAL: Duration = Duration::from_secs(30);
+
+    fn runs(saved: &Saved, argument: &str) -> Process {
+        let script = script("", Fault::None).0;
+        let process = saved.start_with("continues", script, &[argument]);
+        wait_until("the restored guest runs", || {
+            process.output.text().contains('.')
+        });
+        process
+    }
+
+    fn is_finished(saved: &Saved, requests: &[Request]) {
+        let requests: Vec<_> = requests.iter().map(name).collect();
+        assert_eq!(requests, ["Open", "Load", "Prepare", "Activate", "Finish"]);
+        let contents = saved.vm.record().contents().clone();
+        assert_eq!(contents.usage, Usage::Stopped);
+        assert_eq!(contents.generations.variables, Some(generation(1)));
+    }
+
+    thread::scope(|scope| {
+        // The guest does not know the power button.
+        scope.spawn(|| {
+            let saved = Saved::new();
+            let process = runs(&saved, "--shutdown-timeout=2");
+            let start = Instant::now();
+            process.signal(libc::SIGTERM);
+            let (code, _, errors, requests) = process.wait();
+            let took = start.elapsed();
+            assert_eq!(code, 143, "{errors}");
+            assert!(
+                errors.contains("did not turn its power off within 2 seconds"),
+                "{errors}"
+            );
+            assert!(took >= Duration::from_secs(2) && took < USUAL, "{took:?}");
+            is_finished(&saved, &requests);
+        });
+        scope.spawn(|| {
+            let saved = Saved::new();
+            let mut process = runs(&saved, "--shutdown-timeout=3600");
+            process.signal(libc::SIGTERM);
+            process.wait_for_message("waiting up to 3600 seconds");
+            thread::sleep(USUAL + Duration::from_secs(4));
+            // Fails if the VM has ended.
+            process.send(b"\x04");
+            let (code, _, errors, requests) = process.wait();
+            assert_eq!(code, 0, "{errors}");
+            assert!(!errors.contains("did not turn its power off"), "{errors}");
+            is_finished(&saved, &requests);
+        });
+    });
+}

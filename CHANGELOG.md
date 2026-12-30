@@ -5,6 +5,8 @@ Before version 1.0, every version can change the arguments and the management AP
 ## 0.2.0 (not released yet)
 
 - **Experimental:** a VM that keeps its UEFI variables (`--variables-with`) can be saved, and restored with `tivisor-variables serve --for-restore` and `tivisor restore --variables-with`. TiVisor 0.1.0 cannot restore such a VM. See [UEFI variables](docs/uefi-variables.md#save-and-restore-such-a-vm)
+- `tivisor run` and `tivisor restore` have `--shutdown-timeout SECONDS`: how long the guest can take to turn its power off after SIGINT or SIGTERM. Without it, this is 30 seconds as before. See [Signals](docs/running.md#signals)
+- The example services for systemd wait up to 240 seconds (`TimeoutStopSec=`) instead of 90 before systemd kills a VM, so they are enough for `--shutdown-timeout` up to 180. This only makes a difference if TiVisor cannot end by itself, for example because the storage does not answer: a stop can then take about 20 minutes. **If you use the examples of 0.1.0,** install both services again as [the steps for an update](docs/systemd.md#updating-tivisor) say, or, before you use `--shutdown-timeout`, set `TimeoutStopSec=` in the `vm.conf` of the VM to at least 60 seconds more than that
 
 ## 0.1.0 (2026-12-30)
 
