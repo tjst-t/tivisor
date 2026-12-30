@@ -21,8 +21,11 @@ tests=crates/tivisor/tests
 if [ $# -eq 0 ]; then
     set -- lib variables
     for file in "$tests"/*.rs; do
-        # `scripts/tap-tests.sh` runs these.
-        [ "$(basename "$file")" = tap.rs ] || set -- "$@" "$(basename "$file" .rs)"
+        case $(basename "$file" .rs) in
+        tap) ;;      # `scripts/tap-tests.sh` runs these.
+        terminal) ;; # What it ignores are only parts of its normal tests, and fail alone.
+        *) set -- "$@" "$(basename "$file" .rs)" ;;
+        esac
     done
 else
     for step in "$@"; do
