@@ -644,3 +644,46 @@ fn a_new_device_reports_failures_and_a_removed_one_only_losses() {
         assert!(matches!(machine.add(1, &device), End::Added));
     }
 }
+
+/// The guest always finds a device while the port says that there is one, or it sees that this has changed
+/// again.
+#[test]
+fn a_device_is_there_while_the_port_says_so() {
+    const SLOT_STATUS: usize = 0x40 + 0x1a;
+    const CHANGED: u16 = 0x0108;
+    const PRESENT: u16 = 0x0040;
+    let machine = Machine::new();
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let status = || {
+                let mut data = [0; 2];
+                let _ = machine.bus.mmio_read(at(0, 1, SLOT_STATUS), &mut data);
+                u16::from_le_bytes(data)
+            };
+            let mut found = 0_u64;
+            let mut wrong = 0_u64;
+            while !is_over.load(Ordering::Relaxed) {
+                let clear = CHANGED.to_le_bytes();
+                let _ = machine.bus.mmio_write(at(0, 1, SLOT_STATUS), &clear);
+                let is_present = status() & PRESENT != 0;
+                let mut vendor = [0; 2];
+                let _ = machine.bus.mmio_read(at(1, 0, 0), &mut vendor);
+                if is_present && status() & CHANGED == 0 {
+                    found += 1;
+                    wrong += u64::from(vendor == [0xff; 2]);
+                }
+            }
+            (found, wrong)
+        });
+        for _ in 0..3000 {
+            drop(removed(&machine.remove(1)));
+            assert!(matches!(machine.add(1, &endpoint(1)), End::Added));
+        }
+        is_over.store(true, Ordering::Relaxed);
+        let (found, wrong) = reader.join().unwrap();
+        println!("found {found} times, {wrong} times not");
+        assert!(found > 0);
+        assert_eq!(wrong, 0);
+    });
+}
