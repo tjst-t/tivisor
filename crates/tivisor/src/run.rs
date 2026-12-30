@@ -1095,7 +1095,7 @@ fn create(
     serial: Output,
     messages: Output,
     backtraces: &Backtraces,
-    interruption: &Mutex<Interruption>,
+    interruption: &Arc<Mutex<Interruption>>,
     isolation: &Isolation,
 ) -> Result<Created, String> {
     let mut host = Host::open().map_err(|e| e.to_string())?;
@@ -1316,10 +1316,19 @@ fn create(
     let events = lock(interruption).events.clone();
     let names = device_names(arguments);
     let mut report = report_events(messages.clone(), failure_timeout);
+    let waiting = arguments.paused && arguments.saved().is_none();
+    let mut waiting = waiting.then(|| (Arc::clone(interruption), messages.clone()));
     config.on_event = Box::new(move |boot, event| {
         #[cfg(test)]
         defects::on_event(&event);
         events.add(boot, &event, &names);
+        // Not earlier: the commands of the operator are refused until then. A restored VM has
+        // `Machine::when_waiting` for this.
+        if let Event::Started { .. } = event
+            && let Some((interruption, messages)) = waiting.take()
+        {
+            lock(&interruption).tell_that_it_waits(&messages);
+        }
         report(boot, event);
     });
     let machine = match saved {
@@ -1700,6 +1709,9 @@ fn run_vm(
         // It can wait for long before it continues, and ends as if it had never been there if it does
         // not. The record and the store with the UEFI variables must be as before then.
         machine.before_continuing(begin);
+        // Without `--paused`, nobody calls this.
+        let (interruption, messages) = (Arc::clone(interruption), messages.clone());
+        machine.when_waiting(move || lock(&interruption).tell_that_it_waits(&messages));
     } else if let Err(e) = begin() {
         let mut interruption = lock(interruption);
         if !interruption.is_over() {
@@ -1707,9 +1719,6 @@ fn run_vm(
             interruption.decide(Outcome::not_created(without_advice(&e)));
         }
         return;
-    }
-    if arguments.paused {
-        messages.message("the VM waits for tivisor resume before its guest runs");
     }
     #[cfg(test)]
     defects::before_start(interruption);

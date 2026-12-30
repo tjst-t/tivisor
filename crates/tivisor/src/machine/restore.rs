@@ -72,6 +72,8 @@ pub(super) struct PreparedMachine {
     vm: PreparedVm,
     kept: Box<Kept>,
     waits: bool,
+    /// See [`Machine::when_waiting`].
+    when_waiting: Option<Box<dyn FnOnce() + Send>>,
     /// See [`Machine::before_continuing`].
     before: BeforeContinuing,
 }
@@ -250,6 +252,7 @@ impl Machine {
             vm,
             kept,
             waits,
+            when_waiting: None,
             before: Box::new(|| Ok(())),
         };
         let stage = Stage::Prepared(Box::new(prepared));
@@ -260,6 +263,20 @@ impl Machine {
             ram,
             id,
         ))
+    }
+
+    /// Calls `tell` once in [`Self::run`] if the restored VM waits ([`SavedVm::waits`]), as soon as
+    /// [`MachineHandle::resume`](super::MachineHandle::resume) can let it continue. Nothing of it
+    /// continues before `tell` has returned. Somebody can have ended it already.
+    ///
+    /// [`Self::run`] has not begun yet. For other VMs, this does nothing. A new one that waits
+    /// ([`Self::pause_at_start`]) tells the same with its [`Event::Started`].
+    pub fn when_waiting(&mut self, tell: impl FnOnce() + Send + 'static) {
+        if let Stage::Prepared(prepared) = &mut self.stage
+            && prepared.waits
+        {
+            prepared.when_waiting = Some(Box::new(tell));
+        }
     }
 
     /// Calls `before` in [`Self::run`] when the restored VM has to continue, and nothing of it has
@@ -286,6 +303,12 @@ impl Machine {
     /// All of this is on the thread that calls [`Self::run`]: the restore needs system calls that
     /// the other threads never need (D-41).
     pub(super) fn run_prepared(&mut self) -> Result<Option<VmEnd>, MachineError> {
+        if let Stage::Prepared(prepared) = &mut self.stage
+            && let Some(tell) = prepared.when_waiting.take()
+        {
+            // The state is `Prepared` already.
+            tell();
+        }
         if !self.shared.wait_for_resume() {
             return Ok(None);
         }
@@ -296,6 +319,7 @@ impl Machine {
             vm,
             kept,
             waits: _,
+            when_waiting: _,
             before,
         } = *prepared;
         let watch = vm.vm().watch();

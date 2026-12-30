@@ -281,19 +281,10 @@ impl Process {
         wait_until(text, || self.errors.text().contains(text));
     }
 
-    /// The message that the VM waits is not enough: it comes before the VM can be saved or resumed.
+    /// From this message on, the VM can be saved and resumed.
     #[track_caller]
     fn wait_until_paused(&self) {
-        wait_until("the pause", || {
-            let mut status = tivisor(&[&"status", &"--api", &self.socket]);
-            let (_, text, _) = run_to_end(&mut status);
-            text.lines().any(|line| {
-                line.starts_with("State:")
-                    && ["paused", "prepared"]
-                        .iter()
-                        .any(|state| line.contains(state))
-            })
-        });
+        self.wait_for_message("the VM waits for tivisor resume");
     }
 
     #[track_caller]

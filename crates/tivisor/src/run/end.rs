@@ -532,6 +532,14 @@ impl Interruption {
         self.machine.as_ref().filter(|_| !is_ending)
     }
 
+    /// Tells the user that the VM waits, unless it ends already. With the lock, so that this never
+    /// comes after the message about the end.
+    pub(super) fn tell_that_it_waits(&self, messages: &Output) {
+        if self.machine_in_use().is_some() {
+            messages.message("the VM waits for tivisor resume before its guest runs");
+        }
+    }
+
     /// Whether the guest still has time to turn its power off.
     pub(super) fn is_waiting(&self) -> bool {
         self.request.as_ref().is_some_and(|r| !r.is_over)

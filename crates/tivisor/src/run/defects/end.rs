@@ -416,6 +416,10 @@ fn process_that_ends() {
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" | "InDeviceAndShort" => Some(&WAITS_IN_DEVICE),
         "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
+        "EndsBeforePause" | "RestoredAndEndsBeforePause" => {
+            BEGINS_PAUSED.store(true, Ordering::SeqCst);
+            Some(&WAITS_PREPARED)
+        }
         "BeginsPausedAndEnding" | "SetBackAndEnding" => {
             BEGINS_PAUSED.store(true, Ordering::SeqCst);
             Some(&STOP_BEFORE_REPORT)
@@ -799,6 +803,8 @@ enum Moment {
     BeginsPausedAndEnding,
     /// The same, but the user says that the disks were set back, and the record has saved data.
     SetBackAndEnding,
+    /// The VM would wait like that, but the main thread stops just before, and somebody asks for the end.
+    EndsBeforePause,
     /// A vCPU does not answer, so a pause waits for it. There is such a disk.
     Pausing,
     /// The paused VM is reset, and a resume waits for the next one. There is such a disk.
@@ -835,6 +841,8 @@ enum Moment {
     Restored,
     /// The VM waits for somebody who resumes it. There is a disk that the guest can write to.
     RestoredAndWaits,
+    /// Like [`Moment::EndsBeforePause`].
+    RestoredAndEndsBeforePause,
     /// The same as [`Moment::Ending`].
     RestoredAndEnding,
     /// The main thread stops when everything is ready, and the VM still has not continued.
@@ -863,6 +871,7 @@ impl Moment {
                 | RestoredAndEnding
                 | RestoredAndFailed
                 | RestoredAndWaits
+                | RestoredAndEndsBeforePause
                 | Prepared
                 | PreparedWithDisk
                 | BeforeDevicesWithDisk
@@ -934,12 +943,13 @@ enum Step {
 use Moment::{
     BeforeDevicesWithDisk, BeginsPaused, BeginsPausedAndEnding, Creating, CreatingAndMainIsFirst,
     Decided, DiskTries, DiskWaits, DiskWasReset, Ending, EndingAndDiskWaits, EndingAndMainIsFirst,
-    Failed, FailedForASecond, InDevice, InDeviceAndShort, InDeviceWithDisk, Paused, PausedWithDisk,
-    Pausing, Prepared, PreparedWithDisk, ResetWithDisk, Resetting, Restored, RestoredAndEnding,
-    RestoredAndFailed, RestoredAndWaits, Resuming, Running, RunningAndDiskTries,
-    RunningAndDiskWaits, RunningAndDiskWasReset, RunningAndLong, RunningAndShort,
-    RunningUntilAsked, RunningWithDisk, SaveHangs, SaveHangsAndNobodyGivesUp, Saving, SavingPaused,
-    SavingWithDisk, SetBackAndEnding, StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
+    EndsBeforePause, Failed, FailedForASecond, InDevice, InDeviceAndShort, InDeviceWithDisk,
+    Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk, ResetWithDisk, Resetting,
+    Restored, RestoredAndEnding, RestoredAndEndsBeforePause, RestoredAndFailed, RestoredAndWaits,
+    Resuming, Running, RunningAndDiskTries, RunningAndDiskWaits, RunningAndDiskWasReset,
+    RunningAndLong, RunningAndShort, RunningUntilAsked, RunningWithDisk, SaveHangs,
+    SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, SetBackAndEnding,
+    StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
 };
 use Step::{
     CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
@@ -1381,6 +1391,23 @@ const CASES: &[Case] = &[
         "main",
         &[WAITS_FOR_RESUME, NOT_SAVED, BY_API, AFTER_FAILURE],
     ),
+    // It never waits, so nothing tells that.
+    case(
+        EndsBeforePause,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        EndsBeforePause,
+        Waits,
+        &[Terminate("")],
+        0,
+        "main",
+        &[BY_API],
+    ),
     // Its disks fit to what was saved, although it has never continued. If they were not really set back,
     // they also fit to what the record has.
     case(
@@ -1747,6 +1774,22 @@ const CASES: &[Case] = &[
         0,
         "main",
         &[WAITS_FOR_RESUME, LONG_WAIT],
+    ),
+    case(
+        RestoredAndEndsBeforePause,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        RestoredAndEndsBeforePause,
+        Waits,
+        &[Terminate("")],
+        0,
+        "main",
+        &[BY_API],
     ),
     // The guest has not continued, so it is not asked.
     case(
@@ -2403,6 +2446,7 @@ impl Case {
         // Until its first device continues, a restored VM does not use its disks.
         let has_waited = match self.moment {
             Prepared | PreparedWithDisk | BeforeDevicesWithDisk => true,
+            RestoredAndEndsBeforePause => true,
             RestoredAndWaits => !matches!(self.steps, [Resume, ..]),
             _ => false,
         };
@@ -2573,6 +2617,8 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         (
             Prepared
             | PreparedWithDisk
+            | EndsBeforePause
+            | RestoredAndEndsBeforePause
             | BeforeDevicesWithDisk
             | InDevice
             | InDeviceWithDisk

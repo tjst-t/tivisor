@@ -63,6 +63,68 @@ fn a_paused_vm_does_nothing_until_it_is_resumed() {
     assert_contains(&vmm.errors(), &["the VM waits for tivisor resume"]);
 }
 
+/// Reads the messages until the one that says that the VM waits. The VM must be ready for the operator
+/// from that moment on, so nothing here takes longer than needed.
+#[track_caller]
+fn wait_until_told(vmm: &mut Vmm) {
+    let mut text = Vec::new();
+    let errors = vmm.process.stderr.as_mut().unwrap();
+    let mut byte = [0];
+    while !text.ends_with(b"the VM waits for tivisor resume before its guest runs\n") {
+        let length = errors.read(&mut byte).unwrap();
+        assert_eq!(length, 1, "{}", String::from_utf8_lossy(&text));
+        text.push(byte[0]);
+    }
+}
+
+/// Whoever sees the message can use the commands at once (#399). `TIVISOR_PAUSED_STARTS` is how often
+/// this is tried.
+#[test]
+fn a_vm_that_says_that_it_waits_can_be_used_at_once() {
+    let count = std::env::var("TIVISOR_PAUSED_STARTS");
+    let count = count.map_or(10, |count| count.parse().unwrap());
+    let files = Directory::for_sockets();
+    let kernel = files.kernel(tick());
+    let saved = files.0.join("saved");
+    let save = |socket: &Path| client("save", socket, &[saved.to_str().unwrap()]);
+    let success = (Some(0), String::new(), String::new());
+    for i in 0..count {
+        for (is_saved, is_restored) in [(true, false), (false, true), (false, false)] {
+            let name = format!("{i}: {is_saved} {is_restored}");
+            // Each has a socket of its own, because the old one can still be there for a moment.
+            let socket = files.0.join(format!("api-{i}-{is_saved}-{is_restored}"));
+            let arguments = ["--paused".as_ref(), "--api".as_ref(), &*socket];
+            let command = if is_restored {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+                command.arg("restore").arg(&saved).arg("--kernel");
+                command.arg(&kernel).args(arguments);
+                command
+            } else {
+                Vmm::command(&arguments, &kernel)
+            };
+            let mut vmm = Vmm::start_command(command, &socket);
+            // Before the message, so that the first request is as early as possible.
+            let mut early = vmm.first_connection();
+            wait_until_told(&mut vmm);
+            let status = call(&mut early, &request(&format!("{VM}.GetStatus"))).unwrap();
+            let state = match is_restored {
+                true => r#""state":"prepared""#,
+                false => r#""state":"paused""#,
+            };
+            assert!(status.contains(state), "{name}: {status}");
+            if is_saved {
+                let (code, _, errors) = save(&socket);
+                assert_eq!(code, Some(0), "{name}: {errors}");
+            }
+            assert_eq!(client("resume", &socket, &[]), success, "{name}");
+            vmm.wait_for_guest();
+            assert_eq!(client("terminate", &socket, &[]).0, Some(0), "{name}");
+            assert_eq!(vmm.wait().code(), Some(0), "{name}: {}", vmm.errors());
+        }
+        fs::remove_dir_all(&saved).unwrap();
+    }
+}
+
 /// Both processes use the same socket, one after the other.
 #[test]
 fn a_request_for_the_last_process_does_not_end_the_next_vm() {
