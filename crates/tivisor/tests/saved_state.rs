@@ -306,6 +306,67 @@ fn root_ports_have_the_documented_bytes() {
     assert_eq!(after[..10], [0, 0, 0, 0, 0, 0, 1, 0, 0x85, 0]);
 }
 
+/// The same for the ports for hotplug, whose states have six values each.
+#[test]
+fn ports_for_hotplug_have_the_documented_bytes() {
+    let mut state = state(1, 1, 2 << 20);
+    example::add_hotplug_ports(&mut state.contents);
+    let data = state.to_bytes().unwrap();
+    assert_eq!(read(&data).unwrap(), state);
+    let configuration = &data[section(&data, 1)];
+    let devices = [
+        &[8, 0, 0, 0][..],
+        &[1, 1, 0],
+        &[5, 5, 0],
+        &[6, 5, 0],
+        &[0x86, 0, 3, 0],
+        &[7, 5, 0],
+        &[0x87, 0, 2, 0],
+        &[8, 5, 0],
+        &[0x88, 0, 2, 0],
+    ];
+    let end = configuration.len() - (1 + 16 + 1 + 4 + 5);
+    let devices = devices.concat();
+    assert_eq!(configuration[end - devices.len()..end], devices);
+    // Behind the registers and the six BARs, which the port does not have.
+    let pci = section(&data, 8);
+    let place = |slot: u8| {
+        let port = [&[slot, 0, 0x10, 0, 0][..], &[0xb2; 4096]].concat();
+        let content = &data[pci.clone()];
+        let at = content.windows(port.len()).position(|part| part == port);
+        pci.start + at.unwrap() + port.len() + 6
+    };
+    for (slot, values) in [
+        (5, [1, 0, 0, 0, 1, 1]),
+        (6, [0, 1, 1, 0, 0, 1]),
+        (7, [0, 0, 1, 0, 0, 1]),
+        (8, [0, 0, 0, 1, 1, 1]),
+    ] {
+        assert_eq!(data[place(slot) - 6..][..6], [0; 6]);
+        assert_eq!(data[place(slot)..][..2], [3, 0], "{slot}");
+        assert_eq!(data[place(slot) + 2..][..6], values, "{slot}");
+    }
+    // The last value is the same for the whole VM.
+    let change = |changes: &[(u8, usize, u8)]| {
+        let mut data = data.clone();
+        for &(slot, value, new) in changes {
+            data[place(slot) + 2 + value] = new;
+        }
+        repair(&mut data);
+        read(&data)
+    };
+    for slot in 5..=8 {
+        for value in 0..5 {
+            let old = data[place(slot) + 2 + value];
+            change(&[(slot, value, 1 - old)]).unwrap();
+            change(&[(slot, value, 2)]).unwrap_err();
+        }
+        let error = change(&[(slot, 5, 0)]).unwrap_err();
+        assert!(error.to_string().contains("ports for hotplug"), "{error}");
+    }
+    change(&[5, 6, 7, 8].map(|slot| (slot, 5, 0))).unwrap();
+}
+
 /// Collects bytes. The names are those of the document.
 #[derive(Default)]
 struct Bytes(Vec<u8>);
@@ -1225,6 +1286,7 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         c.devices = list.collect();
     };
     let port = (PciSlot::from(5), DeviceKind::RootPort);
+    let hotplug = (PciSlot::from(5), DeviceKind::HotplugPort);
     let disk = |slot| (slot, DeviceKind::VirtioDisk);
     for list in [
         &[disk(behind(5, 0))][..],
@@ -1236,6 +1298,10 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         &[port, disk(behind(6, 0))],
         &[port, disk(6.into()), disk(behind(5, 0))],
         &[port, (behind(5, 0), DeviceKind::RootPort)],
+        &[port, (behind(5, 0), DeviceKind::HotplugPort)],
+        &[hotplug, (behind(5, 0), DeviceKind::HotplugPort)],
+        &[hotplug, disk(behind(5, 1))],
+        &[hotplug, port],
         &[port, disk(5.into())],
         &[(0.into(), DeviceKind::RootPort)],
         &[port, disk(behind(5, 8))],
@@ -1322,7 +1388,7 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     assert_eq!(read_with(&|d| d[devices + 3] = 1), value(device));
     // A place behind a port, for each kind of device, but there is no port. The second byte is 0,
     // so that the function has a possible number.
-    for kind in [1, 2, 3, 4] {
+    for kind in [1, 2, 3, 4, 5] {
         let error = read_with(&|d| {
             d.splice(devices..devices + 3, [0x81, 0, kind, 0]);
             repair_section(d, content.start..content.end + 1);
@@ -1335,7 +1401,7 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         value("the kind of a device")
     );
     assert_eq!(
-        read_with(&|d| d[devices + 1] = 5),
+        read_with(&|d| d[devices + 1] = 6),
         value("the kind of a device")
     );
     // Values that mean that there is no UUID.

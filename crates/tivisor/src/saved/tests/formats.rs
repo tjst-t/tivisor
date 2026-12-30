@@ -47,6 +47,8 @@ const RECORD_TITLE: &str = "ownership record";
 const CPUID: &str = "CPUID";
 const DEVICES: &str = "devices";
 const LONGEST: &str = "longest data";
+/// `tests/release_compat.rs` also uses this example.
+const HOTPLUG: &str = "direct_hotplug.state";
 
 const CALCULATED: &str = "CPUID that is calculated";
 
@@ -331,6 +333,8 @@ fn describe_devices() -> Vec<String> {
             ..DiskOptions::default()
         };
         root.add(6, VirtioPci::disk(vm, &disk_with(read_only))?)?;
+        root.add_hotplug_port(7, vec![])?;
+        root.add_hotplug_port(8, vec![VirtioPci::disk_behind_port(vm, &empty_disk())?])?;
         *found.lock().unwrap() = masks_of(root);
         Ok(())
     });
@@ -360,6 +364,9 @@ fn describe_devices() -> Vec<String> {
         "virtio-blk behind a root port",
         "virtio-blk with discard",
         "virtio-blk for reading",
+        "empty root port for hotplug",
+        "root port for hotplug with a device",
+        "virtio-blk behind a root port for hotplug",
         "LPC bridge",
     ];
     let functions = &contents.pci.functions;
@@ -435,7 +442,7 @@ fn memory_file() -> File {
 ///
 /// **After a release, nobody may change these.** The data of the release are compared with them, byte for
 /// byte. For something new, add another example.
-fn examples() -> [(&'static str, SavedState); 3] {
+fn examples() -> [(&'static str, SavedState); 4] {
     let state = |machine, contents| SavedState {
         id: ID,
         machine,
@@ -445,6 +452,8 @@ fn examples() -> [(&'static str, SavedState); 3] {
     let mut uefi = example::uefi_contents(3, 2, 8 * GIB);
     example::add_root_port(&mut uefi);
     let variables = example::uefi_variables_contents(3, 2, 8 * GIB);
+    let mut hotplug = example::contents(3, 2, 8 * GIB);
+    example::add_hotplug_ports(&mut hotplug);
     [
         ("direct.state", state(MachineVersion::DirectBoot3, direct)),
         ("uefi.state", state(MachineVersion::Uefi1, uefi)),
@@ -452,6 +461,7 @@ fn examples() -> [(&'static str, SavedState); 3] {
             "uefi_variables.state",
             state(MachineVersion::UefiVariables1, variables),
         ),
+        (HOTPLUG, state(MachineVersion::DirectBoot3, hotplug)),
     ]
 }
 
@@ -499,7 +509,8 @@ fn files_now(description: &Description) -> Vec<(&'static str, Vec<u8>)> {
     ];
     for (name, state) in examples() {
         files.push((name, without_image(state.to_bytes().unwrap())));
-        if state.machine == MachineVersion::DirectBoot3 {
+        // The other examples would have the same file, or none.
+        if name == "direct.state" {
             let map = &state.contents.configuration.addresses;
             files.push(("direct.ram", ram::start_of_file(map, state.id).0.into()));
         }

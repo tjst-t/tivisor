@@ -184,7 +184,7 @@ pub(crate) enum NotMade {
 /// Why the device behind a port was not replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotChanged {
-    /// There is no such root port.
+    /// There is no such port for hotplug.
     NoPort,
     /// Another device is there.
     InUse,

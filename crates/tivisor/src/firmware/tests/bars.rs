@@ -8,9 +8,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
-use crate::bars::{self, BarId, BarsDoNotFit};
+use crate::bars::{self, BarId, BarsDoNotFit, Requirements};
 use crate::bus::ConfigChange;
-use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
+use crate::config_space::{Bar, BarKind, BridgeWindows, ConfigSpace, Decoding, Identity};
 use crate::device_state::random_numbers;
 use crate::machine::MachineHandle;
 use crate::pci::{IoCompletion, PciSlot, SlowOperations, StopCompletion};
@@ -90,11 +90,22 @@ fn powers(total: u64) -> impl Iterator<Item = u64> {
 fn config_with(
     ram: u64,
     devices: &[(PciSlot, Arc<TestDevice>)],
+    tell: impl FnMut(&PciRoot) + Send + 'static,
+) -> Config {
+    config_with_ports(ram, devices, &[], tell)
+}
+
+/// The same, and these root ports are for hotplug, with or without a device.
+fn config_with_ports(
+    ram: u64,
+    devices: &[(PciSlot, Arc<TestDevice>)],
+    hotplug_ports: &[u8],
     mut tell: impl FnMut(&PciRoot) + Send + 'static,
 ) -> Config {
     let mut config = config(firmware(), 2);
     config.ram = ram;
     let devices = devices.to_vec();
+    let hotplug_ports = hotplug_ports.to_vec();
     let disk = empty_disk();
     config.add_devices = Box::new(move |vm, root, _| {
         root.add(DISK, VirtioPci::disk(vm, &disk)?)?;
@@ -105,6 +116,9 @@ fn config_with(
                 None => root.add(slot.device(), device)?,
                 Some(_) => ports.entry(slot.device()).or_default().push(device),
             }
+        }
+        for &port in &hotplug_ports {
+            root.add_hotplug_port(port, ports.remove(&port).unwrap_or_default())?;
         }
         for (port, functions) in ports {
             root.add_behind_port(port, functions)?;
@@ -130,7 +144,7 @@ fn address(device: &dyn PciFunction, index: u8, bar: Bar) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Found {
     Fits,
-    /// The firmware cannot place the BARs either.
+    /// The firmware cannot place the BARs either, or it leaves out what a port for hotplug needs.
     DoesNotFit(BarsDoNotFit),
     /// The firmware could place them. This refuses more than necessary, but does no harm.
     WouldFit(BarsDoNotFit),
@@ -140,6 +154,27 @@ enum Found {
 /// VMM accepts must get an address.
 #[track_caller]
 fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
+    compare_with_ports(host, ram, all, &[])
+}
+
+/// The windows in the registers of a root port.
+fn windows_of(port: &dyn PciFunction) -> BridgeWindows {
+    BridgeWindows::of_registers(std::array::from_fn(|i| {
+        let mut value = [0; 4];
+        port.config_read(0x20 + i * 4, &mut value);
+        u32::from_le_bytes(value)
+    }))
+}
+
+/// The same, and these root ports are for hotplug. Those that the VMM accepts must also have windows for
+/// a device that comes later.
+#[track_caller]
+fn compare_with_ports(
+    host: impl Fn() -> Host,
+    ram: u64,
+    all: &[Device],
+    hotplug_ports: &[u8],
+) -> Found {
     let devices: Vec<_> = all
         .iter()
         .map(|(slot, bars)| {
@@ -150,14 +185,15 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
             (*slot, Arc::new(device))
         })
         .collect();
-    let (sender, bars) = std::sync::mpsc::channel();
-    let tell = move |root: &PciRoot| sender.send(root.list().bars()).unwrap();
-    let decision = match Machine::new(host(), config_with(ram, &devices, tell)) {
+    let (sender, needs) = std::sync::mpsc::channel();
+    let tell = move |root: &PciRoot| sender.send(root.list().requirements()).unwrap();
+    let config = config_with_ports(ram, &devices, hotplug_ports, tell);
+    let decision = match Machine::new(host(), config) {
         Ok(_) => Ok(()),
         Err(MachineError::Bars(e)) => Err(e),
         Err(e) => panic!("{e}"),
     };
-    let bars = bars.recv().unwrap();
+    let needs = needs.recv().unwrap();
 
     let _alone = alone();
     let hide = |are_hidden| {
@@ -171,7 +207,7 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
     let (created, is_created) = std::sync::mpsc::channel();
     let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
     let (sender, functions) = std::sync::mpsc::channel();
-    let config = config_with(ram, &devices, move |root| {
+    let config = config_with_ports(ram, &devices, hotplug_ports, move |root| {
         let list = root.list();
         let functions = list.functions().map(|(slot, f)| (slot, Arc::clone(f)));
         sender.send(functions.collect::<Vec<_>>()).unwrap();
@@ -194,11 +230,34 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
         output.contains(NO_BOOT_OPTION) || !guest.bar_events().is_empty()
     });
     let events = guest.bar_events();
+    let functions = functions.recv().unwrap();
+    let function = |place: PciSlot| {
+        let mut all = functions.iter();
+        &*all.find(|(slot, _)| *slot == place).unwrap().1
+    };
+    let windows = Firmware::windows_for_bars(&map);
+    let reserved = {
+        let ports = Requirements {
+            bars: Vec::new(),
+            hotplug_ports: hotplug_ports.to_vec(),
+        };
+        bars::assign(&ports, &windows).unwrap().ports
+    };
+    let len = |window: Option<AddressRange>| window.map_or(0, AddressRange::len);
+    let has_reserved = |(&port, reserved): (&u8, &BridgeWindows)| {
+        let found = windows_of(function(port.into()));
+        len(found.memory_32) >= len(reserved.memory_32)
+            && len(found.memory_64) >= len(reserved.memory_64)
+    };
+    let has_all = reserved.iter().all(has_reserved);
     let found = match decision {
-        Err(e) if events.is_empty() => Found::WouldFit(e),
+        Err(e) if events.is_empty() && has_all => Found::WouldFit(e),
         Err(e) => Found::DoesNotFit(e),
         Ok(()) => {
             assert!(events.is_empty(), "{ram:#x} {all:x?}: {events:x?}");
+            // Without this, the firmware would go on, and a device could not come later.
+            assert_eq!(reserved.len(), hotplug_ports.len());
+            assert!(has_all, "{ram:#x} {all:x?} {hotplug_ports:?}");
             Found::Fits
         }
     };
@@ -208,14 +267,37 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
             BarKind::Ports => bar.size,
             _ => bar.size.max(4096),
         };
-        let functions = functions.recv().unwrap();
+        let bars = &needs.bars;
         let mut placed = Vec::new();
-        for &(id, bar) in &bars {
-            let (_, function) = functions.iter().find(|(slot, _)| *slot == id.slot).unwrap();
-            placed.push((taken_by(bar), address(&**function, id.bar, bar)));
+        for &(id, bar) in bars {
+            placed.push((taken_by(bar), address(function(id.slot), id.bar, bar)));
         }
-        let windows = Firmware::windows_for_bars(&map);
-        let calculated = bars::assign(&bars, &windows).unwrap().bars;
+        let assignment = bars::assign(&needs, &windows).unwrap();
+        // As for the BARs: those of the same size can be in another order.
+        let of_ports: Vec<_> = hotplug_ports
+            .iter()
+            .map(|&port| windows_of(function(port.into())))
+            .collect();
+        let expected: Vec<_> = hotplug_ports
+            .iter()
+            .map(|port| assignment.ports[port])
+            .collect();
+        let ends = |all: &[BridgeWindows], high: bool| {
+            let windows = all
+                .iter()
+                .map(|w| if high { w.memory_64 } else { w.memory_32 });
+            let mut all: Vec<_> = windows.map(|w| w.map(|w| (w.len(), w.start()))).collect();
+            all.sort_unstable();
+            all
+        };
+        for high in [false, true] {
+            assert_eq!(
+                ends(&of_ports, high),
+                ends(&expected, high),
+                "{ram:#x} {all:x?}"
+            );
+        }
+        let calculated = assignment.bars;
         let size_of = |id| taken_by(bars.iter().find(|(other, _)| *other == id).unwrap().1);
         let calculated = calculated.into_iter();
         let mut calculated: Vec<_> = calculated.map(|(id, a)| (size_of(id), a)).collect();
@@ -227,10 +309,18 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
     found
 }
 
+/// Without ports for hotplug.
+fn only_bars(bars: impl IntoIterator<Item = (BarId, Bar)>) -> Requirements {
+    Requirements {
+        bars: bars.into_iter().collect(),
+        hotplug_ports: Vec::new(),
+    }
+}
+
 /// The size of the BAR of a disk.
 fn size_of_disk() -> u64 {
     let (sender, bars) = std::sync::mpsc::channel();
-    let tell = move |root: &PciRoot| sender.send(root.list().bars()).unwrap();
+    let tell = move |root: &PciRoot| sender.send(root.list().requirements().bars).unwrap();
     Machine::new(host(), config_with(256 * MIB, &[], tell)).unwrap();
     let bars = bars.recv().unwrap();
     assert_eq!(bars.len(), 1);
@@ -283,6 +373,88 @@ fn firmware_can_fill_the_windows_exactly() {
     }
 }
 
+/// The firmware reserves windows for each port for hotplug, as the VMM has calculated them. If there is
+/// no room for that, the firmware goes on without them, but the VMM refuses the VM.
+///
+/// Many BARs take minutes, so usually only one map is tested with them. `TIVISOR_BAR_CASES` with any
+/// value tests all.
+#[test]
+fn firmware_reserves_windows_for_hotplug() {
+    const PORTS: [u8; 4] = [30, 29, 28, 27];
+    let disk = size_of_disk();
+    let all_cases = std::env::var_os("TIVISOR_BAR_CASES").is_some();
+    let mut tested = 0;
+    for (bits, ram) in [
+        // The window has only 32 GiB, and nothing is reserved in it.
+        (37, 256 * MIB),
+        (39, 256 * MIB),
+        (39, 400 * GIB),
+        (40, 256 * MIB),
+        (42, 3 * GIB),
+        (46, 5 * GIB),
+    ] {
+        let Some(host) = host_with(bits) else {
+            continue;
+        };
+        println!("{bits} bits, {ram:#x}");
+        let map = Firmware::address_map(&host, ram).unwrap();
+        let windows = Firmware::windows_for_bars(&map);
+        let host = || host_with(bits).unwrap();
+        assert_eq!(compare_with_ports(host, ram, &[], &PORTS), Found::Fits);
+        // Smaller and larger than what is reserved, and a port of the other kind.
+        let mixed = [
+            devices(behind(29), HIGH, [64 << 10]),
+            devices(behind(28), HIGH, [16 * GIB]),
+            devices(behind(27), LOW, [8 * MIB]),
+            devices(behind(4), HIGH, [GIB]),
+        ]
+        .concat();
+        assert_eq!(compare_with_ports(host, ram, &mixed, &PORTS), Found::Fits);
+
+        // These leave the space for two ports, below 4 GiB or above it. The largest BAR is larger than
+        // what a port reserves, as large, or smaller.
+        let low = windows.memory_32.unwrap().len();
+        let high = windows.memory_64.unwrap().len();
+        let mut cases = vec![(LOW, 1, low, 2 * MIB)];
+        if high > 32 * GIB {
+            cases.push((HIGH, 2, high, high.next_power_of_two() / 256));
+        }
+        for (kind, step, len, reserved) in cases {
+            for largest in [len.next_power_of_two() / 4, reserved, reserved / 2] {
+                // There is a disk above 4 GiB, too.
+                let len = if kind == HIGH { len - disk } else { len };
+                let mut rest = (len / reserved - 2) * reserved;
+                let mut sizes = Vec::new();
+                while rest > 0 {
+                    let size = largest.min(1 << rest.ilog2());
+                    sizes.push(size);
+                    rest -= size;
+                }
+                if sizes.len() > 22 * 8 * 6 / step {
+                    println!("  {kind:?} {largest:#x}: this needs more devices than there can be");
+                    continue;
+                }
+                if sizes.len() > 10 && (bits, ram) != (39, 400 * GIB) && !all_cases {
+                    continue;
+                }
+                println!("  {kind:?} {largest:#x}: {} BARs", sizes.len());
+                tested += 1;
+                let all = devices((4..26).flat_map(behind), kind, sizes);
+                let found = compare_with_ports(host, ram, &all, &PORTS[..2]);
+                assert_eq!(found, Found::Fits);
+                // Without this one, everything fits.
+                let found = compare_with_ports(host, ram, &all, &PORTS[..3]);
+                let Found::DoesNotFit(error) = found else {
+                    panic!("{found:?}");
+                };
+                assert!(error.is_for_hotplug, "{error:?}");
+            }
+        }
+    }
+    // On the smallest host that can test anything.
+    assert!(tested >= 1 || host_with(37).is_none());
+}
+
 /// The firmware has fewer I/O ports for BARs than a VM without firmware.
 #[test]
 fn firmware_can_fill_its_ports_exactly() {
@@ -311,7 +483,7 @@ fn firmware_can_fill_its_ports_exactly() {
             bars.into_iter()
                 .map(move |(bar, b)| (BarId { slot, bar }, b))
         });
-        all.collect::<Vec<_>>()
+        only_bars(all)
     };
     assert!(bars::assign(&bars(161), &map.pci_windows()).is_ok());
 }
@@ -523,8 +695,20 @@ fn virtio_devices_always_fit() {
                     let bars = slots
                         .iter()
                         .map(|&slot| (BarId { slot, bar: 0 }, Bar { kind, size }));
-                    let bars: Vec<_> = bars.collect();
-                    assert!(bars::assign(&bars, &windows).is_ok(), "{bits} {ram:#x}");
+                    let mut needs = only_bars(bars);
+                    assert!(bars::assign(&needs, &windows).is_ok(), "{bits} {ram:#x}");
+                    // Nor with all ports for hotplug, whether they are empty or not.
+                    needs
+                        .bars
+                        .retain(|(id, _)| id.slot.function().is_none_or(|function| function == 0));
+                    for count in [needs.bars.len(), 0] {
+                        needs.bars.truncate(count);
+                        for ports in [1..32, 1..31] {
+                            needs.hotplug_ports = ports.collect();
+                            let result = bars::assign(&needs, &windows);
+                            assert!(result.is_ok(), "{bits} {ram:#x}: {result:?}");
+                        }
+                    }
                 }
             }
         }
@@ -707,7 +891,7 @@ fn the_reset_of_a_restored_vm_does_not_use_the_addresses_of_the_host() {
     )];
     let fits = |host: &Host, ram| {
         let map = Firmware::address_map(host, ram).unwrap();
-        bars::assign(&bars, &map.pci_windows()).is_ok()
+        bars::assign(&only_bars(bars), &map.pci_windows()).is_ok()
     };
     assert!(!fits(&narrow().unwrap(), ram) && fits(&host(), ram));
     // So there would be an advice on this host.
@@ -814,18 +998,25 @@ fn firmware_agrees_about_random_bars() {
                 size: size_of_disk(),
             },
         );
+        // In half of the cases. Some of them stay empty.
+        let count = (random() % 8).saturating_sub(3);
+        let hotplug_ports: Vec<_> = (20..20 + count as u8).collect();
         let fits = |devices: &[Device]| {
             let bars = devices.iter().flat_map(|(slot, bars)| {
                 bars.iter().map(|&(bar, b)| (BarId { slot: *slot, bar }, b))
             });
-            let bars: Vec<_> = bars.chain([disk]).collect();
-            bars::assign(&bars, &windows).is_ok()
+            let needs = Requirements {
+                hotplug_ports: hotplug_ports.clone(),
+                ..only_bars(bars.chain([disk]))
+            };
+            bars::assign(&needs, &windows).is_ok()
         };
         // Adds functions until one does not fit any more, and then uses either all of them or all
         // but this one.
         let mut places: Vec<_> = on_bus_0()
             .take(6)
             .chain((12..16).flat_map(behind))
+            .chain(hotplug_ports.iter().map(|&p| PciSlot::behind_port(p, 0)))
             .collect();
         let mut all = Vec::new();
         // More of a small kind changes little.
@@ -873,8 +1064,9 @@ fn firmware_agrees_about_random_bars() {
         if random().is_multiple_of(2) && !fits(&all) {
             all.pop();
         }
-        let found = compare(|| host_with(bits).unwrap(), ram, &all);
-        println!("{case}: {bits} bits, {ram:#x}, {all:x?}: {found:x?}");
+        let host = || host_with(bits).unwrap();
+        let found = compare_with_ports(host, ram, &all, &hotplug_ports);
+        println!("{case}: {bits} bits, {ram:#x}, {all:x?}, {hotplug_ports:?}: {found:x?}");
         results[match found {
             Found::Fits => 0,
             Found::DoesNotFit(_) => 1,

@@ -999,6 +999,11 @@ virtio-blk with discard: features 0x0000000130006644
 virtio-blk for reading: registers 0x38c54d1a, writable 0x3d09387e, cleared by ones 0x0d968558, BARs [10000, 0, 0, 0, 0, 0]
 virtio-blk for reading: queues [256], 2 vectors, configuration [0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fe, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 3, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 virtio-blk for reading: features 0x0000000130000664
+empty root port for hotplug: registers 0x92ea1150, writable 0x15b16d9a, cleared by ones 0x158b4886, BARs [0, 0, 0, 0, 0, 0]
+root port for hotplug with a device: registers 0xa5e1930c, writable 0x15b16d9a, cleared by ones 0x158b4886, BARs [0, 0, 0, 0, 0, 0]
+virtio-blk behind a root port for hotplug: registers 0x1451d00c, writable 0x67869f3d, cleared by ones 0xc71c0011, BARs [10000, 0, 0, 0, 0, 0]
+virtio-blk behind a root port for hotplug: queues [256], 2 vectors, configuration [0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fe, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 3, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+virtio-blk behind a root port for hotplug: features 0x0000000130004644
 LPC bridge: registers 0x794d6f23, writable 0x8bb37415, cleared by ones 0x0d968558, BARs [0, 0, 0, 0, 0, 0]
 
 [file of the RAM, version 1]
@@ -1187,6 +1192,7 @@ DeviceKind = 1: VirtioRng
 DeviceKind = 2: VirtioDisk
 DeviceKind = 3: VirtioNic
 DeviceKind = 4: RootPort
+DeviceKind = 5: HotplugPort
 DeviceSlot #1 slot: PciSlot
 DeviceSlot #2 kind: DeviceKind
 Uuid #1 bytes: [u8; 16]
@@ -1455,9 +1461,16 @@ VirtioState #3 running: bool
 VirtioState #4 rings: up to 127 of optional QueueState
 VirtioState #5 vectors: up to 128 of MsixVector
 VirtioState #6 backend: BackendState
+HotplugPortState #1 check_pending: bool
+HotplugPortState #2 eject_pending: bool
+HotplugPortState #3 is_removing: bool
+HotplugPortState #4 is_kept: bool
+HotplugPortState #5 leaves_boot_order: bool
+HotplugPortState #6 guest_was_ready: bool
 DeviceState: one of these u16
 DeviceState = 1: Empty
 DeviceState = 2: Virtio, then VirtioState
+DeviceState = 3: HotplugPort, then HotplugPortState
 PciFunctionState #1 slot: PciSlot
 PciFunctionState #2 registers: up to 4096 of u8
 PciFunctionState #3 bars: [optional PciBarState; 6]

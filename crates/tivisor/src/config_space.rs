@@ -172,7 +172,28 @@ pub enum ExpressKind {
         /// The number of the port. No other port may have it.
         number: u8,
     },
+    /// A port on bus 0 behind which devices come and go while the VM runs. It has a slot, which is
+    /// empty at first (`ConfigSpace::set_present`).
+    HotplugPort {
+        /// The number of the port, and of its slot. No other port may have it.
+        number: u8,
+    },
 }
+
+/// 2.5 GT/s and 1 lane, as in the capabilities and the status of a link.
+const LINK: u16 = 1 << 0 | 1 << 4;
+
+// Offsets from the start of the capability for PCI Express.
+const LINK_STATUS: usize = 0x12;
+const SLOT_STATUS: usize = 0x1a;
+
+/// Bit of the status of the link: there is a device at its other end.
+const LINK_ACTIVE: u16 = 1 << 13;
+/// Bit of the status of the slot: there is a device in it.
+const PRESENT: u16 = 1 << 6;
+/// Bits of the status of the slot: whether it has a device, or [`LINK_ACTIVE`], has changed. The guest
+/// clears them.
+const SLOT_CHANGED: u16 = 1 << 3 | 1 << 8;
 
 /// What the registers of a function say about its place in the VM.
 ///
@@ -237,6 +258,8 @@ pub struct ConfigSpace {
     /// As in [`Decoding`].
     bus_master_stops: u64,
     is_bridge: bool,
+    /// Where the capability for PCI Express is, if this is a port for [`Self::set_present`].
+    slot: Option<usize>,
 }
 
 impl ConfigSpace {
@@ -308,6 +331,7 @@ impl ConfigSpace {
             free: HEADER_SIZE,
             bus_master_stops: 0,
             is_bridge: false,
+            slot: None,
         };
         let [base, sub, interface] = identity.class;
         space.set(VENDOR_ID, identity.vendor.to_le_bytes());
@@ -375,9 +399,13 @@ impl ConfigSpace {
     /// Makes this a PCI Express function: gives it the capability for that, at the end of the list,
     /// and a space of 4096 bytes.
     ///
-    /// The link has the lowest speed and one lane, because there is no real one. There is no slot, so
-    /// nothing can be added or removed behind a port. The function cannot be reset alone (S-E8). The
-    /// bits that would turn the link off, train it again or reset the function stay 0.
+    /// The link has the lowest speed and one lane, because there is no real one. The function cannot be
+    /// reset alone (S-E8). The bits that would turn the link off, train it again or reset the function
+    /// stay 0.
+    ///
+    /// Only [`ExpressKind::HotplugPort`] has a slot. **A restore refuses other read-only bits than the
+    /// saved ones, so none of these values can change after a release.** For that port, 2.1 in
+    /// `07-hotplug.md` has all of them, and why they are right.
     pub fn make_express(&mut self, kind: ExpressKind) {
         const VERSION: u16 = 2;
         const LEN: usize = 0x3c;
@@ -385,12 +413,11 @@ impl ConfigSpace {
         const DEVICE_CONTROL: usize = 0x08;
         const LINK_CONTROL: usize = 0x10;
         const ROOT_CONTROL: usize = 0x1c;
-        /// 2.5 GT/s and 1 lane, as in the capabilities and the status of the link.
-        const LINK: u16 = 1 << 0 | 1 << 4;
 
-        let (kind, number) = match kind {
-            ExpressKind::Endpoint => (0, 0),
-            ExpressKind::RootPort { number } => (4, number),
+        let (kind, number, has_slot) = match kind {
+            ExpressKind::Endpoint => (0, 0, false),
+            ExpressKind::RootPort { number } => (4, number, false),
+            ExpressKind::HotplugPort { number } => (4, number, true),
         };
         for bytes in [
             &mut self.values,
@@ -413,13 +440,68 @@ impl ConfigSpace {
         let link = u32::from(LINK) | 1 << 22 | u32::from(number) << 24;
         self.set(start + 0x0c, link.to_le_bytes());
         self.make_writable(start + LINK_CONTROL, 0x00c3_u16.to_le_bytes());
-        self.set(start + 0x12, LINK.to_le_bytes());
+        self.set(start + LINK_STATUS, LINK.to_le_bytes());
         // The supported speeds.
         self.set(start + 0x2c, (1_u32 << 1).to_le_bytes());
         if self.is_bridge {
             // Which errors and events the port reports. There are none.
             self.make_writable(start + ROOT_CONTROL, [0xf]);
         }
+        if has_slot {
+            self.add_slot(start, number);
+        }
+    }
+
+    /// Changes the capability of a root port, which begins at `start`, to that of a port with a slot for
+    /// hotplug.
+    ///
+    /// The guest can set the bits that allow interrupts, but there are none. ACPI tells it about
+    /// changes, and `_OSC` does not let it use these registers (D-29).
+    fn add_slot(&mut self, start: usize, number: u8) {
+        const CAPABILITIES: usize = 0x02;
+        const DEVICE_CONTROL: usize = 0x08;
+        const LINK_CAPABILITIES: usize = 0x0c;
+        const SLOT_CAPABILITIES: usize = 0x14;
+        const SLOT_CONTROL: usize = 0x18;
+        const HAS_SLOT: u16 = 1 << 8;
+        const REPORTS_LINK_ACTIVE: u32 = 1 << 20;
+        const HOTPLUG: u32 = 1 << 6;
+        /// There is nothing to wait for after a write to the control register.
+        const NO_COMMAND_COMPLETED: u32 = 1 << 18;
+        /// Interrupts: when the slot gets or loses its device, for all events, and when the link does.
+        const SLOT_CONTROL_BITS: u16 = 1 << 3 | 1 << 5 | 1 << 12;
+
+        let port = u16::from_le_bytes(self.get(start + CAPABILITIES));
+        self.set(start + CAPABILITIES, (port | HAS_SLOT).to_le_bytes());
+        // Real ports have only the bits for errors here. The fixed port of S-E1 has more, and must keep
+        // them.
+        self.set(start + DEVICE_CONTROL, [0; 2]);
+        self.make_writable(start + DEVICE_CONTROL, 0x000f_u16.to_le_bytes());
+        let link = u32::from_le_bytes(self.get(start + LINK_CAPABILITIES));
+        let link = link | REPORTS_LINK_ACTIVE;
+        self.set(start + LINK_CAPABILITIES, link.to_le_bytes());
+        let slot = HOTPLUG | NO_COMMAND_COMPLETED | u32::from(number) << 19;
+        self.set(start + SLOT_CAPABILITIES, slot.to_le_bytes());
+        self.make_writable(start + SLOT_CONTROL, SLOT_CONTROL_BITS.to_le_bytes());
+        self.make_cleared_by_ones(start + SLOT_STATUS, SLOT_CHANGED.to_le_bytes());
+        self.slot = Some(start);
+    }
+
+    /// For [`ExpressKind::HotplugPort`]: shows whether there is a device behind it.
+    pub(crate) fn set_present(&mut self, is_present: bool) {
+        let start = self.slot.expect("this port has a slot");
+        let bit = |bit| if is_present { bit } else { 0 };
+        self.set(start + LINK_STATUS, (LINK | bit(LINK_ACTIVE)).to_le_bytes());
+        let status = u16::from_le_bytes(self.get(start + SLOT_STATUS));
+        let status = status & !PRESENT | bit(PRESENT);
+        self.set(start + SLOT_STATUS, status.to_le_bytes());
+    }
+
+    /// For the same port: tells the guest that this has changed. It was not so at the start of the VM.
+    pub(crate) fn note_change_of_presence(&mut self) {
+        let start = self.slot.expect("this port has a slot");
+        let status = u16::from_le_bytes(self.get(start + SLOT_STATUS));
+        self.set(start + SLOT_STATUS, (status | SLOT_CHANGED).to_le_bytes());
     }
 
     /// Where the registers put the function now.

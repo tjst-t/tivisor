@@ -268,6 +268,20 @@ impl Boot {
             slots.rev().take(nics).collect(),
         )
     }
+
+    /// The slots of the ports for hotplug: the largest that are free behind the disks and network
+    /// interfaces. `None` if there are not enough. Port 0 is the first, so that another port changes
+    /// neither the earlier ones nor any device (S-E1).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the argument for such ports comes later")
+    )]
+    fn hotplug_slots(&self, disks: usize, nics: usize, ports: usize) -> Option<Vec<u8>> {
+        let free = self.slots().rev().skip(nics);
+        let free = free.take(self.slots().len().checked_sub(disks + nics)?);
+        let slots: Vec<_> = free.take(ports).collect();
+        (slots.len() == ports).then_some(slots)
+    }
 }
 
 impl Arguments {
@@ -2458,6 +2472,33 @@ mod tests {
             assert_eq!(boot.slots(), 2..=last);
             let expected = (vec![2, 3, 4], vec![last, last - 1]);
             assert_eq!(boot.assign_slots(3, 2), expected);
+        }
+    }
+
+    /// Another port takes the next smaller slot, and nothing else moves.
+    #[test]
+    fn ports_for_hotplug_have_the_largest_free_slots() {
+        let kernel = Boot::of_saved_vm(Some("k".into()), None, None).unwrap();
+        let firmware = Boot::of_saved_vm(None, None, None).unwrap();
+        for boot in [kernel, firmware] {
+            let last = *boot.slots().end();
+            assert_eq!(boot.hotplug_slots(1, 2, 2), Some(vec![last - 2, last - 3]));
+            let all = boot.slots().len();
+            for (disks, nics) in [(0, 0), (1, 0), (0, 1), (3, 2), (all, 0), (all - 1, 1)] {
+                let (of_disks, of_nics) = boot.assign_slots(disks, nics);
+                let free = all - disks - nics;
+                let most = boot.hotplug_slots(disks, nics, free).unwrap();
+                assert!(most.is_sorted_by(|a, b| a > b), "{most:?}");
+                for ports in 0..=free {
+                    let slots = boot.hotplug_slots(disks, nics, ports).unwrap();
+                    assert_eq!(slots, most[..ports]);
+                }
+                assert_eq!(boot.hotplug_slots(disks, nics, free + 1), None);
+                let mut slots = [of_disks, of_nics, most].concat();
+                slots.sort_unstable();
+                assert!(slots.into_iter().eq(boot.slots()));
+            }
+            assert_eq!(boot.hotplug_slots(all, 1, 0), None);
         }
     }
 

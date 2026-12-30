@@ -10,11 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::clock::GuestTime;
+use tivisor::config_space::{Bar, BarKind, ConfigSpace, Identity};
 use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::Kernel;
-use tivisor::machine::{BootSource, Config, Machine, SavedVm, VmState};
+use tivisor::machine::{BootSource, Config, Machine, MachineError, SavedVm, VmState};
 use tivisor::pci::{PciFunction, PciSlot};
 use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, SavedState};
@@ -47,6 +48,9 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 /// The slots of the ports. Behind the first are the disk with the kernel and another one, as two
 /// functions of one device. Behind the second is the disk with the root file system.
 const PORTS: [u8; 2] = [4, 9];
+/// If the VM has ports for hotplug, the disk with the root file system is behind the first of these
+/// instead, and nothing is behind the second.
+const HOTPLUG_PORTS: [u8; 2] = [29, 30];
 
 // Counts in a file on the root disk, and prints each number after it is on the disk. It begins with the
 // number that it finds.
@@ -140,6 +144,7 @@ fn restricted_host(restore: bool) -> Host {
 /// The parameters of a VM, and its disks.
 struct Vm {
     has_firmware: bool,
+    has_hotplug: bool,
     vcpus: u32,
     ram: u64,
     disks: Directory,
@@ -165,10 +170,24 @@ impl Vm {
         root_disk::create(&disks, count_init(), &disks.0.join("root"), &[], "16M");
         Self {
             has_firmware,
+            has_hotplug: false,
             vcpus,
             ram,
             disks,
         }
+    }
+
+    fn with_hotplug(self) -> Self {
+        Self {
+            has_hotplug: true,
+            ..self
+        }
+    }
+
+    /// Whether each port for hotplug also has addresses above 4 GiB. A CPU with 37 bits has too few for
+    /// that (S-W2).
+    fn has_large_windows(&self) -> bool {
+        Host::open().unwrap().guest_address_bits().unwrap() > 37
     }
 
     fn config(&self, boot: BootSource) -> Config {
@@ -182,13 +201,19 @@ impl Vm {
         });
         let topology = Topology::one_package(self.vcpus);
         let mut config = Config::new(topology, self.ram, boot, Duration::ZERO);
+        let has_hotplug = self.has_hotplug;
         config.add_devices = Box::new(move |vm, root, _| {
             let [boot, other, last] = disks.each_ref().map(|disk| {
                 VirtioPci::disk_behind_port(vm, disk)
                     .map(|function| function as std::sync::Arc<dyn PciFunction>)
             });
             root.add_behind_port(PORTS[0], vec![boot?, other?])?;
-            root.add_behind_port(PORTS[1], vec![last?])?;
+            if has_hotplug {
+                root.add_hotplug_port(HOTPLUG_PORTS[0], vec![last?])?;
+                root.add_hotplug_port(HOTPLUG_PORTS[1], vec![])?;
+            } else {
+                root.add_behind_port(PORTS[1], vec![last?])?;
+            }
             Ok(())
         });
         config
@@ -243,7 +268,15 @@ impl Vm {
             has_no_problems(text);
         }
         let has = |part: &str| assert!(text.contains(part), "no {part:?} in:\n{text}");
-        for [bridge, bus, ..] in [["0000:00:04.0", "01"], ["0000:00:09.0", "02"]] {
+        let ports: &[_] = match self.has_hotplug {
+            false => &[["0000:00:04.0", "01"], ["0000:00:09.0", "02"]],
+            true => &[
+                ["0000:00:04.0", "01"],
+                ["0000:00:1d.0", "02"],
+                ["0000:00:1e.0", "03"],
+            ],
+        };
+        for [bridge, bus] in ports {
             has(&format!(
                 "pci {bridge}: [8086:29c1] type 01 class 0x060400 PCIe Root Port"
             ));
@@ -253,6 +286,27 @@ impl Vm {
             has(&format!(
                 "pci {function}: [1af4:1042] type 00 class 0x010000 PCIe Endpoint"
             ));
+        }
+        if self.has_hotplug {
+            // The empty port has the addresses for a device that comes later.
+            let window = "pci 0000:00:1e.0:   bridge window [mem 0x";
+            let mut lines = text.lines().filter_map(|line| line.split_once(window));
+            let sizes = lines.by_ref().map(|(_, range)| {
+                let (range, _) = range.split_once([' ', ']']).unwrap();
+                let (first, last) = range.split_once("-0x").unwrap();
+                let [first, last] = [first, last].map(|a| u64::from_str_radix(a, 16).unwrap());
+                last + 1 - first
+            });
+            let mut sizes: Vec<_> = sizes.collect();
+            sizes.sort();
+            sizes.dedup();
+            assert_eq!(sizes.first(), Some(&(2 * MIB)), "{text}");
+            // This depends on the CPU of the host.
+            assert_eq!(
+                sizes.len(),
+                1 + usize::from(self.has_large_windows()),
+                "{text}"
+            );
         }
         for problem in [
             "can't claim",
@@ -266,8 +320,11 @@ impl Vm {
                 .count();
             assert_eq!(count, 0, "{problem} in:\n{text}");
         }
-        // Linux has left the BARs and the windows where they were.
-        assert!(!text.contains("]: assigned"), "{text}");
+        // Linux has left the BARs and the windows where they were. It adds windows to an empty port that
+        // has none above 4 GiB.
+        if !self.has_hotplug || self.has_large_windows() {
+            assert!(!text.contains("]: assigned"), "{text}");
+        }
     }
 }
 
@@ -348,7 +405,10 @@ impl Guest {
 /// Resets the VM while it writes to a disk. Everything that Linux has flushed is there at the next
 /// start.
 fn reset_often(has_firmware: bool, vcpus: u32, ram: u64, count: usize) {
-    let vm = Vm::new(has_firmware, vcpus, ram);
+    reset_vm_often(&Vm::new(has_firmware, vcpus, ram), count);
+}
+
+fn reset_vm_often(vm: &Vm, count: usize) {
     let guest = vm.start();
     let mut last = guest.wait_until_it_counts(1);
     vm.check_boot(&last);
@@ -409,7 +469,10 @@ fn linux_restarts_1000_times_with_firmware() {
 /// Saves and restores the VM so many times while it writes to a disk, and resets it each time. The
 /// program goes on after the last number.
 fn restore_and_reset(has_firmware: bool, vcpus: u32, ram: u64, count: usize) {
-    let vm = Vm::new(has_firmware, vcpus, ram);
+    restore_and_reset_vm(&Vm::new(has_firmware, vcpus, ram), count);
+}
+
+fn restore_and_reset_vm(vm: &Vm, count: usize) {
     let guest = vm.start();
     guest.wait_until_it_counts(1);
     let (mut saved, mut before) = guest.save();
@@ -420,13 +483,21 @@ fn restore_and_reset(has_firmware: bool, vcpus: u32, ram: u64, count: usize) {
         .map(|d| (d.slot, d.kind))
         .collect();
     let behind = |port, function| (PciSlot::behind_port(port, function), DeviceKind::VirtioDisk);
-    let expected = [
+    let mut expected = vec![
         (PORTS[0].into(), DeviceKind::RootPort),
         behind(PORTS[0], 0),
         behind(PORTS[0], 1),
-        (PORTS[1].into(), DeviceKind::RootPort),
-        behind(PORTS[1], 0),
     ];
+    if vm.has_hotplug {
+        let [with_device, empty] = HOTPLUG_PORTS;
+        expected.extend([
+            (with_device.into(), DeviceKind::HotplugPort),
+            behind(with_device, 0),
+            (empty.into(), DeviceKind::HotplugPort),
+        ]);
+    } else {
+        expected.extend([(PORTS[1].into(), DeviceKind::RootPort), behind(PORTS[1], 0)]);
+    }
     assert_eq!(devices, expected);
     for i in 0..count {
         let guest = vm.restore(&saved);
@@ -472,8 +543,8 @@ fn linux_continues_50_times() {
 
 /// Saves and restores the VM again and again while the firmware and Linux look for the devices, give
 /// them addresses and start to use them.
-fn move_during_the_start(has_firmware: bool, step: Duration) -> usize {
-    let vm = Vm::new(has_firmware, 2, 256 * MIB);
+fn move_during_the_start(vm: &Vm, step: Duration) -> usize {
+    let has_firmware = vm.has_firmware;
     let mut guest = vm.start();
     let mut output = String::new();
     let mut moves = 0;
@@ -499,8 +570,9 @@ fn move_during_the_start(has_firmware: bool, step: Duration) -> usize {
 #[test]
 fn a_vm_can_be_moved_during_its_start() {
     let _alone = alone();
-    assert!(move_during_the_start(false, Duration::from_millis(100)) > 5);
-    assert!(move_during_the_start(true, Duration::from_millis(200)) > 5);
+    let vm = |has_firmware| Vm::new(has_firmware, 2, 256 * MIB);
+    assert!(move_during_the_start(&vm(false), Duration::from_millis(100)) > 5);
+    assert!(move_during_the_start(&vm(true), Duration::from_millis(200)) > 5);
 }
 
 #[test]
@@ -508,7 +580,65 @@ fn a_vm_can_be_moved_during_its_start() {
 fn a_vm_can_be_moved_often_during_its_start() {
     let _alone = alone();
     for step in [5, 11, 20, 37] {
-        move_during_the_start(false, Duration::from_millis(step));
-        move_during_the_start(true, Duration::from_millis(step));
+        for has_firmware in [false, true] {
+            let vm = || Vm::new(has_firmware, 2, 256 * MIB);
+            move_during_the_start(&vm(), Duration::from_millis(step));
+            move_during_the_start(&vm().with_hotplug(), Duration::from_millis(step));
+        }
     }
+}
+
+/// Linux finds the ports for hotplug, with and without a device behind them, after each reset and each
+/// restore. Nothing comes or goes here.
+#[test]
+fn linux_finds_ports_for_hotplug() {
+    let _alone = alone();
+    for (has_firmware, ram) in [
+        (false, 256 * MIB),
+        (true, 256 * MIB),
+        (false, 5 << 30),
+        (true, 5 << 30),
+    ] {
+        let vm = || Vm::new(has_firmware, 2, ram).with_hotplug();
+        reset_vm_often(&vm(), 1);
+        restore_and_reset_vm(&vm(), 1);
+    }
+}
+
+/// The addresses for devices that come later are refused before the VM starts, if there are too few. The
+/// tests in `src/firmware/tests/bars.rs` do the same with firmware.
+#[test]
+fn ports_for_hotplug_need_room() {
+    let start = |ports: u8| {
+        let kernel = Kernel {
+            image: kernel(),
+            initramfs: Vec::new(),
+            command_line: COMMAND_LINE.into(),
+        };
+        let boot = BootSource::Kernel(kernel);
+        let topology = Topology::one_package(1);
+        let mut config = Config::new(topology, 256 * MIB, boot, Duration::ZERO);
+        config.add_devices = Box::new(move |_, root, _| {
+            // All but 4 MiB of the 512 MiB below 4 GiB.
+            for (slot, size) in (1..).zip([256, 128, 64, 32, 16, 8, 4]) {
+                let kind = BarKind::Memory32;
+                let mut space = ConfigSpace::new(&Identity::default());
+                let size = size * MIB;
+                space.add_bar(0, Bar { kind, size });
+                root.add(slot, std::sync::Arc::new(Mutex::new(space)))?;
+            }
+            for port in 0..ports {
+                root.add_hotplug_port(30 - port, vec![])?;
+            }
+            Ok(())
+        });
+        Machine::new(Host::open().unwrap(), config).map(|_| ())
+    };
+    start(2).unwrap();
+    let error = start(3).unwrap_err();
+    let MachineError::Bars(error) = &error else {
+        panic!("{error}");
+    };
+    assert!(error.is_for_hotplug, "{error}");
+    assert_eq!(error.missing, (2 * MIB).into());
 }

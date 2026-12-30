@@ -53,12 +53,13 @@ impl Configuration {
         if self.addresses.ram_ranges().is_empty() {
             return Err("there is no RAM");
         }
-        // The place where a function can be behind the last port. A port with nothing behind it is not
-        // an error here, but no VM with one can be built, so the restore refuses it.
+        // The place where a function can be behind the last port. A port for hotplug can be empty. Another
+        // one with nothing behind it is not an error here, but no VM with one can be built, so the restore
+        // refuses it. The same is true for more than one function behind a port for hotplug.
         let mut behind_port = None;
         for (index, device) in self.devices.iter().enumerate() {
             let slot = device.slot;
-            let is_port = device.kind == DeviceKind::RootPort;
+            let is_port = matches!(device.kind, DeviceKind::RootPort | DeviceKind::HotplugPort);
             let is_possible = match slot.function() {
                 // Slot 0 has the host bridge.
                 None => slot.device() > 0,
@@ -212,6 +213,8 @@ pub enum DeviceKind {
     VirtioNic,
     /// A root port. The functions behind it follow in the list.
     RootPort,
+    /// A root port behind which devices can come and go. If there is one now, it follows in the list.
+    HotplugPort,
 }
 
 codes!(DeviceKind: u16 as "the kind of a device" {
@@ -219,4 +222,5 @@ codes!(DeviceKind: u16 as "the kind of a device" {
     VirtioDisk = 2,
     VirtioNic = 3,
     RootPort = 4,
+    HotplugPort = 5,
 });

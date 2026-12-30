@@ -17,6 +17,8 @@ use tivisor::pci::{
     PciState, Saveable, SlotUnavailable, SlowOperations, StopCompletion,
 };
 
+#[path = "root_port/hotplug.rs"]
+mod hotplug;
 #[path = "common/measure.rs"]
 mod measure;
 
@@ -176,9 +178,9 @@ fn map() -> AddressMap {
     AddressMap::direct_boot(2 << 20, 46).unwrap()
 }
 
-/// The bus and its functions, in the order of [`FUNCTIONS`].
-fn parts() -> (PciRoot, Vec<Arc<Function>>) {
-    let functions: Vec<_> = (0..)
+/// In the order of [`FUNCTIONS`].
+fn functions() -> Vec<Arc<Function>> {
+    (0..)
         .zip(FUNCTIONS)
         .map(|(number, (slot, bars))| {
             let make = match slot.function() {
@@ -194,18 +196,26 @@ fn parts() -> (PciRoot, Vec<Arc<Function>>) {
                 failures: Mutex::default(),
             })
         })
-        .collect();
-    let behind = |range: std::ops::Range<usize>| {
-        let functions = functions[range].iter();
-        functions
-            .map(|f| Arc::clone(f) as Arc<dyn PciFunction>)
-            .collect()
-    };
+        .collect()
+}
+
+fn behind(functions: &[Arc<Function>]) -> Vec<Arc<dyn PciFunction>> {
+    let functions = functions.iter();
+    functions
+        .map(|f| Arc::clone(f) as Arc<dyn PciFunction>)
+        .collect()
+}
+
+/// The bus and its functions.
+fn parts() -> (PciRoot, Vec<Arc<Function>>) {
+    let functions = functions();
     let mut root = PciRoot::new();
-    root.add_behind_port(OTHER_PORT, behind(3..4)).unwrap();
+    root.add_behind_port(OTHER_PORT, behind(&functions[3..4]))
+        .unwrap();
     root.add(PLAIN, Arc::<Function>::clone(&functions[0]))
         .unwrap();
-    root.add_behind_port(PORT, behind(1..3)).unwrap();
+    root.add_behind_port(PORT, behind(&functions[1..3]))
+        .unwrap();
     (root, functions)
 }
 
@@ -276,6 +286,10 @@ impl Machine {
     /// As firmware finds it.
     fn after_reset() -> Self {
         let (root, functions) = parts();
+        Self::after_reset_with(root, functions)
+    }
+
+    fn after_reset_with(root: PciRoot, functions: Vec<Arc<Function>>) -> Self {
         let machine = Self::with(root, functions);
         // Firmware enables MMCONFIG first.
         for (register, value) in [(0x64, 0), (0x60, MMCONFIG as u32 | 1)] {
@@ -294,7 +308,13 @@ impl Machine {
     }
 
     fn restored(state: &PciState) -> Result<Self, PciNotRestored> {
-        let (root, functions) = parts();
+        Self::restored_to(parts(), state)
+    }
+
+    fn restored_to(
+        (root, functions): (PciRoot, Vec<Arc<Function>>),
+        state: &PciState,
+    ) -> Result<Self, PciNotRestored> {
         let restored = root.restore(&map(), state)?;
         let (bus, editor) = DeviceBus::new(map());
         let (handle, control, devices) = Control::restored(restored.attach(editor)?);
@@ -345,6 +365,13 @@ impl Machine {
 
     fn write_part(&self, place: Place, data: &[u8]) {
         self.apply(self.bus.mmio_write(mmconfig_address(place), data));
+    }
+
+    /// As [`Self::write_part`], but through the I/O ports, which only reach the first 256 bytes.
+    fn write_through_ports(&self, place: Place, data: &[u8]) {
+        let address = port_address(place).to_le_bytes();
+        assert_eq!(self.bus.port_write(ADDRESS_PORT, &address), None);
+        self.apply(self.bus.port_write(DATA_PORT + place.3 % 4, data));
     }
 
     fn read_memory(&self, address: u64) -> [u8; 4] {

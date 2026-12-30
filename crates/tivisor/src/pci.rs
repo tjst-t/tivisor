@@ -35,6 +35,7 @@ pub use crate::pci_state::{
     PciBarState, PciFunctionState, PciNotRestored, PciNotSaved, PciState, Property,
     RecordedContent, RestoredBus, RestoredPci, Saveable,
 };
+pub use crate::root_port::HotplugPortState;
 
 /// The address register, followed by the data register. The reset control register is
 /// at the second port.
@@ -303,6 +304,11 @@ pub enum NotBehindPort {
     NotExpress(u8),
     /// The function with this number has a BAR for I/O ports, which the port does not pass on.
     Ports(u8),
+    /// A device that can come and go has one function, because ACPI describes no other.
+    OneFunctionOnly(usize),
+    /// Devices that come while the VM runs may need no more than this many addresses for all BARs, which
+    /// every port for hotplug has.
+    TooLarge(u64),
 }
 
 impl fmt::Display for NotBehindPort {
@@ -321,6 +327,14 @@ impl fmt::Display for NotBehindPort {
             Self::Ports(function) => write!(
                 f,
                 "function {function} cannot be behind a root port, because it needs I/O ports"
+            ),
+            Self::OneFunctionOnly(count) => write!(
+                f,
+                "a device behind a port for hotplug can have only one function, not {count}"
+            ),
+            Self::TooLarge(most) => write!(
+                f,
+                "a device cannot come while the VM runs if its BARs need more than {most:#x} addresses"
             ),
         }
     }
@@ -413,7 +427,8 @@ impl PciRoot {
         !self.stopped.load(Ordering::Acquire)
     }
 
-    /// Puts another device behind a root port, or nothing. Only the control thread calls this.
+    /// Puts a device behind an empty port for hotplug, or takes it away, and shows that in the registers
+    /// of the port. Only the control thread calls this.
     ///
     /// The devices must not be stopped, because the new one would run and nobody would let it continue.
     /// [`Changes`](crate::hotplug::Changes) prevents that.
@@ -428,13 +443,25 @@ impl PciRoot {
         let mut slots = self.list().slots().clone();
         let slot = slots.get_mut(usize::from(port)).and_then(Option::as_mut);
         let behind = slot.and_then(|slot| slot.port.as_mut());
+        // The registers of the other kind say that nothing can change.
+        let behind = behind.filter(|behind| behind.port.is_for_hotplug());
         let behind = behind.ok_or(NotChanged::NoPort)?;
-        match (behind.functions.is_empty(), functions.is_empty()) {
-            (false, false) => return Err(NotChanged::InUse),
-            (true, true) => return Err(NotChanged::Empty),
+        let has_device = !functions.is_empty();
+        match (behind.functions.is_empty(), has_device) {
+            (false, true) => return Err(NotChanged::InUse),
+            (true, false) => return Err(NotChanged::Empty),
             _ => behind.functions = functions,
         }
-        Ok(self.publish(slots))
+        let port = Arc::clone(&behind.port);
+        // While the port says that there is a device, the guest finds one.
+        if !has_device {
+            port.change_presence(false);
+        }
+        let old = self.publish(slots);
+        if has_device {
+            port.change_presence(true);
+        }
+        Ok(old)
     }
 
     /// Adds a root port with a device behind it. The functions get their numbers in this order.
@@ -446,7 +473,31 @@ impl PciRoot {
         functions: Vec<Arc<dyn PciFunction>>,
     ) -> Result<(), NotBehindPort> {
         check_behind_port(&functions)?;
-        let port = Arc::new(RootPort::new(slot));
+        self.add_port(slot, RootPort::new(slot), functions)
+    }
+
+    /// Adds a root port behind which a device can come and go while the VM runs. `functions` is what is
+    /// there from the start: a device with one function, or nothing. The port always has addresses for a
+    /// device that comes later (S-F4).
+    pub fn add_hotplug_port(
+        &mut self,
+        slot: u8,
+        functions: Vec<Arc<dyn PciFunction>>,
+    ) -> Result<(), NotBehindPort> {
+        if !functions.is_empty() {
+            check_one_function(&functions)?;
+        }
+        let port = RootPort::for_hotplug(slot, !functions.is_empty());
+        self.add_port(slot, port, functions)
+    }
+
+    fn add_port(
+        &mut self,
+        slot: u8,
+        port: RootPort,
+        functions: Vec<Arc<dyn PciFunction>>,
+    ) -> Result<(), NotBehindPort> {
+        let port = Arc::new(port);
         let content = Slot {
             first: Function::new(Arc::<RootPort>::clone(&port) as _),
             port: Some(Behind {
@@ -482,7 +533,7 @@ impl PciRoot {
     /// Call this after all devices were added.
     pub fn configure(&self, map: &AddressMap) -> Result<(), BarsDoNotFit> {
         let list = self.list();
-        let assignment = bars::assign(&list.bars(), &map.pci_windows())?;
+        let assignment = bars::assign(&list.requirements(), &map.pci_windows())?;
         let mut bus = 0;
         for (slot, content) in list.occupied() {
             if let Some(Behind { port, .. }) = &content.port {
@@ -623,6 +674,28 @@ pub(crate) fn check_behind_port(functions: &[Arc<dyn PciFunction>]) -> Result<()
         if bars.any(|(bar, _)| bar.kind == BarKind::Ports) {
             return Err(NotBehindPort::Ports(number));
         }
+    }
+    Ok(())
+}
+
+/// As [`check_behind_port`], for a device behind a port for hotplug.
+fn check_one_function(functions: &[Arc<dyn PciFunction>]) -> Result<(), NotBehindPort> {
+    check_behind_port(functions)?;
+    match functions.len() {
+        1 => Ok(()),
+        count => Err(NotBehindPort::OneFunctionOnly(count)),
+    }
+}
+
+/// Whether these can be a device that comes while the VM runs.
+///
+/// This does not look at the windows in the registers of the port, because the guest can change them. It
+/// can also give a port more than it had at the start.
+pub(crate) fn check_hotplug(functions: &[Arc<dyn PciFunction>]) -> Result<(), NotBehindPort> {
+    check_one_function(functions)?;
+    let bars = functions.iter().flat_map(|f| f.decoding().bars);
+    if !bars::fit_behind_empty_port(bars.flatten().map(|(bar, _)| bar)) {
+        return Err(NotBehindPort::TooLarge(bars::RESERVED_32));
     }
     Ok(())
 }

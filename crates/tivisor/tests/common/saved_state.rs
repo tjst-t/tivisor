@@ -13,7 +13,9 @@ use tivisor::clock::ClockState;
 use tivisor::interrupts::{IoapicState, Msi, PinState};
 use tivisor::msix::MsixVector;
 use tivisor::pci::PciSlot;
-use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState, PciState};
+use tivisor::pci::{
+    BarPlacement, DeviceState, HotplugPortState, PciBarState, PciFunctionState, PciState,
+};
 use tivisor::power::{GeneralEventState, Pm1State, PowerState};
 use tivisor::rtc::{RtcState, Time};
 use tivisor::saved::{
@@ -395,6 +397,46 @@ pub fn add_root_port(contents: &mut Contents) {
     };
     // After the host bridge and the first device.
     contents.pci.functions.insert(2, port);
+}
+
+/// Adds root ports for hotplug in the slots 5 to 8. The first one is empty. Behind the others are the
+/// network interface, the disk, and another disk that is the same.
+///
+/// Each value in the state of the ports is `true` for other ports, so that another order is noticed.
+#[allow(dead_code, reason = "not all tests need it")]
+pub fn add_hotplug_ports(contents: &mut Contents) {
+    let devices = &mut contents.configuration.devices;
+    let functions = &mut contents.pci.functions;
+    // The host bridge and the first device stay.
+    let mut behind = devices.split_off(1).into_iter().zip(functions.split_off(2));
+    let (nic, disk) = (behind.next().unwrap(), behind.next().unwrap());
+    let contents = [None, Some(nic), Some(disk.clone()), Some(disk)];
+    for (slot, content) in (5..).zip(contents) {
+        let state = HotplugPortState {
+            check_pending: slot == 5,
+            eject_pending: slot == 6,
+            is_removing: [6, 7].contains(&slot),
+            is_kept: slot == 8,
+            leaves_boot_order: [5, 8].contains(&slot),
+            guest_was_ready: true,
+        };
+        devices.push(DeviceSlot {
+            slot: slot.into(),
+            kind: DeviceKind::HotplugPort,
+        });
+        functions.push(PciFunctionState {
+            slot: slot.into(),
+            registers: vec![0xb2; 4096],
+            bars: [None; 6],
+            device: DeviceState::HotplugPort(state),
+        });
+        if let Some((mut device, mut function)) = content {
+            device.slot = PciSlot::behind_port(slot, 0);
+            function.slot = device.slot;
+            devices.push(device);
+            functions.push(function);
+        }
+    }
 }
 
 /// The width of the addresses in [`uefi_contents`].

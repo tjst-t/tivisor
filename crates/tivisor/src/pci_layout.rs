@@ -12,7 +12,7 @@ use crate::bus::{BusEditor, BusError, ConfigChange, Device, Space, StillInUse};
 use crate::config_space::{BARS, BRIDGE_WINDOWS, Bar, BarKind, BridgeWindows};
 use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
 use crate::hotplug::NotChanged;
-use crate::pci::{Mmconfig, PciFunction, PciRoot, PciSlot, check_behind_port};
+use crate::pci::{Mmconfig, PciFunction, PciRoot, PciSlot, check_hotplug};
 use crate::pci_list::{Decoded, Function as ListedFunction, List, OldList};
 use crate::pci_state::{self, PciNotRestored, PciNotSaved, PciState};
 use crate::range_map::AddressRange;
@@ -234,7 +234,7 @@ impl PciLayout {
         placement.hidden().filter_map(bar).collect()
     }
 
-    /// Puts a device behind a root port that has none. The caller updates the layout next.
+    /// Puts a device behind a port for hotplug that has none. The caller updates the layout next.
     ///
     /// Everything that is known about an earlier device there is forgotten.
     pub(crate) fn add(
@@ -243,7 +243,7 @@ impl PciLayout {
         functions: Vec<Arc<dyn PciFunction>>,
         control: &Weak<dyn Wake>,
     ) -> Result<(), (NotChanged, Vec<Arc<dyn PciFunction>>)> {
-        if let Err(e) = check_behind_port(&functions) {
+        if let Err(e) = check_hotplug(&functions) {
             return Err((NotChanged::Device(e), functions));
         }
         let new = functions.iter().map(|f| ListedFunction::new(Arc::clone(f)));

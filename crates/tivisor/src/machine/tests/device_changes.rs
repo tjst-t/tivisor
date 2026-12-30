@@ -14,7 +14,7 @@ use super::pause::{Ram, busy_machine_with, wait_until};
 use super::save::{Files, Guest, STEPS, TIMEOUT, never};
 use super::*;
 use crate::bus::{ConfigChange, Device as _};
-use crate::config_space::{BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
+use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use crate::devices::NotStopped;
 use crate::host_work::WaitCause;
 use crate::hotplug::{End as ChangeEnd, NotChanged, NotMade, Wanted};
@@ -238,7 +238,7 @@ impl TestMachine {
                 add(vm, root, editor)?;
                 for port in PORTS {
                     let walker = Walker::new(&vm.ram(), port, &for_devices);
-                    root.add_behind_port(port, vec![walker])?;
+                    root.add_hotplug_port(port, vec![walker])?;
                 }
                 Ok(())
             });

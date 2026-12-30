@@ -1,4 +1,5 @@
-//! A root port of PCI Express on bus 0, with one device behind it from the start (S-E1, D-29).
+//! The root ports of PCI Express on bus 0 (S-E1, D-29). Behind one kind is one device from the start.
+//! Behind the other, a device can come and go while the VM runs (S-H1, S-H3).
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -10,16 +11,70 @@ use crate::pci::{
     SlowOperations, StopCompletion,
 };
 use crate::saved::DeviceKind;
+use crate::saved::format::record;
 
 /// The port itself. It has only registers. What they mean for the functions behind it is in
 /// [`PciRoot`](crate::pci::PciRoot) and in `pci_layout`.
 ///
 /// It does no I/O and sends no interrupts.
-pub(crate) struct RootPort(Mutex<ConfigSpace>);
+pub(crate) struct RootPort {
+    space: Mutex<ConfigSpace>,
+    /// Only a port for hotplug has this.
+    hotplug: Option<Mutex<HotplugPortState>>,
+}
+
+/// What a port for hotplug remembers besides its registers (7.1 in `07-hotplug.md`).
+///
+/// **Nothing uses these values yet**, so a new VM has only `false`. They are in the format already
+/// because a release must not change it later.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotplugPortState {
+    /// The guest has not handled yet that a device came, or was taken away without asking.
+    pub check_pending: bool,
+    /// The guest has not handled yet that it shall give the device back.
+    pub eject_pending: bool,
+    /// The guest shall give the device back. If it has not when the VM is reset, the next VM does not
+    /// get the device.
+    pub is_removing: bool,
+    /// Somebody has said that the device stays after all. The guest can still give it back.
+    pub is_kept: bool,
+    /// The disk from the start of the VM is gone. The next VM does not start from this place.
+    pub leaves_boot_order: bool,
+    /// The guest has allowed the event for hotplug at least once. This is the same for all ports of a
+    /// VM.
+    pub guest_was_ready: bool,
+}
+
+record!(HotplugPortState {
+    check_pending: bool,
+    eject_pending: bool,
+    is_removing: bool,
+    is_kept: bool,
+    leaves_boot_order: bool,
+    guest_was_ready: bool,
+});
 
 impl RootPort {
     /// `slot` is its device number, and also the number of the port.
     pub(crate) fn new(slot: u8) -> Self {
+        Self {
+            space: Mutex::new(Self::registers(ExpressKind::RootPort { number: slot })),
+            hotplug: None,
+        }
+    }
+
+    /// As [`Self::new`], but devices can come and go behind it. `has_device` tells whether one is there
+    /// from the start.
+    pub(crate) fn for_hotplug(slot: u8, has_device: bool) -> Self {
+        let mut space = Self::registers(ExpressKind::HotplugPort { number: slot });
+        space.set_present(has_device);
+        Self {
+            space: Mutex::new(space),
+            hotplug: Some(Mutex::default()),
+        }
+    }
+
+    fn registers(kind: ExpressKind) -> ConfigSpace {
         // The chip of the host bridge (S-F2) has this port. Drivers look only at the class.
         let mut space = ConfigSpace::bridge(&Identity {
             vendor: 0x8086,
@@ -27,12 +82,24 @@ impl RootPort {
             class: [0x06, 0x04, 0x00],
             ..Identity::default()
         });
-        space.make_express(ExpressKind::RootPort { number: slot });
-        Self(Mutex::new(space))
+        space.make_express(kind);
+        space
+    }
+
+    /// Whether devices can come and go behind it.
+    pub(crate) fn is_for_hotplug(&self) -> bool {
+        self.hotplug.is_some()
+    }
+
+    /// Shows the guest that a device has come, or has gone. Only for a port for hotplug.
+    pub(crate) fn change_presence(&self, has_device: bool) {
+        let mut space = self.space();
+        space.set_present(has_device);
+        space.note_change_of_presence();
     }
 
     fn space(&self) -> MutexGuard<'_, ConfigSpace> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.space)
     }
 
     /// Whether the guest has given this number to the bus behind the port.
@@ -80,18 +147,33 @@ impl PciFunction for RootPort {
 
 impl Saveable for RootPort {
     fn config_space(&self) -> &Mutex<ConfigSpace> {
-        &self.0
+        &self.space
     }
 
     fn kind(&self) -> Option<DeviceKind> {
-        Some(DeviceKind::RootPort)
+        Some(match self.is_for_hotplug() {
+            false => DeviceKind::RootPort,
+            true => DeviceKind::HotplugPort,
+        })
     }
 
     fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
-        self.0.state()
+        Ok(match &self.hotplug {
+            None => DeviceState::Empty,
+            Some(state) => DeviceState::HotplugPort(*lock(state)),
+        })
     }
 
     fn set_state(&self, state: &DeviceState) -> Result<(), DeviceNotRestored> {
-        self.0.set_state(state)
+        match (&self.hotplug, state) {
+            (None, DeviceState::Empty) => {}
+            (Some(own), DeviceState::HotplugPort(state)) => *lock(own) = *state,
+            _ => return Err(DeviceNotRestored::OtherKind),
+        }
+        Ok(())
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

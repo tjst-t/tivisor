@@ -18,11 +18,10 @@ use tivisor_common::generation::Generation;
 use tivisor_common::variables::{Fault, Reply, Request};
 
 use crate::address_map::{AddressMap, LayoutError, PciWindows, ram_before_changes};
-use crate::bars::{self, BarId, BarsDoNotFit};
+use crate::bars::{self, BarsDoNotFit, Requirements};
 use crate::blockers::{Blocker, Facts};
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::{ClockError, ClockStatus};
-use crate::config_space::Bar;
 use crate::control::{
     Control, ControlEnd, DelayStatistics, Event, Limits, NoteSlot, ResetReason, VcpuThread,
 };
@@ -251,7 +250,7 @@ impl Start {
             // It chooses all addresses itself and expects the bus as after a reset (S-K3). Here is
             // only the check that it can (S-F4).
             Self::Firmware(_) => {
-                bars::assign(&root.list().bars(), &self.windows_for_bars(map)).map(drop)
+                bars::assign(&root.list().requirements(), &self.windows_for_bars(map)).map(drop)
             }
         }
     }
@@ -264,8 +263,8 @@ impl Start {
         }
     }
 
-    /// The most RAM, but less than in `map`, with which these BARs fit on this host.
-    fn most_ram(&self, host: &Host, map: &AddressMap, bars: &[(BarId, Bar)]) -> Option<u64> {
+    /// The most RAM, but less than in `map`, with which all of this fits on this host.
+    fn most_ram(&self, host: &Host, map: &AddressMap, needs: &Requirements) -> Option<u64> {
         let bits = self.address_bits(host).ok()?;
         let mut last = self.windows_for_bars(map);
         ram_before_changes(map.ram_size()).find(|&ram| {
@@ -275,7 +274,7 @@ impl Start {
             let windows = self.windows_for_bars(&map);
             // Many sizes have the same ones.
             let is_new = windows != std::mem::replace(&mut last, windows);
-            is_new && bars::assign(bars, &windows).is_ok()
+            is_new && bars::assign(needs, &windows).is_ok()
         })
     }
 
@@ -2571,7 +2570,7 @@ impl Plan {
             let is_new = self.origin.is_none();
             let most_ram = is_new.then(|| {
                 self.boot
-                    .most_ram(&self.host, &self.map, &root.list().bars())
+                    .most_ram(&self.host, &self.map, &root.list().requirements())
             });
             BarsDoNotFit {
                 most_ram: most_ram.flatten(),

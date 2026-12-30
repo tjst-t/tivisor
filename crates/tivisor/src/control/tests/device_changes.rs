@@ -12,6 +12,8 @@ use crate::pci::NotBehindPort;
 const PORTS: [u8; 2] = [1, 2];
 /// Slot 3 has no port.
 const NO_PORT: u8 = 3;
+/// The device behind this one stays.
+const FIXED_PORT: u8 = 5;
 
 /// The changes that may begin, and the ports whose changes have ended.
 #[derive(Default)]
@@ -69,10 +71,12 @@ impl Machine {
         let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
         let mut root = PciRoot::new();
         for (port, function) in PORTS.into_iter().zip(&functions) {
-            root.add_behind_port(port, vec![Arc::clone(function) as _])
+            root.add_hotplug_port(port, vec![Arc::clone(function) as _])
                 .unwrap();
         }
         root.add(NO_PORT, Function::new(Constant(9))).unwrap();
+        root.add_behind_port(FIXED_PORT, vec![endpoint(FIXED_PORT) as _])
+            .unwrap();
         root.configure(&map).unwrap();
         let (bus, mut editor) = DeviceBus::new(map);
         root.attach(&mut editor).unwrap();
@@ -327,6 +331,21 @@ fn a_change_is_refused_and_given_back() {
     machine.ended();
     let new = endpoint(3);
     let no_express = Function::new(Constant(3));
+    // As much as every port has addresses for is not too much.
+    let large = |size: u64| {
+        let mut space = ConfigSpace::new(&Identity::default());
+        let kind = BarKind::Memory32;
+        space.add_bar(1, Bar { kind, size });
+        space.add_bar(
+            2,
+            Bar {
+                kind,
+                size: 1 << 20,
+            },
+        );
+        space.make_express(ExpressKind::Endpoint);
+        vec![Arc::new(Mutex::new(space)) as Arc<dyn PciFunction>]
+    };
     let one = || vec![Arc::clone(&new) as _];
     let stopped = NotChanged::Stopped;
     let add = |port, functions, expected| (port, Wanted::Add(functions), expected);
@@ -335,6 +354,8 @@ fn a_change_is_refused_and_given_back() {
         add(1, one(), NotChanged::InUse),
         add(NO_PORT, one(), NotChanged::NoPort),
         add(4, one(), NotChanged::NoPort),
+        add(FIXED_PORT, one(), NotChanged::NoPort),
+        remove(FIXED_PORT, NotChanged::NoPort),
         add(255, one(), NotChanged::NoPort),
         add(
             2,
@@ -345,6 +366,16 @@ fn a_change_is_refused_and_given_back() {
             2,
             vec![no_express],
             NotChanged::Device(NotBehindPort::NotExpress(0)),
+        ),
+        add(
+            2,
+            vec![endpoint(3) as _, endpoint(4) as _],
+            NotChanged::Device(NotBehindPort::OneFunctionOnly(2)),
+        ),
+        add(
+            2,
+            large(2 << 20),
+            NotChanged::Device(NotBehindPort::TooLarge(2 << 20)),
         ),
         remove(2, NotChanged::Empty),
         remove(NO_PORT, NotChanged::NoPort),
@@ -376,6 +407,96 @@ fn a_change_is_refused_and_given_back() {
     check(vec![add(2, one(), stopped), remove(1, stopped)]);
     machine.root.end_stop();
     assert!(matches!(machine.add(2, &new), End::Added));
+    drop(removed(&machine.remove(2)));
+    let results = machine.begin([(2, Wanted::Add(large(1 << 20)))]);
+    let end = results[0].recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(end, End::Added), "{end:?}");
+}
+
+/// The registers of the port say whether there is a device, and that this has changed until the guest has
+/// seen it (2.1 in `07-hotplug.md`). A saved VM has the same values.
+#[test]
+fn a_port_shows_whether_it_has_a_device() {
+    const LINK_STATUS: usize = 0x40 + 0x12;
+    const SLOT_STATUS: usize = 0x40 + 0x1a;
+    const WITH_DEVICE: [u16; 2] = [0x2011, 0x0040];
+    const WITHOUT_DEVICE: [u16; 2] = [0x0011, 0];
+    const CHANGED: u16 = 0x0108;
+    let machine = Machine::new();
+    let read = |port: u8| {
+        [LINK_STATUS, SLOT_STATUS].map(|register| {
+            let mut data = [0; 2];
+            let _ = machine.bus.mmio_read(at(0, port, register), &mut data);
+            u16::from_le_bytes(data)
+        })
+    };
+    let clear = |port: u8, bits: u16| {
+        assert!(
+            machine
+                .write(at(0, port, SLOT_STATUS), &bits.to_le_bytes())
+                .is_none()
+        );
+    };
+    let changed = |[link, slot]: [u16; 2]| [link, slot | CHANGED];
+    // Nothing has changed at the start.
+    assert_eq!(PORTS.map(read), [WITH_DEVICE; 2]);
+    let state = machine.handle.pci_state().unwrap();
+    for round in 0..2 {
+        drop(removed(&machine.remove(1)));
+        assert_eq!(read(1), changed(WITHOUT_DEVICE));
+        // Ones clear the bits, and only those.
+        clear(1, 0);
+        assert_eq!(read(1), changed(WITHOUT_DEVICE));
+        clear(1, 0x0100);
+        assert_eq!(read(1), [0x0011, 0x0008]);
+        clear(1, 0xffff);
+        assert_eq!(read(1), WITHOUT_DEVICE);
+        // What is refused changes nothing.
+        let results = machine.begin([(1, Wanted::Remove)]);
+        let end = results[0].recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(end, End::NotMade(..)), "{end:?}");
+        assert_eq!(read(1), WITHOUT_DEVICE);
+
+        assert!(matches!(machine.add(1, &endpoint(1)), End::Added));
+        assert_eq!(read(1), changed(WITH_DEVICE));
+        if round == 0 {
+            clear(1, 0xffff);
+            assert_eq!(read(1), WITH_DEVICE);
+        }
+        assert_eq!(read(2), WITH_DEVICE);
+    }
+
+    // The next VM gets the device from the start, and the same registers as this one.
+    let restored = |state: &PciState, has_device: bool| {
+        let mut root = PciRoot::new();
+        for port in PORTS {
+            let device = (port != 1 || has_device).then(|| endpoint(port) as _);
+            root.add_hotplug_port(port, Vec::from_iter(device)).unwrap();
+        }
+        root.add(NO_PORT, Function::new(Constant(9))).unwrap();
+        root.add_behind_port(FIXED_PORT, vec![endpoint(FIXED_PORT) as _])
+            .unwrap();
+        let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+        root.restore(&map, state).map(|_| ())
+    };
+    let status = |state: &PciState, register: usize| {
+        let mut functions = state.functions.iter();
+        let port = functions.find(|function| function.slot == 1.into());
+        let registers = &port.unwrap().registers;
+        u16::from_le_bytes([registers[register], registers[register + 1]])
+    };
+    let with = machine.handle.pci_state().unwrap();
+    assert_eq!(status(&with, SLOT_STATUS), 0x0148);
+    assert_eq!(status(&state, SLOT_STATUS), 0x0040);
+    restored(&with, true).unwrap();
+    restored(&state, true).unwrap();
+    drop(removed(&machine.remove(1)));
+    let without = machine.handle.pci_state().unwrap();
+    assert_eq!(status(&without, LINK_STATUS), 0x0011);
+    restored(&without, false).unwrap();
+    // The device that has gone is not needed, and must not be there.
+    restored(&without, true).unwrap_err();
+    restored(&with, false).unwrap_err();
 }
 
 /// The VM has to end if the host does not remove a BAR. The device stays in the list, and no other
@@ -397,7 +518,7 @@ fn a_bar_that_stays_ends_the_vm() {
     assert_eq!(machine.ended(), [1, 2]);
     let is_reported = |event| matches!(event, Event::BarNotRemoved { bar, .. } if bar.slot == PciSlot::behind_port(1, 0));
     assert!(machine.events.try_iter().any(is_reported));
-    assert_eq!(machine.root.list().functions().count(), 6);
+    assert_eq!(machine.root.list().functions().count(), 8);
 }
 
 /// Whoever waits gets the device at the end of the VM too, and knows that something can still use it.

@@ -267,6 +267,49 @@ fn check_disk_of_paused(vm: &Vm) -> Vec<u64> {
     }
 }
 
+/// A release that does not know ports for hotplug refuses a VM that has them before it changes anything.
+/// The user can then use the newer version.
+#[test]
+fn an_old_version_refuses_ports_for_hotplug() {
+    const STATE: &[u8] = include_bytes!("saved_formats/current/direct.state");
+    const WITH_PORTS: &[u8] = include_bytes!("saved_formats/current/direct_hotplug.state");
+    const RAM: &[u8] = include_bytes!("saved_formats/current/direct.ram");
+    const UNKNOWN: &str = "the kind of a device";
+    let version = programs::version(0);
+    let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let kernel = directory.0.join("kernel");
+    fs::write(&kernel, boot::kernel()).unwrap();
+    for (name, state) in [("without", STATE), ("with", WITH_PORTS)] {
+        let saved = directory.0.join(name);
+        fs::create_dir(&saved).unwrap();
+        let files = [("ram", RAM), ("state", state)];
+        for (name, content) in files {
+            fs::write(saved.join(name), content).unwrap();
+        }
+        let mut command = Command::new(programs::of_move(0));
+        command.arg("restore").arg(&saved);
+        command.arg("--kernel").arg(&kernel);
+        let result = command.output().unwrap();
+        let messages = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{version}: {messages}");
+        // These VMs exist nowhere, so every version refuses them. This is the reason only with the ports.
+        let expected = name == "with" && version.starts_with("tivisor 0.1.");
+        assert_eq!(
+            messages.contains(UNKNOWN),
+            expected,
+            "{version}: {messages}"
+        );
+        println!("{version}, {name} ports: {messages}");
+        let entries = fs::read_dir(&saved).unwrap();
+        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, files.map(|(name, _)| name));
+        for (name, content) in files {
+            assert!(fs::read(saved.join(name)).unwrap() == content, "{name}");
+        }
+    }
+}
+
 #[test]
 fn a_linux_goes_on_in_the_new_version() {
     move_to_the_new_version(false);

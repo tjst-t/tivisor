@@ -26,7 +26,7 @@ use tivisor::pci::PciState;
 use tivisor::range_map::AddressRange;
 use tivisor::restore::VmNotRestored;
 use tivisor::save::{SaveError, SaveFiles};
-use tivisor::saved::SavedState;
+use tivisor::saved::{DeviceKind, SavedState};
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{Msr, VcpuState};
@@ -827,6 +827,49 @@ fn a_configuration_for_another_vm_is_refused() {
         matches!(error, MachineError::NotRestored(VmNotRestored::Canceled)),
         "{error}"
     );
+}
+
+/// The kinds of the devices and their places are compared before the devices get their states.
+#[test]
+fn other_ports_for_hotplug_are_refused() {
+    let files = Files::in_memory();
+    let output = Output::default();
+    let config = |ports: &'static [u8]| {
+        let mut config = small_config(1, &output);
+        config.add_devices = Box::new(move |vm, root, _| {
+            add_rng(vm, root)?;
+            for &port in ports {
+                root.add_hotplug_port(port, vec![])?;
+            }
+            Ok(())
+        });
+        config
+    };
+    let running = Running::new(Machine::new(host(), config(&[20, 21])).unwrap());
+    wait_for_output(&output, 300);
+    save(&running.handle, &files).unwrap();
+    running.end();
+    let state = read_state(&files.state);
+    let refused = |state: &SavedState, ports, expected: u8| {
+        let result = restore(config(ports), saved(state.clone(), &files, false));
+        let error = result.unwrap_err();
+        let MachineError::NotRestored(VmNotRestored::OtherDevice { slot }) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(slot, expected.into());
+    };
+    refused(&state, &[], 20);
+    refused(&state, &[20], 21);
+    refused(&state, &[21], 20);
+    refused(&state, &[20, 22], 21);
+    refused(&state, &[19, 20, 21], 19);
+    refused(&state, &[20, 21, 22], 22);
+    let mut other = state.clone();
+    let devices = &mut other.contents.configuration.devices;
+    let port = devices.iter_mut().find(|device| device.slot == 21.into());
+    port.unwrap().kind = DeviceKind::RootPort;
+    refused(&other, &[20, 21], 21);
+    drop(restore(config(&[20, 21]), saved(state, &files, false)).unwrap());
 }
 
 /// The start fails if the host has no more memory for threads. A process of its own has the limit.

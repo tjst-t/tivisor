@@ -8,8 +8,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::bars::BarId;
-use crate::config_space::{Bar, BridgeWindows, Decoding};
+use crate::bars::{BarId, Requirements};
+use crate::config_space::{BridgeWindows, Decoding};
 use crate::host_work::Wake;
 use crate::pci::{PciFunction, PciSlot, SLOTS};
 use crate::root_port::RootPort;
@@ -44,8 +44,8 @@ pub(crate) struct Slot {
 #[derive(Clone)]
 pub(crate) struct Behind {
     pub(crate) port: Arc<RootPort>,
-    /// The functions of the only device on the bus. They are numbered without gaps. There are none if
-    /// the device was removed.
+    /// The functions of the only device on the bus. They are numbered without gaps. Only a port for
+    /// hotplug can have none.
     pub(crate) functions: Vec<Function>,
 }
 
@@ -174,15 +174,21 @@ impl List {
             .flat_map(|(device, slot)| slot.decoded(device))
     }
 
-    /// The BARs of all functions.
-    pub(crate) fn bars(&self) -> Vec<(BarId, Bar)> {
+    /// What needs addresses: the BARs of all functions, and the ports for hotplug.
+    pub(crate) fn requirements(&self) -> Requirements {
         let mut bars = Vec::new();
         for (slot, function) in self.functions() {
             for (index, bar) in (0..).zip(function.decoding().bars) {
                 bars.extend(bar.map(|(bar, _)| (BarId { slot, bar: index }, bar)));
             }
         }
-        bars
+        let is_for_hotplug =
+            |slot: &Slot| slot.port.as_ref().is_some_and(|b| b.port.is_for_hotplug());
+        let ports = self.occupied().filter(|(_, slot)| is_for_hotplug(slot));
+        Requirements {
+            bars,
+            hotplug_ports: ports.map(|(device, _)| device).collect(),
+        }
     }
 
     /// Notes that the I/O from before this stop of the bus master, and from before all earlier

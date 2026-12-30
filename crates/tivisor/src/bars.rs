@@ -165,8 +165,11 @@ pub struct BarsDoNotFit {
     pub kind: BarKind,
     /// How many addresses are missing.
     pub missing: u128,
-    /// The device that needs the most of them.
+    /// The device that needs the most of them. That can be a port for hotplug, because of what it has
+    /// for a device that comes later.
     pub slot: PciSlot,
+    /// Whether some of them are for such ports.
+    pub is_for_hotplug: bool,
     /// The most bytes of RAM with which all BARs would fit, if less RAM than now helps.
     pub most_ram: Option<u64>,
 }
@@ -184,6 +187,9 @@ impl fmt::Display for BarsDoNotFit {
              slot {} needs the most; remove devices",
             self.missing, self.slot
         )?;
+        if self.is_for_hotplug {
+            write!(f, " or ports for hotplug")?;
+        }
         match self.most_ram {
             Some(bytes) => write!(f, " or give the VM at most {} MiB of RAM", bytes >> 20),
             None => Ok(()),
@@ -202,24 +208,64 @@ pub(crate) struct Assignment {
     pub(crate) ports: BTreeMap<u8, BridgeWindows>,
 }
 
+/// What needs addresses in a VM.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Requirements {
+    pub(crate) bars: Vec<(BarId, Bar)>,
+    /// The device numbers of the root ports for hotplug. Each has windows also without a device.
+    pub(crate) hotplug_ports: Vec<u8>,
+}
+
+/// How many addresses below 4 GiB a port for hotplug has at least, for BARs that are not prefetchable.
+/// The firmware uses the same number (S-W2).
+pub(crate) const RESERVED_32: u64 = 2 << 20;
+
+/// The same for prefetchable BARs, in a VM with this window for them. The firmware calculates it from the
+/// number of address bits, which is what the length of the window depends on (S-W2).
+fn reserved_64(window: Option<AddressRange>) -> u64 {
+    /// With this length and less, there is nothing.
+    const NOT_ENOUGH: u64 = 32 << 30;
+    let len = window.map_or(0, |window| window.len());
+    match len.checked_next_power_of_two() {
+        Some(len) if len > NOT_ENOUGH => len / 256,
+        _ => 0,
+    }
+}
+
+/// Whether a device with these BARs can come behind every port for hotplug that is empty.
+///
+/// All of them must fit into [`RESERVED_32`], also the prefetchable ones: some VMs have no window for
+/// those, and a prefetchable BAR may be in the other window, but not the other way round.
+pub(crate) fn fit_behind_empty_port(bars: impl Iterator<Item = Bar>) -> bool {
+    // Powers of two leave no gaps, from the largest to the smallest.
+    bars.map(|bar| u128::from(space_of(bar))).sum::<u128>() <= RESERVED_32.into()
+}
+
 /// Something that needs a part of a window of the VM: a BAR on bus 0, or a window of a root port.
 #[derive(Debug, Default)]
 struct Block {
-    /// The BARs, from the largest to the smallest.
+    /// The BARs, from the largest to the smallest. Behind a port for hotplug, there can be none.
     bars: Vec<(BarId, Bar)>,
     /// The device number of the root port.
     port: Option<u8>,
     size: u128,
     alignment: u64,
+    /// The size comes from the port, and not from its BARs.
+    is_reserved: bool,
 }
 
 impl Block {
-    /// `bars` is not empty, and has one BAR unless this is for a port.
-    fn new(port: Option<u8>, mut bars: Vec<(BarId, Bar)>) -> Self {
+    /// `bars` has one BAR unless this is for a port. That gets at least `reserved` addresses, which are 0
+    /// or a power of two. Either this or `bars` is not empty.
+    ///
+    /// Not the sum of both: the firmware uses the larger one (S-F4).
+    fn new(port: Option<u8>, mut bars: Vec<(BarId, Bar)>, reserved: u64) -> Self {
         bars.sort_by_key(|(id, bar)| (std::cmp::Reverse(bar.size), *id));
         // 128 bits are enough for the sum of any number of BARs that can exist.
-        let mut size = bars.iter().map(|&(_, bar)| u128::from(space_of(bar))).sum();
-        let mut alignment = space_of(bars[0].1);
+        let of_bars: u128 = bars.iter().map(|&(_, bar)| u128::from(space_of(bar))).sum();
+        let mut size = of_bars.max(reserved.into());
+        let largest = bars.first().map_or(0, |&(_, bar)| space_of(bar));
+        let mut alignment = largest.max(reserved);
         if port.is_some() {
             size = u128::next_multiple_of(size, BridgeWindows::UNIT.into());
             alignment = alignment.max(BridgeWindows::UNIT);
@@ -229,6 +275,15 @@ impl Block {
             port,
             size,
             alignment,
+            is_reserved: of_bars < reserved.into(),
+        }
+    }
+
+    /// Its largest BAR, or where that would be.
+    fn first(&self) -> (PciSlot, u8) {
+        match (self.bars.first(), self.port) {
+            (Some((id, _)), _) => (id.slot, id.bar),
+            (None, port) => (PciSlot::behind_port(port.unwrap_or_default(), 0), 0),
         }
     }
 
@@ -269,7 +324,8 @@ impl Window {
 }
 
 /// Chooses an address for every BAR, and the windows of all root ports, or tells why that is not
-/// possible (S-F4). There are no I/O ports behind a root port.
+/// possible (S-F4). Each port for hotplug gets its addresses too, or nothing does. There are no I/O ports
+/// behind a root port.
 ///
 /// UEFI firmware chooses the addresses itself. For such a VM, only the question whether there is a
 /// result counts, and the firmware must find one too then. `windows` are those that it uses, see
@@ -278,8 +334,14 @@ impl Window {
 ///
 /// Each kind of BAR has its own window. What has the largest alignment comes first, and of those with
 /// the same one, what leaves the smallest gap. Without root ports there are no gaps.
+///
+/// If the reservations of the ports do not fit, the firmware would go on without them, and no device
+/// could come later. So that is an error here (D-29).
 pub(crate) fn assign(
-    bars: &[(BarId, Bar)],
+    Requirements {
+        bars,
+        hotplug_ports,
+    }: &Requirements,
     windows: &PciWindows,
 ) -> Result<Assignment, BarsDoNotFit> {
     let mut result = Assignment::default();
@@ -295,18 +357,34 @@ pub(crate) fn assign(
             .filter(|&&(id, bar)| Window::of(id, bar) == which)
         {
             match id.slot.function() {
-                None => blocks.push(Block::new(None, vec![(id, bar)])),
+                None => blocks.push(Block::new(None, vec![(id, bar)], 0)),
                 Some(_) => behind_ports
                     .entry(id.slot.device())
                     .or_default()
                     .push((id, bar)),
             }
         }
+        let reserved = match which {
+            Window::Memory32 => RESERVED_32,
+            Window::Memory64 => reserved_64(window),
+            Window::Ports => 0,
+        };
+        if reserved != 0 {
+            for &port in hotplug_ports {
+                behind_ports.entry(port).or_default();
+            }
+        }
         let behind_ports = behind_ports.into_iter();
-        blocks.extend(behind_ports.map(|(port, bars)| Block::new(Some(port), bars)));
+        blocks.extend(behind_ports.map(|(port, bars)| {
+            let is_for_hotplug = hotplug_ports.contains(&port);
+            Block::new(Some(port), bars, if is_for_hotplug { reserved } else { 0 })
+        }));
         blocks.sort_by_key(|block| {
-            let first = block.bars[0].0;
-            (std::cmp::Reverse(block.alignment), block.gap(), first)
+            (
+                std::cmp::Reverse(block.alignment),
+                block.gap(),
+                block.first(),
+            )
         });
 
         let (start, end) = window.map_or((0, 0), |w| (w.start(), w.end()));
@@ -325,26 +403,36 @@ pub(crate) fn assign(
             }
             next += block.size;
         }
-        let Some(first) = blocks.first() else {
-            continue;
-        };
         if next > u128::from(end) {
             let mut needs = BTreeMap::<PciSlot, u128>::new();
-            for &(id, bar) in blocks.iter().flat_map(|block| &block.bars) {
-                *needs.entry(id.slot).or_default() += u128::from(space_of(bar));
+            for block in &blocks {
+                if let Some(port) = block.port.filter(|_| block.is_reserved) {
+                    needs.insert(PciSlot::on_bus_0(port), block.size);
+                    continue;
+                }
+                for &(id, bar) in &block.bars {
+                    *needs.entry(id.slot).or_default() += u128::from(space_of(bar));
+                }
             }
             let most = needs
                 .iter()
                 .max_by_key(|&(&slot, &size)| (size, std::cmp::Reverse(slot)));
-            let kind = match first.bars[0].1.kind {
-                // Behind a root port, it needs an address below 4 GiB.
-                BarKind::Memory64 { .. } if which == Window::Memory32 => BarKind::Memory32,
-                kind => kind,
+            let kind = match which {
+                // Behind a root port, a 64-bit BAR can need such an address too.
+                Window::Memory32 => BarKind::Memory32,
+                Window::Memory64 => {
+                    let first = blocks.first().and_then(|block| block.bars.first());
+                    first.map_or(BarKind::Memory64 { prefetchable: true }, |(_, bar)| {
+                        bar.kind
+                    })
+                }
+                Window::Ports => BarKind::Ports,
             };
             return Err(BarsDoNotFit {
                 kind,
                 missing: next - u128::from(end),
-                slot: *most.expect("there is a BAR").0,
+                slot: *most.expect("something needs addresses").0,
+                is_for_hotplug: blocks.iter().any(|block| block.is_reserved),
                 most_ram: None,
             });
         }
@@ -403,6 +491,23 @@ mod tests {
             windows: Cow::Borrowed(&PORTS),
             ..memory(slot, address, size)
         }
+    }
+
+    /// Without ports for hotplug.
+    fn assign(bars: &[(BarId, Bar)], windows: &PciWindows) -> Result<Assignment, BarsDoNotFit> {
+        assign_with(bars, &[], windows)
+    }
+
+    fn assign_with(
+        bars: &[(BarId, Bar)],
+        hotplug_ports: &[u8],
+        windows: &PciWindows,
+    ) -> Result<Assignment, BarsDoNotFit> {
+        let needs = Requirements {
+            bars: bars.to_vec(),
+            hotplug_ports: hotplug_ports.to_vec(),
+        };
+        super::assign(&needs, windows)
     }
 
     /// Places the BARs. Returns the first address of those that respond.
@@ -792,17 +897,173 @@ mod tests {
 
     #[test]
     fn the_advice_about_ram_comes_only_if_it_helps() {
-        let error = BarsDoNotFit {
+        let not_enough = BarsDoNotFit {
             kind: MEMORY_64,
             missing: 1,
             slot: 5.into(),
+            is_for_hotplug: false,
             most_ram: None,
         };
+        let error = not_enough;
         assert!(error.to_string().ends_with("; remove devices"), "{error}");
         let most_ram = Some(2 * GIB);
         let error = BarsDoNotFit { most_ram, ..error }.to_string();
         let advice = "; remove devices or give the VM at most 2048 MiB of RAM";
         assert!(error.ends_with(advice), "{error}");
+        let error = BarsDoNotFit {
+            is_for_hotplug: true,
+            ..not_enough
+        };
+        let advice = "; remove devices or ports for hotplug";
+        assert!(error.to_string().ends_with(advice), "{error}");
+    }
+
+    /// Each port for hotplug has windows for a device that comes later, and those of a device that is
+    /// there already count in them.
+    #[test]
+    fn ports_for_hotplug_have_windows_without_devices() {
+        let start = 512 * GIB;
+        let windows = |len| windows(Some(range(start, len - 0x1_0000)));
+        // 7 and 8 are empty, 9 needs less than it has, and 10 more. 4 is another kind of port.
+        let bars = [
+            (behind(9, 0, 0), bar(BarKind::Memory32, 0x1000)),
+            (behind(9, 0, 2), bar(MEMORY_64, 0x1_0000)),
+            (behind(10, 0, 0), bar(BarKind::Memory32, 4 * MIB)),
+            (behind(10, 0, 1), bar(BarKind::Memory32, 0x1000)),
+            (behind(10, 0, 2), bar(MEMORY_64, 4 * GIB)),
+            (behind(4, 0, 2), bar(MEMORY_64, 0x1_0000)),
+        ];
+        let ports = [7, 8, 9, 10];
+        // 256 GiB, so 1 GiB for each.
+        let result = assign_with(&bars, &ports, &windows(256 * GIB)).unwrap();
+        let low = |offset, len| Some(range(LOW + offset * MIB, len * MIB));
+        let high = |offset, len| Some(range(start + offset, len));
+        let expected = [
+            (4, None, high(7 * GIB, MIB)),
+            (7, low(6, 2), high(4 * GIB, GIB)),
+            (8, low(8, 2), high(5 * GIB, GIB)),
+            (9, low(10, 2), high(6 * GIB, GIB)),
+            (10, low(0, 5), high(0, 4 * GIB)),
+        ];
+        let expected = expected.map(|(port, memory_32, memory_64)| {
+            let windows = BridgeWindows {
+                memory_32,
+                memory_64,
+            };
+            (port, windows)
+        });
+        assert_eq!(result.ports, BTreeMap::from(expected));
+        assert!(result.bars.contains(&(behind(9, 0, 2), start + 6 * GIB)));
+
+        // With 32 GiB and less, there are no windows for 64-bit BARs that come later (S-W2).
+        for (len, reserved) in [
+            (32 * GIB, None),
+            (64 * GIB, Some(256 * MIB)),
+            (1 << 44, Some(64 * GIB)),
+        ] {
+            let result = assign_with(&[], &ports, &windows(len)).unwrap();
+            assert_eq!(result.ports.len(), ports.len());
+            for (i, windows) in result.ports.into_values().enumerate() {
+                assert_eq!(windows.memory_32, low(i as u64 * 2, 2));
+                assert_eq!(
+                    windows.memory_64,
+                    reserved.and_then(|len| high(i as u64 * len, len))
+                );
+            }
+        }
+        // No window at all.
+        let result = assign_with(&[], &[7], &self::windows(None)).unwrap();
+        assert_eq!(result.ports[&7].memory_64, None);
+    }
+
+    /// The firmware would leave the reservations out and go on. So they count here, whatever else is the
+    /// largest.
+    #[test]
+    fn what_ports_for_hotplug_reserve_must_fit() {
+        let fill = |sizes: &[u64]| -> Vec<_> {
+            let bars = (0..).zip(sizes);
+            bars.map(|(i, &size)| (id(1 + i / 6, i % 6), bar(BarKind::Memory32, size * MIB)))
+                .collect()
+        };
+        // Below 4 GiB are 512 MiB. The ports take the last 4 of them, and everything is full.
+        let largest = vec![256, 128, 64, 32, 16, 8, 4];
+        let smallest = vec![1; 60];
+        let mut rest = largest[..3].to_vec();
+        rest.extend(&smallest);
+        let same = [&[256, 128, 64][..], &[2; 30]].concat();
+        for sizes in [largest, rest, same] {
+            let bars = fill(&sizes);
+            let taken: u64 = sizes.iter().sum();
+            assert_eq!(taken % 4, 0);
+            assert!(assign_with(&bars, &[30, 29], &windows(None)).is_ok());
+            // One more port, although all BARs fit.
+            let ports: Vec<_> = (0..=(512 - taken) / 2).map(|i| 30 - i as u8).collect();
+            assert!(assign_with(&bars, &ports[1..], &windows(None)).is_ok());
+            assert!(assign(&bars, &windows(None)).is_ok());
+            let error = assign_with(&bars, &ports, &windows(None)).unwrap_err();
+            assert_eq!(
+                (error.kind, error.missing),
+                (BarKind::Memory32, (2 * MIB).into())
+            );
+            assert!(error.is_for_hotplug);
+            assert_eq!(error.slot, 1.into());
+        }
+        // Only small BARs: the port is what needs the most.
+        let bars: Vec<_> = (1..=30)
+            .flat_map(|slot| {
+                (0..6).map(move |index| (id(slot, index), bar(BarKind::Memory32, 0x1000)))
+            })
+            .collect();
+        let small = PciWindows {
+            memory_32: Some(range(LOW, 2 * MIB)),
+            ..windows(None)
+        };
+        assert!(assign(&bars, &small).is_ok());
+        assert!(assign_with(&[], &[31], &small).is_ok());
+        let error = assign_with(&bars, &[31], &small).unwrap_err();
+        assert_eq!(
+            (error.slot, error.missing),
+            (31.into(), (180 * 0x1000_u32).into())
+        );
+
+        // The same above 4 GiB, where 256 GiB have 1 GiB for each port.
+        let high = windows(Some(range(512 * GIB, 256 * GIB)));
+        for size in [128 * GIB, GIB, MIB] {
+            let place = id(1, 0);
+            let mut bars = vec![(place, bar(MEMORY_64, size))];
+            // Everything but this BAR and one port.
+            let rest = 256 * GIB - GIB - size.next_multiple_of(GIB);
+            let rest = (0..64).map(|bit| 1 << bit).filter(|size| rest & size != 0);
+            bars.extend(
+                (2..)
+                    .zip(rest)
+                    .map(|(slot, size)| (id(slot, 0), bar(MEMORY_64, size))),
+            );
+            assert!(assign_with(&bars, &[30], &high).is_ok(), "{size:#x}");
+            assert!(assign(&bars, &high).is_ok());
+            let error = assign_with(&bars, &[30, 29], &high).unwrap_err();
+            assert!(error.is_for_hotplug);
+            assert_eq!(error.kind, MEMORY_64);
+        }
+    }
+
+    #[test]
+    fn a_device_that_comes_later_must_fit_behind_every_port() {
+        let fit = |bars: &[Bar]| fit_behind_empty_port(bars.iter().copied());
+        assert!(fit(&[]));
+        assert!(fit(&[bar(MEMORY_64, 0x1_0000)]));
+        assert!(fit(&[bar(MEMORY_64, MIB), bar(BarKind::Memory32, MIB)]));
+        assert!(!fit(&[
+            bar(MEMORY_64, 2 * MIB),
+            bar(BarKind::Memory32, 0x10)
+        ]));
+        // Each has pages of its own.
+        assert!(fit(&[
+            bar(BarKind::Memory32, MIB),
+            bar(BarKind::Memory32, 0x10)
+        ]));
+        assert!(!fit(&[bar(MEMORY_64, 4 * MIB)]));
+        assert!(!fit(&[bar(MEMORY_64, 1 << 63), bar(MEMORY_64, 1 << 63)]));
     }
 
     /// What a port rounds up needs addresses, too.
@@ -820,6 +1081,7 @@ mod tests {
             kind: BarKind::Memory32,
             missing: MIB.into(),
             slot: PciSlot::behind_port(9, 1),
+            is_for_hotplug: false,
             most_ram: None,
         };
         assert_eq!(error, expected);
@@ -855,6 +1117,7 @@ mod tests {
                 kind: BarKind::Memory32,
                 missing: 0x1000,
                 slot: 2.into(),
+                is_for_hotplug: false,
                 most_ram: None,
             }
         );

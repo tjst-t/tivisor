@@ -36,6 +36,7 @@ use crate::pci::{MAX_FUNCTIONS, PciRoot, PciSlot};
 use crate::pci_layout::placement_after_restore;
 use crate::pci_list::List;
 use crate::range_map::AddressRange;
+use crate::root_port::HotplugPortState;
 use crate::saved::DeviceKind;
 use crate::saved::format::{codes, record};
 use crate::virtio::VirtioState;
@@ -92,7 +93,9 @@ impl Saveable for Mutex<ConfigSpace> {
     fn set_state(&self, state: &DeviceState) -> Result<(), DeviceNotRestored> {
         match state {
             DeviceState::Empty => Ok(()),
-            DeviceState::Virtio(_) => Err(DeviceNotRestored::OtherKind),
+            DeviceState::Virtio(_) | DeviceState::HotplugPort(_) => {
+                Err(DeviceNotRestored::OtherKind)
+            }
         }
     }
 }
@@ -131,11 +134,14 @@ pub enum DeviceState {
     Empty,
     /// The state of a virtio device.
     Virtio(VirtioState),
+    /// The state of a root port behind which devices can come and go.
+    HotplugPort(HotplugPortState),
 }
 
 codes!(DeviceState: u16 as "the kind of the state of a PCI device" {
     Empty = 1,
     Virtio(state: VirtioState) = 2,
+    HotplugPort(state: HotplugPortState) = 3,
 });
 
 /// Why a device has no state that can be saved.
@@ -338,7 +344,22 @@ record!(PciState {
     config_address: u32,
     reset_control: u8,
     functions: Vec<PciFunctionState> [MAX_FUNCTIONS],
-});
+} check PciState::check);
+
+impl PciState {
+    fn check(&self) -> Result<(), &'static str> {
+        let mut ports = self.functions.iter().filter_map(|f| match f.device {
+            DeviceState::HotplugPort(state) => Some(state.guest_was_ready),
+            _ => None,
+        });
+        // There is only one such event in a VM.
+        let first = ports.next();
+        if ports.any(|other| Some(other) != first) {
+            return Err("the ports for hotplug do not agree about the guest");
+        }
+        Ok(())
+    }
+}
 
 /// The state of a function.
 #[derive(Debug, Clone, PartialEq, Eq)]
