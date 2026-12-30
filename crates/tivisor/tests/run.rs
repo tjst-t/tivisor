@@ -451,6 +451,42 @@ machine_code!(
     "6: .ascii \"pressed\\n\"",
 );
 
+// As `react`, but waits 18 times 2 seconds before the power off, which is longer than a guest gets
+// without `--shutdown-timeout`.
+machine_code!(
+    react_after_36_seconds,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov edi, 18",
+    "mov edx, 0x608",
+    "6: in eax, dx",
+    "mov ebx, eax",
+    "2: pause",
+    "in eax, dx",
+    "sub eax, ebx",
+    "and eax, 0xffffff",
+    "cmp eax, 7159090",
+    "jb 2b",
+    "dec edi",
+    "jnz 6b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+);
+
 // As `react`, but prints when the button is pressed, and then `PRINTED` bytes before the power off:
 // less than TiVisor keeps, and more than a small pipe holds.
 machine_code!(
@@ -2618,6 +2654,54 @@ fn a_guest_that_does_not_react_to_a_signal_is_ended() {
     assert_eq!(join(output), b"pressed\n");
 }
 
+/// A VM with a disk that the guest can write to, and with this time for the guest after a signal.
+fn run_with_time(files: &Directory, kernel: &[u8], seconds: u32) -> Process {
+    let kernel = files.file("kernel", kernel);
+    let disk = files.file("disk", &[0; 4096]);
+    let mut command = run(&kernel, 1);
+    command.arg(format!("--shutdown-timeout={seconds}"));
+    Process::start(command.arg("--disk").arg(disk))
+}
+
+fn waits_for_time(seconds: u32) -> String {
+    waits("SIGTERM").replace(" 30 seconds", &format!(" {seconds} seconds"))
+}
+
+#[test]
+fn a_guest_can_get_more_time_after_a_signal() {
+    let files = disk_directory();
+    let mut process = run_with_time(&files, &bzimage(react_after_36_seconds()), 3600);
+    let output = wait_until_ready(&mut process, 1);
+    let start = Instant::now();
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    let took = start.elapsed();
+    assert_eq!((code, errors), (Some(0), waits_for_time(3600)));
+    assert!(took > POWER_OFF_TIMEOUT, "{took:?}");
+    join(output);
+}
+
+/// Nor does a restart of the guest give it more.
+#[test]
+fn a_guest_can_get_less_time_after_a_signal() {
+    let files = disk_directory();
+    for kernel in [bzimage(ignore()), restart_on_button()] {
+        let mut process = run_with_time(&files, &kernel, 3);
+        let output = wait_until_ready(&mut process, 1);
+        let start = Instant::now();
+        process.signal(libc::SIGTERM);
+        let (code, _, errors) = process.finish();
+        let took = start.elapsed();
+        assert_eq!(code, Some(143), "{errors}");
+        assert!(errors.starts_with(&waits_for_time(3)), "{errors}");
+        let warning = "warning: the guest did not turn its power off within 3 seconds\n";
+        assert!(errors.contains(warning), "{errors}");
+        assert!(took >= Duration::from_secs(3), "{took:?}");
+        assert!(took < POWER_OFF_TIMEOUT, "{took:?}");
+        join(output);
+    }
+}
+
 #[test]
 fn a_second_signal_does_not_wait_for_the_guest() {
     let files = disk_directory();
@@ -2884,12 +2968,16 @@ fn a_guest_without_a_writable_disk_is_not_asked() {
     let files = disk_directory();
     let kernel = files.file("kernel", &bzimage(ignore()));
     let disk = files.file("disk", &[0; 4096]);
-    let mut process = Process::start(run(&kernel, 1).arg("--read-only-disk").arg(disk));
-    let output = wait_until_ready(&mut process, 1);
-    process.signal(libc::SIGTERM);
-    let (code, _, errors) = process.finish();
-    assert_eq!((code, &*errors), (Some(143), "SIGTERM ended the VM\n"));
-    assert_eq!(join(output), b"");
+    for more in [&[][..], &["--shutdown-timeout=86400"]] {
+        let mut command = run(&kernel, 1);
+        command.arg("--read-only-disk").arg(&disk).args(more);
+        let mut process = Process::start(&mut command);
+        let output = wait_until_ready(&mut process, 1);
+        process.signal(libc::SIGTERM);
+        let (code, _, errors) = process.finish();
+        assert_eq!((code, &*errors), (Some(143), "SIGTERM ended the VM\n"));
+        assert_eq!(join(output), b"");
+    }
 }
 
 /// Without Landlock, the list of system calls still protects the files. But it cannot tell which

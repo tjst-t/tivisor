@@ -163,6 +163,11 @@ Arguments of run:
                       once. The exit code is the one of a failure in every case, unless a reset
                       helps. A signal ends the wait. If the VM cannot start at all, the process
                       does not wait.
+  --shutdown-timeout SECONDS
+                      How long the guest can take to turn its power off after SIGINT or SIGTERM,
+                      from 1 to 86400 (optional, 30 without it). It only matters if the guest can
+                      write to a disk. Whatever sends the signal, for example a service manager,
+                      must wait at least 60 seconds longer before it kills the process.
   --write-errors report|pause
                       What happens if the host has no space for a write to a disk, or its storage
                       has an error (optional). report, the default: the guest gets an I/O error.
@@ -198,15 +203,15 @@ The serial port of the guest goes to the standard output. Messages of TiVisor go
 the standard error, and each line begins with the name of the program.
 
 SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first signal presses
-its power button and waits up to 30 seconds. What the guest has not written to its disks
-after that is lost. The next signal ends the VM at once, except for the same one within a
+its power button and waits up to 30 seconds, or as --shutdown-timeout says. What the guest
+has not written to its disks after that is lost. The next signal ends the VM at once, except for the same one within a
 second. A VM that is paused or has failed ends at once, because its guest cannot react.
 If a write to a disk still waited when the VM ended (--write-errors pause), a warning says that data
 can be lost, whatever the reason for the end was. It also comes if the disk was trying such a write
 again and the result was not known yet, or if the guest had reset the disk before the write was
 repeated successfully.
 After the first signal, such a write does not pause the VM any more. If the guest needs this disk to
-turn its power off, the VM ends after the 30 seconds.
+turn its power off, the VM only ends after this time.
 The command terminate also ends the VM, but at once and without the power button.
 
 Arguments of restore, which begin with a directory:
@@ -227,7 +232,7 @@ Arguments of restore, which begin with a directory:
                       It also prints which file is in which PCI slot, but it does not wait for an
                       answer.
   --memory-allocation, --api, --api-fd, --api-user, --failure-timeout,
-  --write-errors, --isolation
+  --shutdown-timeout, --write-errors, --isolation
                       As for run
   --paused            Do not continue the guest before the command resume (optional, only with
                       --api or --api-fd). Until then, the saved VM is as if it was not used.

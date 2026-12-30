@@ -91,6 +91,8 @@ static WAITS_IN_DEVICE: AtomicBool = AtomicBool::new(false);
 static WAITS_TOO_LONG: AtomicBool = AtomicBool::new(false);
 /// How many seconds a VM that has failed waits for the operator.
 static FAILURE_TIMEOUT: AtomicU32 = AtomicU32::new(0);
+/// How many seconds the guest gets after a signal.
+static GUEST_TIMEOUT: AtomicU32 = AtomicU32::new(0);
 /// As with `--paused`.
 static BEGINS_PAUSED: AtomicBool = AtomicBool::new(false);
 /// A disk keeps a write that has failed. No guest here can cause one, so only its slot is known.
@@ -412,7 +414,7 @@ fn process_that_ends() {
         }
         "Prepared" | "PreparedWithDisk" => Some(&WAITS_PREPARED),
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
-        "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
+        "InDevice" | "InDeviceWithDisk" | "InDeviceAndShort" => Some(&WAITS_IN_DEVICE),
         "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
         "BeginsPausedAndEnding" | "SetBackAndEnding" => {
             BEGINS_PAUSED.store(true, Ordering::SeqCst);
@@ -438,6 +440,13 @@ fn process_that_ends() {
         _ => 0,
     };
     FAILURE_TIMEOUT.store(failure_timeout, Ordering::SeqCst);
+    let guest_timeout = match &*moment {
+        "RunningAndShort" | "InDeviceAndShort" => 1,
+        "RunningAndLong" => 86_400,
+        // On a busy host, everything can take longer.
+        _ => TIMEOUT.as_secs() as u32,
+    };
+    GUEST_TIMEOUT.store(guest_timeout, Ordering::SeqCst);
     if let Some(flag) = flag {
         flag.store(true, Ordering::SeqCst);
     }
@@ -582,6 +591,7 @@ fn run_process(directory: &Path) -> ! {
         ownership: ownership::Arguments::for_test(directory.join(RECORD), was_set_back),
         variables: None,
         failure_timeout: Duration::from_secs(FAILURE_TIMEOUT.load(Ordering::SeqCst).into()),
+        shutdown_timeout: Duration::from_secs(GUEST_TIMEOUT.load(Ordering::SeqCst).into()),
         write_errors: WriteErrors::Report,
     });
     process::exit(code.into());
@@ -754,7 +764,11 @@ enum Moment {
     Running,
     /// The same with a disk that the guest can write to.
     RunningWithDisk,
-    /// The same, and after a failure, the VM would wait for the operator.
+    /// The same, and the guest gets only a second after a signal (`--shutdown-timeout`).
+    RunningAndShort,
+    /// The same, but the guest gets a day, the longest time that is possible.
+    RunningAndLong,
+    /// The same as [`Moment::RunningWithDisk`], and after a failure, the VM would wait for the operator.
     RunningUntilAsked,
     /// The VM has failed, and waits for the operator.
     Failed,
@@ -833,6 +847,8 @@ enum Moment {
     InDevice,
     /// The same with a disk that the guest can write to.
     InDeviceWithDisk,
+    /// The same, and the guest gets only a second after a signal.
+    InDeviceAndShort,
     /// When the VM should continue, more time has passed than the guest may miss.
     TooLate,
     /// The same, but the main thread stops before it tells that, so that a signal does it.
@@ -852,6 +868,7 @@ impl Moment {
                 | BeforeDevicesWithDisk
                 | InDevice
                 | InDeviceWithDisk
+                | InDeviceAndShort
                 | TooLate
                 | TooLateAndMainStops
         )
@@ -865,6 +882,8 @@ impl Moment {
         matches!(
             self,
             RunningWithDisk
+                | RunningAndShort
+                | RunningAndLong
                 | RunningUntilAsked
                 | ResetWithDisk
                 | PausedWithDisk
@@ -883,6 +902,7 @@ impl Moment {
                 | PreparedWithDisk
                 | BeforeDevicesWithDisk
                 | InDeviceWithDisk
+                | InDeviceAndShort
                 | SavingWithDisk
                 | SavingPaused
                 | StoppingForSave
@@ -914,12 +934,12 @@ enum Step {
 use Moment::{
     BeforeDevicesWithDisk, BeginsPaused, BeginsPausedAndEnding, Creating, CreatingAndMainIsFirst,
     Decided, DiskTries, DiskWaits, DiskWasReset, Ending, EndingAndDiskWaits, EndingAndMainIsFirst,
-    Failed, FailedForASecond, InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing,
-    Prepared, PreparedWithDisk, ResetWithDisk, Resetting, Restored, RestoredAndEnding,
+    Failed, FailedForASecond, InDevice, InDeviceAndShort, InDeviceWithDisk, Paused, PausedWithDisk,
+    Pausing, Prepared, PreparedWithDisk, ResetWithDisk, Resetting, Restored, RestoredAndEnding,
     RestoredAndFailed, RestoredAndWaits, Resuming, Running, RunningAndDiskTries,
-    RunningAndDiskWaits, RunningAndDiskWasReset, RunningUntilAsked, RunningWithDisk, SaveHangs,
-    SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, SetBackAndEnding,
-    StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
+    RunningAndDiskWaits, RunningAndDiskWasReset, RunningAndLong, RunningAndShort,
+    RunningUntilAsked, RunningWithDisk, SaveHangs, SaveHangsAndNobodyGivesUp, Saving, SavingPaused,
+    SavingWithDisk, SetBackAndEnding, StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
 };
 use Step::{
     CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
@@ -952,6 +972,9 @@ const BY_API: &str = "the VM was ended through the API";
 const BY_INT: &str = "SIGINT ended the VM";
 const BY_TERM: &str = "SIGTERM ended the VM";
 const WITHOUT_GUEST: &str = "SIGTERM ended the VM, without waiting for the guest";
+const SHORT_REQUEST: &str = "SIGTERM: waiting up to 1 seconds for the guest";
+const LATE_GUEST: &str = "warning: the guest did not turn its power off within 1 seconds";
+const LONG_REQUEST: &str = "SIGTERM: waiting up to 86400 seconds for the guest";
 const RESTARTED: &str = "the VM was restarted 1 times";
 const RESTARTS: &str = "the guest restarts the VM";
 const RESTARTS_BY_API: &str = "tivisor: the VM restarts";
@@ -1034,6 +1057,39 @@ const CASES: &[Case] = &[
         143,
         "main",
         &[RESTARTS_BY_API, "SIGTERM: waiting up to ", BY_TERM],
+    ),
+    // Only the time that the user has chosen counts, and everything else ends it as before.
+    case(
+        RunningAndShort,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[SHORT_REQUEST, LATE_GUEST, BY_TERM],
+    ),
+    case(
+        RunningAndLong,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Signal(INT, None)],
+        143,
+        "signals",
+        &[LONG_REQUEST, WITHOUT_GUEST],
+    ),
+    case(
+        RunningAndLong,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Terminate(ENDING)],
+        143,
+        "main",
+        &[LONG_REQUEST, BY_TERM],
+    ),
+    case(
+        RunningAndLong,
+        PanicsVcpuWhenAsked,
+        &[Signal(TERM, None)],
+        3,
+        "main",
+        &[LONG_REQUEST, FAILED],
     ),
     //
     // The guest cannot turn its power off any more, and nobody can reset the VM.
@@ -1751,6 +1807,14 @@ const CASES: &[Case] = &[
         143,
         "main",
         &["SIGTERM: waiting up to ", BY_TERM],
+    ),
+    case(
+        InDeviceAndShort,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[SHORT_REQUEST, LATE_GUEST, BY_TERM],
     ),
     case(
         InDeviceWithDisk,
@@ -2506,10 +2570,20 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
             }
             wait_for_mark();
         }
-        (Prepared | PreparedWithDisk | BeforeDevicesWithDisk | InDevice | InDeviceWithDisk, _) => {
-            wait_for_mark()
-        }
-        (RunningWithDisk | RunningAndDiskWaits | RunningUntilAsked, _) => wait_for_guest(&socket),
+        (
+            Prepared
+            | PreparedWithDisk
+            | BeforeDevicesWithDisk
+            | InDevice
+            | InDeviceWithDisk
+            | InDeviceAndShort,
+            _,
+        ) => wait_for_mark(),
+        (
+            RunningWithDisk | RunningAndShort | RunningAndLong | RunningAndDiskWaits
+            | RunningUntilAsked,
+            _,
+        ) => wait_for_guest(&socket),
         (BeginsPaused | BeginsPausedAndEnding | SetBackAndEnding, _) => {
             wait_for_status(&socket, r#""state":"paused","pause_reasons":["operator"]"#);
             must_stop = moment != BeginsPaused;

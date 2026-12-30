@@ -73,6 +73,12 @@ const RESET_INTERVAL: Duration = Duration::from_secs(60);
 /// The longest value of `--failure-timeout`. Whoever needs longer has forgotten the VM.
 const MAX_FAILURE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// How long the guest may take to turn its power off after a signal, without `--shutdown-timeout`.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest value of `--shutdown-timeout`. Minutes in milliseconds are more than this, so it finds
+/// a wrong unit.
+const MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// PCI slot of the device for random numbers.
 const RNG_SLOT: u8 = 1;
 /// PCI slot of the first disk. The others follow in the order of the command line. The network
@@ -108,6 +114,8 @@ pub struct Arguments {
     variables: Option<variables::Arguments>,
     /// How long the VM waits for the operator after a failure.
     failure_timeout: Duration,
+    /// How long the guest may take to turn its power off after a signal.
+    shutdown_timeout: Duration,
     /// What a disk does if the host cannot write.
     write_errors: WriteErrors,
 }
@@ -264,10 +272,10 @@ impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 23;
-        const NIC: usize = 26;
-        const NIC_WITH: usize = 27;
-        const NAMES: [&str; 28] = [
+        const DISK: usize = 24;
+        const NIC: usize = 27;
+        const NIC_WITH: usize = 28;
+        const NAMES: [&str; 29] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -289,6 +297,7 @@ impl Arguments {
             "--max-stopped-seconds",
             "--generation-id",
             "--failure-timeout",
+            "--shutdown-timeout",
             "--write-errors",
             variables::NAME,
             DiskArgument::NAMES[0],
@@ -407,6 +416,7 @@ impl Arguments {
             max_stopped,
             generation_id,
             failure_timeout,
+            shutdown_timeout,
             write_errors,
             variables,
         ] = values;
@@ -510,6 +520,23 @@ impl Arguments {
                     .into(),
             );
         }
+        let shutdown_timeout = match shutdown_timeout {
+            None => SHUTDOWN_TIMEOUT,
+            Some(value) => Duration::from_secs(number(&value, "--shutdown-timeout")?),
+        };
+        if shutdown_timeout.is_zero() {
+            return Err(
+                "--shutdown-timeout must be at least 1; to end a VM without waiting for its guest, use \
+                 the command terminate or a second signal"
+                    .into(),
+            );
+        }
+        if shutdown_timeout > MAX_SHUTDOWN_TIMEOUT {
+            return Err(format!(
+                "--shutdown-timeout can be at most {} (1 day)",
+                MAX_SHUTDOWN_TIMEOUT.as_secs()
+            ));
+        }
         let write_errors = match write_errors {
             None => WriteErrors::Report,
             Some(value) if value == "report" => WriteErrors::Report,
@@ -537,6 +564,7 @@ impl Arguments {
             ownership,
             variables,
             failure_timeout,
+            shutdown_timeout,
             write_errors,
         };
         arguments.check_descriptors()?;
@@ -1660,6 +1688,7 @@ fn run_vm(
         }
         interruption.machine = Some(handle.clone());
         interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.is_read_only());
+        interruption.shutdown_timeout = arguments.shutdown_timeout;
         interruption.ownership.clone()
     };
     // As the machine, this keeps its lock until the process ends if anything can be left.
@@ -1919,6 +1948,7 @@ mod tests {
             variables: None,
             isolation: false,
             failure_timeout: Duration::from_secs(3600),
+            shutdown_timeout: Duration::from_secs(300),
             write_errors: WriteErrors::Pause,
         };
         let result = parse(&[
@@ -1945,6 +1975,7 @@ mod tests {
             "--api=s",
             "--isolation=off",
             "--failure-timeout=3600",
+            "--shutdown-timeout=300",
             "--write-errors=pause",
             "--paused",
             "--ownership-claim=unknown",
@@ -1970,6 +2001,7 @@ mod tests {
         assert!(!result.paused);
         assert_eq!(result.ownership, None);
         assert_eq!(result.failure_timeout, Duration::ZERO);
+        assert_eq!(result.shutdown_timeout, Duration::from_secs(30));
         assert_eq!(result.write_errors, WriteErrors::Report);
         assert!(result.isolation);
         let result = parse(&[
@@ -2151,6 +2183,19 @@ mod tests {
         let result = super::Arguments::parse(Command::Restore, &arguments.map(OsString::from));
         let result = result.unwrap();
         assert!(result.paused && result.failure_timeout == Duration::from_secs(1));
+        assert_eq!(result.shutdown_timeout, Duration::from_secs(30));
+        // Without the API, and with the smallest and the largest value.
+        for (value, seconds) in [("1", 1), ("86400", 86_400)] {
+            for (command, more) in [
+                (Command::Restore, &["d"][..]),
+                (Command::Run, &["--kernel=k", "--cpus=1", "--memory-mib=64"]),
+            ] {
+                let arguments = [more, &["--shutdown-timeout", value]].concat();
+                let arguments: Vec<_> = arguments.into_iter().map(OsString::from).collect();
+                let result = super::Arguments::parse(command, &arguments).unwrap();
+                assert_eq!(result.shutdown_timeout, Duration::from_secs(seconds));
+            }
+        }
     }
 
     #[test]
@@ -2579,6 +2624,26 @@ mod tests {
             (
                 &["--api=s", "--failure-timeout=1s"],
                 "--failure-timeout needs a whole number",
+            ),
+            (
+                &["--shutdown-timeout=0"],
+                "--shutdown-timeout must be at least 1; to end a VM without",
+            ),
+            (
+                &["--shutdown-timeout=86401"],
+                "--shutdown-timeout can be at most 86400 (1 day)",
+            ),
+            (
+                &["--shutdown-timeout=18446744073709551615"],
+                "--shutdown-timeout can be at most 86400 (1 day)",
+            ),
+            (
+                &["--shutdown-timeout=5min"],
+                "--shutdown-timeout needs a whole number",
+            ),
+            (
+                &["--shutdown-timeout=60", "--shutdown-timeout=60"],
+                "--shutdown-timeout is given twice",
             ),
             (&["--paused"], "--paused needs --api or --api-fd, because"),
             (

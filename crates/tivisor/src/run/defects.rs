@@ -91,7 +91,6 @@ static REPORTS_END: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_FINISH: AtomicBool = AtomicBool::new(false);
 static SLOW_REPLY: AtomicBool = AtomicBool::new(false);
 static REPORTS_PATIENCE: AtomicBool = AtomicBool::new(false);
-static SHORT_POWER_OFF: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_VM: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);
 static IS_RESTRICTED: AtomicBool = AtomicBool::new(false);
@@ -185,13 +184,6 @@ pub(super) fn after_last_event() {
     if STOP_AFTER_LAST_EVENT.load(Ordering::SeqCst) {
         stop();
     }
-}
-
-/// How long the guest can take to turn its power off, if a test wants another time than usual.
-pub(super) fn power_off_timeout() -> Option<Duration> {
-    SHORT_POWER_OFF
-        .load(Ordering::SeqCst)
-        .then_some(Duration::from_secs(1))
 }
 
 /// It is decided how the process ends, and nobody has begun to end it.
@@ -384,6 +376,7 @@ fn run_vm(kernel: &OsString) -> u8 {
         ownership: ownership::Arguments::for_test(Path::new(kernel).with_extension(RECORD), false),
         variables: None,
         failure_timeout: Duration::ZERO,
+        shutdown_timeout: SHUTDOWN_TIMEOUT,
         write_errors: WriteErrors::Report,
         paused: false,
     })

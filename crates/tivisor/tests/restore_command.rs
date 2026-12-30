@@ -1665,6 +1665,42 @@ impl Drop for Guard {
     }
 }
 
+/// The saved data do not have this time, so it is the one of this command.
+#[test]
+fn the_user_decides_how_long_a_restored_guest_can_take_to_end() {
+    fn signal(vm: &Restored) {
+        let process = vm.process.id() as i32;
+        // SAFETY: nobody has waited for the process yet, so the ID is still its own.
+        assert_eq!(unsafe { libc::kill(process, libc::SIGTERM) }, 0);
+    }
+    const USUAL: Duration = Duration::from_secs(30);
+
+    // The guest does not know the power button.
+    let saved = Saved::new(&[false]);
+    let vm = saved.restore(&["--shutdown-timeout=2"]);
+    vm.status();
+    let start = Instant::now();
+    signal(&vm);
+    let (code, _, errors) = vm.wait();
+    let took = start.elapsed();
+    assert_eq!(code, Some(143), "{errors}");
+    assert!(
+        errors.contains("did not turn its power off within 2 seconds"),
+        "{errors}"
+    );
+    assert!(took >= Duration::from_secs(2) && took < USUAL, "{took:?}");
+
+    let saved = Saved::new(&[false]);
+    let vm = saved.restore(&["--shutdown-timeout=3600"]);
+    vm.status();
+    signal(&vm);
+    thread::sleep(USUAL + Duration::from_secs(4));
+    // Fails if the VM has ended.
+    let errors = vm.turn_off();
+    assert!(errors.contains("waiting up to 3600 seconds"), "{errors}");
+    assert!(!errors.contains("did not turn its power off"), "{errors}");
+}
+
 #[test]
 fn wrong_arguments_are_explained() {
     for (arguments, message) in [

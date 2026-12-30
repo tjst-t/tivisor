@@ -34,7 +34,9 @@ use tivisor_common::generation::Generation;
 use super::ownership::{self, IfNotRun, LastState, Left, NotBegun, Others, Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::variables::Service;
-use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
+use super::{
+    EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, SHUTDOWN_TIMEOUT, limit, without_advice,
+};
 use crate::output::Output;
 use crate::signals::{self, EndSignals};
 
@@ -48,8 +50,6 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the process waits for the end of a save that is canceled.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long the guest may take to turn its power off after a signal.
-const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the power button is tried again, and how late the end of that time can be noticed.
 const POWER_OFF_INTERVAL: Duration = Duration::from_millis(100);
 /// The same signal within this time is not a second one. `timeout`, for example, sends each
@@ -153,6 +153,8 @@ pub(super) struct Interruption {
     pub(super) jobs: Jobs,
     /// The guest can write to a disk, so it gets time to do that before the end.
     pub(super) asks_guest: bool,
+    /// How long it gets (`--shutdown-timeout`).
+    pub(super) shutdown_timeout: Duration,
     /// What the first signal has asked the guest for.
     pub(super) request: Option<PowerOffRequest>,
     pub(super) cause: Option<Cause>,
@@ -195,6 +197,7 @@ impl Default for Interruption {
             jobs: Jobs::new(events.clone()),
             events,
             asks_guest: false,
+            shutdown_timeout: SHUTDOWN_TIMEOUT,
             request: None,
             cause: None,
             outcome: None,
@@ -224,6 +227,8 @@ pub(super) struct PowerOffRequest {
     /// The reason, and when it came.
     signal: libc::c_int,
     since: Instant,
+    /// How long the guest may take from then on.
+    timeout: Duration,
     /// Which VM knows about it, as its number of resets. After a reset, the guest has to be
     /// asked again.
     asked: Option<u64>,
@@ -231,19 +236,12 @@ pub(super) struct PowerOffRequest {
     is_over: bool,
 }
 
-fn power_off_timeout() -> Duration {
-    #[cfg(test)]
-    if let Some(timeout) = super::defects::power_off_timeout() {
-        return timeout;
-    }
-    limit(POWER_OFF_TIMEOUT)
-}
-
 impl PowerOffRequest {
-    fn new(signal: libc::c_int, now: Instant) -> Self {
+    fn new(signal: libc::c_int, now: Instant, timeout: Duration) -> Self {
         Self {
             signal,
             since: now,
+            timeout,
             asked: None,
             is_over: false,
         }
@@ -257,7 +255,7 @@ impl PowerOffRequest {
     /// Asks the guest if necessary. `ask` returns which VM knows about it, if there is one.
     /// Returns true instead if the guest had enough time. A reset does not give it more.
     fn is_late(&mut self, now: Instant, resets: u64, ask: impl FnOnce() -> Option<u64>) -> bool {
-        if now.saturating_duration_since(self.since) >= power_off_timeout() {
+        if now.saturating_duration_since(self.since) >= self.timeout {
             return true;
         }
         if self.asked != Some(resets) {
@@ -618,10 +616,10 @@ impl Interruption {
                 "{}: waiting up to {} seconds for the guest to turn its power off; a second \
                  signal ends the VM at once, but if it is the same one, only after {} second",
                 signals::name(signal),
-                power_off_timeout().as_secs(),
+                self.shutdown_timeout.as_secs(),
                 REPEAT_INTERVAL.as_secs()
             ));
-            self.request = Some(PowerOffRequest::new(signal, now));
+            self.request = Some(PowerOffRequest::new(signal, now, self.shutdown_timeout));
             let code = match signal {
                 libc::SIGINT => "sigint",
                 _ => "sigterm",
@@ -704,7 +702,7 @@ impl Interruption {
         if request.is_late(Instant::now(), resets, ask) {
             messages.message(&format!(
                 "warning: the guest did not turn its power off within {} seconds",
-                power_off_timeout().as_secs()
+                request.timeout.as_secs()
             ));
             machine.end();
             self.cause = Some(Cause::Signal(request.signal));
@@ -1180,7 +1178,7 @@ mod tests {
     fn a_restart_does_not_give_the_guest_more_time() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut request = PowerOffRequest::new(libc::SIGTERM, start);
+        let mut request = PowerOffRequest::new(libc::SIGTERM, start, SHUTDOWN_TIMEOUT);
         // Not enabled yet.
         assert!(!request.is_late(at(0), 0, || None));
         assert!(!request.is_late(at(100), 0, || Some(0)));
@@ -1197,7 +1195,7 @@ mod tests {
     #[test]
     fn the_same_signal_counts_again_after_a_second() {
         let start = Instant::now();
-        let request = PowerOffRequest::new(libc::SIGTERM, start);
+        let request = PowerOffRequest::new(libc::SIGTERM, start, SHUTDOWN_TIMEOUT);
         for (signal, ms, expected) in [
             (libc::SIGTERM, 0, true),
             (libc::SIGTERM, 999, true),

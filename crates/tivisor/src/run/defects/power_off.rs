@@ -43,7 +43,7 @@ fn process_with_a_disk() {
     let directory = PathBuf::from(directory);
     IS_PATIENT.store(true, Ordering::SeqCst);
     WAITS_BEFORE_START.store(directory.join(WAIT_BEFORE_START).exists(), Ordering::SeqCst);
-    SHORT_POWER_OFF.store(directory.join(SHORT).exists(), Ordering::SeqCst);
+    let is_short = directory.join(SHORT).exists();
     let initramfs = directory.join("initramfs");
     let code = exit_code_of(Arguments {
         api: fs::read(directory.join("api"))
@@ -65,6 +65,12 @@ fn process_with_a_disk() {
         ownership: None,
         variables: None,
         failure_timeout: Duration::ZERO,
+        // On a busy host, the guest can need long.
+        shutdown_timeout: if is_short {
+            Duration::from_secs(1)
+        } else {
+            TIMEOUT
+        },
         write_errors: WriteErrors::Report,
         nics: Vec::new(),
     });

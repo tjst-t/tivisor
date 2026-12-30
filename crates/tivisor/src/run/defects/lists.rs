@@ -294,6 +294,7 @@ fn process_with_lists() {
         ownership: None,
         variables: None,
         failure_timeout: Duration::ZERO,
+        shutdown_timeout: SHUTDOWN_TIMEOUT,
         write_errors: WriteErrors::Report,
         paused: false,
         disks: Vec::new(),

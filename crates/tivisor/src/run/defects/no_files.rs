@@ -98,6 +98,7 @@ fn process_without_files() {
         ownership: None,
         variables: None,
         failure_timeout: Duration::ZERO,
+        shutdown_timeout: SHUTDOWN_TIMEOUT,
         write_errors: WriteErrors::Report,
     };
     process::exit(exit_code_of(arguments).into());
