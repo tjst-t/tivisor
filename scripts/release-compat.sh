@@ -22,6 +22,7 @@ set -eu
 # from this one (docs/releasing.md). Each line has the version, and the SHA-256 of
 # tivisor-VERSION-x86_64-linux-gnu.tar.gz from SHA256SUMS.
 releases='
+0.1.0 b41f095e80c8af4e74302920ea8408f02144e5588741ef532ceb834513dbd7d4
 '
 url=${RELEASES_URL:-https://github.com/tjst-t/tivisor/releases/download}
 

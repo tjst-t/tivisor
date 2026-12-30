@@ -43,7 +43,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "tivisor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -53,14 +53,14 @@ dependencies = [
 
 [[package]]
 name = "tivisor-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "tivisor-variables"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "tivisor",
