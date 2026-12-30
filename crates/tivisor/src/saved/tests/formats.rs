@@ -391,7 +391,8 @@ const FEATURES: &str = ": features ";
 
 /// What the guest can change in the registers of each function.
 fn masks_of(root: &PciRoot) -> Vec<(PciSlot, String)> {
-    let functions = root.functions().map(|(slot, function)| {
+    let list = root.list();
+    let functions = list.functions().map(|(slot, function)| {
         let space = function.saveable().unwrap().config_space().lock().unwrap();
         let (writable, cleared) = space.masks();
         let [writable, cleared] = [writable, cleared].map(crc32);

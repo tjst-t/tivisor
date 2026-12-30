@@ -34,6 +34,7 @@ use crate::device_state::InvalidState;
 use crate::msix::WrongVectorCount;
 use crate::pci::{MAX_FUNCTIONS, PciRoot, PciSlot};
 use crate::pci_layout::placement_after_restore;
+use crate::pci_list::List;
 use crate::range_map::AddressRange;
 use crate::saved::DeviceKind;
 use crate::saved::format::{codes, record};
@@ -657,8 +658,8 @@ impl PciFunctionState {
 }
 
 /// The functions with their slots, or the slot of the first that cannot be saved.
-fn saveable(root: &PciRoot) -> Result<Vec<(PciSlot, &dyn Saveable)>, PciSlot> {
-    root.functions()
+fn saveable(list: &List) -> Result<Vec<(PciSlot, &dyn Saveable)>, PciSlot> {
+    list.functions()
         .map(|(slot, function)| Ok((slot, function.saveable().ok_or(slot)?)))
         .collect()
 }
@@ -669,8 +670,12 @@ fn lock(function: &dyn Saveable) -> std::sync::MutexGuard<'_, ConfigSpace> {
 }
 
 /// Takes the state. `placement` agrees with the registers.
-pub(crate) fn state(root: &PciRoot, placement: &Placement) -> Result<PciState, PciNotSaved> {
-    let functions = saveable(root).map_err(|slot| PciNotSaved::NotSaveable { slot })?;
+pub(crate) fn state(
+    root: &PciRoot,
+    list: &List,
+    placement: &Placement,
+) -> Result<PciState, PciNotSaved> {
+    let functions = saveable(list).map_err(|slot| PciNotSaved::NotSaveable { slot })?;
     let functions = functions.into_iter().map(|(slot, function)| {
         let device = function.state().map_err(|e| match e {
             DeviceNotSaved::NotStopped => PciNotSaved::NotStopped { slot },
@@ -738,7 +743,8 @@ impl PciRoot {
         if !saved.is_sorted_by(|a, b| a.slot < b.slot) {
             return Err(PciNotRestored::Order);
         }
-        let functions = saveable(&self).map_err(|slot| PciNotRestored::NotSaveable { slot })?;
+        let list = self.list();
+        let functions = saveable(&list).map_err(|slot| PciNotRestored::NotSaveable { slot })?;
         let has_saved = |slot| saved.iter().any(|f| f.slot == slot);
         if let Some(&(slot, _)) = functions.iter().find(|&&(slot, _)| !has_saved(slot)) {
             return Err(PciNotRestored::ExtraDevice { slot });
@@ -794,7 +800,7 @@ impl RestoredPci {
     /// completely.
     pub(crate) fn check_content(&self) -> Result<Vec<PartlyRecorded>, PciNotRestored> {
         let mut incomplete = Vec::new();
-        for (slot, function) in self.root.functions() {
+        for (slot, function) in self.root.list().functions() {
             if let Some(function) = function.saveable() {
                 let result = function.check_content();
                 let content = result.map_err(|error| PciNotRestored::Device { slot, error })?;

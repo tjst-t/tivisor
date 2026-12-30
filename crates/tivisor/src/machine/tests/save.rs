@@ -372,8 +372,12 @@ impl Guest {
         assert_eq!(contents.serial, source.serial.state());
         assert_eq!(contents.rtc.memory, source.clock.state().memory);
         let pci = source.control.ask_for_pci_state().recv().unwrap();
-        assert_eq!(contents.pci, pci.unwrap());
+        let pci = pci.unwrap();
         let configuration = &contents.configuration;
+        assert_eq!(
+            (&contents.pci, &configuration.devices),
+            (&pci.state, &pci.devices)
+        );
         assert_eq!(configuration.addresses, *source.vm.address_map());
         let id = |vcpu: &VcpuConfiguration| {
             let mut leaves = vcpu.cpuid.iter();

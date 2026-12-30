@@ -199,7 +199,8 @@ fn placed_by_firmware(host: Host) -> Placed {
     let disk = empty_disk();
     let mut config = config(firmware(), 2);
     config.add_devices = Box::new(move |vm, root, _| {
-        let (_, bridge) = root.functions().next().unwrap();
+        let list = root.list();
+        let (_, bridge) = list.functions().next().unwrap();
         let bridge = Arc::clone(bridge);
         let device = VirtioPci::disk(vm, &disk)?;
         sender.send((bridge, Arc::clone(&device)))?;

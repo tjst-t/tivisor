@@ -138,7 +138,10 @@ mod tests {
         let old = Arc::new(bridge());
         let _ = old.config_write(COMMAND, &[7, 0]);
         let _ = old.config_write(INTERRUPT_LINE, &[0x5a]);
-        let mut state = pci_state::state(&bus(&old), &Placement::default()).unwrap();
+        let mut state = {
+            let bus = bus(&old);
+            pci_state::state(&bus, &bus.list(), &Placement::default()).unwrap()
+        };
         assert_eq!(state.functions[1].slot, 31.into());
 
         let new = Arc::new(bridge());

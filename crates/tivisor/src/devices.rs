@@ -13,6 +13,7 @@ use crate::host_work::{FlushCompletion, FlushResult, SlowOperations, StopComplet
 use crate::limit::Limit;
 use crate::pci::PciSlot;
 use crate::pci::{PciFunction, PciRoot};
+use crate::pci_list::List;
 use crate::saved::{DeviceKind, DeviceSlot};
 
 /// The devices of a VM that can work while its vCPUs are paused.
@@ -55,6 +56,9 @@ pub enum NotStopped {
     /// The devices are stopped already, or somebody else waits for that. This attempt has
     /// changed nothing.
     InUse,
+    /// The device in this slot has gone or has lost the request, although the VM has not ended. This is
+    /// a defect of the VMM.
+    Lost(PciSlot),
     /// The VM has ended.
     Ended,
 }
@@ -74,6 +78,10 @@ impl fmt::Display for NotStopped {
                 Ok(())
             }
             Self::InUse => write!(f, "the devices are already being stopped"),
+            Self::Lost(slot) => write!(
+                f,
+                "TiVisor has a defect: the device in PCI slot {slot} has gone while it was being stopped"
+            ),
             Self::Ended => write!(f, "the VM has ended"),
         }
     }
@@ -139,8 +147,9 @@ impl Devices {
             function.stop(StopCompletion::new(slot, sender.clone()));
         })?;
         drop(sender);
-        self.wait_for_all(waiting, &results, limit, |_, result| match result {
+        self.wait_for_all(waiting, &results, limit, |slot, result| match result {
             StopResult::Stopped => Ok(()),
+            StopResult::Gone if !self.are_gone() => Err(NotStopped::Lost(slot)),
             StopResult::Gone => Err(NotStopped::Ended),
         })?;
         Ok(stopped)
@@ -192,7 +201,8 @@ impl Devices {
         let Some(root) = self.root()? else {
             return Ok(Vec::new());
         };
-        let facts = root.functions().map(|(slot, function)| DeviceFacts {
+        let list = root.list();
+        let facts = list.functions().map(|(slot, function)| DeviceFacts {
             slot,
             is_saveable: root.is_fixed(slot) || kind_of(&**function).is_some(),
             oldest_io: function.oldest_io(),
@@ -207,14 +217,6 @@ impl Devices {
         let mut all = Vec::new();
         self.for_each(|slot, function| all.push((slot, function.health())))?;
         Ok(all)
-    }
-
-    /// The devices for the saved configuration. Those that belong to the type of machine are not
-    /// among them, and [`Self::facts`] tells about others without a kind.
-    pub(crate) fn kinds(&self) -> Vec<DeviceSlot> {
-        // Fails only if the VM has ended.
-        let root = self.root().ok().flatten();
-        root.map_or_else(Vec::new, |root| kinds(&root))
     }
 
     /// Whether both are the devices of the same VM.
@@ -234,16 +236,18 @@ impl Devices {
     /// Fails if the VM has ended.
     fn for_each(&self, mut f: impl FnMut(PciSlot, &dyn PciFunction)) -> Result<(), NotStopped> {
         if let Some(root) = self.root()? {
-            root.functions()
+            root.list()
+                .functions()
                 .for_each(|(slot, function)| f(slot, &**function));
         }
         Ok(())
     }
 }
 
-/// As [`Devices::kinds`], before the VM is complete.
-pub(crate) fn kinds(root: &PciRoot) -> Vec<DeviceSlot> {
-    let functions = root.functions();
+/// The devices for the saved configuration. Those that belong to the type of machine are not among them,
+/// and [`Devices::facts`] tells about others without a kind.
+pub(crate) fn kinds(list: &List) -> Vec<DeviceSlot> {
+    let functions = list.functions();
     let kinds = functions.filter_map(|(slot, function)| Some((slot, kind_of(&**function)?)));
     kinds
         .map(|(slot, kind)| DeviceSlot { slot, kind })

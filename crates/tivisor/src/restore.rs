@@ -657,7 +657,7 @@ impl PreparedVm {
             firmware.set_state(state, variables_state.as_ref())?;
         }
         (config.add_devices)(&vm, &mut root, &mut editor).map_err(VmNotRestored::AddDevice)?;
-        if let Some(slot) = other_device(&configuration.devices, &kinds(&root)) {
+        if let Some(slot) = other_device(&configuration.devices, &kinds(&root.list())) {
             return Err(VmNotRestored::OtherDevice { slot });
         }
         let pci = root.restore(map, &pci)?;

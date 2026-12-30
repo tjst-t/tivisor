@@ -27,15 +27,18 @@ use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
 use crate::clock::ClockStatus;
 use crate::config_space::Bar;
-use crate::devices::{Devices, RestoredDevices};
+use crate::devices::{Devices, RestoredDevices, kinds};
 use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
 use crate::host_work::{FailureKind, HostWork, PausingDisks, ReportedFailures, UnfinishedIo, Wake};
+use crate::hotplug::{self, Change, NotChanged, NotMade, PortInUse, RemovedDevice, Wanted};
 use crate::machine::PauseReasons;
 use crate::pci::PciSlot;
-use crate::pci::{PciNotSaved, PciState, RestoredBus};
-use crate::pci_layout::UpdateError;
+use crate::pci::{PciFunction, PciNotSaved, PciState, RestoredBus};
+use crate::pci_layout::{PciLayout, UpdateError};
+use crate::pci_list::OldList;
 use crate::restore::Restored;
+use crate::saved::DeviceSlot;
 use crate::stop::REPEAT;
 use crate::uefi_variables::{VariableDevice, VariablesFault, Waited};
 use crate::vm::RamStatus;
@@ -73,8 +76,10 @@ enum Request {
     Event(Event),
     /// Report that the guest was not told about a pause. This is what the host said.
     PauseError(String),
-    /// Answer with the state of the PCI bus.
-    PciState(mpsc::Sender<Result<PciState, PciNotSaved>>),
+    /// Answer with the devices of the VM and their state.
+    PciState(mpsc::Sender<Result<SavedPci, PciNotSaved>>),
+    /// There can be changes of the devices to begin ([`Control::on_device_changes`]).
+    DeviceChanges,
     /// All vCPUs are paused, and what they have asked for is done.
     VcpusPaused,
     /// Answer, without anything to do. All requests before this one are then handled.
@@ -243,11 +248,16 @@ impl ControlHandle {
         let _ = self.requests.send(Request::PciState(reply));
         loop {
             match answer.recv_timeout(REPEAT) {
-                Ok(state) => return state,
+                Ok(saved) => return saved.map(|saved| saved.state),
                 Err(RecvTimeoutError::Timeout) if !self.ending.has_begun() => {}
                 Err(_) => return Err(PciNotSaved::Ended),
             }
         }
+    }
+
+    /// Lets the control thread look for changes of the devices to begin.
+    pub(crate) fn look_at_device_changes(&self) {
+        let _ = self.requests.send(Request::DeviceChanges);
     }
 
     /// Asks for the same without keeping the control thread waiting for other requests.
@@ -278,14 +288,23 @@ impl ControlHandle {
 pub(crate) struct WeakControlHandle(Weak<mpsc::Sender<Request>>);
 
 impl WeakControlHandle {
-    /// Asks for [`ControlHandle::pci_state`]. The result is disconnected if the VM ends first.
-    pub(crate) fn ask_for_pci_state(&self) -> mpsc::Receiver<Result<PciState, PciNotSaved>> {
+    /// Asks for [`ControlHandle::pci_state`], with the list of the devices at the same moment. The
+    /// result is disconnected if the VM ends first.
+    pub(crate) fn ask_for_pci_state(&self) -> mpsc::Receiver<Result<SavedPci, PciNotSaved>> {
         let (reply, answer) = mpsc::channel();
         if let Some(requests) = self.0.upgrade() {
             let _ = requests.send(Request::PciState(reply));
         }
         answer
     }
+}
+
+/// What a save needs of the devices. Both parts are from the same moment, so they always fit together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedPci {
+    pub(crate) state: PciState,
+    /// The devices for the saved configuration ([`kinds`]).
+    pub(crate) devices: Vec<DeviceSlot>,
 }
 
 /// Why [`Control::run`] returned.
@@ -903,6 +922,16 @@ impl Limits {
         }
     }
 
+    /// The device behind this root port is another one from now on.
+    fn forget_device(&mut self, port: u8) {
+        let is_other = |slot: PciSlot| slot == port.into() || slot.device() != port;
+        self.device_event.retain(|(slot, _), _| is_other(*slot));
+        self.io_event.retain(|slot, _| is_other(*slot));
+        self.failed_event.retain(|bar, _| is_other(bar.slot));
+        self.hidden_event.retain(|bar, _| is_other(bar.slot));
+        self.not_assigned.retain(|bar| is_other(bar.slot));
+    }
+
     /// No VM runs any more until the operator starts one, so none is paused.
     pub(crate) fn end_pause(&mut self) {
         self.pause_reasons = PauseReasons::default();
@@ -1025,6 +1054,29 @@ pub struct Control {
     clock_check: Option<(Option<Instant>, ClockCheck)>,
     /// `None` if nobody pauses the VM because of a disk.
     on_disk_pause: Option<OnDiskPause>,
+    /// `None` if nobody changes the devices.
+    on_device_changes: Option<OnDeviceChanges>,
+    removals: Vec<Removal>,
+}
+
+/// Returns the changes that begin now.
+type OnDeviceChanges = Box<dyn FnMut() -> Vec<Change> + Send>;
+
+/// A device that is not in the list any more, but that somebody can still use.
+struct Removal {
+    device: RemovedDevice,
+    port: u8,
+    /// The lists that had it, or could have had it.
+    users: Vec<OldList>,
+    reply: mpsc::Sender<hotplug::End>,
+}
+
+/// Gives a change back that was not made.
+fn refuse(change: Change, reason: NotMade) {
+    drop(change.in_use);
+    let _ = change
+        .reply
+        .send(hotplug::End::NotMade(reason, change.wanted));
 }
 
 type ClockCheck = Box<dyn FnOnce() -> ClockStatus + Send>;
@@ -1102,6 +1154,8 @@ impl Control {
             hidden: BTreeMap::new(),
             clock_check: None,
             on_disk_pause: None,
+            on_device_changes: None,
+            removals: Vec::new(),
         };
         (handle, control)
     }
@@ -1130,6 +1184,12 @@ impl Control {
     /// Calls `f` on the control thread for each step of a pause because of a disk.
     pub(crate) fn on_disk_pause(&mut self, f: impl FnMut(DiskPauseStep) + Send + 'static) {
         self.on_disk_pause = Some(Box::new(f));
+    }
+
+    /// Calls `f` on the control thread to get the changes of the devices that begin now
+    /// ([`ControlHandle::look_at_device_changes`]). As long as they last, nobody may stop the devices.
+    pub(crate) fn on_device_changes(&mut self, f: impl FnMut() -> Vec<Change> + Send + 'static) {
+        self.on_device_changes = Some(Box::new(f));
     }
 
     /// The disks whose failed writes pause the VM.
@@ -1178,12 +1238,20 @@ impl Control {
     /// The state of the PCI bus and its devices, before the VM runs. Later,
     /// [`ControlHandle::pci_state`] returns it.
     pub fn pci_state(&self) -> Result<PciState, PciNotSaved> {
+        self.saved_pci().map(|saved| saved.state)
+    }
+
+    fn saved_pci(&self) -> Result<SavedPci, PciNotSaved> {
         let pci = self.editor.pci.as_ref().ok_or(PciNotSaved::NoBus)?;
         // A vCPU is in the middle of an instruction, whose end is not part of the state.
         if !self.waiting.is_empty() || !self.io.is_empty() {
             return Err(PciNotSaved::Changing);
         }
-        pci.state(self.editor.map())
+        let list = pci.root().list();
+        Ok(SavedPci {
+            state: pci.state(&list, self.editor.map())?,
+            devices: kinds(&list),
+        })
     }
 
     /// Handles requests until the VM has to end.
@@ -1214,6 +1282,10 @@ impl Control {
         io.retain(|io| !io.is_done());
         // A device can have failed after the last request was handled.
         self.report_devices();
+        for mut removal in self.removals.drain(..) {
+            removal.device.vm_has_ended = true;
+            let _ = removal.reply.send(hotplug::End::Removed(removal.device));
+        }
         self.limits.last_boot = self.limits.boot;
         self.limits.last_failures = self
             .editor
@@ -1281,12 +1353,17 @@ impl Control {
                 Ok(Request::PauseError(error)) => self.limits.report_pause_error(error),
                 Ok(Request::PciState(reply)) => {
                     // Nobody waits for the answer if the VM is ending.
-                    let _ = reply.send(self.pci_state());
+                    let _ = reply.send(self.saved_pci());
                 }
                 Ok(Request::Answer(reply)) => {
                     // Nobody waits for the answer if the time is over.
                     let _ = reply.send(());
                 }
+                Ok(Request::DeviceChanges) => match self.change_devices() {
+                    Ok(()) => {}
+                    Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
+                    Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
+                },
                 Ok(Request::VcpusPaused) => self.pause_for_disk(DiskPauseStep::VcpusPaused),
                 Ok(Request::Wake) => {}
                 Ok(Request::VariablesNote) => self.limits.report_variables_note(),
@@ -1298,6 +1375,7 @@ impl Control {
             }
             let now = Instant::now();
             self.answer_requests(now);
+            self.finish_removals();
             self.report_hidden(now);
             self.report_io(now);
             self.report_devices();
@@ -1320,11 +1398,132 @@ impl Control {
 
     /// Returns when the limit allows the answer, unless that is now.
     fn update_pci(&mut self) -> Result<Option<Instant>, UpdateError> {
+        let result = self.change_pci(|pci, editor, work| pci.update(editor, work))?;
+        Ok(result.and_then(|((), until)| until))
+    }
+
+    /// Makes the changes that may begin.
+    fn change_devices(&mut self) -> Result<(), UpdateError> {
+        let changes = self.on_device_changes.as_mut().map(|begin| begin());
+        let mut result = Ok(());
+        for change in changes.into_iter().flatten() {
+            if result.is_ok() {
+                result = self.change_device(change);
+            } else {
+                refuse(change, NotMade::VmFailed);
+            }
+        }
+        result
+    }
+
+    fn change_device(&mut self, change: Change) -> Result<(), UpdateError> {
+        if self.editor.pci.is_none() {
+            refuse(change, NotMade::Refused(NotChanged::NoPort));
+            return Ok(());
+        }
+        let Change {
+            port,
+            wanted,
+            reply,
+            in_use,
+        } = change;
+        match wanted {
+            Wanted::Add(functions) => self.add_device(port, functions, &reply, in_use),
+            Wanted::Remove => self.remove_device(port, reply, in_use),
+        }
+    }
+
+    fn add_device(
+        &mut self,
+        port: u8,
+        functions: Vec<Arc<dyn PciFunction>>,
+        reply: &mpsc::Sender<hotplug::End>,
+        in_use: PortInUse,
+    ) -> Result<(), UpdateError> {
+        // Nothing of an earlier device there is left, or this change could not have begun. So its events
+        // do not delay those of the new one.
+        self.limits.forget_device(port);
+        let control = Weak::<mpsc::Sender<_>>::clone(&self.wake) as Weak<dyn Wake>;
+        let mut end = hotplug::End::Added;
+        let result = self.change_pci(|pci, editor, work| {
+            if let Err((e, functions)) = pci.add(port, functions, &control) {
+                end = hotplug::End::NotMade(NotMade::Refused(e), Wanted::Add(functions));
+                return Ok(());
+            }
+            pci.update(editor, work)
+        });
+        // First, so that whoever gets the result can ask for the next change.
+        drop(in_use);
+        let _ = reply.send(end);
+        result.map(drop)
+    }
+
+    fn remove_device(
+        &mut self,
+        port: u8,
+        reply: mpsc::Sender<hotplug::End>,
+        in_use: PortInUse,
+    ) -> Result<(), UpdateError> {
+        let mut users = Vec::new();
+        let result = self.change_pci(|pci, editor, work| {
+            let removed = pci.remove(port, editor, work)?;
+            users = pci.old_lists();
+            Ok(removed)
+        });
+        let (reason, result) = match result {
+            Ok(Some((Ok(functions), _))) => {
+                self.removals.push(Removal {
+                    device: RemovedDevice {
+                        functions,
+                        vm_has_ended: false,
+                        in_use,
+                    },
+                    port,
+                    users,
+                    reply,
+                });
+                return Ok(());
+            }
+            Ok(Some((Err(e), _))) => (NotMade::Refused(e), Ok(())),
+            Ok(None) => (NotMade::Refused(NotChanged::NoPort), Ok(())),
+            Err(e) => (NotMade::VmFailed, Err(e)),
+        };
+        refuse(
+            Change {
+                port,
+                wanted: Wanted::Remove,
+                reply,
+                in_use,
+            },
+            reason,
+        );
+        result
+    }
+
+    /// Passes on the devices whose I/O has ended and that nobody uses any more. The end of the I/O and
+    /// the drop of a list wake this thread.
+    fn finish_removals(&mut self) {
+        let io = &self.io;
+        let has_io = |port| io.iter().any(|io| io.unfinished.slot.device() == port);
+        let is_unused = |removal: &mut Removal| {
+            !has_io(removal.port) && removal.users.iter().all(OldList::is_gone)
+        };
+        for removal in self.removals.extract_if(.., is_unused) {
+            let _ = removal.reply.send(hotplug::End::Removed(removal.device));
+        }
+    }
+
+    /// Changes the bus, and notes what that needed. Without a bus, this does nothing. Returns when the
+    /// limit for slow operations allows the next one, unless that is now.
+    fn change_pci<T>(
+        &mut self,
+        f: impl FnOnce(&mut PciLayout, &mut BusEditor, &mut HostWork) -> Result<T, UpdateError>,
+    ) -> Result<Option<(T, Option<Instant>)>, UpdateError> {
         let Some(mut pci) = self.editor.pci.take() else {
             return Ok(None);
         };
         let mut work = HostWork::new(Weak::<mpsc::Sender<_>>::clone(&self.wake));
-        let result = pci.update(&mut self.editor, &mut work);
+        let result = f(&mut pci, &mut self.editor, &mut work);
         if let Err(UpdateError::NotDetached { .. }) = &result {
             // Before any event, whose receiver can take long: nobody may think that a reset is possible.
             self.ending.set_control(ControlEnd::BarNotRemoved);
@@ -1351,8 +1550,7 @@ impl Control {
                 error: error.to_string(),
             });
         }
-        result?;
-        Ok(until)
+        result.map(|result| Some((result, until)))
     }
 
     /// Reports refused BARs, and notes which BARs are hidden now.
@@ -2810,7 +3008,8 @@ mod tests {
             let mut root = PciRoot::new();
             let behind = functions.each_ref().map(|f| Arc::clone(f) as _);
             root.add_behind_port(3, behind.into()).unwrap();
-            let (_, port) = root
+            let list = root.list();
+            let (_, port) = list
                 .functions()
                 .find(|(slot, _)| *slot == 3.into())
                 .unwrap();

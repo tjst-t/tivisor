@@ -633,7 +633,7 @@ impl<'a> VmWithVcpus<'a> {
                 topology: source.topology,
                 vcpus: source.vcpus.clone(),
                 addresses: source.vm.address_map().clone(),
-                devices: source.devices.kinds(),
+                devices: pci.devices,
                 identity: source.identity.clone(),
             },
             vcpus: states.into_iter().map(StateAtClocks::into_state).collect(),
@@ -642,7 +642,7 @@ impl<'a> VmWithVcpus<'a> {
             rtc: source.clock.state(),
             power: source.power.state(),
             serial: source.serial.state(),
-            pci,
+            pci: pci.state,
             firmware: source.firmware.as_ref().map(AttachedFirmware::state),
             variables,
         };

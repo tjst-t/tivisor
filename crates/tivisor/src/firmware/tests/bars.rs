@@ -151,7 +151,7 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
         })
         .collect();
     let (sender, bars) = std::sync::mpsc::channel();
-    let tell = move |root: &PciRoot| sender.send(root.bars()).unwrap();
+    let tell = move |root: &PciRoot| sender.send(root.list().bars()).unwrap();
     let decision = match Machine::new(host(), config_with(ram, &devices, tell)) {
         Ok(_) => Ok(()),
         Err(MachineError::Bars(e)) => Err(e),
@@ -172,7 +172,8 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
     let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
     let (sender, functions) = std::sync::mpsc::channel();
     let config = config_with(ram, &devices, move |root| {
-        let functions = root.functions().map(|(slot, f)| (slot, Arc::clone(f)));
+        let list = root.list();
+        let functions = list.functions().map(|(slot, f)| (slot, Arc::clone(f)));
         sender.send(functions.collect::<Vec<_>>()).unwrap();
     });
     let guest = std::thread::scope(|scope| {
@@ -229,7 +230,7 @@ fn compare(host: impl Fn() -> Host, ram: u64, all: &[Device]) -> Found {
 /// The size of the BAR of a disk.
 fn size_of_disk() -> u64 {
     let (sender, bars) = std::sync::mpsc::channel();
-    let tell = move |root: &PciRoot| sender.send(root.bars()).unwrap();
+    let tell = move |root: &PciRoot| sender.send(root.list().bars()).unwrap();
     Machine::new(host(), config_with(256 * MIB, &[], tell)).unwrap();
     let bars = bars.recv().unwrap();
     assert_eq!(bars.len(), 1);

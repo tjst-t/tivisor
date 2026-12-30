@@ -82,7 +82,8 @@ impl UnfinishedIo {
 
 /// Tells whoever stops all devices that this one has stopped.
 ///
-/// Dropping this value means that the VM has ended. Whoever waits then gives up.
+/// Dropping this value means that the device is gone, usually because the VM has ended. Whoever waits
+/// then gives up.
 #[derive(Debug)]
 #[must_use = "the stop fails unless `complete` is called"]
 pub struct StopCompletion {
@@ -536,6 +537,16 @@ impl ReportedFailures {
             !failure.recovered
         });
         now
+    }
+
+    /// The device in this slot is another one from now on, or none. Failed requests that had no result
+    /// are lost with the old one.
+    pub(crate) fn forget(&self, slot: PciSlot) {
+        lock(&self.failures).retain(|(s, _), _| *s != slot);
+        let mut pausing = lock(&self.pausing.0);
+        if pausing.slots.remove(&slot) | pausing.trying.remove(&slot) {
+            pausing.dropped.insert(slot);
+        }
     }
 
     /// The failures that were not reported because of the limit.

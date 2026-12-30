@@ -247,7 +247,9 @@ impl Start {
             Self::Kernel(_) => root.configure(map),
             // It chooses all addresses itself and expects the bus as after a reset (S-K3). Here is
             // only the check that it can (S-F4).
-            Self::Firmware(_) => bars::assign(&root.bars(), &self.windows_for_bars(map)).map(drop),
+            Self::Firmware(_) => {
+                bars::assign(&root.list().bars(), &self.windows_for_bars(map)).map(drop)
+            }
         }
     }
 
@@ -1861,13 +1863,14 @@ impl<'a> Operation<'a> {
         }
         state.continue_if_allowed(&vcpus);
         // With the lock, so that a disk that fails again at once pauses the VM after this.
-        for (_, function) in disks.iter().flat_map(|root| root.functions()) {
+        let list = disks.as_ref().map(|root| root.list());
+        for (_, function) in list.iter().flat_map(|list| list.functions()) {
             function.retry_failed_io();
         }
         let runs = state.may_run();
         drop(state);
         // Without the lock, because this can have to free the devices.
-        drop(disks);
+        drop((list, disks));
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Resumed);
         if !runs {
@@ -2549,7 +2552,10 @@ impl Plan {
         self.boot.configure(&root, &self.map).map_err(|error| {
             // A restored VM keeps its RAM.
             let is_new = self.origin.is_none();
-            let most_ram = is_new.then(|| self.boot.most_ram(&self.host, &self.map, &root.bars()));
+            let most_ram = is_new.then(|| {
+                self.boot
+                    .most_ram(&self.host, &self.map, &root.list().bars())
+            });
             BarsDoNotFit {
                 most_ram: most_ram.flatten(),
                 ..error

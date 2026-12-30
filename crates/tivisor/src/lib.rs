@@ -62,6 +62,7 @@ mod fw_cfg;
 pub mod host;
 mod host_files;
 mod host_work;
+mod hotplug;
 pub mod interrupts;
 mod ioapic;
 // Public only for the command `tivisor`.
@@ -83,6 +84,7 @@ pub mod on_panic;
 pub mod ownership;
 pub mod pci;
 mod pci_layout;
+mod pci_list;
 mod pci_slot;
 mod pci_state;
 pub mod pm_timer;
