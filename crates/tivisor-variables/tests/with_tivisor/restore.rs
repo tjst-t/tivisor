@@ -105,14 +105,26 @@ impl Vm {
 }
 
 impl Processes {
+    /// The message that the VM waits is not enough: it comes before the VM can be saved or resumed.
+    #[track_caller]
+    fn wait_until_paused(&mut self) {
+        self.wait_for_state("the VM waits", &["paused", "prepared"]);
+    }
+
     #[track_caller]
     fn wait_until_running(&mut self) {
-        wait_until("the VM runs", || {
+        self.wait_for_state("the VM runs", &["running"]);
+    }
+
+    #[track_caller]
+    fn wait_for_state(&mut self, what: &str, states: &[&str]) {
+        wait_until(what, || {
             assert!(!self.vmm.has_ended(), "{}", self.vmm.errors());
             let mut status = tivisor();
             let status = run_to_end(status.args(["status", "--api"]).arg(&self.api));
-            let mut lines = status.1.lines();
-            lines.any(|line| line.starts_with("State:") && line.contains("running"))
+            status.1.lines().any(|line| {
+                line.starts_with("State:") && states.iter().any(|state| line.contains(state))
+            })
         });
     }
 }
@@ -179,11 +191,7 @@ fn a_restored_vm_always_has_the_variables_of_the_save() {
             phases.last()
         );
         if is_paused {
-            wait_until("the VM waits", || {
-                let errors = restored.vmm.errors.lock().unwrap().clone();
-                assert!(!restored.vmm.has_ended());
-                String::from_utf8_lossy(&errors).contains("the VM waits for tivisor resume")
-            });
+            restored.wait_until_paused();
             // Nothing has changed until then.
             assert_eq!(vm.record().contents().saved_state, Some(state.id));
             assert_eq!(vm.generation(), variables.generation);
@@ -216,6 +224,8 @@ fn a_restored_vm_always_has_the_variables_of_the_save() {
         order.add(&std::mem::take(&mut output));
         processes = vm.start("continues", false);
     }
+    // The API can be there before the VM can end in the usual way.
+    processes.wait_until_running();
     let output = output + &processes.terminate();
     order.add(&output);
     println!("{phases:?}");
@@ -342,6 +352,79 @@ fn an_unfinished_restore_changes_no_variables() {
     }
 }
 
+/// The first restore was killed after it had written the record. The second one cannot set the record
+/// back. Both have made their variables from the save, so nobody may take the first ones for those from
+/// before.
+#[test]
+#[ignore = "needs the firmware and minutes"]
+fn two_restores_that_fail_name_the_variables_from_before_both() {
+    let mut vm = Vm::new();
+    let mut processes = vm.start("continues", false);
+    processes.wait_for(VARIABLE_STEPS[0]);
+    vm.save(processes, "old");
+    let saved = Instant::now();
+    let mut processes = vm.start_with(vm.run(), "discards-saved", &[], false);
+    processes.wait_for(VARIABLE_STEPS[1]);
+    processes.terminate();
+    let last = vm.generation();
+
+    let (stopped, stops) = channel();
+    vm.stops_at = Some((ACTIVATE, stopped));
+    let mut processes = vm.restore("old", "rolled-back", FOR_RESTORE);
+    vm.stops_at = None;
+    stops.recv_timeout(TIMEOUT).unwrap();
+    processes.vmm.child.kill().unwrap();
+    processes.vmm.wait();
+    processes.service.wait();
+    let first = vm.generation();
+    assert!(first.number > last.number);
+
+    // Its clocks are refused after the record was written, and then nobody can change the record.
+    let limit = saved.elapsed() + Duration::from_secs(10);
+    let mut command = vm.restore_command("old");
+    command.args(["--paused", "--time=real"]);
+    command.arg(format!("--max-stopped-seconds={}", limit.as_secs()));
+    let mut processes = vm.start_with(command, "rolled-back", FOR_RESTORE, false);
+    processes.wait_until_paused();
+    thread::sleep(limit.saturating_sub(saved.elapsed()) + Duration::from_secs(1));
+    let (record, old) = (vm.path("record"), first.clone());
+    let blocks = thread::spawn(move || {
+        let store = FileStore::open(&record).unwrap();
+        let start = Instant::now();
+        loop {
+            let record = store.read().unwrap().unwrap();
+            if record.contents().generations.variables.as_ref() != Some(&old) {
+                break;
+            }
+            assert!(start.elapsed() < TIMEOUT, "the record does not change");
+        }
+        fs::create_dir(record.join("record.new"))
+    });
+    let mut resume = tivisor();
+    let resume = resume.args(["resume", "--api"]).arg(&processes.api);
+    assert_eq!(run_to_end(resume).0, Some(1));
+    let (code, output, errors) = processes.vmm.wait();
+    processes.service.wait();
+    println!("{errors}");
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    let second = vm.generation();
+    if blocks.join().unwrap().is_err() || second == first {
+        // The process was faster than this test.
+        println!("no verdict");
+        return;
+    }
+    assert!(second.number > first.number);
+    fs::remove_dir(vm.path("record").join("record.new")).unwrap();
+    let told = format!("The variables from before are {last}.");
+    assert!(errors.contains(&told), "{errors}");
+
+    // What the message says works.
+    vm.choose(&last);
+    let mut processes = vm.start("continues", false);
+    processes.wait_for(VARIABLE_STEPS[2]);
+    processes.terminate();
+}
+
 /// Whoever controls the VMM could write any generation into the record. What a restore has prepared and
 /// not used must be gone before the next guest runs, or its old keys would come back.
 #[test]
@@ -406,11 +489,7 @@ fn a_vm_that_is_saved_before_it_runs_can_be_restored() {
         let mut command = vm.run();
         command.arg("--paused");
         let mut processes = vm.start_with(command, claim, &[], false);
-        wait_until("the VM waits", || {
-            assert!(!processes.vmm.has_ended());
-            let errors = processes.vmm.errors.lock().unwrap();
-            String::from_utf8_lossy(&errors).contains("the VM waits for tivisor resume")
-        });
+        processes.wait_until_paused();
         assert_eq!(vm.save(processes, to), "");
     };
     let is_prepared = || {

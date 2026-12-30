@@ -281,6 +281,21 @@ impl Process {
         wait_until(text, || self.errors.text().contains(text));
     }
 
+    /// The message that the VM waits is not enough: it comes before the VM can be saved or resumed.
+    #[track_caller]
+    fn wait_until_paused(&self) {
+        wait_until("the pause", || {
+            let mut status = tivisor(&[&"status", &"--api", &self.socket]);
+            let (_, text, _) = run_to_end(&mut status);
+            text.lines().any(|line| {
+                line.starts_with("State:")
+                    && ["paused", "prepared"]
+                        .iter()
+                        .any(|state| line.contains(state))
+            })
+        });
+    }
+
     #[track_caller]
     fn send(&mut self, bytes: &[u8]) {
         let connection = loop {
@@ -659,16 +674,7 @@ fn reach(
     match case.when {
         AtRequest => wait_for(case.at),
         Paused | Resumed => {
-            wait_until("the pause", || {
-                let mut status = tivisor(&[&"status", &"--api", &process.socket]);
-                let (_, text, _) = run_to_end(&mut status);
-                text.lines().any(|line| {
-                    line.starts_with("State:")
-                        && ["paused", "prepared"]
-                            .iter()
-                            .any(|state| line.contains(state))
-                })
-            });
+            process.wait_until_paused();
             if case.when == Resumed {
                 let mut resume = tivisor(&[&"resume", &"--api", &process.socket]);
                 resume.stdout(Stdio::null()).stderr(Stdio::null());

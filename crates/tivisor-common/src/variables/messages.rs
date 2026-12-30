@@ -575,7 +575,8 @@ pub struct Opened {
     /// The generation that a start would use. If the store is not that of the record, it is only for
     /// messages.
     pub candidate: Option<Candidate>,
-    /// If there is no candidate, the newest generation that can be read. Only for messages.
+    /// The newest valid generation that can be read. Only for messages: which ones can be chosen instead of
+    /// the candidate, or of what a restore has prepared.
     pub newest: Option<Generation>,
     /// Prepared generations that are newer than each valid one, but are not those of the record. The
     /// newest come first.

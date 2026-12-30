@@ -240,6 +240,9 @@ const GO_BACK: &str = "\"After a restore that has not run the VM\" in docs/uefi-
 
 /// The UEFI variables that a restore has prepared from the saved data, and those from before it. If the VM
 /// does not run and the record cannot be set back, the next start uses the wrong ones.
+///
+/// `before` is what the store says. The record can already name what an earlier restore has made from
+/// saved data, and choosing that would bring old keys back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SetBack {
     prepared: Generation,
@@ -250,15 +253,15 @@ impl SetBack {
     fn warn(&self, messages: &Output) {
         let Self { prepared, before } = self;
         let before = match before {
-            Some(before) => format!("{before}"),
-            None => "in another store".into(),
+            Some(before) => format!("The variables from before are {before}"),
+            None => "TiVisor does not know the variables from before, because no VM has run with this store"
+                .into(),
         };
         messages.message(&format!(
             "warning: the ownership record can still name the UEFI variables {prepared}, which this \
              tivisor restore has made from the saved data, although the VM has not run with them. The next \
-             start then uses them, with the keys and the revocation list (dbx) of the save. The variables \
-             from before are {before}. If the disks are not from the moment of the save, do not start the \
-             VM yet: {GO_BACK}"
+             start then uses them, with the keys and the revocation list (dbx) of the save. {before}. If the \
+             disks are not from the moment of the save, do not start the VM yet: {GO_BACK}"
         ));
     }
 }
@@ -668,7 +671,11 @@ impl Ready {
     pub(super) fn set_variables(&mut self, prepared: Generation) -> Result<(), String> {
         let set_back = SetBack {
             prepared: prepared.clone(),
-            before: self.request.found.variables.clone(),
+            before: self
+                .request
+                .variables
+                .as_ref()
+                .and_then(|s| s.newest().cloned()),
         };
         self.prepared.set_variables(prepared).map_err(|refusal| {
             let error = OwnershipError::Refused(refusal);
@@ -823,6 +830,8 @@ pub(super) enum End {
     NotRun,
     /// It has done nothing either, but was saved.
     OnlySaved(SavedId),
+    /// The same, but with an error. The record becomes as before, so it does not have these data.
+    FailedAfterSave(SavedId),
     /// By itself, or because somebody wanted that. `Some` if these saved data have its last state.
     Stopped(Option<SavedId>),
     /// The guest has turned its power off, but not all of the VM could end.
@@ -853,7 +862,7 @@ impl End {
     ) -> (Option<LastState>, Option<Others>) {
         let last_state = match self {
             Self::NotRun => is_restore.then_some(LastState::Given),
-            Self::OnlySaved(id) => Some(LastState::Saved(id)),
+            Self::OnlySaved(id) | Self::FailedAfterSave(id) => Some(LastState::Saved(id)),
             Self::Stopped(saved) => saved.map(LastState::Saved),
             Self::NothingRan(id) => Some(LastState::NothingRan(id)),
             Self::Failed(last_state) => last_state,
@@ -863,6 +872,7 @@ impl End {
         let others = match self {
             Self::NotRun
             | Self::OnlySaved(_)
+            | Self::FailedAfterSave(_)
             | Self::NothingRan(_)
             | Self::Failed(Some(LastState::NothingRan(_))) => if_not_run.and_then(IfNotRun::others),
             Self::Stopped(_) | Self::Incomplete | Self::Failed(_) => None,
@@ -902,13 +912,13 @@ impl InUse {
         } = self;
         let store = store.with_deadline(deadline);
         let saved = match end {
-            End::NotRun | End::NothingRan(_) => None,
+            End::NotRun | End::FailedAfterSave(_) | End::NothingRan(_) => None,
             End::OnlySaved(id) => Some(id),
             End::Stopped(saved) => saved,
             End::Incomplete | End::Failed(_) => return Some(started),
         };
         let result = match end {
-            End::NotRun => ownership::undo(&store, started),
+            End::NotRun | End::FailedAfterSave(_) => ownership::undo(&store, started),
             _ => {
                 let mut generations = started.record().contents().generations.clone();
                 if variables.is_some() {
@@ -925,7 +935,7 @@ impl InUse {
             match (was_told, end) {
                 // The user knows which saved data fit or not, but not that the record could be written
                 // after the warning.
-                (true, End::NotRun) => messages.message(STILL_USABLE),
+                (true, End::NotRun | End::FailedAfterSave(_)) => messages.message(STILL_USABLE),
                 (true, _) => messages.message(&stopped_after_all(&path, saved)),
                 (false, End::NotRun) => {
                     if let Some(text) = if_not_run {
@@ -933,7 +943,9 @@ impl InUse {
                     }
                 }
                 // The record is right, but it does not say this.
-                (false, End::NothingRan(_)) => advise(data.0, data.1, None, messages),
+                (false, End::NothingRan(_) | End::FailedAfterSave(_)) => {
+                    advise(data.0, data.1, None, messages)
+                }
                 (false, _) => {}
             }
             return None;
@@ -1984,6 +1996,7 @@ mod tests {
         for (end, last_state) in [
             (End::NotRun, Some(LastState::Given)),
             (End::OnlySaved(id), Some(LastState::Saved(id))),
+            (End::FailedAfterSave(id), Some(LastState::Saved(id))),
             (End::Stopped(Some(id)), Some(LastState::Saved(id))),
             (End::Stopped(None), None),
             (End::Incomplete, None),
@@ -2026,8 +2039,11 @@ mod tests {
                 let still = "so the record still says that the VM is in use";
                 assert_eq!(text.contains(still), is_late, "{text}");
                 let nothing_ran = Some(LastState::NothingRan(id));
-                let has_others =
-                    matches!(end, End::NotRun | End::OnlySaved(_)) || last_state == nothing_ran;
+                let has_done_nothing = matches!(
+                    end,
+                    End::NotRun | End::OnlySaved(_) | End::FailedAfterSave(_)
+                );
+                let has_others = has_done_nothing || last_state == nothing_ran;
                 assert!(is_advised(&text, last_state, has_others), "{text}");
                 let count = text.matches(&if_set_back(other, true)).count();
                 assert_eq!(count, usize::from(has_others), "{text}");
@@ -2408,6 +2424,35 @@ mod tests {
                 assert!(is_advised(&text, expected, has_others), "{text}");
                 let count = text.matches(&if_set_back(last, true)).count();
                 assert_eq!(count, usize::from(has_others), "{text}");
+            }
+        }
+    }
+
+    /// The save was successful, but the record becomes as before the start, so it does not have the data.
+    #[test]
+    fn a_failure_before_the_start_does_not_hide_what_was_saved() {
+        let id = SavedId::random().unwrap();
+        for last in [None, Some(SavedId::random().unwrap())] {
+            for is_late in [false, true] {
+                let name = format!("failed-after-save-{}-{is_late}", last.is_some());
+                let claim = Claim::RolledBack(Rollback::ALL);
+                let (vm, ready, reader) =
+                    Vm::prepared_with(&name, Usage::Stopped, claim, last, None);
+                let before = vm.contents();
+                let end = End::FailedAfterSave(id);
+                let (last_state, others) = end.data_for_disks(false, ready.if_not_run);
+                vm.begin(ready);
+                if is_late {
+                    vm.1.warn_in_use(last_state, others, &vm.2);
+                }
+                vm.1.end(|_, _| Ok(None), || end, &vm.2);
+                let text = vm.messages(reader);
+                assert_eq!(vm.contents(), before);
+                let expected = Some(LastState::Saved(id));
+                assert!(is_advised(&text, expected, last.is_some()), "{text}");
+                let count = last.map_or(0, |last| text.matches(&if_set_back(last, false)).count());
+                assert_eq!(count, usize::from(last.is_some()), "{text}");
+                assert_eq!(text.contains(STILL_USABLE), is_late, "{text}");
             }
         }
     }

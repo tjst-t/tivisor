@@ -425,27 +425,33 @@ impl Interruption {
     /// How the VM has ended, if there was no error. The main thread and the one for signals both use
     /// this, so that they tell the same.
     pub(super) fn how_without_error(&self, machine: &MachineHandle) -> ownership::End {
-        if let Some(id) = self.only_variables_have_begun(machine) {
+        let last_state = self.last_state(machine);
+        // A later save is the better one: the record gets it, so it can be restored as usual.
+        if let (None, Some(id)) = (last_state, self.only_variables_have_begun(machine)) {
             return ownership::End::NothingRan(id);
         }
-        ownership::End::of(machine.has_continued(), self.last_state(machine))
+        ownership::End::of(machine.has_continued(), last_state)
     }
 
     /// The same after an error.
     pub(super) fn how_with_error(&self, machine: &MachineHandle) -> ownership::End {
         if self.has_done_nothing(machine) {
-            return ownership::End::NotRun;
+            return match self.last_state(machine) {
+                Some(id) => ownership::End::FailedAfterSave(id),
+                None => ownership::End::NotRun,
+            };
         }
-        let last_state = match self.only_variables_have_begun(machine) {
-            Some(id) => Some(LastState::NothingRan(id)),
-            // The reason is outside the VM, so its last state is as good as before. The save has
-            // succeeded, and nothing has happened since.
-            None if machine.variables_have_failed() => {
-                self.last_state(machine).map(LastState::Saved)
-            }
-            None => None,
+        // The reason is outside the VM, so its last state is as good as before. The save has succeeded,
+        // and nothing has happened since.
+        let saved = match machine.variables_have_failed() {
+            true => self.last_state(machine).map(LastState::Saved),
+            false => None,
         };
-        ownership::End::Failed(last_state)
+        let nothing_ran = || {
+            let id = self.only_variables_have_begun(machine)?;
+            Some(LastState::NothingRan(id))
+        };
+        ownership::End::Failed(saved.or_else(nothing_ran))
     }
 
     /// The ID of the saved data of this VM if it was restored, but nothing of it has continued except

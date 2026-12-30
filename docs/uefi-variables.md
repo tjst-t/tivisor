@@ -63,10 +63,11 @@ tivisor restore vm1.saved \
 
 ### After a restore that has not run the VM
 
-If `tivisor restore` with `rolled-back` is killed at the wrong moment, or cannot write the record at its end, the record can name the variables of the save although the VM has never run with them. Then `tivisor restore` or the next `tivisor run` warns, and names two generations: the one that the restore has made, and the one from before. What to do depends on the disks:
+If `tivisor restore` with `rolled-back` is killed at the wrong moment, or cannot write the record at its end, the record can name the variables of the save although the VM has never run with them. Then `tivisor restore` or the next `tivisor run` warns, and names two generations: the one that the restore has made, and the one from before. **There is no warning if it was killed at the last moment before the guest runs**, because the variables of the save are then in use like all others. So if a restore was killed, and the disks are newer than the save, make all changes of the keys after the save again, and install the updates of the dbx again. What to do depends on the disks:
 
 - **They are from the moment of the save, and you want the saved VM:** use the same `tivisor restore` with `rolled-back` again.
 - **They are from the moment of the save, and you give up what was in the memory of the guest:** use `tivisor run`. The variables of the save are the right ones.
+- **The message names no generation from before:** no VM has run with this store yet. After `--new-store`, the variables from before were in the old store. If you still have that one, it can be the right one: go to [If TiVisor refuses to start a VM](#if-tivisor-refuses-to-start-a-vm) before you start the VM.
 - **They are newer,** so the restore was a mistake: do not use the saved data. Go back to the variables from before, or the VM has old keys and an old revocation list. **This is only possible before the VM has run.** If it runs already, end it first. If `set-variables` or the next start then refuses the generation, it is gone: start the VM without this step, make all changes of the keys after the save again, and install the updates of the dbx again.
 
 ```sh

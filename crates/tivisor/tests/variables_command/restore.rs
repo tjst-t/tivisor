@@ -66,6 +66,17 @@ impl Vm {
         let (code, _, errors) = run_to_end(&mut save);
         assert_eq!(code, 0, "{errors}");
     }
+
+    /// The ID of the saved data in the usual directory. They have the generation of the start.
+    fn saved_id(&self) -> String {
+        let mut show = tivisor(&[&"saved", &"show", &self.path("saved")]);
+        let (_, shown, _) = run_to_end(&mut show);
+        let variables = format!("Variables:      {}\n", generation(1));
+        assert!(shown.contains(&variables), "{shown}");
+        let mut lines = shown.lines();
+        let id = lines.find_map(|line| line.strip_prefix("Saved VM:"));
+        id.unwrap().trim().into()
+    }
 }
 
 /// The tables in 7.2 and 7.3. The generation 2 is the one that `rolled-back` creates.
@@ -382,7 +393,7 @@ fn a_restore_with_other_variables_has_warnings() {
         let saved = Saved::new();
         saved.vm.change_record(change);
         let process = saved.start_with("rolled-back", script, &["--paused"]);
-        process.wait_for_message("the VM waits for tivisor resume");
+        process.wait_until_paused();
         process.signal(libc::SIGTERM);
         let (code, _, errors, _) = process.wait();
         assert_eq!(code, 143, "{errors}");
@@ -492,7 +503,7 @@ fn the_variables_of_an_unfinished_restore_are_a_warning() {
         .change_record(|contents| contents.generations.variables = Some(generation(2)));
     let script = prepared(Some(generation(1)), restored, true);
     let process = saved.start_with("rolled-back", script, &["--paused"]);
-    process.wait_for_message("the VM waits for tivisor resume");
+    process.wait_until_paused();
     process.signal(libc::SIGTERM);
     let (_, _, errors, _) = process.wait();
     assert!(!errors.contains("tivisor restore has made"), "{errors}");
@@ -502,7 +513,38 @@ fn the_variables_of_an_unfinished_restore_are_a_warning() {
 /// notice.
 #[test]
 fn a_restore_that_cannot_take_the_record_back_has_a_warning() {
+    for (recorded, newest) in [(1, Some(1)), (2, Some(1)), (2, None)] {
+        fails_and_cannot_take_the_record_back(recorded, newest);
+    }
+}
+
+/// If the record has the generation 2, an earlier restore has made it, and could not take the record back
+/// either. It has the variables of the save too, so nobody may choose it as those from before.
+fn fails_and_cannot_take_the_record_back(recorded: u64, newest: Option<u64>) {
     let saved = Saved::new();
+    if recorded == 2 {
+        saved.vm.change_record(|contents| {
+            contents.usage = Usage::InUse;
+            contents.saved_state = None;
+            contents.generations.variables = Some(generation(2));
+        });
+    }
+    let mut usual = Usual {
+        generation: generation(recorded),
+        ..Usual::default()
+    };
+    let script = move |request: &Request, _: u64| {
+        let mut answer = usual.answer(request);
+        if let Reply::Opened(opened) = &mut answer {
+            opened.newest = newest.map(generation);
+            if recorded == 2 {
+                let candidate = opened.candidate.as_mut().unwrap();
+                candidate.reason = tivisor_common::generation::Reason::Restored;
+                candidate.is_prepared = true;
+            }
+        }
+        vec![Step::Reply(answer)]
+    };
     // While the VM waits, too much time passes. Its clocks are refused after the record was written.
     const LIMIT: Duration = Duration::from_secs(10);
     let time = [
@@ -510,15 +552,24 @@ fn a_restore_that_cannot_take_the_record_back_has_a_warning() {
         "--time=real",
         &format!("--max-stopped-seconds={}", LIMIT.as_secs()),
     ];
-    let process = saved.start_with("rolled-back", script("", Fault::None).0, &time);
-    process.wait_for_message("the VM waits for tivisor resume");
+    let process = saved.start_with("rolled-back", Box::new(script), &time);
+    process.wait_until_paused();
     thread::sleep(LIMIT + Duration::from_secs(1));
     // Then the record cannot be changed any more.
     let record = saved.vm.path("record");
     let blocks = thread::spawn(move || {
         let store = FileStore::open(&record).unwrap();
         let start = Instant::now();
-        while store.read().unwrap().unwrap().contents().usage != Usage::InUse {
+        let new = Some(generation(recorded + 1));
+        while store
+            .read()
+            .unwrap()
+            .unwrap()
+            .contents()
+            .generations
+            .variables
+            != new
+        {
             assert!(start.elapsed() < TIMEOUT, "the record is not in use");
         }
         fs::create_dir(record.join("record.new"))
@@ -528,7 +579,8 @@ fn a_restore_that_cannot_take_the_record_back_has_a_warning() {
     assert_eq!(code, 1, "{errors}");
     let requests: Vec<_> = requests.iter().map(name).collect();
     assert_eq!(requests, ["Open", "Load", "Prepare", "Finish"], "{errors}");
-    if blocks.join().unwrap().is_err() || saved.vm.record().contents().usage == Usage::Stopped {
+    let left = saved.vm.record().contents().generations.variables.clone();
+    if blocks.join().unwrap().is_err() || left != Some(generation(recorded + 1)) {
         // The process was faster than this test.
         println!("no verdict");
         return;
@@ -536,9 +588,16 @@ fn a_restore_that_cannot_take_the_record_back_has_a_warning() {
     let warning = format!(
         "warning: the ownership record can still name the UEFI variables {}, which this tivisor restore \
          has made from the saved data, although the VM has not run with them. The next start then uses \
-         them, with the keys and the revocation list (dbx) of the save. The variables from before are {}.",
-        generation(2),
-        generation(1)
+         them, with the keys and the revocation list (dbx) of the save. {}. If the disks are not from the \
+         moment of the save, do not start the VM yet: \"After a restore that has not run the VM\" in \
+         docs/uefi-variables.md tells how to go back to the variables from before. That is not possible any \
+         more after the VM has run\n",
+        generation(recorded + 1),
+        match newest {
+            Some(newest) => format!("The variables from before are {}", generation(newest)),
+            None => "TiVisor does not know the variables from before, because no VM has run with this store"
+                .into(),
+        }
     );
     assert_eq!(errors.matches(&warning).count(), 1, "{errors}");
 }
@@ -620,15 +679,7 @@ fn a_failure_after_a_save_does_not_lose_the_saved_data() {
         leaves.now();
         let (code, _, errors, _) = process.wait();
         assert_eq!(code, 3, "{errors}");
-        let mut show = tivisor(&[&"saved", &"show", &vm.path("saved")]);
-        let (_, shown, _) = run_to_end(&mut show);
-        // This has the same generation as the record.
-        let variables = format!("Variables:      {}\n", generation(1));
-        assert!(shown.contains(&variables), "{shown}");
-        let id = shown
-            .lines()
-            .find_map(|line| line.strip_prefix("Saved VM:"));
-        let id = id.unwrap().trim().to_string();
+        let id = vm.saved_id();
         let advice = format!("The disks still fit to the saved data with the ID {id}");
         assert_eq!(
             errors.matches(&advice).count(),
@@ -653,6 +704,90 @@ fn a_failure_after_a_save_does_not_lose_the_saved_data() {
     }
 }
 
+/// `tivisor run` waits, and its VM is saved. Then its variables fail. Nothing has begun, so the exit code
+/// is that of a VM that was not started, and the record is as before: it does not have these data.
+#[test]
+fn a_failure_before_the_start_does_not_lose_the_saved_data() {
+    let vm = Vm::new();
+    let before = vm.record().contents().clone();
+    let mut command = vm.command("continues");
+    command.arg("--paused");
+    let (own, other) = pair();
+    let leaves = Leaves(Arc::new(Mutex::new(Some(own.try_clone().unwrap()))));
+    command.arg(format!("--variables-with=fd={CONNECTION}"));
+    pass(&mut command, &other, CONNECTION);
+    let service = Service::start(own, false, script("", Fault::None).0);
+    let mut process = Process::start(&mut command, vm.path("api"));
+    drop(other);
+    process.service = Some(service);
+    process.wait_until_paused();
+    vm.save(&process, false);
+    leaves.now();
+    let (code, output, errors, _) = process.wait();
+    assert_eq!((code, &*output), (1, ""), "{errors}");
+    assert_eq!(*vm.record().contents(), before);
+    let id = vm.saved_id();
+    let advice = format!(
+        "The disks still fit to the saved data with the ID {id}, and not to those of another moment, if \
+         nothing else has used the disks since. If you need these data, copy the disks before anything \
+         changes them. To restore these data with the copies, --ownership-claim rolled-back is right. They \
+         can also be from a tivisor save that has ended with exit code 4 or was stopped. tivisor restore \
+         prints the ID of the saved data in its directory, and with --ownership-claim continues, it does \
+         not use the wrong ones. Files that end with .partial need their right names first, as \
+         docs/save-restore.md describes\n"
+    );
+    assert_eq!(errors.matches(&advice).count(), 1, "{errors}");
+
+    // What the message says is right.
+    let saved = Saved { vm, id };
+    let (code, _, errors, _) = saved.start("continues").wait();
+    assert_eq!(code, 1, "{errors}");
+    saved.start("rolled-back").wait_for_output("+");
+}
+
+/// A restored VM is reset and saved before anything of it has run. The new data are the last ones, and the
+/// record has them.
+#[test]
+fn a_save_after_a_reset_that_nothing_ran_before_is_the_last_one() {
+    // The save has to be there before the answer, but nothing tells that. The process with the variables
+    // has to answer within 15 seconds.
+    let has_worked = [1, 3, 9].into_iter().any(is_saved_before_it_runs);
+    assert!(has_worked, "the guest was always faster than the save");
+}
+
+/// Returns whether the save was there before the guest could run.
+fn is_saved_before_it_runs(seconds: u64) -> bool {
+    let first = Saved::new();
+    let (script, go_on, moments) = script("Activate", Waits);
+    let process = first.start_with("continues", script, &[]);
+    while moments.recv_timeout(TIMEOUT).unwrap() != "Activate" {}
+    assert_eq!(process.ask("reset"), (0, String::new()));
+    fs::rename(first.vm.path("saved"), first.vm.path("first")).unwrap();
+    let mut save = tivisor(&[&"save", &"--api", &process.socket, &first.vm.path("saved")]);
+    save.arg("--terminate");
+    // It waits for the next VM, which never runs then.
+    let save = thread::spawn(move || run_to_end(&mut save));
+    thread::sleep(Duration::from_secs(seconds));
+    go_on.send(()).unwrap();
+    let (code, _, errors) = save.join().unwrap();
+    assert_eq!(code, 0, "{errors}");
+    let (code, output, errors, _) = process.wait();
+    assert_eq!(code, 0, "{errors}");
+    if !output.is_empty() {
+        return false;
+    }
+    let id = first.vm.saved_id();
+    assert_ne!(id, first.id);
+    let saved = first.vm.record().contents().saved_state;
+    let saved = saved.expect("the record has the saved data").to_string();
+    assert_eq!(saved, id, "{errors}");
+    // Whoever takes the first ones would lose the reset.
+    assert!(!errors.contains("The disks still fit to"), "{errors}");
+    let new = Saved { vm: first.vm, id };
+    new.start("continues").wait_for_output("+");
+    true
+}
+
 /// While the other process takes its time, users can look at the VM and end it.
 #[test]
 fn the_api_answers_while_the_variables_are_not_ready() {
@@ -675,7 +810,7 @@ fn the_api_answers_while_the_variables_are_not_ready() {
                 (vm, process)
             };
             let resumed = is_paused.then(|| {
-                process.wait_for_message("the VM waits for tivisor resume");
+                process.wait_until_paused();
                 let mut resume = tivisor(&[&"resume", &"--api", &process.socket]);
                 resume.stdout(Stdio::null()).stderr(Stdio::null());
                 resume.spawn().unwrap()

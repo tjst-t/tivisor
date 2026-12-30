@@ -1737,7 +1737,7 @@ fn run_vm(
         machine.report_variables_note();
         match end {
             // The record gets its old content, so nothing depends on the last generation.
-            ownership::End::NotRun => Ok(None),
+            ownership::End::NotRun | ownership::End::FailedAfterSave(_) => Ok(None),
             _ => last.map(Some),
         }
     };
