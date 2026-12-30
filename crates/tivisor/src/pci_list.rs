@@ -25,14 +25,9 @@ pub(crate) struct Function {
 
 impl Function {
     pub(crate) fn new(function: Arc<dyn PciFunction>) -> Self {
-        Self::after_stops(function, 0)
-    }
-
-    /// For a device that comes when its port has already stopped being a bus master this often.
-    pub(crate) fn after_stops(function: Arc<dyn PciFunction>, stops: u64) -> Self {
         Self {
             function,
-            finished_stops: Arc::new(AtomicU64::new(stops)),
+            finished_stops: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -188,13 +183,6 @@ impl List {
             }
         }
         bars
-    }
-
-    /// [`Decoding::bus_master_stops`] of the device on bus 0.
-    pub(crate) fn bus_master_stops(&self, slot: PciSlot) -> u64 {
-        let content = self.slots.get(usize::from(slot.device()));
-        let content = content.and_then(Option::as_ref);
-        content.map_or(0, |slot| slot.first.function.decoding().bus_master_stops)
     }
 
     /// Notes that the I/O from before this stop of the bus master, and from before all earlier

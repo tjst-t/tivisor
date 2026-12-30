@@ -48,7 +48,7 @@ fn the_most_important_activity_is_reported() {
         // The end of a VM can also be the end of all.
         shared.set_phase(Phase::Ending);
         check(Some(expected));
-        shared.lock().begin_reset(ResetReason::Guest);
+        let _ = shared.lock().begin_reset(ResetReason::Guest);
         check(Some(Activity::Resetting));
         shared.lock().end = true;
         check(Some(Activity::Ending));
@@ -87,7 +87,7 @@ fn a_reset_tells_which_vm_to_wait_for() {
         // Again, before anything has happened.
         assert_eq!(handle.reset(), Ok(expected));
         if expected == 1 {
-            shared.lock().begin_reset(ResetReason::Operator);
+            let _ = shared.lock().begin_reset(ResetReason::Operator);
         }
         assert_eq!(handle.reset(), Ok(expected));
         assert_eq!(handle.status().boot, expected);

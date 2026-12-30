@@ -1,0 +1,230 @@
+//! Changes of the devices behind root ports, and whoever stops the devices (6.1 in `07-hotplug.md`).
+//!
+//! An operation stops the devices and lets them continue, and the control thread changes them. Both
+//! decide with the lock of the machine whether they may begin, so they are never at work at the same
+//! time:
+//!
+//! - From the start of a save, and as long as the operator pauses the VM ([`State::hold`]), no change
+//!   begins. The control thread does not wait for that, but leaves the changes in the state. Whoever
+//!   ends the pause lets it look again, after the devices have continued.
+//! - A save waits until the changes that have begun are complete, before it stops the devices. A pause
+//!   does not wait for them, because it does not stop the devices.
+
+use std::sync::{Arc, Weak, mpsc};
+use std::time::Instant;
+
+use super::{Action, Hold, MachineHandle, Operation, OperationError, Shared, State};
+use crate::control::Control;
+use crate::devices::{NotStopped, Unfinished};
+use crate::hotplug::{Change, End, NotMade, PortInUse, Ports, Wanted};
+use crate::limit::Limit;
+use crate::pci::PciSlot;
+use crate::save::SaveError;
+use crate::stop::REPEAT;
+
+/// A change that has not begun.
+#[derive(Debug)]
+pub(super) struct Waiting {
+    wanted: Wanted,
+    reply: mpsc::Sender<End>,
+}
+
+/// Changes that will not begin. **Tell that only without the lock of the machine**: if nobody waits for
+/// the answer, a device is dropped, and that waits for its threads.
+#[must_use = "somebody waits for the answer"]
+pub(super) struct Withdrawn(Vec<(u8, Waiting)>);
+
+impl Withdrawn {
+    pub(super) fn tell(self, reason: NotMade) {
+        for (_, Waiting { wanted, reply }) in self.0 {
+            let _ = reply.send(End::NotMade(reason, wanted));
+        }
+    }
+}
+
+/// Whether no change of the devices may begin, because somebody stops them, wants to, or has done that.
+/// A disk that pauses the VM ([`State::disk_hold`]) does not count, because it can be the one to remove.
+fn holds_changes(hold: Hold, is_saving: bool) -> bool {
+    // A save that has failed withdraws its pause before its devices continue.
+    hold != Hold::No || is_saving
+}
+
+impl State {
+    fn holds_changes(&self) -> bool {
+        let action = self.operating.as_ref().map(|o| o.action);
+        holds_changes(self.hold, action == Some(Action::Save))
+    }
+
+    /// Whether the VM is the one that the operator means, and stays for now.
+    fn has_changeable_devices(&self) -> bool {
+        let vcpus = self.announced_vcpus();
+        !self.must_not_start() && !self.reset && vcpus.is_some_and(|vcpus| !vcpus.is_ending())
+    }
+
+    /// Call this when nothing holds the changes any more. The control thread then begins those that wait.
+    pub(super) fn look_at_changes(&self) {
+        if self.changes.has_waiting()
+            && !self.holds_changes()
+            && let Some(vcpus) = self.announced_vcpus()
+        {
+            vcpus.look_at_device_changes();
+        }
+    }
+
+    /// The VM will not make the changes that wait, because it is reset or ends.
+    pub(super) fn withdraw_changes(&mut self) -> Withdrawn {
+        Withdrawn(self.changes.cancel_all())
+    }
+}
+
+/// Lets the control thread get the changes that it may begin.
+pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
+    control.on_device_changes(move || {
+        let shared = shared.upgrade();
+        shared.map_or_else(Vec::new, |shared| shared.begin_changes())
+    });
+}
+
+impl Shared {
+    fn begin_changes(self: &Arc<Self>) -> Vec<Change> {
+        let mut state = self.lock();
+        let is_held = state.holds_changes() || !state.has_changeable_devices();
+        let begun = state.changes.begin(is_held).into_iter();
+        let ports = Arc::downgrade(self) as Weak<dyn Ports>;
+        let change = |(port, Waiting { wanted, reply })| Change {
+            port,
+            wanted,
+            reply,
+            in_use: PortInUse::new(port, Weak::clone(&ports)),
+        };
+        begun.map(change).collect()
+    }
+}
+
+impl Ports for Shared {
+    fn change_ended(&self, port: u8) {
+        self.lock().changes.end(port);
+        // A save can wait for this.
+        self.changed.notify_all();
+    }
+}
+
+impl MachineHandle {
+    /// Puts a device behind a root port or takes it away. This does not wait. The receiver gets the
+    /// result, and whoever has it must keep it until then ([`Change::reply`]).
+    ///
+    /// While the operator pauses the VM or saves it, the change waits. If the VM is reset or ends before
+    /// it begins, it is given back ([`NotMade`]). A removal takes until nobody uses the device and its
+    /// I/O has ended, and its result then keeps the port in use.
+    ///
+    /// `boot` is the number of the VM that the device was made for
+    /// ([`ResetStatistics::count`](super::ResetStatistics::count)). A device
+    /// uses the RAM and the interrupts of that VM, so no other one may get it. If there is another one
+    /// already, the change is given back as if it had waited.
+    ///
+    /// The errors give the change back too. [`OperationError::Busy`]: there is another change of this
+    /// port, or the VM is being reset.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that ask for changes come later")
+    )]
+    pub(crate) fn change_device(
+        &self,
+        port: u8,
+        wanted: Wanted,
+        boot: u64,
+    ) -> Result<mpsc::Receiver<End>, (OperationError, Wanted)> {
+        let mut state = self.0.lock();
+        let now = state.vm_state();
+        if !now.allows(Action::Reconfigure) {
+            return Err((OperationError::NotAllowed(now), wanted));
+        }
+        if state.is_last() {
+            return Err((OperationError::Ended, wanted));
+        }
+        if !state.has_changeable_devices() {
+            return Err((OperationError::Busy, wanted));
+        }
+        let (reply, result) = mpsc::channel();
+        if state.statistics.count != boot {
+            let _ = reply.send(End::NotMade(NotMade::Reset, wanted));
+            return Ok(result);
+        }
+        if let Err(Waiting { wanted, .. }) = state.changes.request(port, Waiting { wanted, reply })
+        {
+            return Err((OperationError::Busy, wanted));
+        }
+        state.look_at_changes();
+        Ok(result)
+    }
+
+    /// Takes back a change of this port that has not begun ([`NotMade::Canceled`]). Returns false if there
+    /// is none.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that ask for changes come later")
+    )]
+    pub(crate) fn cancel_device_change(&self, port: u8) -> bool {
+        let canceled = self.0.lock().changes.cancel(port);
+        let found = canceled.is_some();
+        Withdrawn(canceled.map(|c| (port, c)).into_iter().collect()).tell(NotMade::Canceled);
+        found
+    }
+}
+
+impl Operation<'_> {
+    /// Waits until the changes that have begun are complete. No other one can begin during this
+    /// operation, which is a save. Otherwise a new device would not stop, and one that is removed would
+    /// never answer.
+    pub(super) fn wait_for_changes(&self, limit: &Limit<'_>) -> Result<(), SaveError> {
+        #[cfg(test)]
+        super::tests::hook::reach(super::tests::hook::Point::WaitsForChanges);
+        loop {
+            // Before the look at the state, so that the last one is after the end of the limit.
+            let is_over = limit.is_over();
+            let state = self.shared.lock();
+            self.check(&state)?;
+            let running = state.changes.running().map(|(port, since)| Unfinished {
+                slot: PciSlot::behind_port(port, 0),
+                since: Some(since),
+            });
+            let running: Vec<_> = running.collect();
+            if running.is_empty() {
+                return Ok(());
+            }
+            if is_over {
+                return Err(SaveError::Devices(NotStopped::Unfinished(running)));
+            }
+            let left = limit.next_look().map_or(REPEAT, |look| {
+                look.saturating_duration_since(Instant::now())
+            });
+            let _ = self.shared.changed.wait_timeout(state, left.min(REPEAT));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows of the table in 6.1 of `07-hotplug.md` for "stopping, stopped": from the start of a stop
+    /// until the devices have continued, also after a pause that stops no device, and while a save has
+    /// taken its pause back already. A disk is not among the reasons.
+    #[test]
+    fn a_pause_and_a_save_hold_the_changes() {
+        for (hold, is_saving, expected) in [
+            (Hold::No, false, false),
+            (Hold::Wanted, false, true),
+            (Hold::Complete, false, true),
+            (Hold::No, true, true),
+            (Hold::Wanted, true, true),
+            (Hold::Complete, true, true),
+        ] {
+            assert_eq!(
+                holds_changes(hold, is_saving),
+                expected,
+                "{hold:?} {is_saving}"
+            );
+        }
+    }
+}

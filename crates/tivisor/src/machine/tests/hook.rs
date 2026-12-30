@@ -44,6 +44,9 @@ pub(in crate::machine) enum Point {
     StatusRead,
     /// Somebody has read the state of the VM, and next asks its devices why it cannot be saved.
     StateRead,
+    /// A save has a VM whose vCPUs are paused, and next waits for the changes of its devices that have
+    /// begun.
+    WaitsForChanges,
     /// A save has a VM whose vCPUs are paused, and this is before its first step.
     VcpusPaused,
     /// The same after the step that has read the clocks.

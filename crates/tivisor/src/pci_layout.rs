@@ -246,13 +246,7 @@ impl PciLayout {
         if let Err(e) = check_behind_port(&functions) {
             return Err((NotChanged::Device(e), functions));
         }
-        // The port has stopped earlier devices. If it is stopped again before the guest finds this
-        // one, the next update notes that.
-        let stops_of_port = self.root.list().bus_master_stops(port.into());
-        let new = functions.iter().map(|function| {
-            let stops = function.decoding().bus_master_stops + stops_of_port;
-            ListedFunction::after_stops(Arc::clone(function), stops)
-        });
+        let new = functions.iter().map(|f| ListedFunction::new(Arc::clone(f)));
         let old = match self.root.replace_behind_port(port, new.collect()) {
             Ok(old) => old,
             Err(e) => return Err((e, functions)),
@@ -261,11 +255,9 @@ impl PciLayout {
         for f in functions_behind(&self.root.list(), port) {
             self.device_failures.forget(f.slot);
             self.connect_function(f.slot, &**f.function, control);
-            let told = Told {
-                bus_master: false,
-                stops: f.decoding.bus_master_stops,
-            };
-            self.told.insert(f.slot, told);
+            // The port can have stopped earlier devices. The next update learns that, and as this one
+            // was no bus master yet, nobody waits for its I/O.
+            self.told.insert(f.slot, Told::default());
         }
         Ok(())
     }

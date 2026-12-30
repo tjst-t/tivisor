@@ -32,6 +32,7 @@ use crate::firmware::info::{Info, Kind, Problem};
 use crate::firmware::{AttachedFirmware, Firmware, OtherFirmware};
 use crate::host::Host;
 use crate::host_work::{PausingDisks, UnfinishedIo};
+use crate::hotplug::{self, NotMade};
 use crate::limit::Limit;
 use crate::linux::{self, BootError, Kernel};
 use crate::pci::PciRoot;
@@ -55,12 +56,14 @@ use crate::vm::{self, RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch,
 use crate::vmgenid::{self, GenerationId};
 
 mod activation;
+mod device_changes;
 mod disk_pause;
 mod restore;
 mod save;
 mod state;
 
 use activation::Activation;
+use device_changes::Withdrawn;
 pub use disk_pause::FailedWrites;
 pub use restore::SavedVm;
 pub use state::{Action, PauseReasons, VmState};
@@ -961,6 +964,9 @@ struct State {
     disks_at_end: Option<FailedWrites>,
     /// The [`Operation`], if there is one.
     operating: Option<Operating>,
+    /// Of the devices behind root ports. This belongs to the machine, because a device that is removed
+    /// can outlast its VM.
+    changes: hotplug::Changes<device_changes::Waiting>,
     /// See [`MachineHandle::cancel_operations`].
     cancels_operations: bool,
     /// How often a save has stopped the devices, or something else has changed the VM.
@@ -1056,14 +1062,16 @@ impl State {
     }
 
     /// It is decided that another VM follows. The number of resets changes together with the
-    /// phase, so that nobody waits for a VM with the wrong number.
-    fn begin_reset(&mut self, reason: ResetReason) {
+    /// phase, so that nobody waits for a VM with the wrong number. The changes of the devices that wait
+    /// go back to whoever wants them: this VM will not make them.
+    fn begin_reset(&mut self, reason: ResetReason) -> Withdrawn {
         self.phase = Phase::Starting;
         // The requests are gone with the disks of the last VM.
         self.disk_hold = Hold::No;
         self.progress = None;
         self.statistics.count += 1;
         self.statistics.last = Some(reason);
+        self.withdraw_changes()
     }
 
     /// The number of the VM that whoever asks for a reset now gets.
@@ -1238,6 +1246,7 @@ impl Shared {
                 disk_hold: Hold::No,
                 disks_at_end: None,
                 operating: None,
+                changes: hotplug::Changes::default(),
                 cancels_operations: false,
                 stops: 0,
                 unchanged_at_end: None,
@@ -1604,6 +1613,7 @@ impl Drop for Operation<'_> {
             }
         }
         state.operating = None;
+        state.look_at_changes();
     }
 }
 
@@ -1862,6 +1872,7 @@ impl<'a> Operation<'a> {
             }
         }
         state.continue_if_allowed(&vcpus);
+        state.look_at_changes();
         // With the lock, so that a disk that fails again at once pauses the VM after this.
         let list = disks.as_ref().map(|root| root.list());
         for (_, function) in list.iter().flat_map(|list| list.functions()) {
@@ -2435,8 +2446,10 @@ impl Drop for Finish {
         state.runner = None;
         (state.hold, state.disk_hold) = (Hold::No, Hold::No);
         let last = std::mem::replace(&mut state.phase, Phase::Finished);
+        let withdrawn = state.withdraw_changes();
         drop(state);
         self.0.changed.notify_all();
+        withdrawn.tell(NotMade::Ended);
         // There is still a VM here if `run` has panicked.
         drop(last);
     }
@@ -2936,8 +2949,10 @@ impl Machine {
                 return false;
             }
             if state.reset {
-                state.begin_reset(ResetReason::Operator);
+                let withdrawn = state.begin_reset(ResetReason::Operator);
                 state.result = None;
+                drop(state);
+                withdrawn.tell(NotMade::Reset);
                 return true;
             }
             let left = deadline.map_or(FAILED_INTERVAL, |deadline| {
@@ -3022,7 +3037,9 @@ impl Machine {
                 _ if state.end => return Ok(End::Requested),
                 (_, fault) => reset_reason(end.control, fault.is_some(), state.reset),
             };
-            state.begin_reset(reason);
+            let withdrawn = state.begin_reset(reason);
+            drop(state);
+            withdrawn.tell(NotMade::Reset);
             reset = Some(reason);
         }
     }
@@ -3233,6 +3250,7 @@ impl Machine {
             }
         });
         disk_pause::connect(Arc::downgrade(&self.shared), &mut control);
+        device_changes::connect(Arc::downgrade(&self.shared), &mut control);
         let disks = control.pausing_disks();
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.
         let paused = threads.pause(END_TIMEOUT).ok();
@@ -3374,6 +3392,8 @@ mod tests {
     mod restore_nic;
     mod status;
     // Miri has no KVM and no shared memory files.
+    #[cfg(not(miri))]
+    mod device_changes;
     #[cfg(not(miri))]
     mod save;
     #[cfg(not(miri))]

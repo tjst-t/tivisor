@@ -771,6 +771,13 @@ impl ThreadsHandle {
         }
     }
 
+    /// See [`ControlHandle::look_at_device_changes`].
+    pub(crate) fn look_at_device_changes(&self) {
+        if let Some(control) = &self.0.lock().control {
+            control.look_at_device_changes();
+        }
+    }
+
     /// Asks the process that keeps the UEFI variables to use this generation. The answer is a notice for
     /// the machine. If the vCPUs have to end, nobody is asked, and the result is false.
     pub(crate) fn activate_variables(

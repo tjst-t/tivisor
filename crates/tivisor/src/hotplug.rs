@@ -147,8 +147,16 @@ pub(crate) struct Change {
 pub(crate) enum End {
     /// The guest can find the device.
     Added,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that read this come later")
+    )]
     Removed(RemovedDevice),
     /// Nothing was changed. This is what was wanted.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that read this come later")
+    )]
     NotMade(NotMade, Wanted),
 }
 
@@ -157,7 +165,7 @@ pub(crate) enum End {
 pub(crate) enum NotMade {
     /// Somebody has taken it back.
     Canceled,
-    /// It waited, and the VM was reset. Whoever wanted it can use it for the next VM.
+    /// The VM was reset before it began. Whoever wanted it can use it for the next VM.
     Reset,
     /// It waited, and the VM has ended without another one.
     Ended,
@@ -190,6 +198,10 @@ pub(crate) enum NotChanged {
 /// device can come there. Whoever has it drops the last reference to the device, on a thread that may
 /// wait. The files of the device are closed then.
 pub(crate) struct RemovedDevice {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that read this come later")
+    )]
     pub(crate) functions: Vec<Arc<dyn PciFunction>>,
     /// The VM has ended before the I/O of the device and the last access to it. The next VM waits for the
     /// I/O.
@@ -203,5 +215,144 @@ impl fmt::Debug for RemovedDevice {
             .field("port", &self.in_use.port)
             .field("vm_has_ended", &self.vm_has_ended)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What 6.1 of `07-hotplug.md` calls the state of the devices, for one other port and for the port
+    /// of the change.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Usual,
+        /// A change of this port has begun.
+        Changing(u8),
+        /// Somebody stops the devices, waits for the changes before that, or has stopped them.
+        Stopped,
+        /// The same while a change of this port goes on.
+        StoppedWhileChanging(u8),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Answer {
+        Begins,
+        Waits,
+        Busy,
+    }
+
+    /// The table of 6.1, for a change of port 6.
+    #[test]
+    fn each_state_has_its_answer() {
+        use Answer::*;
+        use State::*;
+        for (state, expected) in [
+            (Usual, Begins),
+            (Changing(7), Begins),
+            (Changing(6), Busy),
+            (Stopped, Waits),
+            (StoppedWhileChanging(7), Waits),
+            (StoppedWhileChanging(6), Busy),
+        ] {
+            let mut changes = Changes::default();
+            if let Changing(port) | StoppedWhileChanging(port) = state {
+                changes.request(port, 0).unwrap();
+                assert_eq!(changes.begin(false), [(port, 0)]);
+            }
+            let is_held = matches!(state, Stopped | StoppedWhileChanging(_));
+            let answer = match changes.request(6, 1) {
+                Err(1) => Busy,
+                Ok(()) if changes.begin(is_held) == [(6, 1)] => Begins,
+                Ok(()) => Waits,
+                Err(_) => unreachable!(),
+            };
+            assert_eq!(answer, expected, "{state:?}");
+            assert_eq!(changes.has_waiting(), answer == Waits);
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Request(u8),
+        End(u8),
+        Cancel(u8),
+        CancelAll,
+        Hold,
+        Release,
+    }
+
+    const STEPS: [Step; 9] = [
+        Step::Request(6),
+        Step::Request(7),
+        Step::End(6),
+        Step::End(7),
+        Step::Cancel(6),
+        Step::Cancel(7),
+        Step::CancelAll,
+        Step::Hold,
+        Step::Release,
+    ];
+
+    /// Every sequence of a few steps. No change begins while they are held, all that wait begin after
+    /// that and in their order, each is answered exactly once, and a port never has two.
+    #[test]
+    fn no_sequence_loses_a_change() {
+        const LENGTH: u32 = 6;
+        for sequence in 0..STEPS.len().pow(LENGTH) {
+            let steps = (0..LENGTH).map(|i| STEPS[sequence / STEPS.len().pow(i) % STEPS.len()]);
+            check(steps);
+        }
+    }
+
+    fn check(steps: impl Iterator<Item = Step> + Clone) {
+        let mut changes = Changes::default();
+        // The numbers of the requests.
+        let (mut waiting, mut running) = (Vec::new(), Vec::<(u8, u32)>::new());
+        let mut is_held = false;
+        for (number, step) in (0..).zip(steps.clone()) {
+            match step {
+                Step::Request(port) => {
+                    let mut all = waiting.iter().chain(&running);
+                    let is_free = all.all(|&(p, _)| p != port);
+                    let result = changes.request(port, number);
+                    assert_eq!(
+                        result.is_ok(),
+                        is_free,
+                        "{:?}",
+                        steps.clone().collect::<Vec<_>>()
+                    );
+                    if is_free {
+                        waiting.push((port, number));
+                    }
+                }
+                Step::End(port) => {
+                    changes.end(port);
+                    running.retain(|(p, _)| *p != port);
+                }
+                Step::Cancel(port) => {
+                    let index = waiting.iter().position(|(p, _)| *p == port);
+                    let expected = index.map(|index| waiting.remove(index).1);
+                    assert_eq!(changes.cancel(port), expected);
+                }
+                Step::CancelAll => {
+                    assert_eq!(changes.cancel_all(), std::mem::take(&mut waiting));
+                }
+                Step::Hold => is_held = true,
+                Step::Release => is_held = false,
+            }
+            // The control thread looks after each step.
+            let begun = changes.begin(is_held);
+            if is_held {
+                assert_eq!(begun, []);
+            } else {
+                assert_eq!(begun, waiting);
+                running.append(&mut waiting);
+            }
+            assert_eq!(changes.has_waiting(), !waiting.is_empty());
+            let mut ports: Vec<_> = running.iter().map(|(port, _)| *port).collect();
+            ports.sort_unstable();
+            assert!(changes.running().map(|(port, _)| port).eq(ports));
+        }
     }
 }

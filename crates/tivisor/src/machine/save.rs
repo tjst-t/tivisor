@@ -227,6 +227,8 @@ impl<'a> Operation<'a> {
         let vcpus = self.paused(vcpus).ok_or(SaveError::Canceled)?;
         // Again, because this can be another VM since then.
         self.check_reasons()?;
+        // A device that comes or goes now would not stop, or never answer.
+        self.wait_for_changes(limit)?;
         let vm = PausedVm::new(source, vcpus, *limit, stopped.clone());
         #[cfg(test)]
         reach(Point::VcpusPaused);

@@ -1713,6 +1713,7 @@ impl Control {
 #[cfg(test)]
 mod tests {
     mod bus_master;
+    mod device_changes;
 
     use std::io;
     use std::sync::OnceLock;

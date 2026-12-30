@@ -1,0 +1,932 @@
+//! Changes of the devices behind root ports together with everything that stops the devices, lets them
+//! continue, or ends the VM (6.1 in `07-hotplug.md`).
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use super::hook::{self, Point};
+use super::pause::{Ram, busy_machine_with, wait_until};
+use super::save::{Files, Guest, STEPS, TIMEOUT, never};
+use super::*;
+use crate::bus::{ConfigChange, Device as _};
+use crate::config_space::{BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
+use crate::devices::NotStopped;
+use crate::hotplug::{End as ChangeEnd, NotChanged, NotMade, Wanted};
+use crate::memory::GuestMemory;
+use crate::pci::{
+    DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, Mmconfig, PciFunction, Saveable,
+    SlowOperations, StopCompletion,
+};
+use crate::save::{SaveError, SaveFiles, Saved};
+use crate::saved::DeviceKind;
+use crate::virtqueue::Random;
+
+/// Both have a device from the start of each VM.
+const PORTS: [u8; 2] = [6, 7];
+/// Where the devices write, one page for each port.
+const PLACES: u64 = 0x10_0000;
+/// How long to watch something that must not happen.
+const WATCH: Duration = Duration::from_millis(5);
+
+/// What a device may do now.
+#[derive(Default)]
+struct Work {
+    is_stopped: bool,
+    has_ended: bool,
+}
+
+/// What a test wants from all of these devices, and what must never happen.
+#[derive(Default)]
+struct Wishes {
+    /// The I/O of a removed device stays here.
+    keeps_io: AtomicBool,
+    io: Mutex<Vec<IoCompletion>>,
+    /// The I/O of a removed device ends a little later, for the numbers that this gives.
+    delays_io: Mutex<Option<Random>>,
+    /// The device is gone when somebody stops it.
+    vanishes: AtomicBool,
+    /// Nothing may stop the devices while a change is in progress.
+    must_not_stop: AtomicBool,
+    mistakes: Mutex<Vec<&'static str>>,
+}
+
+impl Wishes {
+    fn check(&self, is_right: bool, mistake: &'static str) {
+        if !is_right {
+            self.mistakes.lock().unwrap().push(mistake);
+        }
+    }
+}
+
+/// A device behind a port. It writes to RAM all the time while it works.
+struct Walker {
+    space: Mutex<ConfigSpace>,
+    work: Arc<Mutex<Work>>,
+    wishes: Arc<Wishes>,
+}
+
+fn place(port: u8) -> u64 {
+    PLACES + u64::from(port) * 0x1000
+}
+
+impl Walker {
+    fn new(memory: &Arc<GuestMemory>, port: u8, wishes: &Arc<Wishes>) -> Arc<Self> {
+        let mut space = ConfigSpace::new(&Identity {
+            vendor: 0x1234,
+            device: port.into(),
+            ..Identity::default()
+        });
+        let kind = BarKind::Memory32;
+        space.add_bar(0, Bar { kind, size: 0x1000 });
+        space.make_express(ExpressKind::Endpoint);
+        let work = Arc::<Mutex<Work>>::default();
+        let (memory, for_thread) = (Arc::downgrade(memory), Arc::downgrade(&work));
+        thread::spawn(move || {
+            let mut count = 0u32;
+            while let (Some(memory), Some(work)) = (memory.upgrade(), for_thread.upgrade()) {
+                let work = work.lock().unwrap();
+                if !work.is_stopped && !work.has_ended {
+                    count = count.wrapping_add(1);
+                    memory.write(place(port), &count.to_le_bytes()).unwrap();
+                }
+                drop(work);
+                drop(memory);
+                thread::sleep(Duration::from_micros(100));
+            }
+        });
+        Arc::new(Self {
+            space: Mutex::new(space),
+            work,
+            wishes: Arc::clone(wishes),
+        })
+    }
+}
+
+impl PciFunction for Walker {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.space.lock().unwrap().read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.space.lock().unwrap().write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        self.space.lock().unwrap().decoding()
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn vm_ended(&self, _: &mut SlowOperations, work: IoCompletion) {
+        let was_ended = std::mem::replace(&mut self.work.lock().unwrap().has_ended, true);
+        self.wishes.check(!was_ended, "a device has ended twice");
+        if let Some(random) = &mut *self.wishes.delays_io.lock().unwrap() {
+            let time = Duration::from_micros(random.within(0..2000));
+            thread::spawn(move || {
+                thread::sleep(time);
+                work.complete();
+            });
+        } else if self.wishes.keeps_io.load(SeqCst) {
+            self.wishes.io.lock().unwrap().push(work);
+        } else {
+            work.complete();
+        }
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        let mut work = self.work.lock().unwrap();
+        let wishes = &self.wishes;
+        wishes.check(!work.is_stopped, "a device was stopped twice");
+        wishes.check(!work.has_ended, "a removed device was stopped");
+        let may_stop = !wishes.must_not_stop.load(SeqCst);
+        wishes.check(may_stop, "a device was stopped during a change");
+        work.is_stopped = true;
+        if wishes.vanishes.load(SeqCst) {
+            drop(stopped);
+        } else {
+            stopped.complete();
+        }
+    }
+    fn resume(&self, _: &mut SlowOperations) {
+        let mut work = self.work.lock().unwrap();
+        let wishes = &self.wishes;
+        wishes.check(work.is_stopped, "a new device was told to continue");
+        wishes.check(!work.has_ended, "a removed device was told to continue");
+        work.is_stopped = false;
+    }
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        Some(self)
+    }
+}
+
+impl Saveable for Walker {
+    fn config_space(&self) -> &Mutex<ConfigSpace> {
+        &self.space
+    }
+    fn kind(&self) -> Option<DeviceKind> {
+        Some(DeviceKind::VirtioRng)
+    }
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
+        match self.work.lock().unwrap().is_stopped {
+            true => Ok(DeviceState::Empty),
+            false => Err(DeviceNotSaved::NotStopped),
+        }
+    }
+    fn set_state(&self, _: &DeviceState) -> Result<(), DeviceNotRestored> {
+        Ok(())
+    }
+}
+
+/// What several threads need.
+#[derive(Clone)]
+struct View {
+    handle: MachineHandle,
+    ram: Ram,
+    wishes: Arc<Wishes>,
+}
+
+struct TestMachine {
+    view: View,
+    guest: Guest,
+    files: Files,
+}
+
+impl std::ops::Deref for TestMachine {
+    type Target = View;
+
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+
+type Results = Receiver<ChangeEnd>;
+
+impl TestMachine {
+    fn new() -> Self {
+        let wishes = Arc::<Wishes>::default();
+        let for_devices = Arc::clone(&wishes);
+        let guest = Guest::with_config(move |config| {
+            let mut add = std::mem::replace(&mut config.add_devices, Box::new(|_, _, _| Ok(())));
+            config.add_devices = Box::new(move |vm, root, editor| {
+                add(vm, root, editor)?;
+                for port in PORTS {
+                    let walker = Walker::new(&vm.ram(), port, &for_devices);
+                    root.add_behind_port(port, vec![walker])?;
+                }
+                Ok(())
+            });
+        });
+        Self {
+            view: View {
+                handle: guest.handle.clone(),
+                ram: Arc::clone(&guest.ram),
+                wishes,
+            },
+            guest,
+            files: Files::new(),
+        }
+    }
+
+    /// The VM runs, has exactly the devices behind these ports, and they work.
+    #[track_caller]
+    fn check(&self, ports: &[u8]) {
+        self.guest.assert_works();
+        self.check_devices(ports);
+    }
+
+    fn save(&self) -> Result<Saved, SaveError> {
+        self.guest.save(&self.files)
+    }
+
+    /// The saved list of the devices, their states and the VM agree. `ports` have a device.
+    #[track_caller]
+    fn check_files(&self, saved: &Saved, ports: &[u8]) {
+        let (state, _) = self.files.check(saved);
+        let listed = state.contents.configuration.devices.iter();
+        let listed: Vec<_> = listed.map(|device| device.slot).collect();
+        let with_state = state.contents.pci.functions.iter();
+        // The host bridge is no device of the configuration.
+        let with_state: Vec<_> = with_state.map(|f| f.slot).skip(1).collect();
+        assert_eq!(listed, with_state);
+        let behind = listed.iter().filter(|slot| slot.function().is_some());
+        let behind: Vec<_> = behind.map(|slot| slot.device()).collect();
+        assert_eq!(behind, ports);
+    }
+
+    fn end(self) {
+        self.guest.end();
+        self.view.check_mistakes();
+    }
+}
+
+impl View {
+    fn handle(&self) -> &MachineHandle {
+        &self.handle
+    }
+
+    fn memory(&self) -> Arc<GuestMemory> {
+        self.ram.lock().unwrap().upgrade().expect("there is a VM")
+    }
+
+    fn walker(&self, port: u8) -> Wanted {
+        Wanted::Add(vec![Walker::new(&self.memory(), port, &self.wishes)])
+    }
+
+    fn wanted(&self, port: u8, is_add: bool) -> Wanted {
+        match is_add {
+            true => self.walker(port),
+            false => Wanted::Remove,
+        }
+    }
+
+    fn boot(&self) -> u64 {
+        self.handle().status().boot
+    }
+
+    fn request(&self, port: u8, is_add: bool) -> Results {
+        let wanted = self.wanted(port, is_add);
+        self.handle()
+            .change_device(port, wanted, self.boot())
+            .unwrap()
+    }
+
+    /// Makes the change now.
+    fn change(&self, port: u8, is_add: bool) {
+        check_made(self.request(port, is_add), is_add);
+    }
+
+    /// The ports with a device.
+    fn devices(&self) -> Vec<u8> {
+        let slots = self.functions().into_iter();
+        let behind = slots.filter(|(slot, _)| slot.function().is_some());
+        behind.map(|(slot, _)| slot.device()).collect()
+    }
+
+    fn functions(&self) -> Vec<(PciSlot, Arc<dyn PciFunction>)> {
+        let state = self.handle().0.lock();
+        let Phase::Running { source, .. } = &state.phase else {
+            return Vec::new();
+        };
+        let root = source.devices.root().unwrap().unwrap();
+        let list = root.list();
+        let functions = list.functions().map(|(slot, f)| (slot, Arc::clone(f)));
+        functions.collect()
+    }
+
+    fn count(&self, port: u8) -> u32 {
+        let mut data = [0; 4];
+        self.memory().read(place(port), &mut data).unwrap();
+        u32::from_le_bytes(data)
+    }
+
+    #[track_caller]
+    fn check_devices(&self, ports: &[u8]) {
+        assert_eq!(self.devices(), ports);
+        for port in PORTS {
+            let before = self.count(port);
+            if ports.contains(&port) {
+                wait_until("the device works", || self.count(port) != before);
+            }
+        }
+        let gone = PORTS.iter().filter(|port| !ports.contains(port));
+        let before: Vec<_> = gone.clone().map(|port| self.count(*port)).collect();
+        thread::sleep(WATCH);
+        assert!(gone.map(|port| self.count(*port)).eq(before));
+        self.check_mistakes();
+        let state = self.handle().0.lock();
+        assert!(!state.changes.has_waiting());
+        assert_eq!(state.changes.running().count(), 0);
+    }
+
+    #[track_caller]
+    fn check_mistakes(&self) {
+        assert_eq!(*self.wishes.mistakes.lock().unwrap(), [""; 0]);
+    }
+}
+
+#[track_caller]
+fn check_made(result: Results, is_add: bool) {
+    match (result.recv_timeout(TIMEOUT).unwrap(), is_add) {
+        (ChangeEnd::Added, true) => {}
+        (ChangeEnd::Removed(device), false) => assert!(!device.vm_has_ended),
+        (end, _) => panic!("{end:?}"),
+    }
+}
+
+#[track_caller]
+fn check_given_back(result: &Results, is_add: bool, expected: NotMade) {
+    match result.recv_timeout(TIMEOUT).unwrap() {
+        ChangeEnd::NotMade(reason, wanted) => {
+            assert_eq!(reason, expected);
+            assert_eq!(matches!(wanted, Wanted::Add(_)), is_add);
+        }
+        end => panic!("{end:?}"),
+    }
+}
+
+/// How an operation goes on after the change was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Succeeds,
+    IsCanceled,
+    Fails,
+    IsReset,
+    Ends,
+}
+
+const WAYS: [Way; 5] = [
+    Way::Succeeds,
+    Way::IsCanceled,
+    Way::Fails,
+    Way::IsReset,
+    Way::Ends,
+];
+
+/// Asks for a change of port 6 at each point of a pause and of a save, on every way that these can take.
+/// The change never begins before the devices have continued, always begins then, and is given back if
+/// that VM does not come to it. What a save has written is always the state without the change.
+#[test]
+fn a_change_waits_until_the_devices_have_continued() {
+    const PORT: u8 = PORTS[0];
+    let of_pause = [Point::PauseWanted, Point::Paused, Point::PauseDone];
+    let of_save = [
+        Point::PauseWanted,
+        Point::Paused,
+        Point::PauseDone,
+        Point::WaitsForChanges,
+    ]
+    .into_iter()
+    .chain(STEPS)
+    .chain([Point::Saved]);
+    let points = of_pause.map(|point| (false, point)).into_iter();
+    let points: Vec<_> = points.chain(of_save.map(|point| (true, point))).collect();
+    let null = File::open("/dev/null").unwrap();
+    for is_add in [true, false] {
+        let mut machine = TestMachine::new();
+        for (&(saves, point), way) in points.iter().flat_map(|p| WAYS.map(|way| (p, way))) {
+            // It fails before these.
+            if way == Way::Fails && matches!(point, Point::Written | Point::Saved) {
+                continue;
+            }
+            // Nobody can cancel a pause, and it cannot fail after it has succeeded.
+            if !saves && matches!(way, Way::IsCanceled | Way::Fails) {
+                continue;
+            }
+            let name = format!("add {is_add}, save {saves}, {point:?}, {way:?}");
+            println!("{name}");
+            // After a reset, both ports have a device again.
+            if machine.devices().contains(&PORT) == is_add {
+                machine.change(PORT, !is_add);
+            }
+            let before = machine.devices();
+            let wanted = machine.wanted(PORT, is_add);
+            let (handle, boot) = (machine.handle().clone(), machine.boot());
+            let result = Rc::new(RefCell::new(None));
+            let is_canceled = Rc::new(Cell::new(false));
+            let (for_hook, canceled) = (Rc::clone(&result), Rc::clone(&is_canceled));
+            hook::set(point, move || {
+                let receiver = handle.change_device(PORT, wanted, boot).unwrap();
+                match way {
+                    Way::Succeeds | Way::Fails => {}
+                    Way::IsCanceled => canceled.set(true),
+                    Way::IsReset => _ = handle.reset().unwrap(),
+                    Way::Ends => assert!(handle.end()),
+                }
+                thread::sleep(WATCH);
+                *for_hook.borrow_mut() = Some(receiver);
+            });
+            let files = &machine.files;
+            let files = SaveFiles {
+                state: &files.state,
+                ram: if way == Way::Fails { &null } else { &files.ram },
+            };
+            let handle = machine.handle();
+            let saved = saves.then(|| handle.save(&files, TIMEOUT, &|| is_canceled.get()));
+            let paused = (!saves).then(|| handle.pause(TIMEOUT));
+            let result = result.take().expect("the operation has reached the point");
+            let is_paused = matches!(saved, Some(Ok(_))) || matches!(paused, Some(Ok(())));
+            match way {
+                Way::Succeeds => assert!(is_paused, "{name}"),
+                Way::Fails => assert!(!is_paused, "{name}"),
+                _ => {}
+            }
+            if let Some(Ok(saved)) = &saved {
+                machine.check_files(saved, &before);
+            }
+            if way == Way::Ends {
+                check_given_back(&result, is_add, NotMade::Ended);
+                machine.guest.wait_for_end();
+                machine.check_mistakes();
+                machine = TestMachine::new();
+                continue;
+            }
+            if way == Way::IsReset {
+                check_given_back(&result, is_add, NotMade::Reset);
+                if handle.state() == VmState::Paused {
+                    handle.resume(TIMEOUT).unwrap();
+                }
+                machine.check(&PORTS);
+                continue;
+            }
+            if is_paused {
+                thread::sleep(WATCH);
+                assert!(
+                    matches!(result.try_recv(), Err(TryRecvError::Empty)),
+                    "{name}"
+                );
+                assert_eq!(machine.devices(), before, "{name}");
+                handle.resume(TIMEOUT).unwrap();
+            }
+            check_made(result, is_add);
+            let after = if is_add { &PORTS[..] } else { &PORTS[1..] };
+            machine.check(after);
+            // Nothing of it is left, and the next save has the new device or not the old one.
+            let saved = machine.save().unwrap();
+            machine.check_files(&saved, after);
+            handle.resume(TIMEOUT).unwrap();
+            machine.check(after);
+        }
+        machine.end();
+    }
+}
+
+/// During a resume, the change still waits, and it begins when the devices have continued. Another
+/// reason for the pause does not matter: it can be a disk that somebody wants to remove.
+#[test]
+fn a_change_begins_after_the_resume_although_a_disk_pauses_the_vm() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    let pause_for_disk = || {
+        let mut state = handle.0.lock();
+        state.disk_hold = Hold::Complete;
+        let vcpus = state.announced_vcpus().cloned().unwrap();
+        vcpus.pause();
+        drop(state);
+        vcpus.wait_until_paused(None).unwrap();
+    };
+    for (round, saves) in [false, true, false, true].into_iter().enumerate() {
+        let is_add = round % 2 == 1;
+        if saves {
+            machine.save().unwrap();
+        } else {
+            handle.pause(TIMEOUT).unwrap();
+        }
+        pause_for_disk();
+        let result = machine.request(6, is_add);
+        thread::sleep(WATCH);
+        assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+        handle.resume(TIMEOUT).unwrap();
+        check_made(result, is_add);
+        // The guest still does not run, and the next change does not wait.
+        assert_eq!(handle.status().pause_reasons, PauseReasons::DISK_ERROR);
+        machine.change(7, false);
+        machine.change(7, true);
+        handle
+            .resume_from(PauseReasons::DISK_ERROR, TIMEOUT)
+            .unwrap();
+        machine.check(if is_add { &PORTS } else { &PORTS[1..] });
+    }
+    machine.end();
+}
+
+/// Begins to remove the device behind this port. Its I/O does not end before the result of this is
+/// completed.
+fn begin_removal(machine: &TestMachine, port: u8) -> (Results, IoCompletion) {
+    machine.wishes.keeps_io.store(true, SeqCst);
+    let result = machine.request(port, false);
+    let io = &machine.wishes.io;
+    wait_until("the device has ended", || !io.lock().unwrap().is_empty());
+    machine.wishes.keeps_io.store(false, SeqCst);
+    let io = io.lock().unwrap().pop().unwrap();
+    assert!(!machine.devices().contains(&port));
+    assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+    (result, io)
+}
+
+/// A save waits for the I/O of a removed device and until nothing of it is left. Changes that come
+/// meanwhile wait for the save, or it could wait forever.
+#[test]
+fn a_save_waits_for_a_change_that_has_begun() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    for is_paused in [false, true] {
+        let (result, io) = begin_removal(&machine, 6);
+        if is_paused {
+            // This does not wait, and the change goes on meanwhile.
+            handle.pause(TIMEOUT).unwrap();
+        }
+        machine.wishes.must_not_stop.store(true, SeqCst);
+        let other = Rc::new(RefCell::new(None));
+        let (for_hook, for_act) = (Rc::clone(&other), handle.clone());
+        let boot = machine.boot();
+        let wishes = Arc::clone(&machine.wishes);
+        hook::set(Point::WaitsForChanges, move || {
+            *for_hook.borrow_mut() = Some(for_act.change_device(7, Wanted::Remove, boot).unwrap());
+            thread::spawn(move || {
+                thread::sleep(WATCH);
+                io.complete();
+                let ChangeEnd::Removed(device) = result.recv_timeout(TIMEOUT).unwrap() else {
+                    panic!("it was not removed");
+                };
+                thread::sleep(WATCH);
+                wishes.must_not_stop.store(false, SeqCst);
+                drop(device);
+            });
+        });
+        let saved = machine.save().unwrap();
+        machine.check_files(&saved, &[7]);
+        let other = other.take().unwrap();
+        assert!(matches!(other.try_recv(), Err(TryRecvError::Empty)));
+        handle.resume(TIMEOUT).unwrap();
+        check_made(other, false);
+        machine.check(&[]);
+        for port in PORTS {
+            machine.change(port, true);
+        }
+        machine.check(&PORTS);
+    }
+    machine.end();
+}
+
+/// If the I/O does not end in time, the save fails and names the port, and the VM goes on. Somebody can
+/// also cancel it, reset the VM or end it.
+#[test]
+fn a_save_that_waits_for_a_change_ends_as_usual() {
+    for way in [Way::Fails, Way::IsCanceled, Way::IsReset, Way::Ends] {
+        let machine = TestMachine::new();
+        let handle = machine.handle().clone();
+        let (result, io) = begin_removal(&machine, 6);
+        let (for_act, is_canceled) = (handle.clone(), Rc::new(Cell::new(false)));
+        let canceled = Rc::clone(&is_canceled);
+        hook::set(Point::WaitsForChanges, move || match way {
+            Way::IsCanceled => canceled.set(true),
+            Way::IsReset => _ = for_act.reset().unwrap(),
+            Way::Ends => assert!(for_act.end()),
+            _ => {}
+        });
+        let timeout = match way {
+            Way::Fails => Duration::from_secs(3),
+            _ => TIMEOUT,
+        };
+        let files = machine.files.borrow();
+        let error = handle
+            .save(&files, timeout, &|| is_canceled.get())
+            .unwrap_err();
+        let is_expected = match (way, &error) {
+            (Way::Fails, SaveError::Devices(NotStopped::Unfinished(devices))) => {
+                devices.len() == 1 && devices[0].slot == PciSlot::behind_port(6, 0)
+            }
+            (Way::IsCanceled, SaveError::Canceled) | (Way::IsReset, SaveError::Reset) => true,
+            (Way::Ends, SaveError::Operation(OperationError::Ended)) => true,
+            _ => false,
+        };
+        assert!(is_expected, "{way:?}: {error:?}");
+        if way == Way::Fails || way == Way::IsCanceled {
+            // The other devices were not even stopped.
+            machine.guest.assert_works();
+            assert_eq!(machine.devices(), [7]);
+            // Another device goes on although this one does not.
+            machine.change(7, false);
+            machine.change(7, true);
+            let refused = handle.change_device(6, machine.walker(6), machine.boot());
+            assert!(matches!(
+                refused,
+                Err((OperationError::Busy, Wanted::Add(_)))
+            ));
+            // Its device writes to RAM, although nobody can see it.
+            drop(refused);
+            io.complete();
+            check_made(result, false);
+            machine.check(&[7]);
+            machine.change(6, true);
+            machine.check(&PORTS);
+            machine.end();
+            continue;
+        }
+        // The next VM waits for the I/O, and the machine does not forget the device.
+        let end = result.recv_timeout(TIMEOUT).unwrap();
+        let ChangeEnd::Removed(device) = end else {
+            panic!("{end:?}");
+        };
+        assert!(device.vm_has_ended);
+        if way == Way::Ends {
+            io.complete();
+            drop(device);
+            machine.guest.wait_for_end();
+            machine.check_mistakes();
+            continue;
+        }
+        thread::sleep(Duration::from_millis(100));
+        let state = handle.status();
+        assert!(!state.has_started || state.vcpus.is_empty(), "{state:?}");
+        io.complete();
+        machine.guest.assert_works();
+        // As long as something of the device is left, its port is in use, and nobody can save the VM.
+        let refused = handle.change_device(6, Wanted::Remove, machine.boot());
+        assert!(matches!(refused, Err((OperationError::Busy, _))));
+        let error = handle.save(&machine.files.borrow(), Duration::from_secs(3), &never);
+        assert!(
+            matches!(error, Err(SaveError::Devices(NotStopped::Unfinished(_)))),
+            "{error:?}"
+        );
+        drop(device);
+        machine.check(&PORTS);
+        machine.end();
+    }
+}
+
+/// A device that is gone does not look like the end of the VM: only the save fails. Nobody can cause
+/// that as long as the changes wait for the stop.
+#[test]
+fn a_device_that_vanishes_during_a_stop_is_not_the_end_of_the_vm() {
+    let machine = TestMachine::new();
+    machine.wishes.vanishes.store(true, SeqCst);
+    let error = machine.save().unwrap_err();
+    let slot = PciSlot::behind_port(6, 0);
+    let is_expected = matches!(&error, SaveError::Devices(NotStopped::Lost(s)) if *s == slot);
+    assert!(is_expected, "{error:?}");
+    assert!(error.to_string().contains(&slot.to_string()));
+    machine.check(&PORTS);
+    machine.wishes.vanishes.store(false, SeqCst);
+    let saved = machine.save().unwrap();
+    machine.check_files(&saved, &PORTS);
+    machine.handle().resume(TIMEOUT).unwrap();
+    machine.check(&PORTS);
+    machine.end();
+}
+
+#[test]
+fn a_change_that_waits_can_be_taken_back() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    assert!(!handle.cancel_device_change(6));
+    handle.pause(TIMEOUT).unwrap();
+    let results = PORTS.map(|port| machine.request(port, false));
+    let refused = handle.change_device(6, Wanted::Remove, machine.boot());
+    assert!(matches!(
+        refused,
+        Err((OperationError::Busy, Wanted::Remove))
+    ));
+    assert!(handle.cancel_device_change(6));
+    assert!(!handle.cancel_device_change(6));
+    let [canceled, other] = results;
+    check_given_back(&canceled, false, NotMade::Canceled);
+    handle.resume(TIMEOUT).unwrap();
+    check_made(other, false);
+    machine.check(&[6]);
+    // It is too late for one that has begun.
+    let (result, io) = begin_removal(&machine, 6);
+    assert!(!handle.cancel_device_change(6));
+    io.complete();
+    check_made(result, false);
+    machine.check(&[]);
+    machine.end();
+}
+
+/// A change can only be about a VM that is there.
+#[test]
+fn a_change_needs_a_vm() {
+    let choice = super::pause::Choice::new(false);
+    let (machine, _ram, _events) =
+        busy_machine_with(&choice, |_| Arc::new(super::pause::Function::new()));
+    let refused = machine.handle().change_device(6, Wanted::Remove, 0);
+    let expected = OperationError::NotAllowed(VmState::NotStarted);
+    assert!(matches!(refused, Err((e, Wanted::Remove)) if e == expected));
+
+    let machine = TestMachine::new();
+    for (port, is_add, expected) in [
+        (5, false, NotChanged::NoPort),
+        (5, true, NotChanged::NoPort),
+        (9, true, NotChanged::NoPort),
+        (200, true, NotChanged::NoPort),
+        (6, true, NotChanged::InUse),
+    ] {
+        let result = machine.request(port, is_add);
+        check_given_back(&result, is_add, NotMade::Refused(expected));
+    }
+    machine.change(6, false);
+    let result = machine.request(6, false);
+    check_given_back(&result, false, NotMade::Refused(NotChanged::Empty));
+    machine.check(&[7]);
+    machine.end();
+}
+
+/// A device uses the RAM of the VM that it was made for.
+#[test]
+fn a_device_never_gets_into_the_next_vm() {
+    let machine = TestMachine::new();
+    machine.change(6, false);
+    let (old, wanted) = (machine.boot(), machine.walker(6));
+    machine.handle().reset().unwrap();
+    wait_until("the next VM runs", || machine.boot() != old);
+    machine.check(&PORTS);
+    machine.change(6, false);
+    let result = machine.handle().change_device(6, wanted, old).unwrap();
+    check_given_back(&result, true, NotMade::Reset);
+    machine.check(&[7]);
+    machine.end();
+}
+
+/// All of it at the same time and in a random order, while others read the registers of the devices.
+#[test]
+fn random_changes_stops_and_resets() {
+    let number = |name: &str, default: u64| {
+        let value = std::env::var(name).ok();
+        value.map_or(default, |value| value.parse().unwrap())
+    };
+    let rounds = number("TIVISOR_CHANGE_ROUNDS", 3);
+    let steps = number("TIVISOR_CHANGE_STEPS", 60);
+    let first = number("TIVISOR_CHANGE_SEED", 1);
+    for seed in first..first + rounds {
+        println!("seed {seed}");
+        random_round(seed, steps);
+    }
+}
+
+/// Runs until the flag says that the round is over.
+type ThreadOfTest = Box<dyn FnOnce(&View, &AtomicBool) + Send>;
+
+fn random_round(seed: u64, steps: u64) {
+    let machine = TestMachine::new();
+    *machine.wishes.delays_io.lock().unwrap() = Some(Random(!seed));
+    let is_over = Arc::new(AtomicBool::new(false));
+    // Whoever fails must not leave the others alone forever.
+    let (sender, ended) = std::sync::mpsc::channel();
+    let begin = |f: ThreadOfTest| {
+        let (machine, is_over, sender) =
+            (machine.view.clone(), Arc::clone(&is_over), sender.clone());
+        thread::spawn(move || {
+            f(&machine, &is_over);
+            sender.send(()).unwrap();
+        });
+    };
+    for port in PORTS {
+        begin(Box::new(move |machine, is_over| {
+            change_randomly(machine, port, seed, is_over);
+        }));
+    }
+    // As vCPUs do it.
+    begin(Box::new(|machine, is_over| {
+        while !is_over.load(SeqCst) {
+            read_registers(machine);
+        }
+    }));
+    let mut random = Random(seed);
+    let handle = machine.handle();
+    for step in 0..steps {
+        let what = random.within(0..8);
+        let timeout = match random.one_in(4) {
+            true => Duration::from_micros(random.within(0..20_000)),
+            false => TIMEOUT,
+        };
+        println!("step {step}: {what}, {timeout:?}");
+        // Each can fail, because of the short time or because of the others.
+        match what {
+            0 | 1 => drop(handle.pause(timeout)),
+            2 | 3 => {
+                let files = &machine.files;
+                // Nobody changes the devices of a saved VM.
+                if let Ok(saved) = handle.save(&files.borrow(), timeout, &never) {
+                    let devices = machine.devices();
+                    machine.check_files(&saved, &devices);
+                    assert_eq!(machine.devices(), devices);
+                }
+            }
+            4..=6 => drop(handle.resume(timeout)),
+            _ => {
+                if random.one_in(3) {
+                    drop(handle.reset());
+                }
+            }
+        }
+        thread::sleep(Duration::from_micros(random.within(0..3000)));
+        machine.check_mistakes();
+    }
+    is_over.store(true, SeqCst);
+    // Whatever waits can go on now.
+    wait_until("the VM runs", || {
+        let _ = handle.resume(TIMEOUT);
+        handle.state() == VmState::Running
+    });
+    for _ in 0..3 {
+        ended.recv_timeout(TIMEOUT).expect("a thread has not ended");
+    }
+    // The last step can be a reset that is not done yet.
+    machine.guest.assert_works();
+    let devices = machine.devices();
+    machine.check(&devices);
+    let saved = machine.save().unwrap();
+    machine.check_files(&saved, &devices);
+    handle.resume(TIMEOUT).unwrap();
+    machine.check(&devices);
+    machine.end();
+}
+
+fn change_randomly(machine: &View, port: u8, seed: u64, is_over: &AtomicBool) {
+    let mut random = Random(seed << 8 | u64::from(port));
+    let mut ends = BTreeMap::<&str, u32>::new();
+    while !is_over.load(SeqCst) {
+        let is_add = random.one_in(2);
+        // If the VM is reset after this, it does not get the device.
+        let boot = machine.boot();
+        let wanted = match is_add {
+            true => {
+                let Some(memory) = machine.ram.lock().unwrap().upgrade() else {
+                    continue;
+                };
+                Wanted::Add(vec![Walker::new(&memory, port, &machine.wishes)])
+            }
+            false => Wanted::Remove,
+        };
+        let Ok(result) = machine.handle().change_device(port, wanted, boot) else {
+            *ends.entry("refused at once").or_default() += 1;
+            thread::sleep(Duration::from_micros(200));
+            continue;
+        };
+        if random.one_in(5) {
+            machine.handle().cancel_device_change(port);
+        }
+        let end = match result.recv_timeout(TIMEOUT).expect("the change has no end") {
+            ChangeEnd::Added => "added",
+            ChangeEnd::Removed(device) => {
+                thread::sleep(Duration::from_micros(random.within(0..500)));
+                drop(device);
+                "removed"
+            }
+            ChangeEnd::NotMade(NotMade::Refused(NotChanged::Stopped), _) => {
+                panic!("a change has begun while the devices were stopped")
+            }
+            ChangeEnd::NotMade(NotMade::Refused(_), _) => "refused",
+            ChangeEnd::NotMade(NotMade::Canceled, _) => "canceled",
+            ChangeEnd::NotMade(NotMade::Reset, _) => "reset",
+            ChangeEnd::NotMade(reason, _) => panic!("{reason:?}"),
+        };
+        *ends.entry(end).or_default() += 1;
+        thread::sleep(Duration::from_micros(random.within(0..500)));
+    }
+    println!("port {port}: {ends:?}");
+}
+
+/// Reads the IDs behind both ports, which are those of the device there or ones.
+fn read_registers(machine: &View) {
+    let source = match &machine.handle().0.lock().phase {
+        Phase::Running { source, .. } => source.devices.clone(),
+        _ => return,
+    };
+    let Ok(Some(root)) = source.root() else {
+        return;
+    };
+    let registers = Mmconfig(root);
+    for (bus, port) in (1..).zip(PORTS) {
+        let mut data = [0xff; 4];
+        assert_eq!(registers.read(bus << 20, &mut data), None);
+        let id = u32::from_le_bytes(data);
+        assert!(id == !0 || id == u32::from(port) << 16 | 0x1234, "{id:#x}");
+        // It does nothing, but looks at everything that a write needs.
+        let _ = registers.write(bus << 20 | 0x3c, &[0]);
+    }
+}

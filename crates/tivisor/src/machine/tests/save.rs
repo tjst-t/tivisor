@@ -11,8 +11,8 @@ use std::sync::{OnceLock, Weak};
 
 use super::hook::{self, Point};
 use super::pause::{
-    Choice, Function, Ram, assert_requested, busy_config, busy_machine_with, counters, image_with,
-    run, wait_for_progress, wait_until,
+    Choice, Function, Ram, assert_requested, busy_config, counters, image_with, run,
+    wait_for_progress, wait_until,
 };
 use super::*;
 use crate::blockers::{Code, IO_LIMIT};
@@ -33,11 +33,11 @@ use crate::smbios::{SerialNumber, Uuid};
 use crate::vcpu_state::StateError;
 
 /// Limit for everything that must finish.
-const TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 /// Where the device writes a number that grows as long as it works.
 const WRITES: u64 = 0xc000;
 /// All steps, in their order.
-const STEPS: [Point; 6] = [
+pub(super) const STEPS: [Point; 6] = [
     Point::VcpusPaused,
     Point::ClocksRead,
     Point::DevicesStopped,
@@ -187,13 +187,13 @@ impl Saveable for Scribe {
 }
 
 /// The files of a save, which are only in memory.
-struct Files {
-    state: File,
-    ram: File,
+pub(super) struct Files {
+    pub(super) state: File,
+    pub(super) ram: File,
 }
 
 impl Files {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let create = || {
             // SAFETY: the name is a valid string, and the result is a new descriptor.
             unsafe {
@@ -208,7 +208,7 @@ impl Files {
         }
     }
 
-    fn borrow(&self) -> SaveFiles<'_> {
+    pub(super) fn borrow(&self) -> SaveFiles<'_> {
         SaveFiles {
             state: &self.state,
             ram: &self.ram,
@@ -216,7 +216,7 @@ impl Files {
     }
 
     /// Checks that a new VM takes the state and the RAM. Returns both.
-    fn check(&self, saved: &Saved) -> (SavedState, GuestMemory) {
+    pub(super) fn check(&self, saved: &Saved) -> (SavedState, GuestMemory) {
         let mut file = &self.state;
         file.rewind().unwrap();
         let state = SavedState::read_from(file).unwrap();
@@ -244,7 +244,7 @@ impl Files {
     }
 }
 
-fn never() -> bool {
+pub(super) fn never() -> bool {
     false
 }
 
@@ -259,11 +259,11 @@ fn all_bytes(ram: &GuestMemory) -> Vec<u8> {
 }
 
 /// A machine with a guest that runs on all vCPUs, and a device that writes to RAM.
-struct Guest {
-    handle: MachineHandle,
+pub(super) struct Guest {
+    pub(super) handle: MachineHandle,
     choice: Arc<Choice>,
     wishes: Arc<Wishes>,
-    ram: Ram,
+    pub(super) ram: Ram,
     events: Receiver<Event>,
     result: Receiver<Result<End, MachineError>>,
 }
@@ -293,8 +293,23 @@ impl Guest {
         guest
     }
 
+    /// Its VMs have more devices.
+    pub(super) fn with_config(change: impl FnOnce(&mut Config)) -> Self {
+        let guest = Self::start_with(change, |_| {}, run);
+        guest.assert_works();
+        guest
+    }
+
     /// Its vCPUs may be paused from the beginning.
     fn start(
+        change: impl FnOnce(&mut Machine),
+        run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
+    ) -> Self {
+        Self::start_with(|_| {}, change, run)
+    }
+
+    fn start_with(
+        change_config: impl FnOnce(&mut Config),
         change: impl FnOnce(&mut Machine),
         run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
     ) -> Self {
@@ -302,7 +317,9 @@ impl Guest {
         let for_devices = Arc::clone(&wishes);
         let create = move |vm: &Vm| Scribe::new(vm, &for_devices) as _;
         let choice = Choice::new(false);
-        let (mut machine, ram, events) = busy_machine_with(&choice, create);
+        let (mut config, ram, events) = busy_config(&choice, create);
+        change_config(&mut config);
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
         machine.plan.identity = identity();
         change(&mut machine);
         let _ = wishes.machine.set(machine.handle());
@@ -318,7 +335,7 @@ impl Guest {
         guest
     }
 
-    fn memory(&self) -> Arc<GuestMemory> {
+    pub(super) fn memory(&self) -> Arc<GuestMemory> {
         self.ram.lock().unwrap().upgrade().expect("there is a VM")
     }
 
@@ -330,7 +347,7 @@ impl Guest {
     }
 
     /// The vCPUs run, and the device writes.
-    fn assert_works(&self) {
+    pub(super) fn assert_works(&self) {
         // Between two VMs, the RAM changes too, although no guest runs.
         wait_until("the VM is complete", || {
             // Not the last one after a reset.
@@ -357,7 +374,7 @@ impl Guest {
         assert!(all_bytes(&self.memory()) == before);
     }
 
-    fn save(&self, files: &Files) -> Result<Saved, SaveError> {
+    pub(super) fn save(&self, files: &Files) -> Result<Saved, SaveError> {
         self.handle.save(&files.borrow(), TIMEOUT, &never)
     }
 
@@ -424,8 +441,13 @@ impl Guest {
         paused
     }
 
-    fn end(self) {
+    pub(super) fn end(self) {
         assert!(self.handle.end());
+        self.wait_for_end();
+    }
+
+    /// Somebody has asked for the end.
+    pub(super) fn wait_for_end(&self) {
         assert_requested(&self.result);
     }
 }
