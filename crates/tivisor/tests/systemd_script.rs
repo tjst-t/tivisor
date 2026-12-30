@@ -124,6 +124,9 @@ start() {
     not-renamed) set_unit "$unit" failed exit-code 0 ;;
     *) set_unit "$unit" failed exit-code "$result" ;;
     esac
+    # For systemd, it has ended.
+    [ ! -e hangs ] || { rm hangs; mkdir -p cgroup/vm1; echo "populated 1" >cgroup/vm1/cgroup.events
+        echo /vm1 >"units/$unit.ControlGroup"; }
 }
 
 case $name in
@@ -257,6 +260,8 @@ date) if [ -e now ]; then cat now; else /usr/bin/date "$@"; fi ;;
 sleep)
     echo sleep >>sleeps
     rm -f now
+    # The last process ends, and with it the group.
+    [ ! -e ends-soon ] || rm -rf cgroup/vm1 ends-soon units/*.ControlGroup
     /usr/bin/sleep 0.01
     ;;
 chown | journalctl)
@@ -293,7 +298,7 @@ impl Host {
     fn without_vm() -> Self {
         let host = Self(Directory::new_in(&std::env::temp_dir()));
         let root = host.0.0.to_str().unwrap();
-        for directory in ["bin", "etc", "units"] {
+        for directory in ["bin", "etc", "units", "cgroup"] {
             fs::create_dir(host.path(directory)).unwrap();
         }
         for (file, text) in [
@@ -302,6 +307,7 @@ impl Host {
             ("disk", "0"),
             ("start", "runs"),
             ("save", "0"),
+            ("cgroup/cgroup.controllers", ""),
         ] {
             fs::write(host.path(file), text).unwrap();
         }
@@ -310,6 +316,10 @@ impl Host {
             ("vms=/var/lib/tivisor\n", format!("vms={root}/vms\n")),
             ("runs=/run/tivisor\n", format!("runs={root}/run\n")),
             ("locks=/run/tivisor-vm\n", format!("locks={root}/locks\n")),
+            (
+                "cgroups=/sys/fs/cgroup\n",
+                format!("cgroups={root}/cgroup\n"),
+            ),
             ("units=/etc/systemd/system\n", format!("units={root}/etc\n")),
             (
                 "tivisor=/usr/local/bin/tivisor\n",
@@ -1614,6 +1624,118 @@ impl Host {
             .status()
             .unwrap();
     }
+}
+
+const LEFT: &str = "it still has a process, which can write to the disks";
+const NO_EVENTS: &str = "did not tell whether";
+
+/// `failed` and `inactive` do not mean that nobody uses the disk any more.
+#[test]
+fn a_process_that_is_left() {
+    let commands = ["save", "continue", "start-from-disk", "remove"];
+    let units = ["tivisor@vm1", "tivisor-restore@vm1"];
+    for (unit, state, command) in units
+        .into_iter()
+        .flat_map(|unit| ["failed", "inactive"].map(|state| (unit, state)))
+        .flat_map(|(unit, state)| commands.map(|command| (unit, state, command)))
+    {
+        for restored in [false, true] {
+            let what = format!("{unit} {state} {command} {restored}");
+            let host = Host::new();
+            host.start_vm();
+            host.check("save", 0, "");
+            if restored {
+                // The guest has not run, but this is still no reason to go on.
+                host.set("start", "1");
+                host.start_restore_by_hand();
+                host.set("start", "runs");
+            } else {
+                host.set(&format!("units/{unit}.ActiveState"), state);
+            }
+            host.set(&format!("units/{unit}.ControlGroup"), "/system.slice/a");
+            let refuses = |text: &str| {
+                let before = host.all();
+                host.check(command, 1, text);
+                assert_eq!(host.all(), before, "{what}");
+                assert!(!host.claims_a_rollback(), "{what}");
+            };
+            let group = "cgroup/system.slice/a";
+            fs::create_dir_all(host.path(group)).unwrap();
+            // Nobody knows it.
+            refuses(NO_EVENTS);
+            let events = format!("{group}/cgroup.events");
+            host.set(&events, "");
+            refuses(NO_EVENTS);
+            host.set(&events, "populated 1\nfrozen 0\n");
+            let text = format!("nothing was changed: {unit} has ended for systemd, but {LEFT}");
+            refuses(&text);
+            // Without cgroup v2, a missing group proves nothing.
+            fs::remove_dir_all(host.path(group)).unwrap();
+            fs::remove_file(host.path("cgroup/cgroup.controllers")).unwrap();
+            refuses(NO_EVENTS);
+
+            host.set("cgroup/cgroup.controllers", "");
+            if state == "inactive" {
+                fs::create_dir(host.path(group)).unwrap();
+                host.set(&events, "populated 0\nfrozen 0\n");
+            }
+            // Only `restored` is there, and then there is nothing that is saved already.
+            let code = i32::from(restored && command == "save");
+            host.check(command, code, "");
+            assert!(!host.is_corrupted(), "{what}");
+        }
+    }
+}
+
+/// The last process of a service can need a moment more than the service.
+#[test]
+fn a_process_that_ends_soon() {
+    for command in ["save", "continue", "start-from-disk", "remove"] {
+        let host = Host::new();
+        host.start_vm();
+        host.check("save", 0, "");
+        host.set("units/tivisor@vm1.ControlGroup", "/vm1");
+        fs::create_dir(host.path("cgroup/vm1")).unwrap();
+        host.set("cgroup/vm1/cgroup.events", "populated 1\n");
+        host.set("ends-soon", "");
+        host.check(command, 0, "");
+        assert!(!host.path("ends-soon").exists(), "{command}");
+    }
+}
+
+/// The process of the VM hangs only when the command has done its part.
+#[test]
+fn a_process_that_hangs_at_the_end() {
+    let host = Host::new();
+    host.start_vm();
+    // As long as the service is active, this is normal.
+    host.set("units/tivisor@vm1.ControlGroup", "/vm1");
+    fs::create_dir(host.path("cgroup/vm1")).unwrap();
+    host.set("cgroup/vm1/cgroup.events", "populated 1\n");
+    host.check("start-from-disk", 0, "runs already");
+    host.check(
+        "save",
+        1,
+        "the VM is saved, but tivisor@vm1 still has a process",
+    );
+    assert_eq!(host.places(), ["saved"]);
+    host.set("cgroup/vm1/cgroup.events", "populated 0\n");
+    host.check("save", 0, "is saved already");
+
+    // It is not certain that nobody uses `restored` any more.
+    host.set("start", "1");
+    host.set("hangs", "");
+    let done = host.run(&["continue", "vm1"]);
+    assert_eq!(done.code, Some(1), "{}", done.text);
+    assert!(done.text.contains(LEFT), "{}", done.text);
+    assert!(!done.text.contains("start-from-disk"), "{}", done.text);
+    assert_eq!(host.places(), ["restored"]);
+    host.set("start", "runs");
+    host.check("continue", 1, LEFT);
+    assert_eq!(host.places(), ["restored"]);
+    fs::remove_dir_all(host.path("cgroup/vm1")).unwrap();
+    host.check("continue", 0, "the saved VM is back");
+    assert!(!host.is_corrupted());
 }
 
 /// Finding 5 of #283, and other states in which nobody can use the VM.

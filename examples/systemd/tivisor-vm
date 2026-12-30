@@ -17,6 +17,7 @@ umask 022
 vms=/var/lib/tivisor
 runs=/run/tivisor
 locks=/run/tivisor-vm
+cgroups=/sys/fs/cgroup
 units=/etc/systemd/system
 tivisor=/usr/local/bin/tivisor
 template=/usr/local/share/tivisor/vm.conf
@@ -114,9 +115,52 @@ show_journal() {
         "INVOCATION_ID=$1" + "_SYSTEMD_INVOCATION_ID=$1" || true
 }
 
+# Sets `left` to a service that has a process, or to nothing. `failed` and `inactive` do not mean that
+# there is none: a process that hangs in the kernel, for example because of the storage, stays after
+# that, and can still write to the disks.
+look_for_processes() {
+    left=
+    for one in "$normal" "$restore"; do
+        show "$one" ControlGroup
+        # systemd forgets the group when its last process has ended.
+        [ -n "$value" ] || continue
+        events=$(cat "$cgroups$value/cgroup.events" 2>/dev/null) || events=
+        case $events in
+        *"populated 0"*) ;;
+        *"populated 1"*) left=$one ;;
+        *)
+            # The group can be gone since then. Only cgroup v2 has the first file.
+            { [ -e "$cgroups/cgroup.controllers" ] && [ ! -e "$cgroups$value" ]; } ||
+                fail "$cgroups$value/cgroup.events did not tell whether $one still has a process. Correct the reason, and run the same command again"
+            ;;
+        esac
+    done
+}
+
+# The same after the end of a service, when the last process can need a moment more.
+wait_for_processes() {
+    seconds=0
+    look_for_processes
+    while [ -n "$left" ] && [ "$seconds" -lt 10 ]; do
+        sleep 1
+        seconds=$((seconds + 1))
+        look_for_processes
+    done
+    about_left="$left has ended for systemd, but it still has a process, which can write to the disks of the VM. So do not use them anywhere else. \"If a process is left\" in docs/systemd.md tells how to go on"
+}
+
+# Before a command changes something: nobody may use the files of the VM as if it had ended.
+refuse_left() {
+    ! is_active "$normal" && ! is_active "$restore" || return 0
+    wait_for_processes
+    [ -z "$left" ] || fail "nothing was changed: $about_left"
+}
+
 # Whether nothing of the VM is left, so that nobody uses its files.
 has_ended() {
-    ! is_active "$normal" && ! is_active "$restore" && [ ! -e "$run" ]
+    ! is_active "$normal" && ! is_active "$restore" && [ ! -e "$run" ] || return 1
+    look_for_processes
+    [ -z "$left" ]
 }
 
 # Sets `vm` to `running` or `paused` if the VM is usable, to `failed`, or to `unknown`. The last one
@@ -217,6 +261,7 @@ save() {
     lock
     enter
     look_for_record
+    refuse_left
     if [ -e saved/state ] && has_ended; then
         say "the VM $name is saved already, and its service has ended"
         tell_missing_record
@@ -244,7 +289,10 @@ save() {
     trap - HUP INT TERM PIPE
     seconds=0
     until has_ended; do
-        [ "$seconds" -lt 120 ] || fail "the VM is saved, but its service has not ended yet"
+        if [ "$seconds" -ge 120 ]; then
+            [ -z "$left" ] || is_active "$left" || fail "the VM is saved, but $left still has a process. \"If a process is left\" in docs/systemd.md tells how to go on"
+            fail "the VM is saved, but its service has not ended yet"
+        fi
         sleep 1
         seconds=$((seconds + 1))
     done
@@ -318,6 +366,7 @@ continue_vm() {
             esac
             wait_more
         elif [ $has_started = no ]; then
+            refuse_left
             start_restore
             has_started=yes
         else
@@ -328,7 +377,10 @@ continue_vm() {
     show "$restore" InvocationID
     id=$value
     result="the guest has perhaps run already. But $give_up"
-    if has_not_run; then
+    wait_for_processes
+    if [ -n "$left" ]; then
+        result=$about_left
+    elif has_not_run; then
         # Now, because systemd forgets the result when the host restarts.
         ! exists restored || rename restored saved
         sync .
@@ -370,6 +422,7 @@ start_from_disk() {
     lock
     enter
     look_for_record
+    refuse_left
     is_up || has_ended ||
         fail "the VM starts or ends just now, or has failed, so nothing was changed. Try it again later, or after: sudo systemctl stop $normal $restore"
     # First, because the saved VM must stay as it is if this fails.
@@ -416,6 +469,7 @@ resume() {
 remove() {
     lock
     [ -d "$files" ] || fail "there is no directory $files, so nothing was changed"
+    refuse_left
     has_ended || fail "the VM $name still runs, so nothing was changed"
     new=$vms/removed-$name-$(date +%Y%m%d-%H%M%S)
     while exists "$new"; do
@@ -469,6 +523,7 @@ files=$vms/$name
 run=$runs/$name
 normal=tivisor@$name
 restore=tivisor-restore@$name
+left=
 
 case $command in
 create) create "$1" ;;

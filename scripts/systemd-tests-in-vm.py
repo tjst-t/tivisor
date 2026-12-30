@@ -603,6 +603,7 @@ FROM_DISK = "tivisor-vm start-from-disk"
 RETRY = "--retry-disks"
 UDEV = "udevadm trigger"
 KEEP_OLD = "sudo mkdir -m 755 $old.part"
+LEFT = "systemctl show -P ControlGroup"
 OLD_BACK = "sudo install -m 755 $old/tivisor "
 
 # The blocks that documented() has returned.
@@ -1847,6 +1848,74 @@ def links():
     check("every block of commands was used, except for the build and the console", not never, *never)
 
 
+def process_left():
+    """systemd gives up waiting for the process, as for one that hangs in the kernel."""
+    say("== a service that has failed while a process is left")
+    delete_old(small)
+    small.add("zz-left.conf", "[Service]\nSendSIGKILL=no\nTimeoutStopSec=1\n")
+
+    def leave(unit):
+        """The control group, whose process does nothing until it is killed."""
+        group = small.group(unit)
+        must("systemctl", "stop", unit)
+        pids = (group / "cgroup.procs").read_text().split()
+        for pid in pids:
+            os.kill(int(pid), signal.SIGSTOP)
+        check(f"{unit} has failed, and a process is left", state(unit) == "failed" and len(pids) == 1
+              and "populated 1" in (group / "cgroup.events").read_text()
+              and not Path(small.api).exists(), small.why())
+        code, text = follow(small, LEFT)
+        check("the documented command shows it", code == 0
+              and text.split() == [str(group).removeprefix("/sys/fs/cgroup")], text)
+        return group
+
+    def refused(what, unit):
+        before = places(small)
+        for words in (SAVE, CONTINUE, FROM_DISK, REMOVE):
+            code, text = follow(small, words)
+            check(f"{what}: {words}", code == 1 and f"nothing was changed: {unit.split('.')[0]} has" in text
+                  and "still has a process" in text and places(small) == before and small.settings.exists()
+                  and run("id", small.user).returncode == 0, text, places(small))
+
+    def end(group, unit):
+        for pid in (group / "cgroup.procs").read_text().split():
+            os.kill(int(pid), signal.SIGKILL)
+        check("the group disappears with its process", wait(lambda: not group.exists(), 10)
+              and not show(unit, "ControlGroup"))
+        code, text = follow(small, LEFT)
+        check("the documented command shows nothing", code == 0 and not text.strip(), text)
+
+    code, text = follow(small, FROM_DISK)
+    check("the VM starts", code == 0, text)
+    group = leave(small.unit)
+    refused("failed", small.unit)
+    must("systemctl", "daemon-reload")
+    must("systemctl", "daemon-reexec")
+    refused("after a restart of systemd", small.unit)
+    must("systemctl", "reset-failed", small.unit)
+    check("it is inactive", state(small.unit) == "inactive")
+    refused("inactive", small.unit)
+    end(group, small.unit)
+
+    code, text = follow(small, FROM_DISK)
+    check("then the VM starts again", code == 0, text)
+    code, text = follow(small, SAVE)
+    check("it is saved", code == 0 and places(small) == ["saved"], text)
+    code, text = follow(small, CONTINUE)
+    check("it continues", code == 0, text)
+    group = leave(small.restore)
+    # The data of this start must not get its old name.
+    [old] = small.directory.glob("old-*")
+    old.rename(small.directory / "restored")
+    refused("the other service", small.restore)
+    end(group, small.restore)
+    code, text = follow(small, FROM_DISK)
+    check("the VM starts from its disk", code == 0, text)
+    small.remove("zz-left.conf")
+    must("systemctl", "stop", small.unit)
+    delete_old(small)
+
+
 def wrong_place():
     say("== this script on another machine")
     before = (STATE / "phase").read_text()
@@ -1862,7 +1931,7 @@ def wrong_place():
 PHASES = [
     [install, restrictions, normal, limits, save_and_leave, new_machine_id],
     [restore_fails],
-    [ownership, no_space, restore, guide, others, links, wrong_place],
+    [ownership, no_space, restore, process_left, guide, others, links, wrong_place],
 ]
 
 

@@ -115,6 +115,16 @@ This names both services, because a [restored](#save-and-restore) VM runs in the
 - A VM that ends because of a signal (exit codes 130 and 143) is not a failure of the service. All other exit codes except for 0 are, and `systemctl is-failed tivisor@vm1` tells it.
 - **The VM never starts again by itself,** except with the host if it is enabled. A restart by the guest stays in the same process. If you change `Restart=` in `tivisor@.service`, a guest that turns its power off must stay off, so do not use `Restart=always`.
 
+### If a process is left
+
+**`failed` or `inactive` does not mean that nothing uses the disks any more.** If the storage of the host does not respond, a process can hang in the kernel, and systemd gives up waiting for it. It can still write to the disks later. `tivisor-vm` changes nothing then, and says so. Before you use the disks of a VM anywhere else, for example on another host, check it yourself:
+
+```sh
+systemctl show -P ControlGroup tivisor@vm1 tivisor-restore@vm1
+```
+
+If this succeeds and only prints empty lines, no process is left. If it prints a path, the VM still runs, or a process of it is left. Correct the problem of the storage: the process then ends, and the path disappears. **If that does not help, or if you cannot run the command, turn the old host off before you use the disks anywhere else.** That another host starts the VM without an error proves nothing.
+
 ## Save and restore
 
 This saves the VM into the directory `/var/lib/tivisor/vm1/saved`, ends it, and waits for that. **While `saved` exists, `tivisor@vm1` refuses to start,** also with the host: it would change the disk, and the saved VM would not match it any more. Do not change the disk yourself either, for example by mounting it, and do not change the disks in `vm.conf`.
@@ -408,6 +418,7 @@ LogNamespace=tivisor-%i
 - start, reset, stop, a killed process, too little memory, the limits for CPU time and threads, and five saves with all of the RAM in use
 - a saved VM when the host restarts, a crash of the host at the start of a restore, failed restores, and a restored VM that is killed
 - `tivisor-vm` twice, at once, killed, or at the wrong time: for example, to continue a VM that runs, whose restore has failed, or that was saved again while the old data was still there
+- a service that has failed while a process of its VM is left
 - links instead of the saved data, and `/var/lib/tivisor` on a file system that is not mounted later
 - an ownership record: save, continue, a second restore of the same data, a start after a crash of the host, a saved VM that is given up, and one that continues without the record, because this could not be written or the host has got another machine ID, with a copy of the disk before
 - a VM that waits because the file system of its disk is full
