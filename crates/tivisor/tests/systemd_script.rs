@@ -397,6 +397,13 @@ impl Host {
             .into()
     }
 
+    /// The script waits a second so many times, which takes less here.
+    fn wait_for_sleeps(&self, count: usize) {
+        let all = || self.get("sleeps").lines().count();
+        let before = all();
+        self.wait(|| all() >= before + count);
+    }
+
     /// In a process group of its own, which includes everything that it starts.
     fn spawn(&self, arguments: &[&str]) -> Child {
         Command::new("sh")
@@ -545,7 +552,8 @@ impl Host {
         let _ = fs::remove_file(self.path("vm"));
         let _ = fs::remove_dir_all(self.path("run/vm1"));
         for unit in ["tivisor@vm1", "tivisor-restore@vm1"] {
-            if self.get(&format!("units/{unit}.ActiveState")) == "active" {
+            let state = self.get(&format!("units/{unit}.ActiveState"));
+            if state == "active" || state == "deactivating" {
                 self.set(&format!("units/{unit}.ActiveState"), "failed");
                 self.set(&format!("units/{unit}.Result"), "signal");
             }
@@ -1785,6 +1793,60 @@ fn a_service_that_does_not_end_after_a_save() {
     }
 }
 
+/// It can take minutes until the guest has turned its power off (#400).
+#[test]
+fn a_wait_for_the_end_is_not_one_for_the_start() {
+    const START: &str = "the VM has not started yet, so this still waits for it\n";
+    const END: &str = "the VM is ending, so this waits for its end\n";
+    let wait = |host: &Host, change: &dyn Fn(&Host)| {
+        let child = host.spawn(&["continue", "vm1"]);
+        host.wait_for_sleeps(40);
+        change(host);
+        host.wait_for_sleeps(40);
+        host.crash_vm();
+        let done = end(child);
+        assert_eq!(done.code, Some(1), "{}", done.text);
+        assert!(done.text.contains("perhaps run already"), "{}", done.text);
+        [START, END].map(|text| done.text.matches(text).count())
+    };
+    let new = |state: &str| {
+        let host = Host::new();
+        host.start_vm();
+        host.check("save", 0, "");
+        host.start_restore_by_hand();
+        host.set("vm", state);
+        host
+    };
+    for state in ["running shutting_down", "paused ending"] {
+        assert_eq!(wait(&new(state), &|_| {}), [0, 1], "{state}");
+    }
+    // It does not answer any more, and only systemd knows.
+    let host = new("silent");
+    host.set("units/tivisor-restore@vm1.ActiveState", "deactivating");
+    assert_eq!(wait(&host, &|_| {}), [0, 1]);
+    // As before.
+    for state in ["creating", "silent"] {
+        assert_eq!(wait(&new(state), &|_| {}), [1, 0], "{state}");
+    }
+    // Each one once, if the VM ends before it was usable.
+    let ends = |host: &Host| host.set("vm", "running shutting_down");
+    assert_eq!(wait(&new("creating"), &ends), [1, 1]);
+
+    // The same while the VM starts from its disk.
+    let host = Host::new();
+    host.set("starts", "running shutting_down");
+    let child = host.spawn(&["start-from-disk", "vm1"]);
+    host.wait_for_sleeps(40);
+    host.crash_vm();
+    let done = end(child);
+    assert_eq!(done.code, Some(1), "{}", done.text);
+    assert!(
+        done.text.contains(END) && !done.text.contains(START),
+        "{}",
+        done.text
+    );
+}
+
 /// Finding 5 of #283, and other states in which nobody can use the VM.
 #[test]
 fn a_vm_that_ends_or_has_failed() {
@@ -1926,7 +1988,11 @@ fn an_interrupted_setup() {
     fs::remove_file(host.path("block")).unwrap();
     let done = host.run(&["create", "vm1", "source"]);
     assert!(done.text.contains("exists, but not"), "{}", done.text);
-    host.check("start-from-disk", 1, "could not start");
+    host.check(
+        "start-from-disk",
+        1,
+        "is not complete: there is no user tivisor-vm1",
+    );
     host.check("remove", 0, "the files of the VM vm1 are in");
     let done = host.run(&["create", "vm1", "source"]);
     assert_eq!(done.code, Some(0), "{}", done.text);
@@ -1962,6 +2028,7 @@ fn arguments() {
         &["create", "vm2"],
         &["status"],
         &["other", "vm1"],
+        &["other", "--help"],
     ] {
         let done = host.run(arguments);
         assert_eq!(done.code, Some(2), "{arguments:?}: {}", done.text);
@@ -1978,6 +2045,34 @@ fn arguments() {
         let done = host.run(arguments);
         assert_eq!(done.code, Some(1), "{arguments:?}: {}", done.text);
         assert!(done.text.contains(text), "{}", done.text);
+    }
+    assert_eq!(host.all(), before);
+    // #403: these commands of `tivisor` run as the user of the VM, which does not exist.
+    for command in ["status", "console", "power-button", "resume"] {
+        let done = host.run(&[command, "vm2"]);
+        let expected = (Some(1), "error: there is no VM vm2\n");
+        assert_eq!((done.code, &*done.text), expected, "{command}");
+    }
+    assert_eq!(host.all(), before);
+    let usage = host.run(&["--help"]).text;
+    assert!(
+        usage.starts_with("usage: tivisor-vm COMMAND NAME\n"),
+        "{usage}"
+    );
+    for arguments in [
+        &["help"][..],
+        &["-h"],
+        &["save", "--help"],
+        &["remove", "-h"],
+        &["create", "--help"],
+        &["status", "--help", "--more"],
+    ] {
+        let done = host.run(arguments);
+        assert_eq!(
+            (done.code, &*done.text),
+            (Some(0), &*usage),
+            "{arguments:?}"
+        );
     }
     assert_eq!(host.all(), before);
     let done = host.run(&["power-button", "vm1", "--more"]);

@@ -35,6 +35,7 @@ usage="usage: tivisor-vm COMMAND NAME
                         writes again that have failed (--write-errors pause)
   status, console, power-button NAME
                         the command of tivisor with this name, for this VM
+  help                  show this message
 
 The exit code is 0 if the VM is now as the command says, 1 after an error, and 2 if the
 arguments are wrong. The commands of tivisor have their own exit codes."
@@ -165,12 +166,17 @@ has_ended() {
 }
 
 # Sets `vm` to `running` or `paused` if the VM is usable, to `failed`, or to `unknown`. The last one
-# also means that it is starting or ending. `pause` tells how a paused VM can continue.
+# also means that it is starting or ending. `pause` tells how a paused VM can continue. `ending` is
+# only for messages.
 look() {
     vm=unknown
     pause=
+    ending=no
     status=$(as_user status --api "$run/api" 2>/dev/null </dev/null) || return 0
-    ! printf '%s\n' "$status" | grep -Eqx 'Activity: +(ending|shutting_down)' || return 0
+    if printf '%s\n' "$status" | grep -Eqx 'Activity: +(ending|shutting_down)'; then
+        ending=yes
+        return 0
+    fi
     for word in running paused failed; do
         ! printf '%s\n' "$status" | grep -Eqx "State: +$word" || vm=$word
     done
@@ -180,11 +186,23 @@ look() {
         pause=", because a write to a disk has failed. sudo tivisor-vm status $name tells more. When you have corrected the reason, this lets it continue: sudo tivisor-vm resume $name --retry-disks"
 }
 
-# For a loop that waits for the start of a VM, with `seconds=0` before it.
+# For a loop that waits for the start of the VM in this service, with `seconds=0` before it, and with
+# `look` each time. A VM can also end then, which can take minutes, or be ending from the beginning.
 wait_more() {
     sleep 1
+    # The VM does not answer any more in the last moments, or if it hangs.
+    show "$1" ActiveState
+    [ "$value" != deactivating ] || ending=yes
+    if [ "$ending" != "$waits_for_end" ]; then
+        waits_for_end=$ending
+        seconds=0
+    fi
     seconds=$((seconds + 1))
-    [ "$seconds" -ne 30 ] || say "the VM has not started yet, so this still waits for it"
+    [ "$seconds" -eq 30 ] || return 0
+    case $ending in
+    yes) say "the VM is ending, so this waits for its end" ;;
+    *) say "the VM has not started yet, so this still waits for it" ;;
+    esac
 }
 
 is_up() {
@@ -209,8 +227,15 @@ put_aside() {
     say "$files/$1 has the name $files/$old now. It uses as much space as before, perhaps as much as the RAM of the VM"
 }
 
+# Without the user, setpriv would only say that it does not understand the name.
+find_vm() {
+    [ -d "$files" ] || fail "there is no VM $name"
+    id "$user" >/dev/null 2>&1 || fail "the VM $name is not complete: there is no user $user"
+}
+
 enter() {
-    cd "$vms/$name" 2>/dev/null || fail "there is no VM $name"
+    find_vm
+    cd "$files" 2>/dev/null || fail "$files cannot be used"
 }
 
 create() {
@@ -366,7 +391,7 @@ continue_vm() {
                 ;;
             failed) fail "the VM has failed. sudo tivisor-vm status $name tells more" ;;
             esac
-            wait_more
+            wait_more "$service"
         elif [ $has_started = no ]; then
             refuse_left
             start_restore
@@ -451,7 +476,7 @@ start_from_disk() {
                 [ -z "$left" ] || fail "the VM has ended again already: $about_left"
                 fail "the VM has ended again already. Correct the reason, and try it again"
             fi
-            wait_more
+            wait_more "$normal"
         done
         say "the VM $name has started from its disk, in the service $normal. It is $vm$pause"
         ;;
@@ -498,18 +523,25 @@ wrong() {
 }
 
 case ${1-} in
+create | save | continue | start-from-disk | remove | resume | status | console | power-button) ;;
+help | -h | --help) set -- help --help ;;
+*) wrong "there is no such command" ;;
+esac
+case ${2-} in
+# No VM can have such a name.
 -h | --help)
     say "$usage"
     exit
     ;;
+esac
+case $1 in
 create) [ $# -eq 3 ] || wrong "create needs a name and a disk" ;;
 save | continue | start-from-disk | remove) [ $# -eq 2 ] || wrong "$1 needs the name of a VM" ;;
 resume)
     [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --retry-disks ]; } ||
         wrong "resume needs the name of a VM, and only has the option --retry-disks"
     ;;
-status | console | power-button) [ $# -ge 2 ] || wrong "$1 needs the name of a VM" ;;
-*) wrong "there is no such command" ;;
+*) [ $# -ge 2 ] || wrong "$1 needs the name of a VM" ;;
 esac
 command=$1
 name=$2
@@ -528,6 +560,7 @@ run=$runs/$name
 normal=tivisor@$name
 restore=tivisor-restore@$name
 left=
+waits_for_end=no
 
 case $command in
 create) create "$1" ;;
@@ -537,6 +570,7 @@ start-from-disk) start_from_disk ;;
 remove) remove ;;
 resume) resume "$@" ;;
 *)
+    find_vm
     # Not in the output of the command, and also without an answer from systemd.
     [ "$command" != status ] || (look_for_record 2>/dev/null && tell_missing_record) >&2 ||
         say "warning: systemd did not tell whether the VM $name uses an ownership record" >&2 || true
