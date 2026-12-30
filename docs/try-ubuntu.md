@@ -11,9 +11,10 @@ You need:
 - a host with Linux 6.12 or newer, an Intel CPU, and access to `/dev/kvm` and `/dev/net/tun`. **The standard kernel of Ubuntu 24.04 is too old.** [The README](../README.md#what-you-need) tells how to get a newer one, and how to get access.
 - TiVisor, [built from its source](../README.md#get-tivisor), or the extracted archive of a release. Run all commands in its directory.
 - 6 GiB of disk space, 2 GiB of free memory for the VM, and about 10 minutes, mostly for the firmware. The disk of the VM can grow to 10 GiB, and a saved VM needs up to the size of its RAM.
-- these packages (names on Debian and Ubuntu). The second line is only for building the firmware:
+- these packages (names on Debian and Ubuntu). The last line is only for building the firmware:
 
   ```sh
+  sudo apt-get update
   sudo apt-get install curl genisoimage iproute2 openssh-client openssl qemu-utils socat
   sudo apt-get install build-essential git acpica-tools nasm python3 uuid-dev
   ```
@@ -27,7 +28,7 @@ scripts/try-ubuntu.sh start          # 2 vCPUs and 2048 MiB of RAM. For others: 
 
 The firmware must be built only once. If you run the script again, it only builds when a new version of TiVisor needs another image. A warning that it is not identical to the tested image is normal with other versions of the tools. To try TiVisor without the firmware, see [below](#without-uefi).
 
-This terminal shows the serial output of the VM until its power is off. When the text of the VM appears, log in from another one:
+This terminal shows the serial output of the VM until its power is off. Colors appear as text like `^[[0;32m`, because `tivisor run` shows control characters instead of sending them to your terminal. A warning that the host gave no 2 MiB page is normal with the default settings of the host: the VM works, but [can be slower](running.md#ram). When the text of the VM appears, log in from another one:
 
 ```sh
 scripts/try-ubuntu.sh ssh            # waits until the VM is ready, then opens a shell
@@ -66,7 +67,7 @@ This continues the VM, with all programs as they were. It needs a terminal of it
 scripts/try-ubuntu.sh restore
 ```
 
-After that, `ssh`, `console` and `save` work as before. Your old SSH connections are gone, so log in again.
+After that, `ssh`, `console` and `save` work as before. Your old SSH connections are gone, so log in again. If SSH warns `remote port forwarding failed` and apt does not work, the guest has not noticed yet that an old connection is gone: log out, and log in again.
 
 - **`start` refuses while there is a saved VM,** because the guest would change the disk, and the saved memory would not match it any more. `restore` uses the saved data only once. While the VM runs, they are in `.tmp/try-ubuntu/restored`, and the script deletes them when the guest has turned its power off.
 - The files are in `.tmp/try-ubuntu/saved`, and can need as much space as the RAM. They contain everything in the memory of the guest, also keys and passwords.
@@ -105,8 +106,6 @@ This connects your terminal to the serial port, as with a cable. Press Enter if 
 - If another terminal still uses the console, `scripts/try-ubuntu.sh console --take-over` closes its connection.
 - What you type mostly also appears in the terminal of `start`. The guest can print any text, also one that looks like the prompt of your host, so only type passwords of the guest here. If `tivisor` is killed and your terminal does not show what you type, type `stty sane` and press Ctrl+J, and then run `reset`.
 
-**A VM from an earlier version of this script** has no password, and its boot menu does not wait. If SSH works, log in with `scripts/try-ubuntu.sh ssh` and prepare the VM as on [this page](serial-console.md#repairing-a-guest-at-the-serial-console), with `sudo passwd ubuntu`. If it does not, create a new VM. A VM that still runs from before the update has no console until you start it again. After an update, also run `cargo build --release`. Run `scripts/build-firmware.sh` again if you want to use the boot menu: with the old firmware, it is too large for most terminals. Everything else works with the old firmware too.
-
 ## Without UEFI
 
 `scripts/try-ubuntu.sh start --direct` starts the same disk without the firmware, so you do not have to build it. TiVisor then loads a kernel and an initramfs that the script downloads (about 46 MB more). The guest always runs this kernel, 6.8.0-155, and never one that apt installs. Its modules must still be on the disk. You can choose between the two ways at each start. The serial console works too, but there is no boot menu.
@@ -116,5 +115,5 @@ This connects your terminal to the serial port, as with a cable. Press Enter if 
 - **UEFI variables are lost at every restart**, although the guest can write them without an error. A boot order that `efibootmgr` sets and keys that `mokutil` enrolls therefore have no effect. If the kernel of the guest crashes, its messages are not kept in the variables (efi-pstore) either. They are only in the serial output. The guest then stops and does not restart. Ctrl-C ends the VM after 30 seconds.
 - Secure Boot does not protect the VM. See [this page](uefi.md).
 - The guest cannot reach the internet, and other machines cannot reach the guest. To connect a VM to a network, use `tivisor run` with a tap of your own.
-- Snaps do not work. The script disables `snapd`, which without a network needs 30 seconds to stop. Automatic updates are off. VMs from earlier versions of this script, before it used UEFI, still run `snapd`. In such a VM, run `sudo systemctl mask --now snapd.service snapd.socket snapd.seeded.service` once, or create a new VM.
+- Snaps do not work. The script disables `snapd`, which without a network needs 30 seconds to stop. Automatic updates are off.
 - Only one VM at a time can use the script in a working tree.

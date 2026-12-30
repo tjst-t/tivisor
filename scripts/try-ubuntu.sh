@@ -297,8 +297,10 @@ END
     # snapd cannot reach its server, and then needs 30 seconds to stop. TiVisor waits only that
     # long for the guest after Ctrl-C. Automatic updates are off, because they would block apt
     # during the first connection. The image has a boot menu without any time to press a key, so
-    # this changes that. It has an effect from the second start on. The text for the login prompt is
-    # there because the output of the guest hides what `console` prints before it.
+    # this changes that. It has an effect from the second start on. The settings of SSH end the
+    # connections from before a save soon after the restore. Otherwise they would keep the port that apt
+    # uses. The text for the login prompt is there because the output of the guest hides what `console`
+    # prints before it.
     cat >seed/user-data <<END
 #cloud-config
 ssh_authorized_keys:
@@ -319,6 +321,10 @@ write_files:
     content: |
       Acquire::http::Proxy "socks5h://127.0.0.1:1080";
       APT::Periodic::Enable "0";
+  - path: /etc/ssh/sshd_config.d/90-try-ubuntu.conf
+    content: |
+      ClientAliveInterval 1
+      ClientAliveCountMax 15
   - path: /etc/default/grub.d/90-try-ubuntu.cfg
     content: |
       GRUB_TIMEOUT_STYLE=menu
