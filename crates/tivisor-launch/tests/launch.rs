@@ -53,7 +53,8 @@ for file in /proc/$$/fd/*; do [ -L "$file" ] || continue; printf 'file %s ' "${f
 sed -n "s/^flags:/flags/p" "/proc/$$/fdinfo/${file##*/}"; done
 echo "directory $(readlink /proc/$$/cwd)"
 echo "network $(readlink /proc/$$/ns/net)"
-echo "process $$"
+echo "memory $(cat /proc/$$/oom_score_adj)"
+sed 's/^/key /' /proc/keys
 sed 's/^/variable /; s/\x00$//; s/\x00/\nvariable /g' /proc/$$/environ
 "#;
 
@@ -137,6 +138,10 @@ struct State {
     /// How they were opened, in octal.
     flags: Vec<String>,
     directory: String,
+    /// Whether it is in the network namespace of the test.
+    has_network: bool,
+    /// `oom_score_adj`.
+    memory: String,
     variables: Vec<String>,
 }
 
@@ -191,6 +196,12 @@ impl State {
                 .collect(),
             flags: all("flags").iter().map(|flags| spaces(flags)).collect(),
             directory: all("directory ")[0].clone(),
+            has_network: all("network ")[0]
+                == fs::read_link("/proc/self/ns/net")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            memory: all("memory ")[0].clone(),
             // The shell itself cannot change these.
             variables: all("variable "),
         }
@@ -250,6 +261,7 @@ fn nothing_else_gets_to_the_vmm() {
         "MALLOC_ARENA_MAX=2",
     ];
     assert_eq!(state.variables, variables);
+    assert!(state.has_network);
     let socket = fs::metadata(&api).unwrap();
     assert!(socket.file_type().is_socket());
     assert_eq!(socket.permissions().mode() & 0o777, 0o600);
@@ -281,6 +293,8 @@ fn the_signals_stay_as_they_were() {
             libc::sigaddset(&raw mut set, libc::SIGUSR2);
             libc::sigprocmask(libc::SIG_SETMASK, &raw const set, std::ptr::null_mut());
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            // The program has to wait for a child nevertheless.
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
             Ok(())
         });
     }
@@ -294,7 +308,7 @@ fn the_signals_stay_as_they_were() {
     };
     let bit = |signal: i32| 1 << (signal - 1);
     assert_eq!(bits("SigBlk:"), bit(libc::SIGUSR2));
-    let own = bit(libc::SIGHUP) | bit(libc::SIGPIPE);
+    let own = bit(libc::SIGHUP) | bit(libc::SIGPIPE) | bit(libc::SIGCHLD);
     assert_eq!(bits("SigIgn:") & own, own);
 }
 
@@ -451,6 +465,61 @@ fn a_socket_needs_a_safe_place() {
     fs::create_dir(&directory).unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
     start(&directory.join("api")).is_refused(1, "other users can write to");
+}
+
+/// The permissions of the socket would look right.
+#[test]
+fn a_directory_must_not_give_an_access_control_list() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Directory::for_sockets();
+    if !set_default_list(&files.0, 50_001) {
+        println!("NOT TESTED, /tmp has no access control lists");
+        return;
+    }
+    let api = files.0.join("api");
+    let mut command = launch_as_same_user();
+    command.arg("--api").arg(&api);
+    add_shell(&mut command, &[]);
+    run(&mut command).is_refused(1, "it got an access control list");
+    assert!(!api.exists());
+}
+
+/// Every new file in the directory gives this user all permissions. Returns false if the file system
+/// cannot do that.
+fn set_default_list(directory: &Path, user: u32) -> bool {
+    // `linux/posix_acl_xattr.h`: the version, and then a tag, the permissions and an ID for each entry.
+    let mut list = 2_u32.to_le_bytes().to_vec();
+    let none = u32::MAX;
+    for (tag, permissions, id) in [
+        (0x01_u16, 7_u16, none),
+        (0x02, 7, user),
+        (0x04, 7, none),
+        (0x10, 7, none),
+        (0x20, 0, none),
+    ] {
+        list.extend(tag.to_le_bytes());
+        list.extend(permissions.to_le_bytes());
+        list.extend(id.to_le_bytes());
+    }
+    let path = std::ffi::CString::new(directory.to_str().unwrap()).unwrap();
+    let name = c"system.posix_acl_default";
+    // SAFETY: the strings end with a zero, and the kernel reads only the list.
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            list.as_ptr().cast(),
+            list.len(),
+            0,
+        )
+    };
+    let error = io::Error::last_os_error();
+    let is_possible = result == 0 || error.raw_os_error() != Some(libc::EOPNOTSUPP);
+    assert!(result == 0 || !is_possible, "{error}");
+    is_possible
 }
 
 /// The program is tried before anything is created.

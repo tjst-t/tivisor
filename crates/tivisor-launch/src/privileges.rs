@@ -21,6 +21,16 @@ pub(crate) const UMASK: libc::mode_t = 0o077;
 /// The first step. Every child gets these too.
 pub(crate) fn prepare_process() -> Result<(), String> {
     close_other_descriptors(&[]).map_err(|e| format!("cannot close other files: {e}"))?;
+    // With some of them, the privileges of root stay after a change of the user.
+    // SAFETY: the call has no memory operand.
+    let bits = check(unsafe { libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0) });
+    if bits.map_err(|e| format!("cannot read the securebits: {e}"))? != 0 {
+        return Err(
+            "the securebits of this process must not be set. For systemd, that is \
+                    SecureBits="
+                .into(),
+        );
+    }
     // SAFETY: the call has no memory operand, and always succeeds.
     unsafe { libc::umask(UMASK) };
     let none = libc::rlimit {
@@ -30,7 +40,17 @@ pub(crate) fn prepare_process() -> Result<(), String> {
     // SAFETY: the kernel only reads the structure.
     check(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const none) })
         .map(|_| ())
-        .map_err(|e| format!("cannot forbid files with the memory of the VMM: {e}"))
+        .map_err(|e| format!("cannot forbid files with the memory of the VMM: {e}"))?;
+    let path = "/proc/self/oom_score_adj";
+    let score = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if score.starts_with('-') {
+        warn(format_args!(
+            "{path} is {}, also for the VMM. If the host has no memory left, the kernel ends other \
+             programs first",
+            score.trim_end()
+        ));
+    }
+    Ok(())
 }
 
 /// Moves this process into a network namespace without interfaces.
@@ -74,7 +94,44 @@ fn change(vmm: &Vmm) -> io::Result<()> {
     // The kernel has already done most of this, but not for the inheritable ones, nor without a change
     // of the user.
     drop_capabilities()?;
-    no_new_privileges()
+    no_new_privileges()?;
+    leave_keyring()
+}
+
+/// Whoever has a session keyring can read the keys in it, whatever the user is, and it stays after
+/// `execve`. So this process gets a new one, which is empty.
+fn leave_keyring() -> io::Result<()> {
+    let session = libc::KEY_SPEC_SESSION_KEYRING;
+    // SAFETY: a null pointer means a keyring without a name.
+    let new =
+        check(unsafe { libc::syscall(libc::SYS_keyctl, libc::KEYCTL_JOIN_SESSION_KEYRING, 0) });
+    let new = match new {
+        Ok(new) => new,
+        Err(e) => {
+            // The kernel has no keys, or a filter of the container forbids this. Then it also has to
+            // forbid to read them, and the VMM keeps the filter.
+            // SAFETY: the kernel writes nothing without a buffer.
+            let read =
+                check(unsafe { libc::syscall(libc::SYS_keyctl, libc::KEYCTL_READ, session, 0, 0) });
+            let is_impossible =
+                |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM));
+            return match read {
+                Err(read) if is_impossible(&e) && is_impossible(&read) => Ok(()),
+                _ => Err(keyring(e)),
+            };
+        }
+    };
+    // SAFETY: the call has no memory operand.
+    let own =
+        check(unsafe { libc::syscall(libc::SYS_keyctl, libc::KEYCTL_GET_KEYRING_ID, session, 0) });
+    match own.map_err(keyring)? == new && new > 0 {
+        true => Ok(()),
+        false => Err(io::Error::other("the session keyring did not change")),
+    }
+}
+
+fn keyring(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("cannot use a new session keyring: {e}"))
 }
 
 fn verify(vmm: &Vmm) -> Result<(), String> {
@@ -144,6 +201,26 @@ fn has_no_capabilities() -> io::Result<bool> {
 /// This only makes messages come earlier. Everything can still fail later, and nothing depends on it.
 /// The child changes its privileges for good and then ends, so this process never has a mixture.
 pub(crate) fn try_in_child(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
+    // If whoever has started this process ignores this signal, nobody could wait for a child.
+    let old = handle_ends(libc::SIG_DFL)?;
+    let result = run_child(vmm, program);
+    handle_ends(old)?;
+    result
+}
+
+/// Sets what SIGCHLD does, and returns what it did.
+fn handle_ends(handler: libc::sighandler_t) -> Result<libc::sighandler_t, String> {
+    // SAFETY: all bytes of this structure can be zero. After `execve`, only the default and "ignore" are
+    // possible, and this program has no other handler.
+    let (mut new, mut old): (libc::sigaction, libc::sigaction) = unsafe { std::mem::zeroed() };
+    new.sa_sigaction = handler;
+    // SAFETY: both structures are valid for the call.
+    check(unsafe { libc::sigaction(libc::SIGCHLD, &raw const new, &raw mut old) })
+        .map_err(|e| format!("cannot change what SIGCHLD does: {e}"))?;
+    Ok(old.sa_sigaction)
+}
+
+fn run_child(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
     #[expect(clippy::disallowed_methods, reason = "it ends before the VMM starts")]
     // SAFETY: this process has one thread, so the child can do everything.
     let child = check(unsafe { libc::fork() }).map_err(|e| format!("cannot start a child: {e}"))?;

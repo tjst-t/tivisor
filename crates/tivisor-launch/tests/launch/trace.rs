@@ -38,7 +38,8 @@ const NEVER_FAIL: [i64; 7] = [
 ];
 
 /// The process reads again whether these had an effect.
-const VERIFIED: [i64; 5] = [
+const VERIFIED: [i64; 6] = [
+    libc::SYS_keyctl,
     libc::SYS_setgroups,
     libc::SYS_setresgid,
     libc::SYS_setresuid,
@@ -46,8 +47,16 @@ const VERIFIED: [i64; 5] = [
     libc::SYS_prctl,
 ];
 
+/// A failure of one of these is an error, also when the effective user or group is changed back.
+const NECESSARY: [i64; 4] = [
+    libc::SYS_setgroups,
+    libc::SYS_setresgid,
+    libc::SYS_setresuid,
+    libc::SYS_capset,
+];
+
 /// Runs the command, which becomes another program at the end, and changes the call with this number.
-/// They are counted from the first one with an effect, which closes files.
+/// They are counted from the first one with an effect, which closes files, and some are left out.
 fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, Ended, Vec<Call>) {
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -78,6 +87,7 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
     check(unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS, id, none, options) } as i32);
 
     let mut calls: Vec<Call> = Vec::new();
+    let (mut lists, mut in_list) = (0, 0);
     let mut is_inside = false;
     let mut result = None;
     let status = loop {
@@ -122,6 +132,15 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
         let number = registers.orig_rax as i64;
         if calls.is_empty() && number != libc::SYS_close_range {
             continue;
+        }
+        // The list of all processes needs the same calls for each of them, and their number changes. So
+        // only those for the first ones count.
+        lists += usize::from(number == libc::SYS_getdents64);
+        if lists == 1 {
+            in_list += 1;
+            if in_list > 20 {
+                continue;
+            }
         }
         calls.push(Call {
             number,
@@ -218,7 +237,24 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
         }
         for change in changes {
             let what = format!("call {at} (number {}), {change:?}", call.number);
+            // A child of the last run may need a moment to end after its output has.
+            if super::is_root() {
+                super::root::wait_for_the_end_of_the_vmm();
+            }
             let (status, ended, before) = run(command(), Some((at, change)));
+            // The number of this run counts, because the calls can differ a bit.
+            if let Some(call) = before.get(at)
+                && match call.number {
+                    // Elsewhere, a filter of a container may forbid it anyway.
+                    libc::SYS_keyctl => super::is_root() && change != Change::Kill,
+                    number => NECESSARY.contains(&number) && matches!(change, Change::Error(_)),
+                }
+            {
+                let errors = &ended.errors;
+                let is_told = errors.contains("cannot become the user of the VMM: ")
+                    || errors.contains("cannot use another user for a moment ");
+                assert!(status.code() == Some(1) && is_told, "{what}: {errors}");
+            }
             let mut before = before.iter().rev().skip(1);
             let is_bound = before.any(|call| call.number == libc::SYS_bind);
             let errors = &ended.errors;
@@ -239,6 +275,12 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
                         "is refused"
                     }
                 }
+                // The standard library does not expect that a directory cannot be closed.
+                (Some(3), _) if errors.contains("unexpected error during closedir") => {
+                    assert_eq!(ended.output, "", "{what}");
+                    assert!(!is_left(), "{what}");
+                    "panics"
+                }
                 // Rust ends the process if there is no memory.
                 (None, Some(libc::SIGKILL | libc::SIGABRT)) => {
                     assert_eq!(ended.output, "", "{what}");
@@ -254,6 +296,10 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
         }
     }
     println!("{} system calls: {results:?}", calls.len());
+    // Most of those of root come after the socket exists, and some after it cannot be removed any more.
+    if super::is_root() {
+        assert!(results["leaves the socket"] > 50);
+    }
     // The last state shows that all devices are free again.
     let (_, ended, _) = run(command(), None);
     assert_eq!(State::of(&ended), expected);

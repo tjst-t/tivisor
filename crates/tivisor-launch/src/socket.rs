@@ -62,7 +62,8 @@ impl Socket {
         // Clients need the real path.
         address(path).map_err(|e| failed(&e))?;
         let (directory, name) = Directory::of(path).map_err(|e| failed(&e))?;
-        let address = address(&directory.path_of(&name)).map_err(|e| failed(&e))?;
+        let address_path = directory.path_of(&name);
+        let address = address(&address_path).map_err(|e| failed(&e))?;
         let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
         // SAFETY: the call has no memory operand.
         let listener = check(unsafe { libc::socket(libc::AF_UNIX, kind, 0) });
@@ -117,6 +118,31 @@ impl Socket {
                 &"it got the wrong owner, group or permissions. The directory must not have the \
                   setgid bit or default access control lists",
             ));
+        }
+        // The permissions do not show an access control list, which could let the VMM connect. Only root
+        // can change the directory, so this is still the same file.
+        let path = CString::new(address_path.as_os_str().as_bytes());
+        let path = path.map_err(|e| failed(&e))?;
+        let name = c"system.posix_acl_access";
+        // SAFETY: both strings end with a zero, and the kernel writes nothing without a buffer.
+        let list =
+            check(
+                unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) }
+                    as i64,
+            );
+        match list.map_err(|e| (e.raw_os_error(), e)) {
+            Err((Some(libc::ENODATA | libc::EOPNOTSUPP), _)) => {}
+            Err((_, e)) => {
+                return Err(failed(&format!(
+                    "cannot look for an access control list: {e}"
+                )));
+            }
+            Ok(_) => {
+                return Err(failed(
+                    &"it got an access control list, so others could connect. The directory must not have \
+                      default access control lists",
+                ));
+            }
         }
         // SAFETY: the call has no memory operand.
         check(unsafe { libc::listen(socket.listener.as_raw_fd(), WAITING_CONNECTIONS) })

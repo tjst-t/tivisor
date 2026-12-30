@@ -243,7 +243,7 @@ pub(crate) fn find(names: &UserNames, share_network: bool) -> Result<Users, Stri
 }
 
 /// Does something with another effective user and group, as only root can. After an error, this process
-/// may have any of them, and has to end.
+/// may have any of them, and has to end. Its real user is always root.
 pub(crate) fn with_effective<T>(
     user: User,
     action: impl FnOnce() -> Result<T, String>,

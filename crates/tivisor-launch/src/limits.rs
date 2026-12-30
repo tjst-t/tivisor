@@ -212,7 +212,7 @@ pub(crate) fn judge(
     }
 }
 
-fn is_version_2(mount: &str) -> bool {
+pub(crate) fn is_version_2(mount: &str) -> bool {
     let Ok(path) = std::ffi::CString::new(mount) else {
         return false;
     };

@@ -34,10 +34,11 @@ impl Entry {
         self.status.st_mode & libc::S_IFMT
     }
 
-    /// Whether root is the owner, or the user of this process.
+    /// Whether root is the owner, or the user who has started this process without root. This is the real
+    /// user, because the effective one can be that of the VMM for a moment.
     fn is_own(&self) -> bool {
         // SAFETY: the call has no operands.
-        let user = unsafe { libc::geteuid() };
+        let user = unsafe { libc::getuid() };
         [0, user].contains(&self.status.st_uid)
     }
 }
@@ -189,8 +190,8 @@ impl Directory {
 pub(crate) struct Node {
     file: OwnedFd,
     pub(crate) status: libc::stat,
-    /// After all links.
-    pub(crate) path: PathBuf,
+    /// The path that was asked for, and where each link leads. The last one has no link.
+    pub(crate) names: Vec<PathBuf>,
 }
 
 impl Node {
@@ -200,23 +201,23 @@ impl Node {
         let mut names: Vec<OsString> = parts(path)?.into_iter().map(OsStr::to_owned).collect();
         names.reverse();
         let mut walk = Walk::new()?;
-        let mut links = 0;
+        let mut found = Vec::new();
         while let Some(name) = names.pop() {
             if !names.is_empty() || name == ".." {
                 walk.enter(&name)?;
                 continue;
             }
             let (entry, path) = walk.entry(&name)?;
+            found.push(path.clone());
             if entry.kind() != libc::S_IFLNK {
                 walk.end()?;
                 return Ok(Self {
                     file: entry.file,
                     status: entry.status,
-                    path,
+                    names: found,
                 });
             }
-            links += 1;
-            if walk.is_shared || !entry.is_own() || links > MOST_LINKS {
+            if walk.is_shared || !entry.is_own() || found.len() > MOST_LINKS {
                 return Err(format!(
                     "the link {path:?} is not only from root, or leads nowhere"
                 ));
@@ -235,6 +236,10 @@ impl Node {
             names.reverse();
         }
         Err("this is a directory".into())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.names.last().map_or(Path::new(""), PathBuf::as_path)
     }
 
     /// Opens exactly this file. The kernel checks the permissions again.

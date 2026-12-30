@@ -10,6 +10,7 @@
 //! - [`paths`]: files of root, without a way for others to replace them
 //! - [`socket`]: the socket of the API
 //! - [`devices`]: taps and block devices
+//! - [`processes`]: whether a process of an earlier VMM is left
 //! - [`privileges`]: what is left after `execve`
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -24,6 +25,7 @@ mod devices;
 mod limits;
 mod paths;
 mod privileges;
+mod processes;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -114,6 +116,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), Failure> {
 fn start(arguments: &Arguments, users: &Users) -> Result<(), String> {
     privileges::prepare_process()?;
     limits::check(&arguments.limits)?;
+    processes::check(&users.vmm)?;
     let program = &arguments.program[0];
     // This only finds mistakes while everything can still be undone.
     privileges::try_in_child(&users.vmm, program)?;

@@ -11,9 +11,11 @@ mod directory;
 use directory::Directory as TestDirectory;
 
 use crate::arguments::{Arguments, Command, Source, UserNames, Value, parse};
-use crate::devices::check_name;
-use crate::limits::{Exception, Found, Group, Resource, judge};
+use crate::devices::{check_name, is_same_block};
+use crate::limits::{Exception, Found, Group, Resource, is_version_2, judge};
 use crate::paths::{Directory, Node};
+use crate::processes::{can_act, check_mount};
+use crate::socket::Socket;
 use crate::users::{Names, User, Vmm};
 
 fn parse_text(text: &str) -> Result<Command, String> {
@@ -532,8 +534,20 @@ fn only_names_that_a_guest_cannot_choose_are_accepted() {
     ] {
         assert_eq!(check_name(Path::new(name)), Ok(None), "{name}");
     }
-    for name in ["/dev/sdb", "/dev/md0", "/dev/dm-0", "/dev/block/8:16"] {
-        assert!(check_name(Path::new(name)).unwrap().is_some(), "{name}");
+    for (names, expected) in [
+        (
+            &["/dev/sdb", "/dev/dm-0", "/dev/block/8:16", "/dev/mdx"][..],
+            "after a restart of the host",
+        ),
+        (
+            &["/dev/md0", "/dev/md127", "/dev/md_data"],
+            "the content of disks can decide which array",
+        ),
+    ] {
+        for name in names {
+            let warning = check_name(Path::new(name)).unwrap();
+            assert!(warning.unwrap().contains(expected), "{name}: {warning:?}");
+        }
     }
     for name in [
         "/dev/disk/by-uuid/1",
@@ -547,6 +561,8 @@ fn only_names_that_a_guest_cannot_choose_are_accepted() {
         "/dev/disk/by-id/md-name-host:0",
         "/dev/md/data",
         "/dev/md/host/data",
+        "/dev/bcache/by-uuid/1",
+        "/dev/bcache/by-label/data",
     ] {
         let error = check_name(Path::new(name)).unwrap_err();
         assert!(
@@ -659,7 +675,7 @@ fn links_have_the_same_conditions() {
         let opened = node.open(libc::O_RDONLY).unwrap();
         let opened = tivisor_common::open_file::status(&opened).unwrap();
         (opened.st_dev, opened.st_ino) == (node.status.st_dev, node.status.st_ino)
-            && node.path == path("disk")
+            && node.path() == path("disk")
     };
     for name in ["disk", "by-id/relative", "by-id/absolute", "by-id/twice"] {
         assert!(is_same(find(name).unwrap()), "{name}");
@@ -699,5 +715,154 @@ fn a_name_with_other_bytes_stays_the_same() {
     let name = OsStr::from_bytes(b"a \xff\n");
     let path: PathBuf = files.0.join(name);
     fs::write(&path, "").unwrap();
-    assert!(Node::find(&path).is_ok_and(|node| node.path == path));
+    assert!(Node::find(&path).is_ok_and(|node| node.path() == path));
+}
+
+/// `check_name` sees each of them.
+#[test]
+fn every_name_on_the_way_is_known() {
+    let files = TestDirectory::for_sockets();
+    let path = |name: &str| files.0.join(name);
+    fs::write(path("disk"), "").unwrap();
+    symlink("disk", path("second")).unwrap();
+    symlink(path("second"), path("first")).unwrap();
+    let node = Node::find(&path("first")).unwrap();
+    assert_eq!(node.names, ["first", "second", "disk"].map(path));
+}
+
+/// Root becomes the user of the VMM for a moment, and must not trust its files then.
+#[test]
+fn a_directory_of_the_effective_user_is_not_safe() {
+    // SAFETY: the call has no operands.
+    if unsafe { libc::geteuid() } != 0 {
+        println!("NOT TESTED, this needs root");
+        return;
+    }
+    const USER: u32 = 50_001;
+    let files = TestDirectory::for_sockets();
+    set_mode(&files.0, 0o755);
+    let directory = files.0.join("of-user");
+    create_directory(&directory);
+    fs::write(directory.join("disk"), "").unwrap();
+    std::os::unix::fs::chown(&directory, Some(USER), Some(USER)).unwrap();
+    let find = move || Node::find(&directory.join("disk"));
+    cannot_find(find(), "belongs to the user 50001");
+    let other = std::thread::spawn(move || {
+        // The function of the C library would change all threads.
+        // SAFETY: the call has no memory operand.
+        let result = unsafe { libc::syscall(libc::SYS_setresuid, -1, USER, -1) };
+        assert_eq!(result, 0);
+        find()
+    });
+    cannot_find(other.join().unwrap(), "belongs to the user 50001");
+}
+
+#[test]
+fn only_the_block_device_that_was_checked_is_used() {
+    // SAFETY: all fields can be zero.
+    let mut checked: libc::stat = unsafe { std::mem::zeroed() };
+    checked.st_mode = libc::S_IFBLK | 0o600;
+    (checked.st_dev, checked.st_ino, checked.st_rdev) = (1, 2, 3);
+    assert!(is_same_block(&checked, &checked));
+    let changes: [fn(&mut libc::stat); 4] = [
+        |status| status.st_mode = libc::S_IFCHR | 0o600,
+        |status| status.st_dev += 1,
+        |status| status.st_ino += 1,
+        |status| status.st_rdev += 1,
+    ];
+    for change in changes {
+        let mut opened = checked;
+        change(&mut opened);
+        assert!(!is_same_block(&checked, &opened));
+    }
+}
+
+#[test]
+fn only_the_file_system_of_version_2_counts() {
+    assert!(!is_version_2("/proc"));
+    assert!(!is_version_2("/missing"));
+}
+
+#[test]
+fn only_the_own_socket_is_removed() {
+    let files = TestDirectory::for_sockets();
+    let path = files.0.join("api");
+    let test = move || {
+        // The umask changes for a moment, and the other threads of the tests must not notice that.
+        // SAFETY: the call has no memory operand.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_FS) }, 0);
+        let create = || Socket::create(&path, None).unwrap();
+        drop(create());
+        assert!(!path.exists());
+
+        let socket = create();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "another file").unwrap();
+        drop(socket);
+        assert_eq!(fs::read(&path).unwrap(), b"another file");
+    };
+    std::thread::spawn(test).join().unwrap();
+}
+
+#[test]
+fn hidden_processes_are_noticed() {
+    let mount = |root: &str, place: &str, system: &str| {
+        format!("30 25 0:29 {root} {place} rw,nosuid shared:12 - {system}\n")
+    };
+    let normal = mount("/", "/proc", "proc proc rw");
+    let root = mount("/", "/", "ext4 /dev/sda rw,hidepid=2");
+    for mounts in [
+        root.clone() + &normal,
+        normal.clone() + &root,
+        mount("/", "/proc", "proc proc rw,hidepid=invisible") + &normal,
+        mount("/", "/proc", "proc proc rw,hidepid=0"),
+        mount("/", "/proc", "proc proc rw,hidepid=off,gid=5"),
+    ] {
+        assert_eq!(check_mount(&mounts), Ok(()), "{mounts}");
+    }
+    for (mounts, expected) in [
+        (root, "nothing is mounted"),
+        (
+            normal.clone() + &mount("/", "/proc", "proc proc rw,hidepid=1"),
+            "hidepid=1, which can hide",
+        ),
+        (
+            mount("/", "/proc", "proc proc rw,gid=5,hidepid=invisible"),
+            "hidepid=invisible",
+        ),
+        (
+            mount("/", "/proc", "proc proc rw,hidepid=ptraceable"),
+            "hidepid=ptraceable",
+        ),
+        (mount("/", "/proc", "tmpfs proc rw"), "not a complete"),
+        (mount("/1", "/proc", "proc proc rw"), "not a complete"),
+    ] {
+        cannot_find(check_mount(&mounts), expected);
+    }
+}
+
+#[test]
+fn only_a_process_that_has_ended_can_be_left() {
+    let status = |state: &str, uids: &str, threads: &str| {
+        format!("Name:\tUid: 7\nState:\t{state}\nUid:\t{uids}\nThreads:\t{threads}\n")
+    };
+    let other = "1\t1\t1\t1";
+    for uids in ["7\t1\t1\t1", "1\t7\t1\t1", "1\t1\t7\t1", "1\t1\t1\t7"] {
+        assert_eq!(can_act(&status("S (sleeping)", uids, "1"), 7), Some(true));
+        assert_eq!(can_act(&status("T (stopped)", uids, "1"), 7), Some(true));
+        assert_eq!(can_act(&status("Z (zombie)", uids, "1"), 7), Some(false));
+        // Its first thread has ended, but another one has not.
+        assert_eq!(can_act(&status("Z (zombie)", uids, "2"), 7), Some(true));
+    }
+    assert_eq!(can_act(&status("S (sleeping)", other, "1"), 7), Some(false));
+    for wrong in [
+        String::new(),
+        status("S", "7 7 7", "1"),
+        status("S", "7 7 7 x", "1"),
+        status("", other, "1"),
+        status("S", other, ""),
+        "Uid:\t1\t1\t1\t1\n".into(),
+    ] {
+        assert_eq!(can_act(&wrong, 7), None, "{wrong:?}");
+    }
 }

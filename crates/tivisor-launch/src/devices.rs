@@ -97,7 +97,7 @@ pub(crate) fn check_name(path: &Path) -> Result<Option<&'static str>, String> {
         ["dev", "disk", "by-path", _] => false,
         // For example by-uuid and by-label. This does not know what others are.
         ["dev", "disk", ..] => true,
-        ["dev", "md", ..] => true,
+        ["dev", "md" | "bcache", ..] => true,
         ["dev", _, ..] => false,
         _ => return Err(format!("this is not in /dev. {OTHERS}")),
     };
@@ -107,11 +107,32 @@ pub(crate) fn check_name(path: &Path) -> Result<Option<&'static str>, String> {
              another disk. {OTHERS}"
         ));
     }
-    let can_change = matches!(parts[..], ["dev", _] | ["dev", "block", _]);
-    Ok(can_change.then_some(
-        "this name can mean another disk after a restart of the host. Better use one in \
-         /dev/disk/by-id",
-    ))
+    Ok(match parts[..] {
+        ["dev", name] if is_array(name) => Some(ARRAY),
+        ["dev", _] | ["dev", "block", _] => Some(
+            "this name can mean another disk after a restart of the host. Better use one in \
+             /dev/disk/by-id",
+        ),
+        _ => None,
+    })
+}
+
+const ARRAY: &str = "the content of disks can decide which array has this name. The md of the host must \
+                     not look into the disks of guests";
+
+fn is_array(name: &str) -> bool {
+    let rest = name.strip_prefix("md");
+    rest.is_some_and(|rest| rest.starts_with(|c: char| c == '_' || c.is_ascii_digit()))
+}
+
+/// Whether the file that was opened is the block device that was checked.
+pub(crate) fn is_same_block(checked: &libc::stat, opened: &libc::stat) -> bool {
+    let numbers = |status: &libc::stat| (identity(status), status.st_rdev);
+    is_block(opened) && numbers(opened) == numbers(checked)
+}
+
+fn is_block(status: &libc::stat) -> bool {
+    status.st_mode & libc::S_IFMT == libc::S_IFBLK
 }
 
 fn open_block(path: &Path, read_only: bool) -> Result<OwnedFd, String> {
@@ -120,9 +141,17 @@ fn open_block(path: &Path, read_only: bool) -> Result<OwnedFd, String> {
         warn(format_args!("{path:?}: {warning}"));
     }
     let node = Node::find(path).map_err(|e| failed(&e))?;
-    let is_block = |status: &libc::stat| status.st_mode & libc::S_IFMT == libc::S_IFBLK;
+    // The first one was written by the user. Each of the others is where a link leads.
+    for name in &node.names[1..] {
+        // Names such as /dev/dm-0 are normal there.
+        if check_name(name).map_err(|e| failed(&format!("it leads to {name:?}: {e}")))?
+            == Some(ARRAY)
+        {
+            warn(format_args!("{path:?} leads to {name:?}: {ARRAY}"));
+        }
+    }
     if !is_block(&node.status) {
-        return Err(failed(&format!("{:?} is not a block device", node.path)));
+        return Err(failed(&format!("{:?} is not a block device", node.path())));
     }
     let access = match read_only {
         true => libc::O_RDONLY,
@@ -139,8 +168,7 @@ fn open_block(path: &Path, read_only: bool) -> Result<OwnedFd, String> {
     })?;
     let opened: io::Result<libc::stat> = status(&file);
     let opened = opened.map_err(|e| failed(&e))?;
-    let numbers = |status: &libc::stat| (identity(status), status.st_rdev);
-    if !is_block(&opened) || numbers(&opened) != numbers(&node.status) {
+    if !is_same_block(&node.status, &opened) {
         return Err(failed(
             &"another file was opened than the one that was checked",
         ));

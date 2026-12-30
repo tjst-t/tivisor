@@ -76,6 +76,33 @@ fn create_block(file: &Path) -> String {
     device
 }
 
+/// Runs this before the program.
+fn before(command: &mut Command, action: fn()) -> &mut Command {
+    let action = move || {
+        action();
+        Ok(())
+    };
+    // SAFETY: all users only make system calls, and end the test if one fails.
+    unsafe { command.pre_exec(action) }
+}
+
+/// Also processes that nobody waits for any more, but not those that have ended.
+pub fn wait_for_the_end_of_the_vmm() {
+    let start = Instant::now();
+    let is_left = || {
+        fs::read_dir("/proc").unwrap().any(|entry| {
+            let status = fs::read_to_string(entry.unwrap().path().join("status"));
+            status.is_ok_and(|status| {
+                status.contains(&format!("Uid:\t{VMM}\t")) && !status.contains("State:\tZ")
+            })
+        })
+    };
+    while is_left() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Everything that the VMM can get.
 struct Setup {
     files: Directory,
@@ -131,6 +158,21 @@ impl Setup {
     }
 }
 
+/// The name of a key.
+const KEY: &str = "tivisor-secret";
+
+/// Gives this process a session keyring with a key of root.
+fn add_key() {
+    // SAFETY: the strings end with a zero, and the value has this length.
+    unsafe {
+        let join = libc::KEYCTL_JOIN_SESSION_KEYRING;
+        check(libc::syscall(libc::SYS_keyctl, join, c"test".as_ptr()) as i32);
+        let (kind, name) = (c"user".as_ptr(), c"tivisor-secret".as_ptr());
+        let (value, session) = (c"1".as_ptr(), libc::KEY_SPEC_SESSION_KEYRING);
+        check(libc::syscall(libc::SYS_add_key, kind, name, value, 1, session) as i32);
+    }
+}
+
 /// The two tables of 3.3 for the VMM, with only the capabilities of 10.2.
 #[test]
 fn nothing_of_root_is_left() {
@@ -153,8 +195,24 @@ fn nothing_of_root_is_left() {
         command.arg(env!("CARGO_BIN_EXE_tivisor-launch"));
         setup.add_arguments(command.args(arguments));
         Setup::add_shell(&mut command);
+        before(&mut command, add_key);
+        before(&mut command, || {
+            fs::write("/proc/self/oom_score_adj", "-500").unwrap();
+        });
         run(&mut command)
     };
+    // Another user can read a key of root, if the session keyring stays.
+    let mut other = Command::new("/bin/setpriv");
+    other.args([
+        "--reuid=50001",
+        "--regid=50001",
+        "--clear-groups",
+        "/bin/cat",
+        "/proc/keys",
+    ]);
+    let other = run(before(&mut other, add_key));
+    assert!(other.output.contains(KEY), "{}", other.output);
+
     let ended = start(",+setuid,+setgid,+sys_admin", &[]);
     let state = State::of(&ended);
     println!("{}{state:?}", ended.errors);
@@ -199,9 +257,12 @@ fn nothing_of_root_is_left() {
         .collect();
     assert_eq!(access, ["2", "2", "0"]);
     assert_eq!(state.variables, ["MALLOC_ARENA_MAX=2"]);
-    let own = fs::read_link("/proc/self/ns/net").unwrap();
-    let own = format!("network {}\n", own.display());
-    assert!(!ended.output.contains(&own), "{own}: {}", ended.output);
+    assert!(!state.has_network);
+    assert!(ended.output.contains("\nkey "), "{}", ended.output);
+    assert!(!ended.output.contains(KEY), "{}", ended.output);
+    assert_eq!(state.memory, "-500");
+    let expected = "warning: /proc/self/oom_score_adj is -500, also for the VMM";
+    assert!(ended.errors.contains(expected));
     let socket = fs::symlink_metadata(setup.api()).unwrap();
     let found = (socket.uid(), socket.gid(), socket.mode());
     assert_eq!(found, (0, OPERATOR, libc::S_IFSOCK | 0o660));
@@ -218,8 +279,7 @@ fn nothing_of_root_is_left() {
     }
     // This one is only for the network namespace.
     let ended = start(",+setuid,+setgid", &["--share-network"]);
-    State::of(&ended);
-    assert!(ended.output.contains(&own));
+    assert!(State::of(&ended).has_network);
     assert!(
         ended
             .errors
@@ -292,6 +352,52 @@ fn wrong_devices_are_refused() {
         fs::remove_file(setup.api()).unwrap();
         ended.errors
     };
+
+    // With these, root would keep its privileges as another user.
+    let mut command = launch();
+    setup.add_arguments(&mut command);
+    Setup::add_shell(&mut command);
+    let ended = run(before(&mut command, || {
+        const NO_SETUID_FIXUP: libc::c_ulong = 1 << 2;
+        // SAFETY: the call has no memory operand.
+        check(unsafe { libc::prctl(libc::PR_SET_SECUREBITS, NO_SETUID_FIXUP, 0, 0, 0) });
+    }));
+    ended.is_refused(1, "the securebits of this process must not be set");
+    assert!(!setup.api().exists());
+
+    // Whoever starts this one chooses its arguments.
+    let program = setup.files.0.join("setuid");
+    fs::copy(env!("CARGO_BIN_EXE_tivisor-launch"), &program).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o4755)).unwrap();
+    let mut command = Command::new(&program);
+    command.uid(STRANGER).gid(STRANGER);
+    setup.add_arguments(&mut command);
+    Setup::add_shell(&mut command);
+    run(&mut command).is_refused(2, "must not have the setuid bit");
+
+    // The socket would get the group of the directory, or let the VMM connect.
+    for has_list in [false, true] {
+        let directory = setup.files.0.join(format!("directory-{has_list}"));
+        fs::create_dir(&directory).unwrap();
+        let mode = if has_list { 0o755 } else { 0o2755 };
+        std::os::unix::fs::chown(&directory, Some(0), Some(50_099)).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+        if has_list && !set_default_list(&directory, VMM) {
+            println!("NOT TESTED with access control lists, /tmp has none");
+            continue;
+        }
+        let mut command = launch();
+        command.arg(format!("--vmm-user={VMM}:{VMM}"));
+        command.arg(format!("--operator-user={OPERATOR}:{OPERATOR}"));
+        command.arg("--api").arg(directory.join("api"));
+        super::add_shell(command.args(NO_LIMITS), &[]);
+        let expected = match has_list {
+            false => "it got the wrong owner, group or permissions",
+            true => "it got an access control list",
+        };
+        run(&mut command).is_refused(1, expected);
+        assert!(!directory.join("api").exists());
+    }
 
     // Root could run this program, but the VMM cannot.
     let program = setup.files.0.join("program");
@@ -380,12 +486,93 @@ fn wrong_devices_are_refused() {
     is_accepted("--block", "/dev/of-vmm/disk");
     give(Path::new("/dev/of-vmm"), VMM);
     is_refused("--block", "/dev/of-vmm/disk", "belongs to the user 50001");
+    symlink(device, "/dev/disk/by-id/of-vmm").unwrap();
+    std::os::unix::fs::lchown("/dev/disk/by-id/of-vmm", Some(VMM), None).unwrap();
+    is_refused("--block", "/dev/disk/by-id/of-vmm", "is not only from root");
+    // A name that is safe must not lead to one that is not.
+    symlink("../by-uuid/x", "/dev/disk/by-id/through-content").unwrap();
+    is_refused(
+        "--block",
+        "/dev/disk/by-id/through-content",
+        "it leads to \"/dev/disk/by-uuid/x\": the content of a disk decides",
+    );
+    symlink("/dev/md_x", "/dev/disk/by-id/array").unwrap();
+    symlink(device, "/dev/md_x").unwrap();
+    let errors = is_accepted("--block", "/dev/disk/by-id/array");
+    assert!(
+        errors.contains("leads to \"/dev/md_x\": the content of disks can decide"),
+        "{errors}"
+    );
     symlink("/dev/of-vmm/disk", "/dev/disk/by-id/through-vmm").unwrap();
     is_refused(
         "--block",
         "/dev/disk/by-id/through-vmm",
         "belongs to the user 50001",
     );
+}
+
+/// A process of the user could take over the new VMM.
+#[test]
+fn the_user_must_not_have_another_process() {
+    if !is_possible() {
+        return;
+    }
+    let start = |hide: Option<&'static std::ffi::CStr>| {
+        let mut command = launch();
+        command.arg(format!("--vmm-user={VMM}:{VMM}"));
+        super::add_shell(command.args(NO_LIMITS), &[]);
+        if let Some(options) = hide {
+            // SAFETY: the closure only makes system calls. The strings are constants.
+            unsafe {
+                command.pre_exec(move || {
+                    let none = std::ptr::null();
+                    check(libc::unshare(libc::CLONE_NEWNS));
+                    let flags = libc::MS_REC | libc::MS_PRIVATE;
+                    check(libc::mount(none, c"/".as_ptr(), none, flags, none.cast()));
+                    let (kind, place) = (c"proc".as_ptr(), c"/proc".as_ptr());
+                    let options = options.as_ptr().cast();
+                    check(libc::mount(kind, place, kind, 0, options));
+                    Ok(())
+                });
+            }
+        }
+        run(&mut command)
+    };
+    State::of(&start(None));
+    // Another user of the same host does not matter.
+    let sleep = |user: u32| {
+        let mut command = Command::new("/bin/sleep");
+        Vmm(command.arg("1000").uid(user).gid(user).spawn().unwrap())
+    };
+    let other = sleep(STRANGER);
+    State::of(&start(None));
+
+    let mut left = [sleep(VMM), sleep(VMM)];
+    let ended = start(None);
+    println!("{}", ended.errors);
+    ended.is_refused(1, "there are processes of the user of the VMM (50001): ");
+    for left in &left {
+        ended.is_refused(1, &left.0.id().to_string());
+    }
+    assert!(!ended.errors.contains(&other.0.id().to_string()));
+    assert!(!ended.errors.contains("sleep"));
+    // They have ended, but nobody has waited for them.
+    for left in &mut left {
+        left.0.kill().unwrap();
+    }
+    wait_for_the_end_of_the_vmm();
+    State::of(&start(None));
+
+    State::of(&start(Some(c"")));
+    for options in [c"hidepid=1", c"hidepid=2", c"hidepid=4"] {
+        let ended = start(Some(options));
+        println!("{}", ended.errors);
+        ended.is_refused(
+            1,
+            "it is not known whether a process of the user of the VMM",
+        );
+        ended.is_refused(1, "which can hide processes");
+    }
 }
 
 /// The table of chapter 4 with the real files, and with a namespace that hides some of them.
@@ -697,7 +884,7 @@ fn linux_runs_with_a_disk_and_a_network() {
     net_guest::exchange(&stream).unwrap();
 
     // Another start changes nothing for the VM that runs.
-    run(&mut launch()).is_refused(1, "exists already");
+    run(&mut launch()).is_refused(1, "there are processes of the user of the VMM");
     let end = run(&mut as_operator(&["terminate"]));
     assert_eq!(end.code, Some(0), "{}", end.errors);
     assert_eq!(vmm.0.wait().unwrap().code(), Some(0), "{}", text());
