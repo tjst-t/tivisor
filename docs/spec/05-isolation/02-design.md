@@ -376,7 +376,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - **`TimeoutStopSec=` は、ゲストを待つ時間（`--shutdown-timeout`）より 60 秒以上長くする（#177）。** VMM は、その時間に加えて最大 49 秒を使う（[管理 API の設計](../02-management-api/design.md)の 3.2）。240 秒なら、180 秒までは `vm.conf` の `TIVISOR_BOTH` だけで変えられる。短すぎれば、systemd が SIGKILL で終え、実行権の記録は「使用中」のまま残る。
   - 値を長くして変わるのは、VMM が自分で終われないときだけである。ストレージが応答せず、プロセスが状態 D で止まると、SIGKILL でも終わらない。systemd は、シグナルを送って待つことを、段階ごとに `TimeoutStopSec=` まで繰り返す。
   - 実際の 2 つのサービスで、`TimeoutStopSec=10` に縮め、ディスクのあるファイルシステムを `fsfreeze` で止めて、1 回ずつ測った（Debian 13、systemd 257）。`systemctl stop` にかかったのは、`tivisor@` が 50.6 秒（約 5 倍）、`tivisor-restore@` が 40.5 秒（約 4 倍）である。差は `ExecStopPost=` の有無による。最後はどちらも `failed` になり、プロセスはストレージが応答するまで残った。240 秒での最大は、この倍率からの計算で、それぞれ約 20 分と約 16 分である。240 秒では測っていない。
-  - systemd 255 の `poweroff.target` と `reboot.target` は、30 分でホストを強制的に止める。`TimeoutStopSec=360` では、計算上の最大がこれと並ぶため、選ばなかった。
+  - systemd の `poweroff.target` と `reboot.target` は、停止を始めてから 30 分でホストを強制的に止める（`JobTimeoutSec=30min`。版 255 と 257 のユニットファイルで確かめた。TiVisor では試していない）。`TimeoutStopSec=360` では、計算上の最大がこれと並ぶため、選ばなかった。`--shutdown-timeout` か `TimeoutStopSec=` をこれより長くしても、ホストの停止では効かない。
 - **CPU の上限は、プロセス全体にかける。** 装置、制御、API のスレッドも、ゲストの操作で CPU を使うためである（D-35 の運用の条件）。
 - ゲストの出力は、既定では捨てる（`StandardOutput=null`）。ゲストがホストのログの容量を使い切れるためである。残すときは、`LogNamespace=` で VM ごとのログに分ける。
 - ディスクとネットワークの速さには、上限を設定していない。

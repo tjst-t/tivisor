@@ -1193,6 +1193,16 @@ mod tests {
     }
 
     #[test]
+    fn the_guest_gets_the_longest_time_completely() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let timeout = Duration::from_secs(86_400);
+        let mut request = PowerOffRequest::new(libc::SIGTERM, start, timeout);
+        assert!(!request.is_late(at(86_399), 0, || Some(0)));
+        assert!(request.is_late(at(86_400), 0, || Some(0)));
+    }
+
+    #[test]
     fn the_same_signal_counts_again_after_a_second() {
         let start = Instant::now();
         let request = PowerOffRequest::new(libc::SIGTERM, start, SHUTDOWN_TIMEOUT);

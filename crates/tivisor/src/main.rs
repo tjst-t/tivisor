@@ -204,8 +204,9 @@ the standard error, and each line begins with the name of the program.
 
 SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first signal presses
 its power button and waits up to 30 seconds, or as --shutdown-timeout says. What the guest
-has not written to its disks after that is lost. The next signal ends the VM at once, except for the same one within a
-second. A VM that is paused or has failed ends at once, because its guest cannot react.
+has not written to its disks after that is lost. The next signal ends the VM at once, except for the
+same one within a second. A VM that is paused or has failed ends at once, because its guest cannot
+react.
 If a write to a disk still waited when the VM ended (--write-errors pause), a warning says that data
 can be lost, whatever the reason for the end was. It also comes if the disk was trying such a write
 again and the result was not known yet, or if the guest had reset the disk before the write was

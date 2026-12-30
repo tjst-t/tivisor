@@ -75,8 +75,8 @@ const MAX_FAILURE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// How long the guest may take to turn its power off after a signal, without `--shutdown-timeout`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-/// The longest value of `--shutdown-timeout`. Minutes in milliseconds are more than this, so it finds
-/// a wrong unit.
+/// The longest value of `--shutdown-timeout`. It finds a value in milliseconds only if that is more
+/// than this: 60000 is accepted, and means almost 17 hours.
 const MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// PCI slot of the device for random numbers.
