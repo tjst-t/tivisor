@@ -311,14 +311,13 @@ fn allowed_files(uses: &Uses<'_>) -> io::Result<Ruleset> {
     Ok(files)
 }
 
-/// Which of the restrictions the host supports.
+/// Which of the restrictions the host supports (D-41, and D-43 for seccomp).
 pub(crate) fn check_host() -> [CheckItem; 2] {
     let seccomp = check_seccomp();
     let landlock = landlock::version();
     [
         CheckItem {
             name: "seccomp filters",
-            spec: "D-41, D-43",
             purpose: "limit the system calls",
             ok: seccomp.is_ok(),
             found: seccomp.map_or_else(|e| e.to_string(), |()| "supported".into()),
@@ -326,7 +325,6 @@ pub(crate) fn check_host() -> [CheckItem; 2] {
         },
         CheckItem {
             name: "Landlock",
-            spec: "D-41",
             purpose: "second protection of files",
             ok: landlock.is_ok(),
             found: landlock.map_or_else(|e| e.to_string(), |version| format!("ABI {version}")),

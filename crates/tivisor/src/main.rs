@@ -296,7 +296,8 @@ Arguments of pause, resume, power-button and reset:
                       was paused because of them (--write-errors pause). It continues if nobody
                       else has paused it. Without this argument, resume only ends the pause of the
                       command pause or save, and the VM stays paused if a disk needs it.
-The VM remembers up to 64 of these commands for 10 minutes each, and refuses more.
+The VM remembers up to 56 of these commands for 10 minutes each, and refuses more until then. 8 more
+places are only for resume, so this never refuses resume after a pause by tivisor.
 pause and resume wait up to 30 seconds for the vCPUs. If that is too short, the VM is as before.
 The devices of a paused VM go on, and so do its clocks. It stays paused after a reset. reset
 shows the number of the next VM as Boot. The reset is complete with the event started of this
@@ -322,9 +323,8 @@ use the saved VM with these disks after the VM has run again. If it has done tha
 already, there is a warning. If the save fails, the VM is as before.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
-paused. Delete them only
-",
-    saved_files::after_later_save!("the same instance in tivisor status"),
+paused. Delete them only ",
+    saved_files::after_later_save!("the same instance in tivisor status", "\n"),
     ".
 If there is no such save, and the VM cannot be saved again or does not exist any more, delete them only
 ",

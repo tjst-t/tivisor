@@ -870,6 +870,18 @@ mod tests {
         }
     }
 
+    /// The help breaks its lines at other places, but must not lose a space or a word there.
+    #[test]
+    fn the_help_has_the_same_conditions_for_the_deletion() {
+        let words: Vec<_> = crate::USAGE.split_whitespace().collect();
+        let text = words.join(" ");
+        let later = after_later_save!("the same instance in tivisor status");
+        for condition in [later, without_later_save!()] {
+            let sentence = format!("elete them only {condition}.");
+            assert_eq!(text.matches(&sentence).count(), 1, "{sentence}");
+        }
+    }
+
     #[test]
     fn only_a_long_silence_with_several_errors_has_no_result() {
         let error = || ClientError::NotSent(io::Error::other("text"));

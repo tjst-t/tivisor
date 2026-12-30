@@ -61,172 +61,150 @@ struct Requirement {
     /// `KVM_CAP_*`.
     cap: u32,
     expect: Expect,
-    /// Section of the specification that needs the feature.
-    spec: &'static str,
     purpose: &'static str,
 }
 
-const fn present(
-    name: &'static str,
-    cap: u32,
-    spec: &'static str,
-    purpose: &'static str,
-) -> Requirement {
+const fn present(name: &'static str, cap: u32, purpose: &'static str) -> Requirement {
     Requirement {
         name,
         cap,
         expect: Expect::Present,
-        spec,
         purpose,
     }
 }
 
+/// The comment of each entry tells the sections of the specification that need it.
 const REQUIREMENTS: &[Requirement] = &[
+    // 1.1, S-M1
     present(
         "KVM_CAP_SET_TSS_ADDR",
         KVM_CAP_SET_TSS_ADDR,
-        "1.1, S-M1",
         "place the TSS region",
     ),
+    // 1.1, S-M1
     present(
         "KVM_CAP_SET_IDENTITY_MAP_ADDR",
         KVM_CAP_SET_IDENTITY_MAP_ADDR,
-        "1.1, S-M1",
         "place the identity map page",
     ),
+    // 1.1, S-I1, D-1
     present(
         "KVM_CAP_SPLIT_IRQCHIP",
         KVM_CAP_SPLIT_IRQCHIP,
-        "1.1, S-I1, D-1",
         "LAPIC in KVM, IOAPIC in the VMM",
     ),
+    // 1.1, S-I6
     Requirement {
         name: "KVM_CAP_X2APIC_API",
         cap: KVM_CAP_X2APIC_API,
         expect: Expect::Flags(
             KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
         ),
-        spec: "1.1, S-I6",
         purpose: "32-bit APIC IDs",
     },
+    // 1.1, S-M4
     present(
         "KVM_CAP_USER_MEMORY",
         KVM_CAP_USER_MEMORY,
-        "1.1, S-M4",
         "register guest RAM",
     ),
-    present(
-        "KVM_CAP_EXT_CPUID",
-        KVM_CAP_EXT_CPUID,
-        "S-V1",
-        "read and set CPUID",
-    ),
+    // S-V1
+    present("KVM_CAP_EXT_CPUID", KVM_CAP_EXT_CPUID, "read and set CPUID"),
+    // S-V1
     present(
         "KVM_CAP_GET_MSR_FEATURES",
         KVM_CAP_GET_MSR_FEATURES,
-        "S-V1",
         "read the feature MSRs of the host",
     ),
+    // S-V2
     present(
         "KVM_CAP_MP_STATE",
         KVM_CAP_MP_STATE,
-        "S-V2",
         "INIT/SIPI state of vCPUs",
     ),
+    // S-V3, S-V4
     present(
         "KVM_CAP_IMMEDIATE_EXIT",
         KVM_CAP_IMMEDIATE_EXIT,
-        "S-V3, S-V4",
         "finish pending I/O and stop vCPUs",
     ),
+    // S-I3, D-2
     present(
         "KVM_CAP_SIGNAL_MSI",
         KVM_CAP_SIGNAL_MSI,
-        "S-I3, D-2",
         "deliver interrupts as MSIs",
     ),
+    // S-I3, S-I4
     present(
         "KVM_CAP_IRQ_ROUTING",
         KVM_CAP_IRQ_ROUTING,
-        "S-I3, S-I4",
         "interrupt routes",
     ),
-    present(
-        "KVM_CAP_IRQFD",
-        KVM_CAP_IRQFD,
-        "S-I4",
-        "interrupts from eventfds",
-    ),
+    // S-I4
+    present("KVM_CAP_IRQFD", KVM_CAP_IRQFD, "interrupts from eventfds"),
+    // S-M5
     present(
         "KVM_CAP_IOEVENTFD",
         KVM_CAP_IOEVENTFD,
-        "S-M5",
         "device notifications through eventfds",
     ),
-    present("KVM_CAP_SREGS2", KVM_CAP_SREGS2, "S-L1", "save the PDPTRs"),
-    present(
-        "KVM_CAP_XSAVE",
-        KVM_CAP_XSAVE,
-        "S-L2",
-        "restore the XSAVE data",
-    ),
-    present(
-        "KVM_CAP_XSAVE2",
-        KVM_CAP_XSAVE2,
-        "S-L1",
-        "save the XSAVE data",
-    ),
-    present("KVM_CAP_XCRS", KVM_CAP_XCRS, "S-L1", "save XCR0"),
+    // S-L1
+    present("KVM_CAP_SREGS2", KVM_CAP_SREGS2, "save the PDPTRs"),
+    // S-L2
+    present("KVM_CAP_XSAVE", KVM_CAP_XSAVE, "restore the XSAVE data"),
+    // S-L1
+    present("KVM_CAP_XSAVE2", KVM_CAP_XSAVE2, "save the XSAVE data"),
+    // S-L1
+    present("KVM_CAP_XCRS", KVM_CAP_XCRS, "save XCR0"),
+    // S-L1
     present(
         "KVM_CAP_DEBUGREGS",
         KVM_CAP_DEBUGREGS,
-        "S-L1",
         "save the debug registers",
     ),
+    // S-L1
     present(
         "KVM_CAP_VCPU_EVENTS",
         KVM_CAP_VCPU_EVENTS,
-        "S-L1",
         "save pending events",
     ),
+    // 1.1, S-L1
     present(
         "KVM_CAP_EXCEPTION_PAYLOAD",
         KVM_CAP_EXCEPTION_PAYLOAD,
-        "1.1, S-L1",
         "save the details of exceptions",
     ),
+    // 1.1, S-L1
     present(
         "KVM_CAP_X86_TRIPLE_FAULT_EVENT",
         KVM_CAP_X86_TRIPLE_FAULT_EVENT,
-        "1.1, S-L1",
         "save a pending triple fault",
     ),
+    // S-T2
     present(
         "KVM_CAP_GET_TSC_KHZ",
         KVM_CAP_GET_TSC_KHZ,
-        "S-T2",
         "read the TSC frequency",
     ),
+    // S-T1
     present(
         "KVM_CAP_VCPU_ATTRIBUTES",
         KVM_CAP_VCPU_ATTRIBUTES,
-        "S-T1",
         "the same TSC in all vCPUs",
     ),
+    // S-T1, S-L1
     Requirement {
         name: "KVM_CAP_ADJUST_CLOCK",
         cap: KVM_CAP_ADJUST_CLOCK,
         expect: Expect::Flags(KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC),
-        spec: "S-T1, S-L1",
         purpose: "one clock for all vCPUs",
     },
 ];
 
-/// Without this, [`crate::firmware`] is not possible, but everything else is.
+/// Without this, [`crate::firmware`] is not possible (S-F1), but everything else is.
 const READ_ONLY_MEMORY: Requirement = present(
     "KVM_CAP_READONLY_MEM",
     KVM_CAP_READONLY_MEM,
-    "S-F1",
     "only for starting from UEFI firmware",
 );
 
@@ -235,8 +213,6 @@ const READ_ONLY_MEMORY: Requirement = present(
 pub struct CheckItem {
     /// Name of the feature.
     pub name: &'static str,
-    /// Section of the specification that needs it.
-    pub spec: &'static str,
     /// What it is used for.
     pub purpose: &'static str,
     /// What the host reported.
@@ -265,7 +241,6 @@ impl HostReport {
         let mut items = vec![
             CheckItem {
                 name: "Linux 6.12 or newer",
-                spec: "D-12",
                 purpose: "oldest supported host kernel",
                 found: kernel_release.to_owned(),
                 ok: parse_kernel_version(kernel_release).is_some_and(|v| v >= MIN_KERNEL),
@@ -273,7 +248,6 @@ impl HostReport {
             },
             CheckItem {
                 name: "KVM API version 12",
-                spec: "S-G1",
                 purpose: "stable KVM API",
                 found: api_version.to_string(),
                 ok: u32::try_from(api_version) == Ok(KVM_API_VERSION),
@@ -288,7 +262,6 @@ impl HostReport {
                     let value = check_extension(r.cap);
                     CheckItem {
                         name: r.name,
-                        spec: r.spec,
                         purpose: r.purpose,
                         found: match r.expect {
                             Expect::Present => value.to_string(),
@@ -317,8 +290,8 @@ impl fmt::Display for HostReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "{:<8} {:<30} {:<15} {:<37} FOUND",
-            "STATUS", "FEATURE", "SPEC", "PURPOSE"
+            "{:<8} {:<30} {:<37} FOUND",
+            "STATUS", "FEATURE", "PURPOSE"
         )?;
         for i in &self.items {
             let status = match (i.ok, i.required) {
@@ -328,8 +301,8 @@ impl fmt::Display for HostReport {
             };
             writeln!(
                 f,
-                "{status:<8} {:<30} {:<15} {:<37} {}",
-                i.name, i.spec, i.purpose, i.found
+                "{status:<8} {:<30} {:<37} {}",
+                i.name, i.purpose, i.found
             )?;
         }
         Ok(())
@@ -375,7 +348,7 @@ impl fmt::Display for HostError {
             Self::Missing(report) => {
                 write!(f, "this host lacks required features:")?;
                 for i in report.missing() {
-                    write!(f, "\n  {} [{}]: found {}", i.name, i.spec, i.found)?;
+                    write!(f, "\n  {} ({}): found {}", i.name, i.purpose, i.found)?;
                 }
                 Ok(())
             }
@@ -544,7 +517,7 @@ mod tests {
             assert_eq!(missing_names(&report), [r.name]);
 
             let message = HostError::Missing(report).to_string();
-            assert!(message.contains(r.name) && message.contains(r.spec));
+            assert!(message.contains(r.name) && message.contains(r.purpose));
         }
     }
 
@@ -630,6 +603,8 @@ mod tests {
         let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, |_| 0);
         let text = report.to_string();
         assert_eq!(text.matches("MISSING").count(), REQUIREMENTS.len());
-        assert!(text.contains("S-V4"));
+        assert!(text.contains("finish pending I/O and stop vCPUs"));
+        // The numbers of the specification mean nothing to the user.
+        assert!(!text.contains("S-V4") && !text.contains("SPEC"), "{text}");
     }
 }

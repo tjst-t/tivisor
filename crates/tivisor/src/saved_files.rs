@@ -23,13 +23,19 @@ pub const RAM: &str = "ram";
 /// When nobody needs files any more that a save has left without their names. Both follow "only". These
 /// are macros, so that the help of the command can use the same words. The first one gets the words that
 /// tell the instance: a VM that was started again from the same disks is another one. A save with
-/// another exit code can have files that are not complete.
+/// another exit code can have files that are not complete. The help also gives the space between the two
+/// lines of its text.
 macro_rules! after_later_save {
     ($instance:literal) => {
+        $crate::saved_files::after_later_save!($instance, " ")
+    };
+    ($instance:literal, $space:literal) => {
         concat!(
             "when a later save of the same VM (",
             $instance,
-            "), which began after the save of these files, has ended with exit code 0 or 3"
+            "),",
+            $space,
+            "which began after the save of these files, has ended with exit code 0 or 3"
         )
     };
 }
