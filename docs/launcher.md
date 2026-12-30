@@ -37,7 +37,7 @@ ip link set vm1-tap0 up
 install -d -m 0711 /run/tivisor-vm1
 ```
 
-Create the tap again before every start. A VMM that a guest has taken over can change the settings of its tap, such as its owner, and these stay for the next start.
+Create the tap again before every start, with `ip tuntap del vm1-tap0 mode tap` and the two commands above. A VMM that a guest has taken over can change the settings of its tap, such as its owner, and these stay for the next start.
 
 This starts the VM, in a service with limits. The memory is that of the guest, 1/64 of it, and 256 MiB:
 
@@ -83,15 +83,17 @@ setpriv --reuid tiop-vm1 --regid tiop-vm1 --clear-groups tivisor status --api /r
 
 ## Processes that are left
 
-`tivisor-launch` refuses to start if a process of the user of the VMM exists, and shows its number. It could be the last VMM, and it could take over the new one while that starts. This is why every VM needs a user of its own. A process that has ended, but that its parent has not asked about, does not count.
+`tivisor-launch` refuses to start if a process of the user of the VMM exists, and shows its number. It could be the last VMM, and it could take over the new one while that starts. This is why every VM needs a user of its own.
+
+The message may also say that `/proc` does not show the processes. Then the kernel counts one, but its number is not known, for example because it always starts another one and ends. A process that has ended also counts until its parent has waited for it. `tivisor-launch` tries again for one second before it refuses, so the end of the last VM is normally no problem. Stop what has started the process, or restart the host.
 
 This does not replace the check of the control group. It cannot find:
 
-- a process in another PID namespace that is not visible here, such as one of the host if this is a container
+- a process outside of a container in which you run `tivisor-launch`, or in a container with other user IDs
 - a process that starts after the check
 - a process with another user that has the disks open
 
-If `/proc` does not show all processes, the start is refused too. So do not use `ProtectProc=` for the service.
+If `/proc` does not show all processes, the start is refused too. So do not use `ProtectProc=` for the service, nor `SecureBits=`, which could let privileges stay. The start is also refused if `/proc/sys/fs/suid_dumpable` is 1.
 
 ## Paths that only root can change
 
@@ -129,6 +131,10 @@ Both arguments exist for `memory`, `tasks` and `cpu`, one at a time.
 ## Without root
 
 `tivisor-launch --same-user --share-network -- /usr/local/bin/tivisor run …` also works for an ordinary user, for example in a container. **It separates nothing:** the VMM has the same user and the same network as you. It only checks the limits, passes the devices and removes the environment.
+
+## If the session keyring stays
+
+The VMM normally gets a new, empty session keyring. A container can forbid that. If the usual ways to read keys are forbidden too, `tivisor-launch` warns and continues. This does not show that no other way exists. If whoever starts the VM has secrets in this keyring, start it from a session without them.
 
 ## Exit codes
 

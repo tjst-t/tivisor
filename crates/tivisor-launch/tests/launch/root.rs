@@ -86,15 +86,13 @@ fn before(command: &mut Command, action: fn()) -> &mut Command {
     unsafe { command.pre_exec(action) }
 }
 
-/// Also processes that nobody waits for any more, but not those that have ended.
+/// Also processes that nobody waits for any more, and those that have ended until they are gone.
 pub fn wait_for_the_end_of_the_vmm() {
     let start = Instant::now();
     let is_left = || {
         fs::read_dir("/proc").unwrap().any(|entry| {
             let status = fs::read_to_string(entry.unwrap().path().join("status"));
-            status.is_ok_and(|status| {
-                status.contains(&format!("Uid:\t{VMM}\t")) && !status.contains("State:\tZ")
-            })
+            status.is_ok_and(|status| status.contains(&format!("Uid:\t{VMM}\t")))
         })
     };
     while is_left() {
@@ -539,6 +537,18 @@ fn the_user_must_not_have_another_process() {
         run(&mut command)
     };
     State::of(&start(None));
+    // Nor is one of its own left, which this process would get instead of the first one of the host.
+    let mut command = launch();
+    command
+        .arg(format!("--vmm-user={VMM}:{VMM}"))
+        .args(NO_LIMITS);
+    let show = "read children < /proc/$$/task/$$/children; echo \"children: $children\"";
+    command.args(["--", "/bin/sh", "-c", show]);
+    let ended = run(before(&mut command, || {
+        // SAFETY: the call has no memory operand.
+        check(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) });
+    }));
+    assert_eq!(ended.output, "children: \n", "{}", ended.errors);
     // Another user of the same host does not matter.
     let sleep = |user: u32| {
         let mut command = Command::new("/bin/sleep");
@@ -556,12 +566,88 @@ fn the_user_must_not_have_another_process() {
     }
     assert!(!ended.errors.contains(&other.0.id().to_string()));
     assert!(!ended.errors.contains("sleep"));
-    // They have ended, but nobody has waited for them.
+    // They have ended, but nobody has waited for them. The kernel still counts them.
     for left in &mut left {
         left.0.kill().unwrap();
     }
+    let hidden = "there are processes of the user of the VMM (50001), but /proc does not show them";
+    let is_hidden = |ended: Ended| {
+        println!("{}", ended.errors);
+        ended.is_refused(1, hidden);
+    };
+    let begin = Instant::now();
+    is_hidden(start(None));
+    assert!(begin.elapsed() >= Duration::from_secs(1));
+    // One that goes away in time is not a problem.
+    let waiting = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(300));
+        drop(left);
+    });
+    State::of(&start(None));
+    waiting.join().unwrap();
+
+    // One thread of this process, and `/proc` shows the user of the first one.
+    let (send, stop) = std::sync::mpsc::channel::<()>();
+    let (ready, is_ready) = std::sync::mpsc::channel();
+    let other_thread = thread::spawn(move || {
+        // The function of the C library would change all threads.
+        // SAFETY: the call has no memory operand.
+        check(unsafe { libc::syscall(libc::SYS_setresuid, VMM, VMM, VMM) } as i32);
+        ready.send(()).unwrap();
+        let _ = stop.recv();
+    });
+    is_ready.recv().unwrap();
+    is_hidden(start(None));
+    drop(send);
+    other_thread.join().unwrap();
+    State::of(&start(None));
+
+    // This process always starts another one and ends, so `/proc` mostly shows none of them.
+    let files = Directory::for_sockets();
+    let goes_on = files.0.join("goes-on");
+    fs::write(&goes_on, "").unwrap();
+    fs::set_permissions(&files.0, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::ffi::CString::new(goes_on.to_str().unwrap()).unwrap();
+    // SAFETY: the new processes only make system calls, and the path ends with a zero.
+    unsafe {
+        let first = check(libc::fork());
+        if first == 0 {
+            libc::setsid();
+            if libc::setresgid(VMM, VMM, VMM) == 0 && libc::setresuid(VMM, VMM, VMM) == 0 {
+                while libc::access(path.as_ptr(), libc::F_OK) == 0 && libc::fork() == 0 {}
+            }
+            libc::_exit(0);
+        }
+        check(libc::waitpid(first, std::ptr::null_mut(), 0));
+    }
+    let mut without_number = 0;
+    for _ in 0..100 {
+        let ended = start(None);
+        ended.is_refused(1, "there are processes of the user of the VMM (50001)");
+        without_number += u32::from(ended.errors.contains("does not show them"));
+    }
+    println!("{without_number} of 100 without a number");
+    fs::remove_file(&goes_on).unwrap();
     wait_for_the_end_of_the_vmm();
     State::of(&start(None));
+
+    // A process that could trace a child of the program could also change what it says.
+    fs::write("/proc/sys/fs/suid_dumpable", "1").unwrap();
+    start(None).is_refused(1, "/proc/sys/fs/suid_dumpable is 1");
+    for safe in ["2", "0"] {
+        fs::write("/proc/sys/fs/suid_dumpable", safe).unwrap();
+        State::of(&start(None));
+    }
+
+    // The processes of the host, in a new namespace. The number 1 exists in both.
+    let mut command = Command::new("/bin/busybox");
+    command.args(["unshare", "-p", "-f"]);
+    command.arg(env!("CARGO_BIN_EXE_tivisor-launch"));
+    command.arg(format!("--vmm-user={VMM}:{VMM}"));
+    super::add_shell(command.args(NO_LIMITS), &[]);
+    let ended = run(&mut command);
+    println!("{}", ended.errors);
+    ended.is_refused(1, "/proc shows the processes of another PID namespace");
 
     State::of(&start(Some(c"")));
     for options in [c"hidepid=1", c"hidepid=2", c"hidepid=4"] {
@@ -573,6 +659,92 @@ fn the_user_must_not_have_another_process() {
         );
         ended.is_refused(1, "which can hide processes");
     }
+}
+
+/// A process of the user could stop the child, and without CAP_KILL root cannot simply end it.
+#[test]
+fn a_child_that_does_not_end_is_killed() {
+    if !is_possible() {
+        return;
+    }
+    let files = Directory::for_sockets();
+    let api = files.0.join("api");
+    fs::set_permissions(&files.0, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = launch();
+    command.arg(format!("--vmm-user={VMM}:{VMM}"));
+    command.arg(format!("--operator-user={OPERATOR}:{OPERATOR}"));
+    command.arg("--api").arg(&api);
+    super::add_shell(command.args(NO_LIMITS), &[]);
+    before(&mut command, || {
+        const CAP_KILL: libc::c_ulong = 5;
+        // SAFETY: the call has no memory operand.
+        check(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_KILL, 0, 0, 0) });
+    });
+    let begin = Instant::now();
+    let (status, errors, was_killed) = trace::with_stopped_child(command);
+    println!("{:?}: {errors}", begin.elapsed());
+    assert_eq!(status.code(), Some(1), "{errors}");
+    assert!(errors.contains("it did not end within 10 seconds"));
+    assert!(!errors.contains("may still exist"));
+    assert!(was_killed && !api.exists());
+}
+
+/// A filter as in a container, which the VMM keeps.
+#[test]
+fn a_session_keyring_that_stays_is_told() {
+    if !is_possible() {
+        return;
+    }
+    // The numbers of the system calls that fail.
+    let start = |numbers: &[i64]| {
+        let mut filter = vec![libc::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        }];
+        let end = |value| libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: value,
+        };
+        for number in numbers {
+            filter.push(libc::sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 1,
+                k: *number as u32,
+            });
+            filter.push(end(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32));
+        }
+        filter.push(end(libc::SECCOMP_RET_ALLOW));
+        let mut command = launch();
+        command.arg(format!("--vmm-user={VMM}:{VMM}"));
+        super::add_shell(command.args(NO_LIMITS), &[]);
+        // SAFETY: the closure only makes system calls, and owns the filter.
+        unsafe {
+            command.pre_exec(move || {
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_mut_ptr(),
+                };
+                let mode = libc::SECCOMP_MODE_FILTER;
+                check(libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program));
+                Ok(())
+            });
+        }
+        run(&mut command)
+    };
+    const WARNING: &str = "warning: the VMM keeps the session keyring";
+    let ended = start(&[libc::SYS_keyctl, libc::SYS_request_key]);
+    State::of(&ended);
+    assert_eq!(ended.errors.matches(WARNING).count(), 1, "{}", ended.errors);
+    // The VMM could still get a key.
+    start(&[libc::SYS_keyctl]).is_refused(1, "cannot use a new session keyring");
+    let ended = start(&[]);
+    State::of(&ended);
+    assert!(!ended.errors.contains(WARNING));
 }
 
 /// The table of chapter 4 with the real files, and with a namespace that hides some of them.

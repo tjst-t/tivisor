@@ -11,6 +11,7 @@
 //! - [`socket`]: the socket of the API
 //! - [`devices`]: taps and block devices
 //! - [`processes`]: whether a process of an earlier VMM is left
+//! - [`child`]: what a child as the user of the VMM can find out
 //! - [`privileges`]: what is left after `execve`
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -21,6 +22,7 @@
 compile_error!("TiVisor supports only x86-64 Linux hosts");
 
 mod arguments;
+mod child;
 mod devices;
 mod limits;
 mod paths;
@@ -116,10 +118,8 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), Failure> {
 fn start(arguments: &Arguments, users: &Users) -> Result<(), String> {
     privileges::prepare_process()?;
     limits::check(&arguments.limits)?;
-    processes::check(&users.vmm)?;
-    let program = &arguments.program[0];
-    // This only finds mistakes while everything can still be undone.
-    privileges::try_in_child(&users.vmm, program)?;
+    // This also finds mistakes while everything can still be undone.
+    processes::check(&users.vmm, &arguments.program[0])?;
 
     let socket = arguments.api.as_deref();
     let socket = socket

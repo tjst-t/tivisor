@@ -6,7 +6,8 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::{mem, ptr};
+use std::time::{Duration, Instant};
+use std::{mem, ptr, thread};
 
 use super::{Ended, State, check};
 
@@ -18,12 +19,17 @@ enum Change {
     Error(i32),
     /// The kernel does nothing, but says that it did.
     Pretend,
+    /// `fstat` looks at another file.
+    OtherFile,
 }
 
 /// What a run without a change does, and those with one must not do more than.
 struct Call {
     number: i64,
     second: u64,
+    third: u64,
+    /// While it reads which processes exist.
+    is_in_list: bool,
 }
 
 /// These cannot fail, so nobody looks for an error.
@@ -48,12 +54,21 @@ const VERIFIED: [i64; 6] = [
 ];
 
 /// A failure of one of these is an error, also when the effective user or group is changed back.
-const NECESSARY: [i64; 4] = [
+const NECESSARY: [i64; 5] = [
+    libc::SYS_lgetxattr,
     libc::SYS_setgroups,
     libc::SYS_setresgid,
     libc::SYS_setresuid,
     libc::SYS_capset,
 ];
+
+/// Whether the last one of these looks at the block device that the one before has opened.
+fn looks_at_disk(calls: &[Call]) -> bool {
+    matches!(calls, [.., open, look]
+        if open.number == libc::SYS_openat
+            && open.third & libc::O_EXCL as u64 != 0
+            && look.number == libc::SYS_fstat)
+}
 
 /// Runs the command, which becomes another program at the end, and changes the call with this number.
 /// They are counted from the first one with an effect, which closes files, and some are left out.
@@ -94,12 +109,12 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
         go(libc::PTRACE_SYSCALL);
         let status = wait();
         if !libc::WIFSTOPPED(status) {
-            break status;
+            break Some(status);
         }
         if status >> 8 == libc::SIGTRAP | (libc::PTRACE_EVENT_EXEC << 8) {
-            // The other program runs normally.
+            // The other program runs normally. It can only end when somebody reads what it writes.
             go(libc::PTRACE_DETACH);
-            break wait();
+            break None;
         }
         if libc::WSTOPSIG(status) != libc::SIGTRAP | 0x80 {
             // A signal, which it gets.
@@ -108,7 +123,7 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
             check(unsafe { libc::ptrace(libc::PTRACE_SYSCALL, id, none, signal) } as i32);
             let status = wait();
             if !libc::WIFSTOPPED(status) {
-                break status;
+                break Some(status);
             }
             is_inside = !is_inside;
             continue;
@@ -145,6 +160,8 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
         calls.push(Call {
             number,
             second: registers.rsi,
+            third: registers.rdx,
+            is_in_list: lists == 1 && number != libc::SYS_getdents64,
         });
         let Some((_, change)) = change.filter(|(at, _)| *at + 1 == calls.len()) else {
             continue;
@@ -154,23 +171,28 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
             Change::Kill => true,
             Change::Error(_) => !NEVER_FAIL.contains(&number),
             Change::Pretend => VERIFIED.contains(&number),
+            Change::OtherFile => looks_at_disk(&calls),
         };
         if !is_possible {
             continue;
         }
-        registers.orig_rax = u64::MAX;
+        match change {
+            // /dev/null
+            Change::OtherFile => registers.rdi = 0,
+            _ => registers.orig_rax = u64::MAX,
+        }
         // SAFETY: the kernel only reads the structure.
         check(unsafe { libc::ptrace(libc::PTRACE_SETREGS, id, none, &raw const registers) } as i32);
         result = match change {
             Change::Kill => {
                 child.kill().unwrap();
-                break wait();
+                break Some(wait());
             }
             Change::Error(error) => Some(-i64::from(error) as u64),
             Change::Pretend => Some(0),
+            Change::OtherFile => None,
         };
     };
-    let status = ExitStatus::from_raw(status);
     let mut text = [String::new(), String::new()];
     // Children that are left would keep these open.
     child
@@ -185,6 +207,7 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
         .unwrap()
         .read_to_string(&mut text[1])
         .unwrap();
+    let status = ExitStatus::from_raw(status.unwrap_or_else(wait));
     let [output, errors] = text;
     let ended = Ended {
         code: status.code(),
@@ -227,6 +250,8 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
     );
 
     let mut results = BTreeMap::<_, usize>::new();
+    let mut other_files = 0;
+    let mut in_list = 0;
     for (at, call) in calls.iter().enumerate() {
         let mut changes = vec![Change::Kill];
         if !NEVER_FAIL.contains(&call.number) {
@@ -234,6 +259,10 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
         }
         if VERIFIED.contains(&call.number) {
             changes.push(Change::Pretend);
+        }
+        if looks_at_disk(&calls[..=at]) {
+            changes.push(Change::OtherFile);
+            other_files += 1;
         }
         for change in changes {
             let what = format!("call {at} (number {}), {change:?}", call.number);
@@ -243,16 +272,32 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
             }
             let (status, ended, before) = run(command(), Some((at, change)));
             // The number of this run counts, because the calls can differ a bit.
-            if let Some(call) = before.get(at)
-                && match call.number {
-                    // Elsewhere, a filter of a container may forbid it anyway.
-                    libc::SYS_keyctl => super::is_root() && change != Change::Kill,
-                    number => NECESSARY.contains(&number) && matches!(change, Change::Error(_)),
+            let message = before.get(at).and_then(|call| match (change, call.number) {
+                (Change::Kill, _) => None,
+                (Change::OtherFile, _) => {
+                    looks_at_disk(&before[..=at]).then_some("another file was opened than")
                 }
-            {
+                // Elsewhere, a filter of a container may forbid it anyway.
+                (_, libc::SYS_keyctl) if !super::is_root() => None,
+                (_, libc::SYS_keyctl) => Some("cannot become the user of the VMM: "),
+                (Change::Pretend, _) => None,
+                (_, libc::SYS_openat | libc::SYS_read) if call.is_in_list => {
+                    in_list += 1;
+                    Some("it is not known whether a process of the user of the VMM")
+                }
+                (_, libc::SYS_lgetxattr) => Some("cannot look for an access control list: "),
+                (_, number) if NECESSARY.contains(&number) => Some(""),
+                _ => None,
+            });
+            if let Some(message) = message {
                 let errors = &ended.errors;
-                let is_told = errors.contains("cannot become the user of the VMM: ")
-                    || errors.contains("cannot use another user for a moment ");
+                let is_told = match message {
+                    "" => {
+                        errors.contains("cannot become the user of the VMM: ")
+                            || errors.contains("cannot use another user for a moment ")
+                    }
+                    message => errors.contains(message),
+                };
                 assert!(status.code() == Some(1) && is_told, "{what}: {errors}");
             }
             let mut before = before.iter().rev().skip(1);
@@ -299,8 +344,85 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
     // Most of those of root come after the socket exists, and some after it cannot be removed any more.
     if super::is_root() {
         assert!(results["leaves the socket"] > 50);
+        // Both disks, and at least one process.
+        assert_eq!(other_files, 2);
+        assert!(in_list >= 4, "{in_list}");
     }
     // The last state shows that all devices are free again.
     let (_, ended, _) = run(command(), None);
     assert_eq!(State::of(&ended), expected);
+}
+
+/// Runs the command, but stops its first child for good, after that has changed its user. Returns whether
+/// the child was killed.
+pub fn with_stopped_child(mut command: Command) -> (ExitStatus, String, bool) {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let none = ptr::null_mut::<libc::c_void>();
+    let trace_me = move || {
+        // SAFETY: the call uses no memory.
+        check(unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) } as i32);
+        Ok(())
+    };
+    // SAFETY: the closure only makes a system call.
+    unsafe { command.pre_exec(trace_me) };
+    #[expect(clippy::zombie_processes, reason = "this waits for it with `waitpid`")]
+    let mut launch = command.spawn().unwrap();
+    let id = launch.id() as libc::pid_t;
+    let wait = |id| {
+        let mut status = 0;
+        // SAFETY: the kernel only writes to the status.
+        check(unsafe { libc::waitpid(id, &raw mut status, libc::__WALL) });
+        status
+    };
+    assert!(libc::WIFSTOPPED(wait(id)));
+    let options = libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_EXITKILL;
+    // SAFETY: the calls use no memory of this process.
+    check(unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS, id, none, options) } as i32);
+    let go = |signal: libc::c_int| {
+        // SAFETY: as above.
+        check(unsafe { libc::ptrace(libc::PTRACE_CONT, id, none, signal as libc::c_long) } as i32)
+    };
+    let mut was_killed = false;
+    go(0);
+    let status = loop {
+        let status = wait(id);
+        if !libc::WIFSTOPPED(status) {
+            break status;
+        }
+        if status >> 8 != libc::SIGTRAP | (libc::PTRACE_EVENT_FORK << 8) {
+            go(libc::WSTOPSIG(status));
+            continue;
+        }
+        let mut child: libc::c_ulong = 0;
+        // SAFETY: the kernel writes one number.
+        check(unsafe { libc::ptrace(libc::PTRACE_GETEVENTMSG, id, none, &raw mut child) } as i32);
+        let child = child as libc::pid_t;
+        assert!(libc::WIFSTOPPED(wait(child)));
+        // SAFETY: the kernel fills the structure, and all its bytes can be zero.
+        let mut registers: libc::user_regs_struct = unsafe { mem::zeroed() };
+        // This is the first call after the change.
+        while registers.orig_rax != libc::SYS_prlimit64 as u64 {
+            // SAFETY: the calls only write to the structure.
+            unsafe {
+                check(libc::ptrace(libc::PTRACE_SYSCALL, child, none, none) as i32);
+                assert!(libc::WIFSTOPPED(wait(child)));
+                check(libc::ptrace(libc::PTRACE_GETREGS, child, none, &raw mut registers) as i32);
+            }
+        }
+        go(0);
+        let begin = Instant::now();
+        let mut end = 0;
+        let flags = libc::__WALL | libc::WNOHANG;
+        // SAFETY: the kernel only writes to the status.
+        while check(unsafe { libc::waitpid(child, &raw mut end, flags) }) == 0 {
+            assert!(begin.elapsed() < Duration::from_secs(60), "nobody kills it");
+            thread::sleep(Duration::from_millis(10));
+        }
+        was_killed = libc::WIFSIGNALED(end) && libc::WTERMSIG(end) == libc::SIGKILL;
+    };
+    let mut errors = String::new();
+    let mut pipe = launch.stderr.take().unwrap();
+    pipe.read_to_string(&mut errors).unwrap();
+    (ExitStatus::from_raw(status), errors, was_killed)
 }

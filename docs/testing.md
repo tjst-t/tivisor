@@ -137,6 +137,7 @@ TEST_AS_ROOT=1 TEST_NAME=the_process_has_restrictions scripts/test-on-kernel.sh 
 ```sh
 for test in root::nothing_of_root_is_left root::a_failure_at_any_time_leaves_nothing_unknown \
     root::wrong_devices_are_refused root::the_user_must_not_have_another_process \
+    root::a_child_that_does_not_end_is_killed root::a_session_keyring_that_stays_is_told \
     root::limits_of_real_control_groups_are_found root::linux_runs_with_a_disk_and_a_network \
     tests::a_directory_of_the_effective_user_is_not_safe without_root_less_has_to_be_wanted; do
     TEST_CPUS=8 TEST_MEMORY_GIB=8 TEST_AS_ROOT=1 TEST_NAME=$test scripts/test-on-kernel.sh 6.12 || break

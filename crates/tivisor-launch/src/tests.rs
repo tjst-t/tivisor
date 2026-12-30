@@ -14,7 +14,7 @@ use crate::arguments::{Arguments, Command, Source, UserNames, Value, parse};
 use crate::devices::{check_name, is_same_block};
 use crate::limits::{Exception, Found, Group, Resource, is_version_2, judge};
 use crate::paths::{Directory, Node};
-use crate::processes::{can_act, check_mount};
+use crate::processes::{can_act, check_mount, is_own_namespace};
 use crate::socket::Socket;
 use crate::users::{Names, User, Vmm};
 
@@ -806,39 +806,54 @@ fn only_the_own_socket_is_removed() {
 
 #[test]
 fn hidden_processes_are_noticed() {
-    let mount = |root: &str, place: &str, system: &str| {
-        format!("30 25 0:29 {root} {place} rw,nosuid shared:12 - {system}\n")
+    let numbered = |id: u32, root: &str, system: &str| {
+        format!("{id} 25 0:29 {root} /proc rw,nosuid shared:12 - {system}\n")
     };
-    let normal = mount("/", "/proc", "proc proc rw");
-    let root = mount("/", "/", "ext4 /dev/sda rw,hidepid=2");
+    let mount = |root, system| numbered(30, root, system);
+    let normal = mount("/", "proc proc rw");
+    // Another one at the same place, whatever the order is.
+    let other = numbered(3, "/", "proc proc rw,hidepid=2") + &numbered(300, "/1", "tmpfs x rw");
     for mounts in [
-        root.clone() + &normal,
-        normal.clone() + &root,
-        mount("/", "/proc", "proc proc rw,hidepid=invisible") + &normal,
-        mount("/", "/proc", "proc proc rw,hidepid=0"),
-        mount("/", "/proc", "proc proc rw,hidepid=off,gid=5"),
+        normal.clone(),
+        other.clone() + &normal,
+        normal.clone() + &other,
+        mount("/", "proc proc rw,hidepid=0"),
+        mount("/", "proc proc rw,hidepid=off,gid=5"),
     ] {
-        assert_eq!(check_mount(&mounts), Ok(()), "{mounts}");
+        assert_eq!(check_mount(&mounts, 30), Ok(()), "{mounts}");
     }
     for (mounts, expected) in [
-        (root, "nothing is mounted"),
+        (other, "the mount of /proc is not known"),
         (
-            normal.clone() + &mount("/", "/proc", "proc proc rw,hidepid=1"),
+            numbered(3, "/", "proc proc rw") + &mount("/", "proc proc rw,hidepid=1"),
             "hidepid=1, which can hide",
         ),
         (
-            mount("/", "/proc", "proc proc rw,gid=5,hidepid=invisible"),
+            mount("/", "proc proc rw,gid=5,hidepid=invisible"),
             "hidepid=invisible",
         ),
         (
-            mount("/", "/proc", "proc proc rw,hidepid=ptraceable"),
+            mount("/", "proc proc rw,hidepid=ptraceable"),
             "hidepid=ptraceable",
         ),
-        (mount("/", "/proc", "tmpfs proc rw"), "not a complete"),
-        (mount("/1", "/proc", "proc proc rw"), "not a complete"),
+        (mount("/", "tmpfs proc rw"), "not a complete"),
+        (mount("/1", "proc proc rw"), "not a complete"),
     ] {
-        cannot_find(check_mount(&mounts), expected);
+        cannot_find(check_mount(&mounts, 30), expected);
     }
+}
+
+#[test]
+fn only_the_own_namespace_counts() {
+    let own = std::process::id();
+    let is_own = |numbers: &str| is_own_namespace(&format!("Pid:\t{own}\nNSpid:{numbers}\n"));
+    assert!(is_own(&format!("\t{own}")));
+    // The number in the other namespace, which can be the same one.
+    assert!(!is_own(&format!("\t{own}\t{own}")));
+    assert!(!is_own(&format!("\t{}\t{own}", own + 1)));
+    assert!(!is_own(&format!("\t{}", own + 1)));
+    assert!(!is_own(""));
+    assert!(!is_own_namespace(&format!("Pid:\t{own}\n")));
 }
 
 #[test]

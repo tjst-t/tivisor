@@ -1,24 +1,34 @@
-//! Whether a process of the user of the VMM is left (9.1).
+//! Whether a process of the user of the VMM is left (3.1.2).
 //!
-//! It could stop the test as this user, or trace the new VMM as soon as that is no longer root. This
-//! check only finds what exists now, and what `/proc` shows: nothing outside of the own PID namespace.
+//! It could trace the new VMM as soon as that is no longer root. Two different ways have to find none:
+//! `/proc` shows the numbers of the processes, but misses one that ends while its child begins, and a
+//! single thread with another user. A child can let the kernel count, which misses neither, but this has
+//! no numbers. Both only find what exists now, in the own namespaces.
 
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use crate::users::Vmm;
+use crate::{check as check_call, child};
 
-/// Root needs CAP_SYS_PTRACE to see everything with `hidepid`, and it is not one of those that this
-/// program needs. So this never relies on it. The error is the reason why nothing is known.
-pub(crate) fn check_mount(mounts: &str) -> Result<(), String> {
-    // The last one is what is visible.
-    let mount = mounts.lines().rev().find_map(|line| {
+/// How long a process can be left that `/proc` does not show, such as one that has just ended.
+const LIMIT: Duration = Duration::from_secs(1);
+
+/// `/proc` can hide processes with `hidepid`. The kernel shows them to root nevertheless only with
+/// CAP_SYS_PTRACE, which this program does not ask for. So it never relies on that. `id` is the number of
+/// the mount. The error is the reason why nothing is known.
+pub(crate) fn check_mount(mounts: &str, id: u64) -> Result<(), String> {
+    // There can be several at one place.
+    let mount = mounts.lines().find_map(|line| {
         let (mount, system) = line.split_once(" - ")?;
         let mount: Vec<_> = mount.split(' ').collect();
-        (mount.get(4) == Some(&"/proc")).then_some((*mount.get(3)?, system))
+        (mount[0].parse() == Ok(id)).then_some((*mount.get(3)?, system))
     });
     let Some((root, system)) = mount else {
-        return Err("nothing is mounted at /proc".into());
+        return Err("the mount of /proc is not known".into());
     };
     let system: Vec<_> = system.split(' ').collect();
     if root != "/" || system[0] != "proc" {
@@ -34,13 +44,23 @@ pub(crate) fn check_mount(mounts: &str) -> Result<(), String> {
     }
 }
 
+/// A field of a file `status`.
+fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+    let mut lines = status.lines();
+    lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+}
+
+/// Whether `/proc` belongs to the PID namespace of this process, whose file `status` this is. For another
+/// one, the kernel shows a number for each namespace on the way.
+pub(crate) fn is_own_namespace(status: &str) -> bool {
+    let own = std::process::id().to_string();
+    field(status, "NSpid").is_some_and(|numbers| numbers.split_whitespace().eq([&own]))
+}
+
 /// Whether a process with this file `status` can do something as the user. A process that has ended, and
 /// that only waits for its parent, cannot. But its first thread can end before the others.
 pub(crate) fn can_act(status: &str, user: u32) -> Option<bool> {
-    let field = |name: &str| {
-        let mut lines = status.lines();
-        lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
-    };
+    let field = |name| field(status, name);
     // The real, effective and saved one, and that for files.
     let users = field("Uid")?.split_whitespace().map(|uid| uid.parse());
     let users = users.collect::<Result<Vec<u32>, _>>().ok()?;
@@ -50,59 +70,102 @@ pub(crate) fn can_act(status: &str, user: u32) -> Option<bool> {
     (users.len() == 4).then_some(users.contains(&user) && !has_ended)
 }
 
+/// The number of the mount that this file is in.
+fn mount_of(file: &File) -> io::Result<u64> {
+    // SAFETY: all bytes of this structure can be zero.
+    let mut status: libc::statx = unsafe { std::mem::zeroed() };
+    let (flags, mask) = (libc::AT_EMPTY_PATH, libc::STATX_MNT_ID);
+    // SAFETY: the path ends with a zero, and the kernel only writes to the structure.
+    let result =
+        unsafe { libc::statx(file.as_raw_fd(), c"".as_ptr(), flags, mask, &raw mut status) };
+    check_call(result)?;
+    match status.stx_mask & mask {
+        0 => Err(io::ErrorKind::Unsupported.into()),
+        _ => Ok(status.stx_mnt_id),
+    }
+}
+
 /// The error is the reason why the result is not known.
 fn find(user: u32) -> Result<Vec<u32>, String> {
-    let read =
-        |path: &str| fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"));
-    check_mount(&read("/proc/self/mountinfo")?)?;
     let failed = |e: io::Error| format!("cannot read /proc: {e}");
+    // Everything goes through this descriptor, so it is all from the mount that is checked.
+    let directory = File::open("/proc").map_err(failed)?;
+    let path = |name: &str| format!("/proc/self/fd/{}/{name}", directory.as_raw_fd());
+    let read = |name: &str| fs::read_to_string(path(name));
+    let mounts = read("self/mountinfo").map_err(failed)?;
+    check_mount(&mounts, mount_of(&directory).map_err(failed)?)?;
+    if !is_own_namespace(&read("self/status").map_err(failed)?) {
+        return Err("/proc shows the processes of another PID namespace".into());
+    }
     let mut found = Vec::new();
-    let mut is_own_there = false;
-    for entry in fs::read_dir("/proc").map_err(failed)? {
+    for entry in fs::read_dir(path("")).map_err(failed)? {
         let name = entry.map_err(failed)?.file_name();
         let Some(process) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
             continue;
         };
-        let path = format!("/proc/{process}/status");
-        let status = match fs::read(&path) {
+        let status = match fs::read(path(&format!("{process}/status"))) {
             Ok(status) => status,
             // It has ended since then.
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
-            Err(e) => return Err(format!("cannot read {path}: {e}")),
+            Err(e) => return Err(format!("cannot read /proc/{process}/status: {e}")),
         };
         // Its name can have any bytes.
         let status = String::from_utf8_lossy(&status);
-        if can_act(&status, user).ok_or_else(|| format!("{path} has an unknown form"))? {
+        let unknown = || format!("/proc/{process}/status has an unknown form");
+        if can_act(&status, user).ok_or_else(unknown)? {
             found.push(process);
         }
-        is_own_there |= process == std::process::id();
     }
-    match is_own_there {
-        true => Ok(found),
-        false => Err("/proc shows the processes of another PID namespace".into()),
+    Ok(found)
+}
+
+/// Whether other processes of the same user could change what a child says. After a change of the user,
+/// the kernel gives this value to the process, and only with 1 they can trace it. The child looks at its
+/// own value too, but could not be believed then.
+fn check_protection() -> Result<(), String> {
+    let path = "/proc/sys/fs/suid_dumpable";
+    let value = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    match value.trim() {
+        "0" | "2" => Ok(()),
+        value => Err(format!(
+            "{path} is {value}, so other users can trace processes that were root. It must be 0 or 2"
+        )),
     }
 }
 
-/// Refuses the start if a process of the user is left. The error is a message for the user, and only
-/// has the numbers of the processes, because whoever controls them can choose their names.
-pub(crate) fn check(vmm: &Vmm) -> Result<(), String> {
+/// Refuses the start if a process of the user is left, or if the VMM cannot run the program. The error is
+/// a message for the user, and only has the numbers of the processes, because whoever controls them can
+/// choose their names.
+pub(crate) fn check(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
     let Vmm::Separate { user, .. } = vmm else {
-        return Ok(());
+        // There is always one: whoever has started this program.
+        return child::try_start(vmm, program).map(|_| ());
     };
     let uid = user.uid;
-    let found = find(uid).map_err(|reason| {
-        format!(
-            "it is not known whether a process of the user of the VMM ({uid}) is left: {reason}"
-        )
-    })?;
-    if found.is_empty() {
-        return Ok(());
+    let who = format!("the user of the VMM ({uid})");
+    const ADVICE: &str = "They could take over the new VMM, and the last VM may still run. Every VM needs a \
+                          user of its own, and all of its processes have to end first";
+    check_protection()?;
+    let start = Instant::now();
+    loop {
+        let found = find(uid).map_err(|reason| {
+            format!("it is not known whether a process of {who} is left: {reason}")
+        })?;
+        if !found.is_empty() {
+            let found: Vec<_> = found.iter().map(u32::to_string).collect();
+            let found = found.join(", ");
+            return Err(format!("there are processes of {who}: {found}. {ADVICE}"));
+        }
+        if child::try_start(vmm, program)? {
+            return Ok(());
+        }
+        if start.elapsed() >= LIMIT {
+            return Err(format!(
+                "there are processes of {who}, but /proc does not show them. {ADVICE}. One that has \
+                 ended also counts until its parent has waited for it. This message also appears if the \
+                 control group allows too few tasks"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let found: Vec<_> = found.iter().map(u32::to_string).collect();
-    Err(format!(
-        "there are processes of the user of the VMM ({uid}): {}. They could take over the new VMM, and \
-         the last VM may still run. Every VM needs a user of its own, and all of its processes have to \
-         end first",
-        found.join(", ")
-    ))
 }

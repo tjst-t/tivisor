@@ -2,18 +2,14 @@
 //!
 //! Every privilege is read again after it was given up. If one is wrong, the VMM does not start.
 
-use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
 
 use tivisor_common::process::{close_other_descriptors, drop_capabilities};
 use tivisor_common::seccomp::no_new_privileges;
 
 use crate::users::Vmm;
-use crate::{check, tell, warn};
+use crate::{check, warn};
 
 /// New files are only for their owner.
 pub(crate) const UMASK: libc::mode_t = 0o077;
@@ -77,11 +73,24 @@ pub(crate) fn keep_open(file: &OwnedFd) -> Result<(), String> {
 /// Gives up everything that the VMM does not need, for good. The error is a message for the user, and
 /// this process must not start the VMM then.
 pub(crate) fn become_vmm(vmm: &Vmm) -> Result<(), String> {
-    change(vmm).map_err(|e| format!("cannot become the user of the VMM: {e}"))?;
-    verify(vmm)
+    if !give_up(vmm)? {
+        warn(
+            "the VMM keeps the session keyring of whoever has started it, because this kernel or a \
+             container does not allow a new one. The usual ways to read the keys do not work here either",
+        );
+    }
+    Ok(())
 }
 
-fn change(vmm: &Vmm) -> io::Result<()> {
+/// As `become_vmm`, for a child too, which does not warn. Returns whether the session keyring is new.
+pub(crate) fn give_up(vmm: &Vmm) -> Result<bool, String> {
+    let has_new_keyring =
+        change(vmm).map_err(|e| format!("cannot become the user of the VMM: {e}"))?;
+    verify(vmm)?;
+    Ok(has_new_keyring)
+}
+
+fn change(vmm: &Vmm) -> io::Result<bool> {
     if let Vmm::Separate { user, groups } = vmm {
         // The user is the last one, because the others need the privileges of root.
         // SAFETY: the list is valid for the call and has this length.
@@ -99,8 +108,8 @@ fn change(vmm: &Vmm) -> io::Result<()> {
 }
 
 /// Whoever has a session keyring can read the keys in it, whatever the user is, and it stays after
-/// `execve`. So this process gets a new one, which is empty.
-fn leave_keyring() -> io::Result<()> {
+/// `execve`. So this process gets a new one, which is empty. Returns whether it did.
+fn leave_keyring() -> io::Result<bool> {
     let session = libc::KEY_SPEC_SESSION_KEYRING;
     // SAFETY: a null pointer means a keyring without a name.
     let new =
@@ -109,14 +118,21 @@ fn leave_keyring() -> io::Result<()> {
         Ok(new) => new,
         Err(e) => {
             // The kernel has no keys, or a filter of the container forbids this. Then it also has to
-            // forbid to read them, and the VMM keeps the filter.
+            // forbid to read them and to look for them, and the VMM keeps the filter. A filter can still
+            // have gaps, such as the calls of 32-bit programs, so the caller warns.
             // SAFETY: the kernel writes nothing without a buffer.
             let read =
                 check(unsafe { libc::syscall(libc::SYS_keyctl, libc::KEYCTL_READ, session, 0, 0) });
+            let (kind, name) = (c"user".as_ptr(), c"tivisor-launch".as_ptr());
+            // SAFETY: both strings end with a zero. Without a third one, the kernel starts no program that
+            // could create the key.
+            let find = check(unsafe { libc::syscall(libc::SYS_request_key, kind, name, 0, 0) });
             let is_impossible =
                 |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM));
-            return match read {
-                Err(read) if is_impossible(&e) && is_impossible(&read) => Ok(()),
+            return match (read, find) {
+                (Err(read), Err(find)) if [&e, &read, &find].into_iter().all(is_impossible) => {
+                    Ok(false)
+                }
                 _ => Err(keyring(e)),
             };
         }
@@ -125,7 +141,7 @@ fn leave_keyring() -> io::Result<()> {
     let own =
         check(unsafe { libc::syscall(libc::SYS_keyctl, libc::KEYCTL_GET_KEYRING_ID, session, 0) });
     match own.map_err(keyring)? == new && new > 0 {
-        true => Ok(()),
+        true => Ok(true),
         false => Err(io::Error::other("the session keyring did not change")),
     }
 }
@@ -193,74 +209,4 @@ fn has_no_capabilities() -> io::Result<bool> {
         }
     }
     Ok(sets == [0; 6])
-}
-
-/// Lets a child become the VMM as far as possible, and look for the program. Whatever fails there would
-/// also fail later, when this process cannot remove the socket any more.
-///
-/// This only makes messages come earlier. Everything can still fail later, and nothing depends on it.
-/// The child changes its privileges for good and then ends, so this process never has a mixture.
-pub(crate) fn try_in_child(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
-    // If whoever has started this process ignores this signal, nobody could wait for a child.
-    let old = handle_ends(libc::SIG_DFL)?;
-    let result = run_child(vmm, program);
-    handle_ends(old)?;
-    result
-}
-
-/// Sets what SIGCHLD does, and returns what it did.
-fn handle_ends(handler: libc::sighandler_t) -> Result<libc::sighandler_t, String> {
-    // SAFETY: all bytes of this structure can be zero. After `execve`, only the default and "ignore" are
-    // possible, and this program has no other handler.
-    let (mut new, mut old): (libc::sigaction, libc::sigaction) = unsafe { std::mem::zeroed() };
-    new.sa_sigaction = handler;
-    // SAFETY: both structures are valid for the call.
-    check(unsafe { libc::sigaction(libc::SIGCHLD, &raw const new, &raw mut old) })
-        .map_err(|e| format!("cannot change what SIGCHLD does: {e}"))?;
-    Ok(old.sa_sigaction)
-}
-
-fn run_child(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
-    #[expect(clippy::disallowed_methods, reason = "it ends before the VMM starts")]
-    // SAFETY: this process has one thread, so the child can do everything.
-    let child = check(unsafe { libc::fork() }).map_err(|e| format!("cannot start a child: {e}"))?;
-    if child == 0 {
-        let result = catch_unwind(AssertUnwindSafe(|| try_program(vmm, program)));
-        let code = match result {
-            Ok(Ok(())) => 0,
-            Ok(Err(e)) => {
-                tell("error: ", e);
-                1
-            }
-            Err(_) => 3,
-        };
-        // SAFETY: the call has no memory operand. Nothing of the parent is dropped here.
-        unsafe { libc::_exit(code) };
-    }
-    let mut status = 0;
-    loop {
-        // SAFETY: the kernel only writes to the status.
-        match check(unsafe { libc::waitpid(child as libc::pid_t, &raw mut status, 0) }) {
-            Ok(_) => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                warn(format_args!("the process {child} may still exist"));
-                return Err(format!("cannot wait for a child: {e}"));
-            }
-        }
-    }
-    match libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
-        true => Ok(()),
-        false => Err("a test as the user of the VMM has failed, so the VMM was not started".into()),
-    }
-}
-
-fn try_program(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
-    become_vmm(vmm)?;
-    let path = CString::new(program.as_bytes()).map_err(|e| e.to_string())?;
-    // All user IDs are the same now, so this is what `execve` asks for.
-    // SAFETY: the path ends with a zero.
-    check(unsafe { libc::access(path.as_ptr(), libc::X_OK) })
-        .map(|_| ())
-        .map_err(|e| format!("the user of the VMM cannot run {program:?}: {e}"))
 }
