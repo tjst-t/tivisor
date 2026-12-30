@@ -617,7 +617,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | 項目 | 操作 | 応答 | 足すもの |
 |---|---|---|---|
 | #291 | 待っている書き込みのエラーをゲストに返して再開する操作。形は作るときに決める | | |
-| #34 | `AddDisk(id, slot, disk_descriptor, read_only, request_id)`、`AddNic(id, slot, tap_descriptor, mac, request_id)`、`RemoveDevice(id, timeout_ms, force, request_id)`、`KeepDevice(id)`、`NotifyDevice(id)` | ジョブ。ゲストが認識したとき、または破棄が終わったときに成功（S-H1、S-H2） | 装置の状態の値、装置のイベント、`device_pending_destroy` |
+| #34 | `AddDisk`、`AddNic`、`RemoveDevice`、`KeepDevice`、`NotifyDevice`。引数、可否、エラーは[ホットプラグの設計](../04-devices/07-hotplug.md)の 5 章と 8 章（提案、実装前） | 追加と取り外しはジョブ。ゲストが認識したとき、または破棄が終わったときに成功（S-H1、S-H2） | 装置の状態の値、外れた装置の一覧、装置のイベント、`device_pending_destroy`、ジョブの種類と同時実行 |
 | #18 | `SetBootOrder(devices, once)` | すぐ。次のリセットから効く | UEFI の機種だけ |
 | #18 | `ChangeMedium(device, medium_descriptor, request_id)`、`EjectMedium(device, force, request_id)` | すぐ。ゲストが取り出しを禁止していれば `GuestNotReady` | CD-ROM の装置が前提 |
 | 画面 | 画面を作るときに決める | | シリアルは 6.6 に移した |
