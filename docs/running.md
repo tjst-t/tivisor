@@ -2,7 +2,7 @@
 
 The commands on this page need `tivisor` in the `PATH`, see [the README](../README.md#get-tivisor).
 
-`tivisor run` runs one VM, and ends when the VM ends. This page describes its arguments. To run Ubuntu without knowing them, [use the script](try-ubuntu.md). `tivisor help` lists all arguments. They can still change.
+`tivisor run` runs one VM, and ends when the VM ends. This page describes its arguments. To run Ubuntu without knowing them, [use the script](try-ubuntu.md). `tivisor run --help` lists all arguments, and `tivisor help` all commands. They can still change.
 
 In short:
 
@@ -36,7 +36,7 @@ tivisor run \
     --cpus 2 --memory-mib 256
 ```
 
-The guest only shows messages if the command line of the kernel contains `console=ttyS0`. With `panic=-1`, the kernel restarts the VM after a panic instead of waiting forever. The arguments can still change; `tivisor help` lists them.
+The guest only shows messages if the command line of the kernel contains `console=ttyS0`. With `panic=-1`, the kernel restarts the VM after a panic instead of waiting forever. The arguments can still change; `tivisor run --help` lists them.
 
 ## Exit codes
 

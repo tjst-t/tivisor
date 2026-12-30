@@ -7,6 +7,16 @@ use std::process::Command;
 /// Lets this system call fail, as if the kernel did not know it. If `flags` are given, only with
 /// this third argument. This needs no privilege.
 pub fn refuse(command: &mut Command, call: libc::c_long, flags: Option<u32>) {
+    refuse_with(command, call, flags, libc::ENOSYS);
+}
+
+/// The same with another error.
+pub fn refuse_with(
+    command: &mut Command,
+    call: libc::c_long,
+    flags: Option<u32>,
+    error: libc::c_int,
+) {
     let instruction = |code: u32, jf, k| libc::sock_filter {
         code: code as u16,
         jt: 0,
@@ -26,7 +36,7 @@ pub fn refuse(command: &mut Command, call: libc::c_long, flags: Option<u32>) {
         program.push(instruction(load, 0, 16 + 2 * 8));
         program.push(instruction(equal, 1, flags));
     }
-    let error = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    let error = libc::SECCOMP_RET_ERRNO | error as u32;
     program.push(instruction(ret, 0, error));
     program.push(instruction(ret, 0, libc::SECCOMP_RET_ALLOW));
     let prctl = |option, value: libc::c_ulong, pointer: *const libc::sock_fprog| {

@@ -56,10 +56,13 @@ fn correct_arguments_are_understood() {
             }),
         ),
         ("--help", Ok(Command::Help)),
+        ("create --help", Ok(Command::Help)),
+        ("serve -h --fd", Ok(Command::Help)),
         ("--version", Ok(Command::Version)),
     ] {
         assert_eq!(run(text), expected, "{text}");
     }
+    assert!(USAGE.lines().all(|line| line.len() <= 100));
     // Every option is explained.
     for option in [
         "--fd",

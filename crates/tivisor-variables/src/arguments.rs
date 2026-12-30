@@ -19,8 +19,8 @@ user of its own for each VM, and another one for the VMM. Otherwise a VMM that t
 over can change the variables.
 
 create       Fills an empty directory with the first UEFI variables, and shows their name for the
-             ownership record of the VM. If the standard output is closed or is /dev/null, it creates
-             nothing.
+             ownership record of the VM. If the standard output is closed or is /dev/null, it
+             creates nothing.
   --template none     There are no keys, so Secure Boot is not active. There is no other template
                       yet.
 
@@ -35,8 +35,9 @@ serve        Answers one VMM, and ends with it. Signals to stop count only until
                       Connections of other users than UID are closed.
   --listen-fd N       As --socket, but with a socket of systemd that waits for connections already.
   --peer-user UID     The number of the user of the VMM.
-  --for-restore       The VMM restores a saved VM, and may replace all variables with the saved ones.
-                      The VMM has to connect within 30 seconds. Never use this for other starts.
+  --for-restore       The VMM restores a saved VM, and may replace all variables with the saved
+                      ones. The VMM has to connect within 30 seconds. Never use this for other
+                      starts.
   --new-store         STORE is empty, and gets the saved variables.
 
 Exit codes of serve:
@@ -81,7 +82,17 @@ pub(crate) enum Command {
 pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut arguments = arguments.into_iter();
     let command = arguments.next().ok_or("a command is missing")?;
-    let rest = Options::new(arguments);
+    let rest: Vec<_> = arguments.collect();
+    let is_command = command == "create" || command == "serve";
+    // Later, it can be the value of an option.
+    if is_command
+        && rest
+            .first()
+            .is_some_and(|word| word == "--help" || word == "-h")
+    {
+        return Ok(Command::Help);
+    }
+    let rest = Options::new(rest.into_iter());
     match command.to_str() {
         Some("help" | "--help" | "-h") => Ok(Command::Help),
         Some("version" | "--version") => Ok(Command::Version),

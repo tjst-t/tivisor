@@ -49,7 +49,7 @@ mod wait;
 use boot::{bzimage, cpio, elf, kernel, program_output, restart_on_button};
 use directory::Directory;
 use failing_writes::Writes;
-use refuse::refuse;
+use refuse::{refuse, refuse_with};
 
 /// Only for something that has gone wrong. On a busy host, a boot of Linux can take minutes.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -780,9 +780,78 @@ fn a_wrong_command_line_has_its_own_exit_code() {
         assert_eq!((code, &*output), (Some(2), ""), "{arguments:?}");
         assert!(errors.starts_with("error: "), "{errors}");
     }
-    let (code, output, errors) = Process::start(&mut tivisor(&["run", "--help"])).finish();
-    assert_eq!((code, &*errors), (Some(0), ""));
-    assert!(output.contains("Exit codes of run and restore:"));
+}
+
+/// The text of each one is checked in `src/help.rs`.
+#[test]
+fn every_command_shows_its_help() {
+    let help = |arguments: &[&str]| {
+        let (code, output, errors) = Process::start(&mut tivisor(arguments)).finish();
+        assert_eq!((code, &*errors), (Some(0), ""), "{arguments:?}");
+        output
+    };
+    assert!(help(&["run", "--help"]).contains("Exit codes of run and restore:"));
+    let all = help(&["help"]);
+    assert_eq!(help(&["--help"]), all);
+    let mut count = 0;
+    for name in all.lines().filter_map(|line| line.strip_prefix("  ")) {
+        let Some((name, _)) = name.split_once("  ").filter(|(name, _)| !name.is_empty()) else {
+            continue;
+        };
+        count += 1;
+        let words: Vec<_> = name.split(' ').collect();
+        let text = help(&[&words[..], &["--help"]].concat());
+        assert!(
+            text.starts_with(&format!("Usage: tivisor {name}")),
+            "{text}"
+        );
+        assert_eq!(help(&[&words[..], &["-h"]].concat()), text);
+        assert_eq!(help(&[&["help"], &words[..]].concat()), text);
+        // Nothing happens, whatever follows.
+        let more = ["--help", "--api", "/nonexistent", "--no-such-option"];
+        assert_eq!(help(&[&words[..], &more].concat()), text);
+    }
+    assert_eq!(count, 18, "{all}");
+
+    for (arguments, advice) in [
+        // Later, it can be a value or a name.
+        (&["save", "saved", "--help"][..], "tivisor save --help"),
+        (
+            &["terminate", "--api=/nonexistent", "--help"],
+            "tivisor terminate --help",
+        ),
+        (&["ownership", "create"], "tivisor ownership create --help"),
+        (&["ownership", "delete"], "tivisor ownership --help"),
+        (&["check", "all"], "tivisor check --help"),
+        (&["delete", "--help"], "tivisor help"),
+        (&["help", "delete"], "tivisor help"),
+        (&[], "tivisor help"),
+    ] {
+        let (code, output, errors) = Process::start(&mut tivisor(arguments)).finish();
+        assert_eq!((code, &*output), (Some(2), ""), "{arguments:?}");
+        assert!(errors.ends_with(&format!("\ntry '{advice}'\n")), "{errors}");
+    }
+}
+
+/// Two hints with the same meaning would look like two problems (#402).
+#[test]
+fn a_host_without_access_to_kvm_has_one_hint() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    let read_and_write = (libc::O_RDWR | libc::O_CLOEXEC) as u32;
+    for (error, hint) in [
+        (libc::EACCES, "the group kvm"),
+        (libc::EPERM, "the group kvm"),
+        (libc::ENOENT, "turn on the virtualization"),
+    ] {
+        let mut command = run(&kernel, 1);
+        refuse_with(&mut command, libc::SYS_openat, Some(read_and_write), error);
+        let (code, _, errors) = Process::start(&mut command).finish();
+        assert_eq!(code, Some(1), "{errors}");
+        assert!(errors.contains("cannot open /dev/kvm"), "{errors}");
+        assert_eq!(errors.matches("hint: ").count(), 1, "{errors}");
+        assert!(errors.contains(hint), "{errors}");
+    }
 }
 
 #[test]

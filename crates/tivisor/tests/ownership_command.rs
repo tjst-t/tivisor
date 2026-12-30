@@ -1412,15 +1412,19 @@ fn no_message_has_the_control_characters_of_a_path() {
 
 #[test]
 fn the_help_does_not_tell_to_replace_a_missing_record() {
-    let output = tivisor("run").arg("--help").output().unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
-    let words: Vec<_> = text.split_whitespace().collect();
-    let text = words.join(" ");
+    let help = |command: &str, name: &[&str]| {
+        let output = tivisor(command).args(name).arg("--help").output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let words: Vec<_> = text.split_whitespace().collect();
+        words.join(" ")
+    };
+    let text = help("run", &[]);
     let expected = "ownership create creates it, once for each VM, while it is stopped and not saved. Never create it \
                     again only because it is not found: it may be on a file system that is not mounted, or \
                     on another host.";
     assert!(text.contains(expected), "{text}");
     // Both places say the same.
+    let text = help("ownership", &["create"]);
     let expected = "Create the ownership record of a VM, for the argument --ownership of run and restore: \
                     once for each VM, while it is stopped, not saved, and cannot run on another host.";
     assert!(text.contains(expected), "{text}");

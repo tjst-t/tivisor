@@ -332,7 +332,7 @@ impl fmt::Display for HostError {
             Self::OpenKvm(e) => {
                 write!(f, "cannot open {}: {e}", KVM_PATH.to_string_lossy())?;
                 f.write_str(match e.errno() {
-                    libc::EACCES => {
+                    libc::EACCES | libc::EPERM => {
                         "\nhint: on most systems, this needs the group kvm: run \
                          `sudo usermod -aG kvm USER`, log out and log in again"
                     }

@@ -22,7 +22,7 @@ use tivisor::address_map::{AddressMap, LayoutError};
 use tivisor::api::{Console, Server, SocketFile, new_instance, warning_text};
 use tivisor::control::{Event, ResetReason};
 use tivisor::firmware::Firmware;
-use tivisor::host::{Host, HostError};
+use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::{BootError, Kernel};
 use tivisor::machine::{BootSource, Config, Machine, MachineError, SavedVm};
@@ -933,23 +933,6 @@ fn without_advice(message: &str) -> &str {
     error
 }
 
-fn describe_host(error: &HostError) -> String {
-    let advice = match error {
-        HostError::OpenKvm(e) => match e.errno() {
-            libc::EACCES | libc::EPERM => {
-                "the user needs access to this file, usually as a member of the group kvm"
-            }
-            libc::ENOENT | libc::ENODEV | libc::ENXIO => {
-                "enable virtualization in the firmware of the host and load the module \
-                 kvm_intel or kvm_amd"
-            }
-            _ => return error.to_string(),
-        },
-        _ => return error.to_string(),
-    };
-    format!("{error}\nhint: {advice}")
-}
-
 /// How a VM continues after a disk has paused it.
 const RETRY_DISKS: &str = "Correct the reason on the host, for example free some space, and then use tivisor \
                            resume --retry-disks";
@@ -1115,7 +1098,7 @@ fn create(
     interruption: &Mutex<Interruption>,
     isolation: &Isolation,
 ) -> Result<Created, String> {
-    let mut host = Host::open().map_err(|e| describe_host(&e))?;
+    let mut host = Host::open().map_err(|e| e.to_string())?;
     let describe = |e: MachineError| describe(&e, arguments);
     // What this version does not know, for a new VM. A restored one has the features that it had.
     let mut unknown = None;

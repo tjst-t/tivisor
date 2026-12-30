@@ -42,7 +42,14 @@ macro_rules! after_later_save {
 /// The same if there is no such save, and the VM cannot be saved again or does not exist any more.
 macro_rules! without_later_save {
     () => {
-        "when a restored VM has continued from them, or when you do not need the memory of the guest any more"
+        $crate::saved_files::without_later_save!(" ")
+    };
+    ($space:literal) => {
+        concat!(
+            "when a restored VM has continued from them, or when you do not need the memory of the guest",
+            $space,
+            "any more"
+        )
     };
 }
 pub(crate) use {after_later_save, without_later_save};

@@ -873,7 +873,8 @@ mod tests {
     /// The help breaks its lines at other places, but must not lose a space or a word there.
     #[test]
     fn the_help_has_the_same_conditions_for_the_deletion() {
-        let words: Vec<_> = crate::USAGE.split_whitespace().collect();
+        let help = crate::help::Topic::Command("save").text();
+        let words: Vec<_> = help.split_whitespace().collect();
         let text = words.join(" ");
         let later = after_later_save!("the same instance in tivisor status");
         for condition in [later, without_later_save!()] {
