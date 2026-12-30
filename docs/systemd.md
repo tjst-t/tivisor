@@ -30,7 +30,7 @@ It can do everything with its own VM: read and change its memory and its disks, 
 
 ## Set up a VM
 
-You need systemd 255 or newer, and [a host that can run TiVisor](../README.md#what-you-need). Build TiVisor and the firmware as a normal user. **With the archive of a release,** only build the firmware, and write `bin/tivisor` instead of `target/release/tivisor` below:
+You need systemd 255 or newer, and [a host that can run TiVisor](../README.md#what-you-need). Build TiVisor and the firmware as a normal user. If the script for the firmware needs a package, it shows the command to install it. **With the archive of a release,** only build the firmware, and write `bin/tivisor` instead of `target/release/tivisor` below:
 
 ```sh
 cargo build --release
@@ -51,7 +51,7 @@ If `sudo` does not find `tivisor-vm` later, write `/usr/local/sbin/tivisor-vm`.
 
 **The files of all VMs are in `/var/lib/tivisor`.** If they need a larger file system, mount it there now, before you create the first VM, and with a line in `/etc/fstab`. This page does not describe how to move VMs that exist already, because that is not tested.
 
-Then create a VM from `disk.raw`, a raw disk with a system that starts with UEFI and that you can log in to. `qemu-img convert -O raw IMAGE disk.raw` converts other formats. Most cloud images have no password. They need a second disk for cloud-init with your settings, and `qemu-img resize` before the first start, because they are small. After the next command, and also before the first start, add the second disk to the settings with `--read-only-disk`, see [Other disks, and the network](#other-disks-and-the-network).
+Then create a VM from `disk.raw`, a raw disk with a system that starts with UEFI and that you can log in to. `qemu-img convert -O raw IMAGE disk.raw` converts other formats. Most cloud images have no password. They need `qemu-img resize` before the first start, because they are small, and a second disk with your settings for cloud-init. `genisoimage -output seed.iso -volid cidata -joliet -rock user-data meta-data` creates it from two files, which [the documentation of cloud-init](https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html) describes. After the next command, and also before the first start, install it with `sudo install -o tivisor-vm1 -m 600 seed.iso /var/lib/tivisor/vm1/`, and add `--read-only-disk /var/lib/tivisor/vm1/seed.iso` to `TIVISOR_BOTH` in the settings, after the first disk. Do not leave it in your home directory: the services cannot read `/home`.
 
 ```sh
 sudo tivisor-vm create vm1 disk.raw
@@ -112,6 +112,7 @@ This names both services, because a [restored](#save-and-restore) VM runs in the
 
 - `TimeoutStopSec=90` is longer than the 74 seconds that TiVisor needs [at most](running.md#time-until-the-end). Do not make it shorter: systemd would then kill the process, perhaps while it writes to a disk.
 - For a guest that needs more than 30 seconds, press the button first and wait: `sudo tivisor-vm power-button vm1`. The service ends when the guest is off.
+- **Wait until the guest has started before you stop the VM or the host.** Until then, the guest may not react to the button. Without a network interface, the start can take longer than you expect, because many guests wait for a network: about 130 seconds in a test with the cloud image of Debian 13.
 - A VM that ends because of a signal (exit codes 130 and 143) is not a failure of the service. All other exit codes except for 0 are, and `systemctl is-failed tivisor@vm1` tells it.
 - **The VM never starts again by itself,** except with the host if it is enabled. A restart by the guest stays in the same process. If you change `Restart=` in `tivisor@.service`, a guest that turns its power off must stay off, so do not use `Restart=always`.
 
