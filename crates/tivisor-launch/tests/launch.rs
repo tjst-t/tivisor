@@ -1,0 +1,523 @@
+//! Starts `tivisor-launch`, mostly with a shell instead of `tivisor` that shows what it has got.
+//!
+//! The tests in `launch/root.rs` need root, and make changes to the host. They run only in the VM of
+//! `scripts/test-on-kernel.sh`, one at a time:
+//!
+//! ```text
+//! TEST_AS_ROOT=1 TEST_NAME=root::NAME scripts/test-on-kernel.sh 6.12
+//! ```
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[macro_use]
+#[path = "../../tivisor/tests/common/mod.rs"]
+mod common;
+#[path = "../../tivisor/tests/common/boot.rs"]
+mod boot;
+#[path = "../../tivisor/tests/common/directory.rs"]
+mod directory;
+#[path = "../../tivisor/tests/common/efi.rs"]
+mod efi;
+#[path = "../../tivisor/tests/common/linux_events.rs"]
+mod linux_events;
+#[path = "../../tivisor/tests/common/net_guest.rs"]
+mod net_guest;
+#[path = "../../tivisor/tests/common/pass.rs"]
+mod pass;
+#[path = "../../tivisor/tests/common/remote.rs"]
+mod remote;
+#[path = "launch/root.rs"]
+mod root;
+#[path = "../../tivisor/tests/common/stuck.rs"]
+mod stuck;
+#[path = "launch/trace.rs"]
+mod trace;
+#[path = "../../tivisor/tests/common/wait.rs"]
+mod wait;
+
+use directory::Directory;
+
+/// Shows the state of the process that replaces `tivisor-launch`, and its arguments.
+const SHOW: &str = r#"
+for argument; do echo "argument $argument"; done
+cat /proc/$$/status /proc/$$/limits
+# The shell had this directory open for a moment, and it is in the list too.
+for file in /proc/$$/fd/*; do [ -L "$file" ] || continue; printf 'file %s ' "${file##*/}"; readlink "$file"
+sed -n "s/^flags:/flags/p" "/proc/$$/fdinfo/${file##*/}"; done
+echo "directory $(readlink /proc/$$/cwd)"
+echo "network $(readlink /proc/$$/ns/net)"
+echo "process $$"
+sed 's/^/variable /; s/\x00$//; s/\x00/\nvariable /g' /proc/$$/environ
+"#;
+
+/// Nothing to do with limits.
+const NO_LIMITS: [&str; 6] = [
+    "--no-limit",
+    "memory",
+    "--no-limit",
+    "tasks",
+    "--no-limit",
+    "cpu",
+];
+
+fn is_root() -> bool {
+    // SAFETY: the call has no operands.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Without the variables of the test.
+fn launch() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor-launch"));
+    command.env_clear();
+    command
+}
+
+/// Without root, and without limits.
+fn launch_as_same_user() -> Command {
+    let mut command = launch();
+    command.args(["--same-user", "--share-network"]);
+    command.args(NO_LIMITS);
+    command
+}
+
+/// The shell gets `arguments` after those of its own.
+fn add_shell(command: &mut Command, arguments: &[&str]) {
+    command.args(["--", "/bin/sh", "-c", SHOW, "show"]);
+    command.args(arguments);
+}
+
+struct Ended {
+    code: Option<i32>,
+    output: String,
+    errors: String,
+}
+
+/// Also waits for all processes that have the output, so none is left.
+fn run(command: &mut Command) -> Ended {
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    Ended {
+        code: output.status.code(),
+        output: text(output.stdout),
+        errors: text(output.stderr),
+    }
+}
+
+impl Ended {
+    /// The start was refused, and the other program did not run.
+    #[track_caller]
+    fn is_refused(&self, code: i32, expected: &str) {
+        let Self { output, errors, .. } = self;
+        assert_eq!((self.code, &**output), (Some(code), ""), "{errors}");
+        assert!(errors.contains(expected), "{expected:?} is not in {errors}");
+        assert!(
+            errors.lines().all(|l| l.starts_with("tivisor-launch: ")),
+            "{errors}"
+        );
+    }
+}
+
+/// What the shell has shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    arguments: Vec<String>,
+    /// Some lines of `/proc/PID/status`, with single spaces.
+    status: Vec<String>,
+    core: String,
+    /// The numbers of the open files and what they are, without the numbers of objects in the kernel.
+    /// Those after the standard streams are `#3`, `#4` and so on, here and in the arguments.
+    files: Vec<String>,
+    /// How they were opened, in octal.
+    flags: Vec<String>,
+    directory: String,
+    variables: Vec<String>,
+}
+
+const STATUS: [&str; 10] = [
+    "Umask",
+    "Uid",
+    "Gid",
+    "Groups",
+    "SigIgn",
+    "CapInh",
+    "CapPrm",
+    "CapEff",
+    "CapAmb",
+    "NoNewPrivs",
+];
+
+impl State {
+    #[track_caller]
+    fn of(ended: &Ended) -> Self {
+        assert_eq!(ended.code, Some(0), "{}", ended.errors);
+        let all = |start: &str| -> Vec<String> {
+            let lines = ended.output.lines();
+            let lines = lines.filter_map(|line| line.strip_prefix(start));
+            lines.map(str::to_owned).collect()
+        };
+        let spaces = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let status = STATUS.map(|name| {
+            let line = all(&format!("{name}:"));
+            assert_eq!(line.len(), 1, "{name}: {}", ended.output);
+            format!("{name} {}", spaces(&line[0])).trim_end().to_owned()
+        });
+        let mut arguments = all("argument ");
+        let mut files = all("file ");
+        for (at, file) in files.iter_mut().enumerate().skip(3) {
+            let (number, kind) = file.split_once(' ').unwrap();
+            for argument in &mut arguments {
+                if argument == number {
+                    *argument = format!("#{at}");
+                } else if let Some(options) = argument.strip_suffix(&format!(",fd={number}")) {
+                    *argument = format!("{options},fd=#{at}");
+                }
+            }
+            *file = format!("#{at} {kind}");
+        }
+        let files = files.into_iter();
+        Self {
+            arguments,
+            status: status.into(),
+            core: spaces(&all("Max core file size")[0]),
+            files: files
+                .map(|file| file.split(":[").next().unwrap().to_owned())
+                .collect(),
+            flags: all("flags").iter().map(|flags| spaces(flags)).collect(),
+            directory: all("directory ")[0].clone(),
+            // The shell itself cannot change these.
+            variables: all("variable "),
+        }
+    }
+
+    fn status(&self, name: &str) -> &str {
+        let line = self.status.iter().find(|line| line.starts_with(name));
+        line.unwrap()[name.len()..].trim_start()
+    }
+}
+
+/// The groups, the ambient privileges and so on: every line of the table in 3.3 that does not need
+/// root. `root::nothing_of_root_is_left` has the others.
+#[test]
+fn nothing_else_gets_to_the_vmm() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Directory::for_sockets();
+    let api = files.0.join("api");
+    let secret = fs::File::open("/dev/zero").unwrap();
+    let mut command = launch_as_same_user();
+    command.arg("--api").arg(&api);
+    add_shell(&mut command, &["a b", "--disk=x"]);
+    command.current_dir(&files.0);
+    command.env("SECRET", "1").env("LD_LIBRARY_PATH", "/x");
+    command.env("MALLOC_ARENA_MAX", "2");
+    command.env("GLIBC_TUNABLES", "glibc.malloc.arena_max=3");
+    for number in [3, 4, 77] {
+        pass::pass(&mut command, &secret, number);
+    }
+    // SAFETY: the closure only makes system calls.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0);
+            Ok(())
+        });
+    }
+    let ended = run(&mut command);
+    let state = State::of(&ended);
+    println!("{}", ended.errors);
+    assert_eq!(state.arguments, ["a b", "--disk=x", "--api-fd", "#3"]);
+    for name in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        assert_eq!(state.status(name), "0000000000000000");
+    }
+    assert_eq!(state.status("NoNewPrivs"), "1");
+    assert_eq!(state.status("Umask"), "0077");
+    assert_eq!(state.core, "0 0 bytes");
+    assert_eq!(
+        state.files,
+        ["0 /dev/null", "1 pipe", "2 pipe", "#3 socket"]
+    );
+    assert_eq!(Path::new(&state.directory), files.0);
+    let variables = [
+        "GLIBC_TUNABLES=glibc.malloc.arena_max=3",
+        "MALLOC_ARENA_MAX=2",
+    ];
+    assert_eq!(state.variables, variables);
+    let socket = fs::metadata(&api).unwrap();
+    assert!(socket.file_type().is_socket());
+    assert_eq!(socket.permissions().mode() & 0o777, 0o600);
+
+    for warning in [
+        "warning: the VMM has the same user as whoever has started it",
+        "warning: the VMM can use the network of the host",
+    ] {
+        assert_eq!(ended.errors.matches(warning).count(), 1, "{warning}");
+    }
+}
+
+/// Which signals are blocked or ignored is up to whoever starts the VM, except for `SIGPIPE`, which every
+/// Rust program ignores.
+#[test]
+fn the_signals_stay_as_they_were() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let mut command = launch_as_same_user();
+    // The shell would change them itself.
+    command.args(["--", "/bin/cat", "/proc/self/status"]);
+    // SAFETY: the closure only makes system calls, and the set is initialized by the first one.
+    unsafe {
+        command.pre_exec(|| {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, libc::SIGUSR2);
+            libc::sigprocmask(libc::SIG_SETMASK, &raw const set, std::ptr::null_mut());
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let ended = run(&mut command);
+    let bits = |name| {
+        let mut lines = ended.output.lines();
+        let line = lines
+            .find_map(|line| line.strip_prefix(name))
+            .expect(&ended.errors);
+        u64::from_str_radix(line.trim_start(), 16).unwrap()
+    };
+    let bit = |signal: i32| 1 << (signal - 1);
+    assert_eq!(bits("SigBlk:"), bit(libc::SIGUSR2));
+    let own = bit(libc::SIGHUP) | bit(libc::SIGPIPE);
+    assert_eq!(bits("SigIgn:") & own, own);
+}
+
+#[test]
+fn without_root_less_has_to_be_wanted() {
+    if is_root() {
+        for separate in [&["--same-user"][..], &["--same-user", "--share-network"]] {
+            let mut command = launch();
+            add_shell(command.args(separate), &[]);
+            run(&mut command).is_refused(2, "--same-user cannot be used as root");
+        }
+        return;
+    }
+    for arguments in [
+        &["--vmm-user=1:1"][..],
+        &["--vmm-user=1:1", "--share-network"],
+        &["--same-user"],
+    ] {
+        let mut command = launch();
+        add_shell(command.args(NO_LIMITS).args(arguments), &[]);
+        run(&mut command).is_refused(2, "--same-user and --share-network are necessary");
+    }
+}
+
+#[test]
+fn wrong_arguments_have_their_own_exit_code() {
+    let ended = run(launch().arg("--what"));
+    ended.is_refused(2, "error: there is no argument \"--what\"");
+    assert!(ended.errors.contains("see tivisor-launch --help"));
+    for (argument, expected) in [("--help", "Usage:"), ("--version", "tivisor-launch 0.")] {
+        let ended = run(launch().arg(argument));
+        assert_eq!((ended.code, &*ended.errors), (Some(0), ""));
+        assert!(ended.output.contains(expected));
+    }
+    // Nobody has to read the messages.
+    let mut command = launch();
+    let status = command
+        .arg("--what")
+        .stderr(fs::File::open("/dev/null").unwrap())
+        .status();
+    assert_eq!(status.unwrap().code(), Some(2));
+}
+
+/// The limits of whoever runs the test are not known. But it is certain that nothing starts without one.
+#[test]
+fn a_start_needs_limits_or_an_exception() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let mut command = launch();
+    command.args(["--same-user", "--share-network"]);
+    add_shell(&mut command, &[]);
+    let ended = run(&mut command);
+    println!("{}", ended.errors);
+    let found = |resource: &str| {
+        let limit = format!("tivisor-launch: the limit for {resource} is \"");
+        ended.errors.contains(&limit)
+    };
+    match ["memory", "tasks", "cpu"]
+        .iter()
+        .all(|resource| found(resource))
+    {
+        true => assert_eq!(ended.code, Some(0)),
+        false => ended.is_refused(1, "limit for "),
+    }
+}
+
+/// After an end, the socket stays there. The next start changes nothing, and tells what to do.
+#[test]
+fn a_socket_that_exists_is_never_removed() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Directory::for_sockets();
+    let api = files.0.join("api");
+    let start = || {
+        let mut command = launch_as_same_user();
+        command.arg("--api").arg(&api);
+        add_shell(&mut command, &[]);
+        run(&mut command)
+    };
+    State::of(&start());
+    let check = || {
+        let before = fs::symlink_metadata(&api).unwrap();
+        let ended = start();
+        ended.is_refused(1, "exists already. Remove it (rm ");
+        for part in [
+            "only when no process of this VM is left",
+            "\\\"populated 0\\\"",
+            "A connection that fails, a free lock, or a service that has failed does not show that",
+        ] {
+            assert!(
+                ended.errors.contains(&part.replace('\\', "")),
+                "{}",
+                ended.errors
+            );
+        }
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::symlink_metadata(&api).unwrap().ino(), before.ino());
+    };
+    check();
+    fs::remove_file(&api).unwrap();
+    State::of(&start());
+
+    // The same for everything else with this name.
+    fs::remove_file(&api).unwrap();
+    std::os::unix::fs::symlink("nowhere", &api).unwrap();
+    check();
+    fs::remove_file(&api).unwrap();
+    let listener = UnixListener::bind(&api).unwrap();
+    check();
+    drop(listener);
+    check();
+    fs::remove_file(&api).unwrap();
+    fs::write(&api, "").unwrap();
+    check();
+}
+
+#[test]
+fn a_socket_needs_a_safe_place() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Directory::for_sockets();
+    let start = |path: &Path| {
+        let mut command = launch_as_same_user();
+        command.arg("--api").arg(path);
+        add_shell(&mut command, &[]);
+        run(&mut command)
+    };
+    let long = files.0.join("a".repeat(108));
+    for (path, expected) in [
+        (
+            Path::new("/tmp/tivisor-launch-test"),
+            "other users can create files",
+        ),
+        (Path::new("api"), "write an absolute path"),
+        (&*long, "can only have 107 bytes"),
+        (&files.0.join("missing/api"), "No such file"),
+    ] {
+        start(path).is_refused(1, expected);
+    }
+    // The longest one that clients can use.
+    let len = 107 - files.0.as_os_str().len() - 1;
+    let longest = files.0.join("a".repeat(len));
+    State::of(&start(&longest));
+    assert!(longest.exists());
+
+    // This one would give its own group to the socket.
+    let directory = files.0.join("group");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).unwrap();
+    start(&directory.join("api")).is_refused(1, "other users can write to");
+}
+
+/// The program is tried before anything is created.
+#[test]
+fn a_program_that_cannot_run_leaves_nothing() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Directory::for_sockets();
+    let api = files.0.join("api");
+    let program = files.0.join("program");
+    let start = |program: &Path| {
+        let mut command = launch_as_same_user();
+        command.arg("--api").arg(&api).arg("--").arg(program);
+        run(&mut command)
+    };
+    start(&program).is_refused(1, "the user of the VMM cannot run");
+    fs::write(&program, "no program").unwrap();
+    start(&program).is_refused(1, "the user of the VMM cannot run");
+    // Only `execve` itself notices this.
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    start(&program).is_refused(1, "cannot start \"/tmp/");
+    assert!(!api.exists());
+}
+
+/// The same with every failure of every system call, and with a kill at each of them (9.3 and 9.4).
+#[test]
+fn a_failure_at_any_time_leaves_nothing_unknown() {
+    if is_root() {
+        println!("NOT TESTED, see root::a_failure_at_any_time_leaves_nothing_unknown");
+        return;
+    }
+    let files = Directory::for_sockets();
+    let api = files.0.join("api");
+    trace::every_failure(&api, &|| {
+        let mut command = launch_as_same_user();
+        command.arg("--api").arg(&api);
+        add_shell(&mut command, &[]);
+        command
+    });
+}
+
+/// `tivisor-launch` with the real `tivisor`.
+fn tivisor() -> PathBuf {
+    let launch = Path::new(env!("CARGO_BIN_EXE_tivisor-launch"));
+    let path = launch.with_file_name("tivisor");
+    assert!(
+        path.exists(),
+        "{path:?} is missing; use cargo build -p tivisor"
+    );
+    path
+}
+
+fn give(path: &Path, user: u32) {
+    std::os::unix::fs::chown(path, Some(user), Some(user)).unwrap();
+}
+
+/// Only for something that must work.
+#[track_caller]
+fn must_run(program: impl AsRef<OsStr>, arguments: &[&str]) {
+    let output = Command::new(program).args(arguments).output().unwrap();
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
+}
+
+#[track_caller]
+fn check(result: libc::c_int) -> libc::c_int {
+    assert!(result >= 0, "{}", io::Error::last_os_error());
+    result
+}

@@ -12,6 +12,7 @@ Before version 1.0, every version can change the arguments and the management AP
 - `tivisor` says more exactly why it cannot open `/dev/kvm`: whether the group is missing, or a service or container does not allow the device
 - `scripts/try-ubuntu.sh ssh` and `console` can be used directly after `start`, also from several terminals: they wait until the VM has started, and end if the start fails. `start` checks before the download whether you can use `/dev/net/tun`. A VM of 0.1.0 can still be used, but `ssh` can then fail in the first moment of a start, and works again after that
 - `tivisor-vm` for systemd says if there is no VM with this name, and has `help`. While `tivisor-vm continue` waits for a VM that is ending, it says that, and no longer that the VM has not started yet. To get this, install the script again as [the steps for an update](docs/systemd.md#updating-tivisor) say
+- **Experimental:** `tivisor-launch` starts `tivisor` with a user and a network namespace of its own, passes taps and block devices to it, lets another user operate the VM, and refuses a VM without limits. It has to be built from the source. See [Starting the VMM as a user of its own](docs/launcher.md)
 
 ## 0.1.0 (2026-12-30)
 

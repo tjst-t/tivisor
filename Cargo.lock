@@ -59,6 +59,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tivisor-launch"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "tivisor",
+ "tivisor-common",
+]
+
+[[package]]
 name = "tivisor-variables"
 version = "0.2.0"
 dependencies = [

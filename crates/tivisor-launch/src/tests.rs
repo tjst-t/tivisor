@@ -1,0 +1,703 @@
+//! Tests of the parts that need no other process. `tests/launch.rs` starts the program.
+
+use std::ffi::{CString, OsStr, OsString};
+use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+#[path = "../../tivisor/tests/common/directory.rs"]
+mod directory;
+use directory::Directory as TestDirectory;
+
+use crate::arguments::{Arguments, Command, Source, UserNames, Value, parse};
+use crate::devices::check_name;
+use crate::limits::{Exception, Found, Group, Resource, judge};
+use crate::paths::{Directory, Node};
+use crate::users::{Names, User, Vmm};
+
+fn parse_text(text: &str) -> Result<Command, String> {
+    parse(text.split_whitespace().map(OsString::from))
+}
+
+#[track_caller]
+fn start(text: &str) -> Arguments {
+    match parse_text(text) {
+        Ok(Command::Start(arguments)) => arguments,
+        other => panic!("{text}: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn is_refused(text: &str, expected: &str) {
+    match parse_text(text) {
+        Err(message) => assert!(message.contains(expected), "{text}: {message}"),
+        Ok(command) => panic!("{text}: {command:?}"),
+    }
+}
+
+const SEPARATE: &str = "--vmm-user vmm --operator-user op --api /run/vm/api";
+
+#[test]
+fn all_arguments_are_read() {
+    let arguments = start(
+        "--vmm-user vmm --vmm-group=kvm --operator-user op --api=/run/vm/api --tap lan=tap0 \
+         --block data=/dev/vg/a=b --read-only-block=cd=/dev/vg/c --no-limit cpu \
+         --limit-set-outside memory -- /bin/tivisor run --nic-with mac=M,mtu=@lan,fd=@lan \
+         --disk-with=discard,fd=@data --disk-with read-only,fd=@cd --disk /x",
+    );
+    assert_eq!(
+        arguments.users,
+        UserNames::Separate {
+            vmm: "vmm".into(),
+            vmm_group: Some("kvm".into()),
+            operator: Some("op".into()),
+        }
+    );
+    assert_eq!(arguments.api, Some("/run/vm/api".into()));
+    assert!(!arguments.share_network);
+    let sources: Vec<_> = arguments.devices.iter().map(|d| &d.source).collect();
+    let block = |path: &str, read_only| Source::Block {
+        path: path.into(),
+        read_only,
+    };
+    assert_eq!(
+        sources,
+        [
+            &Source::Tap("tap0".into()),
+            &block("/dev/vg/a=b", false),
+            &block("/dev/vg/c", true)
+        ]
+    );
+    let value = |descriptor, mtu| Value { descriptor, mtu };
+    let program = arguments.fill(&[value(7, 1400), value(8, 0), value(9, 0)]);
+    let expected = "/bin/tivisor run --nic-with mac=M,mtu=1400,fd=7 --disk-with discard,fd=8 \
+                    --disk-with read-only,fd=9 --disk /x";
+    let expected: Vec<OsString> = expected.split_whitespace().map(OsString::from).collect();
+    assert_eq!(program.unwrap(), expected);
+
+    let arguments = start("--same-user --share-network --api /a -- /x --nic tap0,M");
+    assert_eq!(arguments.users, UserNames::Same);
+    assert!(arguments.share_network);
+}
+
+/// Names of files can have anything, also bytes that are no text.
+#[test]
+fn the_name_of_a_file_never_changes() {
+    for value in [
+        &b"file=/a,fd=@lan,mtu=@lan"[..],
+        b"discard,file=/a b,fd=3",
+        b"file=\xff,fd=@data",
+        b"file=",
+    ] {
+        let value = OsString::from_vec(value.to_vec());
+        let arguments = ["--same-user", "--share-network", "--", "/x", "--disk-with"];
+        let arguments = arguments.map(OsString::from).into_iter();
+        let arguments = parse(arguments.chain([value.clone()]));
+        let Ok(Command::Start(arguments)) = arguments else {
+            panic!("{arguments:?}");
+        };
+        assert_eq!(arguments.fill(&[]).unwrap()[2], value);
+    }
+}
+
+#[test]
+fn wrong_arguments_are_refused() {
+    for (text, expected) in [
+        ("", "the program of the VMM are missing"),
+        (SEPARATE, "the program of the VMM are missing"),
+        ("--same-user --", "absolute path"),
+        ("--same-user -- tivisor run", "absolute path"),
+        ("-- /x", "--vmm-user is missing"),
+        ("--share-network -- /x", "--vmm-user is missing"),
+        ("--vmm-user", "needs a value"),
+        ("--vmm-user= -- /x", "cannot be \"\""),
+        (
+            "--vmm-user a --vmm-user b -- /x",
+            "--vmm-user is there twice",
+        ),
+        ("--api /a --api /b -- /x", "--api is there twice"),
+        ("--same-user=yes -- /x", "has no value"),
+        (
+            "--same-user --vmm-user a -- /x",
+            "--same-user cannot be used with",
+        ),
+        (
+            "--same-user --vmm-group a -- /x",
+            "--same-user cannot be used with",
+        ),
+        (
+            "--same-user --operator-user a --api /a -- /x",
+            "--same-user cannot be used with",
+        ),
+        ("--vmm-user a --api /a -- /x", "need each other"),
+        ("--vmm-user a --operator-user b -- /x", "need each other"),
+        (
+            "--variables /x --same-user -- /x",
+            "there is no argument \"--variables\"",
+        ),
+        ("run --same-user -- /x", "there is no argument \"run\""),
+        ("--no-limit disk -- /x", "for memory, tasks or cpu"),
+        (
+            "--no-limit cpu --limit-set-outside cpu -- /x",
+            "write only one of",
+        ),
+        ("--no-limit cpu --no-limit cpu -- /x", "write only one of"),
+        ("--tap lan -- /x", "write a name for it"),
+        ("--tap =tap0 -- /x", "the name can only have"),
+        ("--tap a,b=tap0 -- /x", "the name can only have"),
+        ("--tap a= -- /x", "cannot be the name of a tap"),
+        (
+            "--tap a=1234567890123456 -- /x",
+            "cannot be the name of a tap",
+        ),
+        ("--tap a=tap%d -- /x", "cannot be the name of a tap"),
+        ("--tap a=eth0:1 -- /x", "cannot be the name of a tap"),
+        (
+            "--tap a=t --block a=/dev/x -- /x",
+            "two devices have the name",
+        ),
+    ] {
+        is_refused(text, expected);
+    }
+    // 15 bytes are possible.
+    let text = "--same-user --tap a=123456789012345 -- /x --nic-with fd=@a";
+    start(text);
+}
+
+#[test]
+fn every_device_is_used_once_and_in_the_right_way() {
+    const DEVICES: &str = "--same-user --tap lan=tap0 --block data=/dev/x/y";
+    const BOTH: &str = "--nic-with fd=@lan --disk-with fd=@data";
+    start(&format!("{DEVICES} -- /x {BOTH}"));
+    for (program, expected) in [
+        ("", "the device \"lan\" is not used"),
+        ("--nic-with fd=@lan", "the device \"data\" is not used"),
+        ("--nic-with fd=@lan --nic-with fd=@lan", "used twice"),
+        ("--nic-with fd=@wan", "there is no device \"wan\""),
+        ("--nic-with fd=@", "there is no device \"\""),
+        ("--nic-with fd=3", "passes only what it has opened itself"),
+        (
+            "--disk-with discard,fd=3",
+            "passes only what it has opened itself",
+        ),
+        ("--nic-with mac=M,mtu=@lan", "write one fd=@NAME"),
+        ("--nic-with", "write one fd=@NAME"),
+        ("--nic-with fd=@lan,fd=@lan", "write one fd=@NAME"),
+        ("--nic-with fd=@data", "this is a block device"),
+        ("--disk-with fd=@lan", "this is a tap"),
+        ("--nic-with mtu=@data,fd=@lan", "needs the same name"),
+        (
+            "--nic-with fd=@lan --disk-with mtu=@data,fd=@data",
+            "needs the same name",
+        ),
+        (
+            "--disk-with read-only,fd=@data",
+            "read-only goes with --read-only-block",
+        ),
+        ("--api /x", "opens the socket"),
+        ("--api=/x", "opens the socket"),
+        ("--api-fd 3", "opens the socket"),
+        ("--api-user 3", "opens the socket"),
+        (
+            "--variables-with fd=3",
+            "cannot be used with tivisor-launch yet",
+        ),
+        (
+            "--saved-with fd=3",
+            "cannot be used with tivisor-launch yet",
+        ),
+        ("--nic tap0,M", "opens the tap too late"),
+    ] {
+        is_refused(&format!("{DEVICES} -- /x {program}"), expected);
+    }
+    is_refused(
+        "--same-user --read-only-block cd=/dev/x/y -- /x --disk-with fd=@cd",
+        "read-only goes with --read-only-block",
+    );
+}
+
+/// The files of the control groups of a host.
+struct Groups(TestDirectory);
+
+impl Groups {
+    /// `a/b` is the own group.
+    fn new() -> Self {
+        let groups = Self(TestDirectory::for_sockets());
+        fs::create_dir_all(groups.0.0.join("a/b")).unwrap();
+        groups.write("a/b/cgroup.procs", "1\n42\n");
+        for group in ["a", "a/b"] {
+            groups.write(&format!("{group}/cgroup.events"), "populated 1\n");
+        }
+        groups
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.0.0.join(name), text).unwrap();
+    }
+
+    fn find(&self) -> Result<Group, String> {
+        Group::find("0::/a/b\n", &self.0.0, true, 42)
+    }
+
+    #[track_caller]
+    fn limit(&self, resource: Resource) -> Found {
+        self.find().unwrap().limit(resource)
+    }
+
+    #[track_caller]
+    fn is_unknown(&self, resource: Resource, expected: &str) {
+        match self.limit(resource) {
+            Found::Unknown(reason) => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+const FILES: [(Resource, &str, &str, &str); 3] = [
+    (Resource::Memory, "memory.max", "max\n", "4096\n"),
+    (Resource::Tasks, "pids.max", "max\n", "7\n"),
+    (Resource::Cpu, "cpu.max", "max 100000\n", "50000 100000\n"),
+];
+
+#[test]
+fn a_limit_is_found_in_every_group() {
+    for (resource, file, none, limit) in FILES {
+        let groups = Groups::new();
+        // No group has such a file, because nobody uses this controller.
+        assert_eq!(groups.limit(resource), Found::None);
+        groups.write(&format!("a/b/{file}"), none);
+        groups.write(&format!("a/{file}"), none);
+        assert_eq!(groups.limit(resource), Found::None);
+        let found = |name: &str| Found::Limit {
+            value: limit.trim_end().into(),
+            file: groups.0.0.join(name),
+        };
+        for name in [file, &format!("a/{file}"), &format!("a/b/{file}")] {
+            groups.write(name, limit);
+            assert_eq!(groups.limit(resource), found(name));
+        }
+        // Others are not affected.
+        for (other, ..) in FILES.iter().filter(|(other, ..)| *other != resource) {
+            assert_eq!(groups.limit(*other), Found::None);
+        }
+    }
+}
+
+#[test]
+fn a_limit_that_cannot_be_seen_is_unknown() {
+    let groups = Groups::new();
+    let mount = &groups.0.0;
+    for (memberships, is_version_2, process, expected) in [
+        ("0::/a/b\n", false, 42, "does not use only version 2"),
+        (
+            "4:memory:/a\n0::/a/b\n",
+            true,
+            42,
+            "does not use only version 2",
+        ),
+        (
+            "0::/a/b\n1:name=systemd:/a\n",
+            true,
+            42,
+            "does not use only version 2",
+        ),
+        ("4:memory:/a/b\n", true, 42, "does not use only version 2"),
+        ("", true, 42, "does not use only version 2"),
+        ("0::/../a/b\n", true, 42, "outside of the control groups"),
+        ("0::/a/../../b\n", true, 42, "outside of the control groups"),
+        // The mount shows other groups than the path means.
+        ("0::/other\n", true, 42, "cannot read"),
+        ("0::/a/b\n", true, 43, "this process is not in"),
+        ("0::/a/b\n", true, 4, "this process is not in"),
+    ] {
+        let found = Group::find(memberships, mount, is_version_2, process);
+        let reason = found.unwrap_err();
+        assert!(reason.contains(expected), "{memberships}: {reason}");
+    }
+
+    for (resource, file, none, limit) in FILES {
+        let groups = Groups::new();
+        // The first group that this process sees is not the real root.
+        groups.write("cgroup.events", "populated 1\n");
+        groups.is_unknown(resource, "is not the root of all control groups");
+        groups.write(&format!("a/{file}"), limit);
+        assert!(matches!(groups.limit(resource), Found::Limit { .. }));
+
+        // One of the files cannot be read, or has something new.
+        let groups = Groups::new();
+        fs::create_dir(groups.0.0.join(format!("a/{file}"))).unwrap();
+        groups.is_unknown(resource, "cannot read");
+        for text in ["", "many\n", "-1\n"] {
+            let groups = Groups::new();
+            groups.write(&format!("a/{file}"), text);
+            groups.is_unknown(resource, "has an unknown value");
+            groups.write(&format!("a/b/{file}"), none);
+            groups.is_unknown(resource, "has an unknown value");
+            groups.write(file, limit);
+            assert!(matches!(groups.limit(resource), Found::Limit { .. }));
+        }
+    }
+}
+
+#[test]
+fn only_the_right_exception_replaces_a_limit() {
+    let limit = Found::Limit {
+        value: "4096".into(),
+        file: "/x/memory.max".into(),
+    };
+    let unknown = Found::Unknown("REASON".into());
+    let (no, outside) = (Some(Exception::NoLimit), Some(Exception::SetOutside));
+    for (found, exception, expected) in [
+        (&limit, None, Ok("is \"4096\" in \"/x/memory.max\"")),
+        (&limit, no, Ok("is \"4096\"")),
+        (&limit, outside, Ok("is \"4096\"")),
+        (&Found::None, None, Err("there is no limit for memory, so")),
+        (&Found::None, no, Ok("warning: there may be no limit")),
+        (&Found::None, outside, Err("also not outside")),
+        (
+            &unknown,
+            None,
+            Err("REASON. If somebody has set one outside, use --limit-set-outside"),
+        ),
+        (&unknown, no, Ok("warning: there may be no limit")),
+        (
+            &unknown,
+            outside,
+            Ok("warning: the limit for memory is not visible"),
+        ),
+    ] {
+        match (judge(Resource::Memory, found, exception), expected) {
+            (Ok(text), Ok(expected)) | (Err(text), Err(expected)) => {
+                assert!(text.contains(expected), "{text}");
+            }
+            (other, _) => panic!("{found:?} {exception:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn swap_space_is_noticed() {
+    let groups = Groups::new();
+    assert!(groups.find().unwrap().can_swap());
+    groups.write("a/b/memory.swap.max", "max\n");
+    assert!(groups.find().unwrap().can_swap());
+    groups.write("a/memory.swap.max", "0\n");
+    assert!(!groups.find().unwrap().can_swap());
+}
+
+fn names() -> Names {
+    let users = "root:x:0:0::/:/bin/sh\nvmm:x:100:200::/:\nop:x:101:201::/:\nother:x:102:200::/:\n\
+                 toor:x:0:5::/:\nwheel:x:103:0::/:\nnobody:x:65534:65534::/:\nstrange:x:777:5::/:\n\
+                 broken:x:many:5\nshort\nvmm:x:1:1::/:\n";
+    let groups = "root:x:0:\nkvm:x:300:op,someone\nvmm:x:200:someone\nstrange:x:888:\nbroken:x\n";
+    Names {
+        users: Ok(users.into()),
+        groups: Ok(groups.into()),
+        unknown: [777, 888],
+    }
+}
+
+fn separate(vmm: &str, vmm_group: Option<&str>, operator: Option<&str>) -> UserNames {
+    UserNames::Separate {
+        vmm: vmm.into(),
+        vmm_group: vmm_group.map(str::to_owned),
+        operator: operator.map(str::to_owned),
+    }
+}
+
+#[test]
+fn users_are_found_by_name_and_number() {
+    let user = |uid, gid| User { uid, gid };
+    for (vmm, group, operator, expected_groups) in [
+        ("vmm", Some("kvm"), "op", vec![300]),
+        ("100:200", Some("300"), "101:201", vec![300]),
+        ("vmm", None, "101:201", vec![]),
+    ] {
+        let (users, warning) = names().find(&separate(vmm, group, Some(operator))).unwrap();
+        let expected = Vmm::Separate {
+            user: user(100, 200),
+            groups: expected_groups,
+        };
+        assert_eq!(users.vmm, expected);
+        assert_eq!(users.operator, Some(user(101, 201)));
+        // The operator is in the group `kvm` too, as many users are.
+        assert_eq!(warning, None);
+    }
+    // Numbers need no files.
+    let without_files = Names {
+        users: Err("no users".into()),
+        groups: Err("no groups".into()),
+        unknown: [777, 888],
+    };
+    let numbers = separate("100:200", Some("300"), Some("101:201"));
+    assert!(without_files.find(&numbers).is_ok());
+    for (wrong, expected) in [
+        (separate("vmm", None, None), "no users"),
+        (separate("1:1", Some("kvm"), None), "no groups"),
+    ] {
+        let error = without_files.find(&wrong).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn an_operator_in_the_group_of_the_vmm_is_noticed() {
+    let mut names = names();
+    names.groups = Ok("kvm:x:300:op\nvmm:x:200:someone,op\n".into());
+    for operator in ["op", "101:201"] {
+        let (_, warning) = names.find(&separate("vmm", None, Some(operator))).unwrap();
+        assert!(
+            warning
+                .unwrap()
+                .contains("primary group of the VMM (group 200)")
+        );
+    }
+}
+
+#[test]
+fn wrong_users_are_refused() {
+    let root = "is root";
+    let anybody = "can stand for anybody";
+    for (user, expected) in [
+        ("nobody-knows", "no such user in /etc/passwd"),
+        ("100", "no such user in /etc/passwd"),
+        ("vm", "no such user in /etc/passwd"),
+        ("root", root),
+        ("toor", root),
+        ("wheel", root),
+        ("0:5", root),
+        ("5:0", root),
+        ("nobody", anybody),
+        ("65534:5", anybody),
+        ("5:65534", anybody),
+        ("strange", anybody),
+        ("777:5", anybody),
+        ("5:888", anybody),
+        ("4294967295:5", anybody),
+        ("5:4294967295", anybody),
+        ("broken", "the numbers"),
+        ("short", "the numbers"),
+        ("4294967296:5", "the numbers"),
+        ("+5:5", "the numbers"),
+        ("5:", "the numbers"),
+        ("5:5:5", "the numbers"),
+    ] {
+        let error = names().find(&separate(user, None, None)).unwrap_err();
+        assert!(error.contains(expected), "{user}: {error}");
+        assert!(error.starts_with("--vmm-user"), "{error}");
+        let error = names()
+            .find(&separate("vmm", None, Some(user)))
+            .unwrap_err();
+        assert!(error.starts_with("--operator-user"), "{error}");
+        assert!(error.contains(expected), "{user}: {error}");
+    }
+    for group in ["root", "0", "65534", "888", "strange", "4294967295"] {
+        let error = names()
+            .find(&separate("vmm", Some(group), None))
+            .unwrap_err();
+        assert!(
+            error.contains("this group is root, or can stand for anybody"),
+            "{error}"
+        );
+    }
+    for group in ["missing", "broken", "-1", ""] {
+        let error = names()
+            .find(&separate("vmm", Some(group), None))
+            .unwrap_err();
+        assert!(error.contains("no such group"), "{error}");
+    }
+    for (operator, group, expected) in [
+        ("vmm", None, "are the same user"),
+        ("100:7", None, "are the same user"),
+        ("other", None, "is also a group of the VMM"),
+        ("101:300", Some("kvm"), "is also a group of the VMM"),
+    ] {
+        let error = names()
+            .find(&separate("vmm", group, Some(operator)))
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn only_names_that_a_guest_cannot_choose_are_accepted() {
+    for name in [
+        "/dev/disk/by-id/wwn-0x5000",
+        "/dev/disk/by-id/dm-name-vg-lv",
+        "/dev/disk/by-path/pci-0000:00:1f.2-ata-1",
+        "/dev/vg/lv",
+        "/dev/mapper/vg-lv",
+        "/dev/zvol/pool/volume",
+    ] {
+        assert_eq!(check_name(Path::new(name)), Ok(None), "{name}");
+    }
+    for name in ["/dev/sdb", "/dev/md0", "/dev/dm-0", "/dev/block/8:16"] {
+        assert!(check_name(Path::new(name)).unwrap().is_some(), "{name}");
+    }
+    for name in [
+        "/dev/disk/by-uuid/1",
+        "/dev/disk/by-label/data",
+        "/dev/disk/by-partuuid/1",
+        "/dev/disk/by-partlabel/data",
+        "/dev/disk/by-new/1",
+        "/dev/disk/by-id",
+        "/dev/disk/by-id/lvm-pv-uuid-1",
+        "/dev/disk/by-id/md-uuid-1",
+        "/dev/disk/by-id/md-name-host:0",
+        "/dev/md/data",
+        "/dev/md/host/data",
+    ] {
+        let error = check_name(Path::new(name)).unwrap_err();
+        assert!(
+            error.contains("the content of a disk decides"),
+            "{name}: {error}"
+        );
+        assert!(error.contains("Use a name in /dev/disk/by-id"), "{error}");
+    }
+    for name in ["/dev", "/tmp/disk", "/devices/sda", "/run/dev/sda"] {
+        let error = check_name(Path::new(name)).unwrap_err();
+        assert!(error.contains("this is not in /dev"), "{name}: {error}");
+    }
+    // Otherwise they could hide one of the names above.
+    for name in [
+        "dev/sda",
+        "",
+        "/",
+        "/dev/vg/../disk/by-uuid/1",
+        "/dev//disk/by-uuid/1",
+        "/dev/./disk/by-uuid/1",
+        "/dev/sda/",
+        "/dev/disk/by-id/.",
+    ] {
+        let error = check_name(Path::new(name)).unwrap_err();
+        assert!(error.contains("write an absolute path"), "{name}: {error}");
+    }
+}
+
+#[track_caller]
+fn cannot_find<T>(result: Result<T, String>, expected: &str) {
+    match result {
+        Err(error) => assert!(error.contains(expected), "{error}"),
+        Ok(_) => panic!("this was accepted, but not expected: {expected}"),
+    }
+}
+
+/// The tests can run with any umask.
+fn create_directory(path: &Path) {
+    fs::create_dir(path).unwrap();
+    set_mode(path, 0o755);
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_directory_that_others_can_change_is_refused() {
+    let files = TestDirectory::for_sockets();
+    let path = |name: &str| files.0.join(name);
+    create_directory(&path("a"));
+    create_directory(&path("a/b"));
+    fs::write(path("file"), "").unwrap();
+    symlink("a", path("link")).unwrap();
+    // This one also has a sticky directory on its way.
+    let (directory, name) = Directory::of(&path("a/b/new")).unwrap();
+    assert_eq!(name, CString::new("new").unwrap());
+    fs::write(directory.path_of(&name), "found").unwrap();
+    assert_eq!(fs::read(path("a/b/new")).unwrap(), b"found");
+    directory.remove(&name).unwrap();
+    assert!(!path("a/b/new").exists());
+
+    cannot_find(Directory::of(&path("link/new")), "is a link to a directory");
+    cannot_find(Directory::of(&path("file/new")), "is not a directory");
+    cannot_find(Directory::of(&path("missing/new")), "No such file");
+    cannot_find(Directory::of(&path("a/../new")), "write an absolute path");
+    cannot_find(Directory::of(Path::new("new")), "write an absolute path");
+    // Everybody can create files there, so whoever is first can choose the socket.
+    cannot_find(
+        Directory::of(Path::new("/tmp/new")),
+        "other users can create files",
+    );
+    for (mode, is_last) in [(0o775, true), (0o757, true), (0o775, false), (0o722, false)] {
+        let changed = if is_last { "a/b" } else { "a" };
+        set_mode(&path(changed), mode);
+        cannot_find(Directory::of(&path("a/b/new")), "other users can write to");
+        set_mode(&path(changed), 0o755);
+    }
+    // Others cannot replace what is in it, but they could create the socket first.
+    set_mode(&path("a"), 0o1777);
+    assert!(Directory::of(&path("a/b/new")).is_ok());
+    set_mode(&path("a"), 0o755);
+    set_mode(&path("a/b"), 0o1777);
+    cannot_find(
+        Directory::of(&path("a/b/new")),
+        "other users can create files",
+    );
+}
+
+#[test]
+fn links_have_the_same_conditions() {
+    let files = TestDirectory::for_sockets();
+    let path = |name: &str| files.0.join(name);
+    for name in ["by-id", "mapper", "open"] {
+        create_directory(&path(name));
+    }
+    fs::write(path("disk"), "").unwrap();
+    symlink("../disk", path("by-id/relative")).unwrap();
+    symlink(path("disk"), path("by-id/absolute")).unwrap();
+    symlink("relative", path("by-id/twice")).unwrap();
+    symlink("loop", path("by-id/loop")).unwrap();
+    symlink("../open/disk", path("by-id/open")).unwrap();
+    symlink("../mapper", path("by-id/directory")).unwrap();
+    symlink("../link/disk", path("by-id/through")).unwrap();
+    symlink("missing", path("by-id/broken")).unwrap();
+    symlink("..", path("by-id/parent")).unwrap();
+    symlink(".", path("link")).unwrap();
+    let find = |name: &str| Node::find(&path(name));
+    let is_same = |node: Node| {
+        let opened = node.open(libc::O_RDONLY).unwrap();
+        let opened = tivisor_common::open_file::status(&opened).unwrap();
+        (opened.st_dev, opened.st_ino) == (node.status.st_dev, node.status.st_ino)
+            && node.path == path("disk")
+    };
+    for name in ["disk", "by-id/relative", "by-id/absolute", "by-id/twice"] {
+        assert!(is_same(find(name).unwrap()), "{name}");
+    }
+    cannot_find(find("by-id/loop"), "leads nowhere");
+    cannot_find(find("by-id/broken"), "No such file");
+    cannot_find(find("by-id/through"), "is a link to a directory");
+    cannot_find(find("by-id/parent"), "this is a directory");
+    cannot_find(find("link/disk"), "is a link to a directory");
+    let directory = find("by-id/directory").unwrap();
+    assert_eq!(directory.status.st_mode & libc::S_IFMT, libc::S_IFDIR);
+
+    // The directory to which a link leads counts as much as the first one.
+    fs::write(path("open/disk"), "").unwrap();
+    assert!(find("by-id/open").is_ok());
+    set_mode(&path("open"), 0o777);
+    cannot_find(find("by-id/open"), "other users can write to");
+    set_mode(&path("open"), 0o1777);
+    cannot_find(find("by-id/open"), "other users can create files");
+    symlink("../disk", path("open/link")).unwrap();
+    cannot_find(find("open/link"), "is not only from root");
+    set_mode(&path("by-id"), 0o777);
+    cannot_find(find("by-id/relative"), "other users can write to");
+    set_mode(&path("by-id"), 0o755);
+
+    // What was found is what is opened, whatever the name means by then.
+    let node = find("by-id/relative").unwrap();
+    fs::rename(path("disk"), path("old")).unwrap();
+    fs::write(path("disk"), "another one").unwrap();
+    let opened = fs::File::from(node.open(libc::O_RDONLY).unwrap());
+    assert_eq!(opened.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn a_name_with_other_bytes_stays_the_same() {
+    let files = TestDirectory::for_sockets();
+    let name = OsStr::from_bytes(b"a \xff\n");
+    let path: PathBuf = files.0.join(name);
+    fs::write(&path, "").unwrap();
+    assert!(Node::find(&path).is_ok_and(|node| node.path == path));
+}

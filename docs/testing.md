@@ -22,6 +22,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `scripts/test-on-kernel.sh 6.12` and `6.18` | The normal tests on older kernels | 30 minutes to 1 hour each | Nested virtualization, QEMU |
 | `TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12` | `--api-user` | 5 minutes | The same |
 | `TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` | That `tivisor` gives up the privileges of root | 5 minutes | The same |
+| The five tests of `tivisor-launch` [below](#tivisor-launch), with `scripts/test-on-kernel.sh 6.12` | The start of the VMM as another user, its devices, and the limits | 5 minutes | The same, and `scripts/build-firmware.sh` |
 | `TEST_NAME=linux_does_not_notice_that_the_host_had_no_space scripts/test-on-kernel.sh 6.12` | `--write-errors pause` on a full file system | 5 minutes | The same |
 | The commands of [the README](../README.md#get-tivisor) and [Try TiVisor with Ubuntu](try-ubuntu.md), on a fresh Debian 13, once with the source and once with the archive | What a new user does | 1 hour | A VM |
 
@@ -129,6 +130,21 @@ An ordinary user has no capabilities, so only root can show that `tivisor-variab
 
 ```sh
 TEST_AS_ROOT=1 TEST_NAME=the_process_has_restrictions scripts/test-on-kernel.sh 6.12
+```
+
+<a id="tivisor-launch"></a>`tivisor-launch` starts as root, and its tests create taps, block devices and control groups. They run only in that VM, one at a time:
+
+```sh
+for test in nothing_of_root_is_left a_failure_at_any_time_leaves_nothing_unknown wrong_devices_are_refused \
+    limits_of_real_control_groups_are_found linux_runs_with_a_disk_and_a_network; do
+    TEST_CPUS=8 TEST_MEMORY_GIB=8 TEST_AS_ROOT=1 TEST_NAME=root::$test scripts/test-on-kernel.sh 6.12 || break
+done
+```
+
+`tivisor` and `tivisor-variables` with two users, without `tivisor-launch`, need `scripts/build-firmware.sh variables`:
+
+```sh
+TEST_CPUS=8 TEST_MEMORY_GIB=8 TEST_AS_ROOT=1 TEST_NAME=users::each_program_has_its_own_user scripts/test-on-kernel.sh 6.12
 ```
 
 The tests of the store of the UEFI variables, without the one with the loss of power, also run in that VM, in about 15 minutes:

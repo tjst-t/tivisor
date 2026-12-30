@@ -21,6 +21,7 @@
 #   TEST_NAME        run only the test with this full name
 #   TEST_AS_ROOT     run the tests as root in the VM, for those that say NOT TESTED otherwise:
 #                    TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect
+#                    or TEST_NAME=root::linux_runs_with_a_disk_and_a_network
 #                    or TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power
 #   KVM_OPTIONS      parameters for the module kvm_intel in the VM, such as preemption_timer=0
 #   SHMEM_ENABLED    the setting of that name in /sys/kernel/mm/transparent_hugepage in the VM, for
@@ -122,7 +123,8 @@ if [ $# -eq 0 ]; then
     profile=debug
     test_arguments=--show-output
     list_arguments=
-    cargo test --no-run -p tivisor -p tivisor-common -p tivisor-variables 2>"$logs/build.log" || {
+    cargo test --no-run -p tivisor -p tivisor-common -p tivisor-launch \
+        -p tivisor-variables 2>"$logs/build.log" || {
         cat "$logs/build.log" >&2
         fail "the build failed"
     }
@@ -168,7 +170,8 @@ fi
 image=$work/root
 mkdir -p "$image"/bin "$image"/sbin "$image"/usr/bin "$image"/dev "$image"/proc "$image"/sys \
     "$image"/etc "$image"/tmp "$image"/tests "$image"/small \
-    "$image$root/crates/tivisor" "$image$root/crates/tivisor-variables" \
+    "$image$root/crates/tivisor" "$image$root/crates/tivisor-launch" \
+    "$image$root/crates/tivisor-variables" \
     "$image$root/target/tmp" "$image$root/.tmp"
 chmod 1777 "$image/tmp"
 
@@ -199,6 +202,7 @@ while read -r source program; do
     case $(basename "$program") in
     tivisor_common-*) name=common-$name ;;
     tivisor_variables-*) name=variables-$name ;;
+    tivisor_launch-*) name=launch-$name ;;
     esac
     # shellcheck disable=SC2086 # several arguments
     (cd crates/tivisor && "$program" --list $list_arguments) >"$work/list" ||
@@ -213,8 +217,10 @@ done <"$work/programs"
 [ "$planned" -gt 0 ] || fail "there are no tests to run"
 
 add "$root/target/$profile/tivisor"
-# Only the tests of its own crate have built it.
-[ ! -f "$root/target/$profile/tivisor-variables" ] || add "$root/target/$profile/tivisor-variables"
+# Only the tests of their own crates have built them.
+for program in tivisor-launch tivisor-variables; do
+    [ ! -f "$root/target/$profile/$program" ] || add "$root/target/$profile/$program"
+done
 cp -r .tmp/test-kernel "$image$root/.tmp/"
 # Tests compare the code with the documents, and run the script for systemd.
 cp -r docs examples "$image$root/"
@@ -273,6 +279,8 @@ $b stty -F /dev/ttyS1 raw 115200
 export TIVISOR_TEST_VM=1
 # For the tests that need a full disk. A failure is a failure of those tests.
 export TIVISOR_SMALL_DIRECTORY=/small
+# The files belong to whoever has built the image. Programs that start as root look at these two.
+[ "$user" != 0 ] || $b chown 0:0 / /tmp
 $b mount -t tmpfs -o "size=8m,mode=700,uid=$user,gid=$group" small /small ||
     export TIVISOR_SMALL_DIRECTORY=/small/is/missing
 {
@@ -329,7 +337,7 @@ load() {
 }
 # ext4 asks for this one by its name, if the kernel does not contain it.
 [ -z "$(module_file crc32c_generic)" ] || load crc32c_generic
-for module in virtio_pci virtio_blk ext4 kvm-intel nbd; do
+for module in virtio_pci virtio_blk ext4 kvm-intel nbd loop tun; do
     load "$module"
 done
 case ${KVM_OPTIONS-} in
