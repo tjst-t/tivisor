@@ -60,7 +60,10 @@ fn a_paused_vm_does_nothing_until_it_is_resumed() {
     vmm.wait_for_guest();
     assert_eq!(client("terminate", &socket, &[]).0, Some(0));
     assert_eq!(vmm.wait().code(), Some(0));
-    assert_contains(&vmm.errors(), &["the VM waits for tivisor resume"]);
+    // Only the first VM waits because of the start. Whoever has reset it knows that it is paused.
+    let errors = vmm.errors();
+    let count = errors.matches("the VM waits for tivisor resume").count();
+    assert_eq!(count, 1, "{errors}");
 }
 
 /// Reads the messages until the one that says that the VM waits. The VM must be ready for the operator

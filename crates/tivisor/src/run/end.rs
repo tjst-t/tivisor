@@ -532,10 +532,11 @@ impl Interruption {
         self.machine.as_ref().filter(|_| !is_ending)
     }
 
-    /// Tells the user that the VM waits, unless it ends already. With the lock, so that this never
-    /// comes after the message about the end.
+    /// Tells the user that the VM waits, unless it ends already, also because its UEFI variables have
+    /// failed. With the lock, so that this never comes after the message about the end.
     pub(super) fn tell_that_it_waits(&self, messages: &Output) {
-        if self.machine_in_use().is_some() {
+        let machine = self.machine_in_use();
+        if machine.is_some_and(|machine| !machine.variables_have_failed()) {
             messages.message("the VM waits for tivisor resume before its guest runs");
         }
     }

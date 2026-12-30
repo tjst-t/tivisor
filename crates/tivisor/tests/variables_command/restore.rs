@@ -509,6 +509,35 @@ fn the_variables_of_an_unfinished_restore_are_a_warning() {
     assert!(!errors.contains("tivisor restore has made"), "{errors}");
 }
 
+/// The other process goes away directly after `Load`, long before the VM is ready. Then it is certain that
+/// the VM ends, so nobody may read that it waits.
+#[test]
+fn a_vm_whose_variables_have_failed_does_not_say_that_it_waits() {
+    let saved = Saved::new();
+    // On a very busy host, the other process can be too late, and the message is then correct.
+    let is_silent = (0..10).any(|_| {
+        let mut usual = Usual::default();
+        let script = move |request: &Request, _: u64| {
+            let mut steps = vec![Step::Reply(usual.answer(request))];
+            if let Request::Load(_) = request {
+                steps.push(Step::End);
+            }
+            steps
+        };
+        let process = saved.start_with("continues", Box::new(script), &["--paused"]);
+        let (code, _, errors, _) = process.wait();
+        println!("{errors}");
+        assert_eq!(code, 1, "{errors}");
+        // The VM was there, and has ended because of this.
+        assert!(
+            errors.contains("the UEFI variables cannot be used any more"),
+            "{errors}"
+        );
+        !errors.contains("the VM waits for tivisor resume")
+    });
+    assert!(is_silent);
+}
+
 /// The record names the variables of the save, although nothing has run. That must not happen without
 /// notice.
 #[test]
