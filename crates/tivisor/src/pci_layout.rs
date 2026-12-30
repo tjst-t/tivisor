@@ -253,7 +253,6 @@ impl PciLayout {
         };
         self.note_old_list(old);
         for f in functions_behind(&self.root.list(), port) {
-            self.device_failures.forget(f.slot);
             self.connect_function(f.slot, &**f.function, control);
             // The port can have stopped earlier devices. The next update learns that, and as this one
             // was no bus master yet, nobody waits for its I/O.
@@ -293,7 +292,7 @@ impl PciLayout {
             self.told.remove(&f.slot);
             let io = work.wait_for_io(f.slot);
             f.function.vm_ended(&mut work.operations, io);
-            self.device_failures.forget(f.slot);
+            self.device_failures.remove_device(f.slot);
             removed.push(Arc::clone(f.function));
         }
         Ok(Ok(removed))

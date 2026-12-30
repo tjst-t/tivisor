@@ -262,24 +262,22 @@ struct Pausing {
     /// Those that try their failed requests again, and do not have the results of all of them yet.
     trying: BTreeSet<PciSlot>,
     /// Those that the guest has reset before failed requests had a result. The VM never forgets
-    /// them.
+    /// them. Also those that were removed with such requests.
     dropped: BTreeSet<PciSlot>,
+    /// How many devices were removed from each slot. A reporter of an earlier one must neither pause the
+    /// VM nor speak for the next device. This lock decides what comes first, the removal or the report.
+    removed: BTreeMap<PciSlot, u64>,
     /// Whether a write has failed since [`PausingDisks::take_new`].
     is_new: bool,
 }
 
+impl Pausing {
+    fn count_removed(&self, slot: PciSlot) -> u64 {
+        self.removed.get(&slot).copied().unwrap_or(0)
+    }
+}
+
 impl PausingDisks {
-    fn add(&self, slot: PciSlot) {
-        let mut pausing = lock(&self.0);
-        pausing.trying.remove(&slot);
-        pausing.slots.insert(slot);
-        pausing.is_new = true;
-    }
-
-    fn remove(&self, slot: PciSlot) {
-        lock(&self.0).slots.remove(&slot);
-    }
-
     /// The slots of those that keep failed requests now.
     pub(crate) fn slots(&self) -> Vec<PciSlot> {
         lock(&self.0).slots.iter().copied().collect()
@@ -312,6 +310,8 @@ impl PausingDisks {
 #[derive(Clone)]
 pub struct FailureReporter {
     slot: PciSlot,
+    /// How many devices had been removed from the slot when this one came ([`Pausing::removed`]).
+    removed_before: u64,
     failures: Failures,
     changes: Changes,
     pausing: PausingDisks,
@@ -396,15 +396,39 @@ impl FailureReporter {
 
     /// Asks for a pause of the VM, because this disk waits. Call it after
     /// [`Self::report_waiting_disk`], so that the operator learns the reason first.
+    ///
+    /// After the removal of the disk, nothing waits any more: the write is lost, and this only notes that.
     pub(crate) fn pause_for_disk(&self) {
-        self.pausing.add(self.slot);
+        let mut pausing = lock(&self.pausing.0);
+        if self.is_removed(&pausing) {
+            pausing.dropped.insert(self.slot);
+            return;
+        }
+        pausing.trying.remove(&self.slot);
+        pausing.slots.insert(self.slot);
+        pausing.is_new = true;
+        drop(pausing);
         // Always, because an earlier failure of the disk does not mean that the VM is still paused.
         if let Some(control) = self.control.upgrade() {
             control.wake();
         }
     }
 
+    /// Whether the device was removed. What it still has in flight can fail later.
+    fn is_removed(&self, pausing: &Pausing) -> bool {
+        pausing.count_removed(self.slot) != self.removed_before
+    }
+
     fn report_kind(&self, kind: FailureKind, error: String, cause: Option<WaitCause>) {
+        // Until the failure is stored, so that the removal finds it.
+        let pausing = lock(&self.pausing.0);
+        let (kind, cause) = match kind {
+            _ if !self.is_removed(&pausing) => (kind, cause),
+            // Nobody needs the device any more.
+            FailureKind::Device => return,
+            // The guest does not get the error, so only the operator can learn that data are lost.
+            FailureKind::DiskError | FailureKind::DiskWaits => (FailureKind::DiskError, None),
+        };
         let key = (self.slot, kind);
         let mut failures = lock(&self.failures);
         let old = failures.get(&key);
@@ -417,6 +441,7 @@ impl FailureReporter {
         };
         failures.insert(key, failure);
         drop(failures);
+        drop(pausing);
         if is_new && let Some(control) = self.control.upgrade() {
             control.wake();
         }
@@ -431,7 +456,11 @@ impl FailureReporter {
 
     /// Reports that a disk no longer waits. Otherwise like [`Self::recovered`].
     pub(crate) fn disk_continues(&self) {
-        self.pausing.remove(self.slot);
+        let mut pausing = lock(&self.pausing.0);
+        if !self.is_removed(&pausing) {
+            pausing.slots.remove(&self.slot);
+        }
+        drop(pausing);
         self.recovered_kind(FailureKind::DiskWaits);
     }
 
@@ -439,16 +468,18 @@ impl FailureReporter {
     /// and whoever ends the VM has to know that.
     pub(crate) fn disk_lost_requests(&self) {
         let mut pausing = lock(&self.pausing.0);
-        pausing.slots.remove(&self.slot);
-        pausing.trying.remove(&self.slot);
         pausing.dropped.insert(self.slot);
+        if !self.is_removed(&pausing) {
+            pausing.slots.remove(&self.slot);
+            pausing.trying.remove(&self.slot);
+        }
     }
 
     /// As [`Self::disk_continues`], because the failed requests are tried again.
     pub(crate) fn disk_tries_again(&self) {
         let mut pausing = lock(&self.pausing.0);
         // Not for a disk that does not pause the VM.
-        if pausing.slots.remove(&self.slot) {
+        if !self.is_removed(&pausing) && pausing.slots.remove(&self.slot) {
             pausing.trying.insert(self.slot);
         }
         drop(pausing);
@@ -457,10 +488,17 @@ impl FailureReporter {
 
     /// All requests that had failed have a result.
     pub(crate) fn disk_works(&self) {
-        lock(&self.pausing.0).trying.remove(&self.slot);
+        let mut pausing = lock(&self.pausing.0);
+        if !self.is_removed(&pausing) {
+            pausing.trying.remove(&self.slot);
+        }
     }
 
     fn recovered_kind(&self, kind: FailureKind) {
+        let pausing = lock(&self.pausing.0);
+        if self.is_removed(&pausing) {
+            return;
+        }
         if let Entry::Occupied(mut failure) = lock(&self.failures).entry((self.slot, kind)) {
             if failure.get().delayed {
                 failure.remove();
@@ -491,6 +529,7 @@ impl ReportedFailures {
     pub(crate) fn reporter(&self, slot: PciSlot, control: Weak<dyn Wake>) -> FailureReporter {
         FailureReporter {
             slot,
+            removed_before: lock(&self.pausing.0).count_removed(slot),
             failures: Arc::clone(&self.failures),
             changes: Arc::clone(&self.changes),
             pausing: self.pausing.clone(),
@@ -539,14 +578,29 @@ impl ReportedFailures {
         now
     }
 
-    /// The device in this slot is another one from now on, or none. Failed requests that had no result
-    /// are lost with the old one.
-    pub(crate) fn forget(&self, slot: PciSlot) {
-        lock(&self.failures).retain(|(s, _), _| *s != slot);
+    /// There is no device in this slot any more. Its failed requests that had no result are lost, and so
+    /// are those that fail later. Its reporter can only tell that from now on.
+    pub(crate) fn remove_device(&self, slot: PciSlot) {
         let mut pausing = lock(&self.pausing.0);
+        *pausing.removed.entry(slot).or_default() += 1;
         if pausing.slots.remove(&slot) | pausing.trying.remove(&slot) {
             pausing.dropped.insert(slot);
         }
+        let mut failures = lock(&self.failures);
+        failures.remove(&(slot, FailureKind::Device));
+        // The disk waits for nobody any more, but the operator may not know about the error yet.
+        if let Some(mut failure) = failures.remove(&(slot, FailureKind::DiskWaits)) {
+            failure.cause = None;
+            let error = failures.entry((slot, FailureKind::DiskError));
+            error.or_insert(failure);
+        }
+    }
+
+    /// Whether a failed write of a device behind this port has no result yet.
+    pub(crate) fn has_failed_writes_behind(&self, port: u8) -> bool {
+        let pausing = lock(&self.pausing.0);
+        let mut slots = pausing.slots.iter().chain(&pausing.trying);
+        slots.any(|slot| *slot != port.into() && slot.device() == port)
     }
 
     /// The failures that were not reported because of the limit.
@@ -651,6 +705,115 @@ mod tests {
         assert_eq!(known(), [true, false]);
         drop(first);
         assert_eq!(known(), [false, false]);
+    }
+
+    /// Whatever a disk does before or after its removal, it neither waits nor tries then, a write without
+    /// a result is known as lost, and the next disk in the slot is not affected.
+    #[test]
+    fn a_removed_disk_only_reports_what_is_lost() {
+        type Step = fn(&FailureReporter);
+        type Steps<'a> = &'a [Step];
+        let fail: Step = |disk| {
+            disk.report_waiting_disk("no space".into(), WaitCause::NoSpace);
+            disk.pause_for_disk();
+        };
+        let retry: Step = FailureReporter::disk_tries_again;
+        let work: Step = FailureReporter::disk_works;
+        let resume: Step = FailureReporter::disk_continues;
+        let reset: Step = |disk| {
+            disk.disk_lost_requests();
+            disk.disk_continues();
+        };
+        let broken: Step = |disk| disk.report("broken".into());
+        let refused: Step = |disk| disk.report_disk_error("refused".into());
+        let slot = PciSlot::behind_port(3, 0);
+        // The steps before and after the removal, whether data are lost, and the events.
+        let cases: [(Steps, Steps, bool, &[&str]); 12] = [
+            (&[], &[], false, &[]),
+            (&[broken], &[], false, &[]),
+            (&[], &[broken], false, &[]),
+            (&[refused], &[], false, &["refused"]),
+            (&[], &[refused], false, &["refused"]),
+            (&[fail], &[], true, &["no space"]),
+            (&[], &[fail], true, &["no space"]),
+            (&[fail, retry], &[], true, &["no space"]),
+            (&[fail, retry], &[work], true, &["no space"]),
+            (&[fail, retry], &[fail], true, &["no space"]),
+            (&[fail, retry, work], &[], false, &["no space"]),
+            (&[fail], &[reset, retry, resume], true, &["no space"]),
+        ];
+        let nobody = HostWork::without_control().control;
+        for (index, (before, after, is_lost, events)) in cases.into_iter().enumerate() {
+            let failures = ReportedFailures::default();
+            let disk = failures.reporter(slot, Weak::clone(&nobody));
+            let pausing = failures.pausing_disks();
+            before.iter().for_each(|step| step(&disk));
+            pausing.take_new();
+            failures.remove_device(slot);
+            assert!(!failures.has_failed_writes_behind(3));
+            let next = failures.reporter(slot, Weak::clone(&nobody));
+            after.iter().for_each(|step| step(&disk));
+            let dropped = Vec::from_iter(is_lost.then_some(slot));
+            let mut expected = FailedWrites {
+                dropped,
+                ..FailedWrites::default()
+            };
+            assert_eq!(pausing.failed_writes(), expected, "{index}");
+            assert!(!pausing.take_new(), "{index}");
+            let told = failures.take(|_| true);
+            let told: Vec<_> = told
+                .iter()
+                .map(|(key, e, cause)| (*key, &**e, *cause))
+                .collect();
+            let events = events.iter().map(|error| ((slot, DiskError), *error, None));
+            assert!(told.iter().copied().eq(events), "{index}: {told:?}");
+
+            // The next disk works as usual, and the old one changes nothing about it.
+            fail(&next);
+            assert!(pausing.take_new());
+            assert!(failures.has_failed_writes_behind(3));
+            [retry, work, resume, broken]
+                .iter()
+                .for_each(|step| step(&disk));
+            expected.waiting = vec![slot];
+            assert_eq!(pausing.failed_writes(), expected, "{index}");
+            assert_eq!(failures.take(|_| true).len(), 1);
+            retry(&next);
+            work(&disk);
+            expected.unknown = std::mem::take(&mut expected.waiting);
+            assert_eq!(pausing.failed_writes(), expected, "{index}");
+            work(&next);
+            expected.unknown.clear();
+            assert_eq!(pausing.failed_writes(), expected, "{index}");
+        }
+    }
+
+    /// The same if a write fails just while the disk is removed.
+    #[test]
+    fn a_disk_can_fail_during_its_removal() {
+        let slot = PciSlot::behind_port(3, 0);
+        let nobody = HostWork::without_control().control;
+        for _ in 0..2000 {
+            let failures = ReportedFailures::default();
+            let disk = failures.reporter(slot, Weak::clone(&nobody));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    disk.report_waiting_disk("no space".into(), WaitCause::NoSpace);
+                    disk.pause_for_disk();
+                });
+                start.wait();
+                failures.remove_device(slot);
+            });
+            let expected = FailedWrites {
+                dropped: vec![slot],
+                ..FailedWrites::default()
+            };
+            assert_eq!(failures.pausing_disks().failed_writes(), expected);
+            let told = failures.take(|_| true);
+            assert_eq!(told, [((slot, DiskError), "no space".into(), None)]);
+        }
     }
 
     #[test]

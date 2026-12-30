@@ -37,7 +37,7 @@ pub struct FailedWrites {
     pub unknown: Vec<PciSlot>,
     /// The writes are lost, because the guest has reset the disk before they were repeated
     /// successfully. It can have written the same again after that, but only the guest knows this. A
-    /// reset of the VM begins a new list.
+    /// reset of the VM begins a new list. Also the writes that a disk had when it was removed.
     pub dropped: Vec<PciSlot>,
 }
 

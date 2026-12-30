@@ -261,3 +261,50 @@ pub(crate) struct Found<'a> {
     /// Its device has more functions than this one.
     pub(crate) has_more_functions: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::root_port::RootPort;
+
+    /// Whoever learns that nobody uses a list any more must find that its devices are free.
+    #[test]
+    fn the_devices_are_gone_before_the_list_is() {
+        struct Watcher {
+            port: Weak<RootPort>,
+            list: OnceLock<OldList>,
+            seen: Mutex<Vec<(bool, bool)>>,
+        }
+        impl Wake for Watcher {
+            fn wake(&self) {
+                let is_gone = self.list.get().unwrap().is_gone();
+                let has_device = self.port.strong_count() > 0;
+                self.seen.lock().unwrap().push((is_gone, has_device));
+            }
+        }
+        let port = Arc::new(RootPort::new(1));
+        let watcher = Arc::new(Watcher {
+            port: Arc::downgrade(&port),
+            list: OnceLock::new(),
+            seen: Mutex::default(),
+        });
+        let control = ControlOfLists::default();
+        let weak = Arc::<Watcher>::downgrade(&watcher);
+        assert!(control.set(weak).is_ok());
+        let mut slots: Slots = std::array::from_fn(|_| None);
+        slots[1] = Some(Slot {
+            first: Function::new(port),
+            port: None,
+        });
+        let list = List::new(slots, &control);
+        watcher.list.set(list.watch()).unwrap();
+        let user = Arc::clone(&list);
+        drop(list);
+        assert!(!watcher.list.get().unwrap().is_gone());
+        assert_eq!(*watcher.seen.lock().unwrap(), []);
+        drop(user);
+        assert_eq!(*watcher.seen.lock().unwrap(), [(true, false)]);
+    }
+}

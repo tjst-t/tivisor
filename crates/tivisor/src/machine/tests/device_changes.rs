@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -15,11 +16,12 @@ use super::*;
 use crate::bus::{ConfigChange, Device as _};
 use crate::config_space::{BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use crate::devices::NotStopped;
+use crate::host_work::WaitCause;
 use crate::hotplug::{End as ChangeEnd, NotChanged, NotMade, Wanted};
 use crate::memory::GuestMemory;
 use crate::pci::{
-    DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, Mmconfig, PciFunction, Saveable,
-    SlowOperations, StopCompletion,
+    DeviceNotRestored, DeviceNotSaved, DeviceState, FailureReporter, IoCompletion, Mmconfig,
+    PciFunction, Saveable, SlowOperations, StopCompletion,
 };
 use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::DeviceKind;
@@ -67,6 +69,9 @@ struct Walker {
     space: Mutex<ConfigSpace>,
     work: Arc<Mutex<Work>>,
     wishes: Arc<Wishes>,
+    failures: OnceLock<FailureReporter>,
+    /// As a real device: the next VM waits until this is gone.
+    _memory: Option<Arc<GuestMemory>>,
 }
 
 fn place(port: u8) -> u64 {
@@ -75,6 +80,14 @@ fn place(port: u8) -> u64 {
 
 impl Walker {
     fn new(memory: &Arc<GuestMemory>, port: u8, wishes: &Arc<Wishes>) -> Arc<Self> {
+        Arc::new(Self {
+            _memory: Some(Arc::clone(memory)),
+            ..Self::without_ram(memory, port, wishes)
+        })
+    }
+
+    /// Does not keep the RAM.
+    fn without_ram(memory: &Arc<GuestMemory>, port: u8, wishes: &Arc<Wishes>) -> Self {
         let mut space = ConfigSpace::new(&Identity {
             vendor: 0x1234,
             device: port.into(),
@@ -98,11 +111,13 @@ impl Walker {
                 thread::sleep(Duration::from_micros(100));
             }
         });
-        Arc::new(Self {
+        Self {
             space: Mutex::new(space),
             work,
             wishes: Arc::clone(wishes),
-        })
+            failures: OnceLock::new(),
+            _memory: None,
+        }
     }
 }
 
@@ -115,6 +130,9 @@ impl PciFunction for Walker {
     }
     fn decoding(&self) -> Decoding {
         self.space.lock().unwrap().decoding()
+    }
+    fn connect(&self, failures: FailureReporter) {
+        assert!(self.failures.set(failures).is_ok());
     }
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         io.complete();
@@ -207,9 +225,14 @@ type Results = Receiver<ChangeEnd>;
 
 impl TestMachine {
     fn new() -> Self {
+        Self::with_failure_timeout(Duration::ZERO)
+    }
+
+    fn with_failure_timeout(timeout: Duration) -> Self {
         let wishes = Arc::<Wishes>::default();
         let for_devices = Arc::clone(&wishes);
         let guest = Guest::with_config(move |config| {
+            config.failure_timeout = timeout;
             let mut add = std::mem::replace(&mut config.add_devices, Box::new(|_, _, _| Ok(())));
             config.add_devices = Box::new(move |vm, root, editor| {
                 add(vm, root, editor)?;
@@ -423,7 +446,13 @@ fn a_change_waits_until_the_devices_have_continued() {
                 machine.change(PORT, !is_add);
             }
             let before = machine.devices();
-            let wanted = machine.wanted(PORT, is_add);
+            // The result comes only after the operation, which can wait for the next VM. So this one must
+            // not keep the RAM.
+            let walker = || Walker::without_ram(&machine.memory(), PORT, &machine.wishes);
+            let wanted = match is_add {
+                true => Wanted::Add(vec![Arc::new(walker())]),
+                false => Wanted::Remove,
+            };
             let (handle, boot) = (machine.handle().clone(), machine.boot());
             let result = Rc::new(RefCell::new(None));
             let is_canceled = Rc::new(Cell::new(false));
@@ -664,6 +693,11 @@ fn a_save_that_waits_for_a_change_ends_as_usual() {
         let state = handle.status();
         assert!(!state.has_started || state.vcpus.is_empty(), "{state:?}");
         io.complete();
+        thread::sleep(Duration::from_millis(100));
+        let state = handle.status();
+        assert!(!state.has_started || state.vcpus.is_empty(), "{state:?}");
+        // The next VM only waits for the RAM, and not for the rest.
+        let in_use = device.release();
         machine.guest.assert_works();
         // As long as something of the device is left, its port is in use, and nobody can save the VM.
         let refused = handle.change_device(6, Wanted::Remove, machine.boot());
@@ -673,7 +707,7 @@ fn a_save_that_waits_for_a_change_ends_as_usual() {
             matches!(error, Err(SaveError::Devices(NotStopped::Unfinished(_)))),
             "{error:?}"
         );
-        drop(device);
+        drop(in_use);
         machine.check(&PORTS);
         machine.end();
     }
@@ -755,12 +789,100 @@ fn a_change_needs_a_vm() {
     machine.end();
 }
 
+/// The write is lost, so the operator learns that. But no disk waits for anything, so the VM goes on,
+/// and a new disk pauses it as usual.
+#[test]
+fn a_write_that_fails_after_the_removal_does_not_pause_the_vm() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    let slot = PciSlot::behind_port(6, 0);
+    let mut dropped = Vec::new();
+    for _ in 0..3 {
+        machine.change(6, false);
+        let walker = Walker::new(&machine.memory(), 6, &machine.wishes);
+        let failures = Arc::downgrade(&walker);
+        let result = handle.change_device(6, Wanted::Add(vec![walker]), machine.boot());
+        check_made(result.unwrap(), true);
+        let failures = failures.upgrade().unwrap().failures.get().cloned().unwrap();
+        let fail = || {
+            failures.report_waiting_disk("no space".into(), WaitCause::NoSpace);
+            failures.pause_for_disk();
+        };
+        fail();
+        wait_until("the disk pauses the VM", || {
+            handle.status().pause_reasons == PauseReasons::DISK_ERROR
+        });
+        failures.disk_tries_again();
+        failures.disk_works();
+        let resume = || handle.resume_from(PauseReasons::DISK_ERROR, TIMEOUT);
+        resume().unwrap();
+        let expected = |waiting: &[PciSlot], dropped: &[PciSlot]| FailedWrites {
+            waiting: waiting.into(),
+            unknown: Vec::new(),
+            dropped: dropped.into(),
+        };
+        assert_eq!(handle.failed_writes(), expected(&[], &dropped));
+
+        let (result, io) = begin_removal(&machine, 6);
+        fail();
+        dropped = vec![slot];
+        assert_eq!(handle.failed_writes(), expected(&[], &dropped));
+        thread::sleep(WATCH);
+        machine.guest.assert_works();
+        assert!(handle.status().pause_reasons.is_empty());
+        io.complete();
+        check_made(result, false);
+        machine.change(6, true);
+        machine.check(&PORTS);
+    }
+    machine.end();
+}
+
+/// Nobody knows when the operator resets or ends the VM, so nobody waits for that.
+#[test]
+fn a_failure_of_the_vm_gives_the_changes_back() {
+    for is_add in [false, true] {
+        let machine = TestMachine::with_failure_timeout(Duration::MAX);
+        if is_add {
+            machine.change(6, false);
+        }
+        let wanted = machine.wanted(6, is_add);
+        let (handle, boot) = (machine.handle().clone(), machine.boot());
+        let choice = Arc::clone(&machine.guest.choice);
+        let result = Rc::new(RefCell::new(None));
+        let for_hook = Rc::clone(&result);
+        hook::set(Point::PauseWanted, move || {
+            *for_hook.borrow_mut() = Some(handle.change_device(6, wanted, boot).unwrap());
+            *choice.random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+            wait_until("the VM has failed", || {
+                handle.result().is_some_and(|result| result.is_err())
+            });
+        });
+        let handle = machine.handle();
+        assert!(handle.pause(TIMEOUT).is_err());
+        let result = result.take().expect("the pause has begun");
+        check_given_back(&result, is_add, NotMade::VmFailed);
+        assert_eq!(handle.state(), VmState::Failed);
+        let refused = handle.change_device(6, Wanted::Remove, boot);
+        let expected = OperationError::NotAllowed(VmState::Failed);
+        assert!(matches!(refused, Err((e, _)) if e == expected));
+        let random = &machine.guest.choice.random;
+        random.clear_poison();
+        *random.lock().unwrap() = Box::new(crate::device_state::random_numbers(7));
+        handle.reset().unwrap();
+        machine.check(&PORTS);
+        machine.end();
+    }
+}
+
 /// A device uses the RAM of the VM that it was made for.
 #[test]
 fn a_device_never_gets_into_the_next_vm() {
     let machine = TestMachine::new();
     machine.change(6, false);
-    let (old, wanted) = (machine.boot(), machine.walker(6));
+    // One that keeps the RAM would keep the next VM from its start.
+    let walker = Walker::without_ram(&machine.memory(), 6, &machine.wishes);
+    let (old, wanted) = (machine.boot(), Wanted::Add(vec![Arc::new(walker)]));
     machine.handle().reset().unwrap();
     wait_until("the next VM runs", || machine.boot() != old);
     machine.check(&PORTS);

@@ -18,6 +18,11 @@ use crate::pci::{NotBehindPort, PciFunction};
 pub(crate) enum Wanted {
     /// Put a device there, with these functions. Whoever creates it must have finished everything that
     /// can fail or take long.
+    ///
+    /// **The device keeps the RAM of the VM that it was made for, and the next VM waits for that.** So
+    /// whoever has it, before the change or because it was given back, has to drop it as soon as this VM
+    /// is reset or ends. Otherwise the reset fails after 30 seconds. What the next VM shall have too, such
+    /// as the open file of a disk, has to be kept separately.
     Add(Vec<Arc<dyn PciFunction>>),
     /// Take the device away.
     Remove,
@@ -171,8 +176,8 @@ pub(crate) enum NotMade {
     Ended,
     /// The port does not allow it.
     Refused(NotChanged),
-    /// The host could not remove a BAR of a device, or a vCPU did not leave one, so the VM ends
-    /// ([`UpdateError`](crate::pci_layout::UpdateError)).
+    /// The VM has failed: before the change began, or because the host could not remove a BAR of a device
+    /// or a vCPU did not leave one ([`UpdateError`](crate::pci_layout::UpdateError)).
     VmFailed,
 }
 
@@ -196,17 +201,42 @@ pub(crate) enum NotChanged {
 ///
 /// The change of the port lasts until this is dropped: until then, the VM cannot be saved, and no other
 /// device can come there. Whoever has it drops the last reference to the device, on a thread that may
-/// wait. The files of the device are closed then.
+/// wait. The files of the device are closed then, unless somebody else has them too.
+///
+/// **It keeps the RAM of its VM, and the next VM waits for that**, as for [`Wanted::Add`]. So call
+/// [`Self::release`] at once, before anything that can take long, such as the last flush of a disk.
 pub(crate) struct RemovedDevice {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the jobs that read this come later")
-    )]
-    pub(crate) functions: Vec<Arc<dyn PciFunction>>,
+    functions: Vec<Arc<dyn PciFunction>>,
     /// The VM has ended before the I/O of the device and the last access to it. The next VM waits for the
     /// I/O.
     pub(crate) vm_has_ended: bool,
     pub(crate) in_use: PortInUse,
+}
+
+impl RemovedDevice {
+    pub(crate) fn new(functions: Vec<Arc<dyn PciFunction>>, in_use: PortInUse) -> Self {
+        Self {
+            functions,
+            vm_has_ended: false,
+            in_use,
+        }
+    }
+
+    /// Drops the device, and with it all that it has of the VM. This waits for its threads. The port
+    /// stays in use until the result is dropped.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that clean up come later")
+    )]
+    pub(crate) fn release(self) -> PortInUse {
+        drop(self.functions);
+        self.in_use
+    }
+
+    #[cfg(test)]
+    pub(crate) fn functions(&self) -> &[Arc<dyn PciFunction>] {
+        &self.functions
+    }
 }
 
 impl fmt::Debug for RemovedDevice {

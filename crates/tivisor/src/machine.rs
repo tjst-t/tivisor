@@ -2927,7 +2927,10 @@ impl Machine {
         };
         state.result = Some(Err(text.clone()));
         let boot = state.statistics.count;
+        // Nobody knows when the operator decides.
+        let withdrawn = state.withdraw_changes();
         drop(state);
+        withdrawn.tell(NotMade::VmFailed);
         shared.changed.notify_all();
         // Without a deadline if it is too far away for the clock.
         let deadline = Instant::now().checked_add(self.failure_timeout);

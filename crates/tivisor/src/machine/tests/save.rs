@@ -261,7 +261,7 @@ fn all_bytes(ram: &GuestMemory) -> Vec<u8> {
 /// A machine with a guest that runs on all vCPUs, and a device that writes to RAM.
 pub(super) struct Guest {
     pub(super) handle: MachineHandle,
-    choice: Arc<Choice>,
+    pub(super) choice: Arc<Choice>,
     wishes: Arc<Wishes>,
     pub(super) ram: Ram,
     events: Receiver<Event>,

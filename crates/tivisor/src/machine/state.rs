@@ -110,8 +110,8 @@ impl VmState {
     /// A VM that only a disk has paused ([`PauseReasons::disk_error`]) can also be paused by the
     /// operator, although this returns false.
     ///
-    /// This is the rule only. [`Action::SendNmi`] and [`Action::Reconfigure`] are not implemented
-    /// yet: no function does them, although this returns true.
+    /// This is the rule only. [`Action::SendNmi`] is not implemented yet: no function does it,
+    /// although this returns true. [`Action::Reconfigure`] is only possible inside this crate yet.
     pub fn allows(self, action: Action) -> bool {
         use Action::{End, Pause, Reset, Resume, SendNmi, Start};
         match self {

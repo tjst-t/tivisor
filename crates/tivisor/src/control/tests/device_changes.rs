@@ -6,6 +6,7 @@ use std::mem;
 use super::*;
 use crate::address_map::PCI_CONFIG;
 use crate::hotplug::{End, Ports};
+use crate::machine::FailedWrites;
 use crate::pci::NotBehindPort;
 
 const PORTS: [u8; 2] = [1, 2];
@@ -17,11 +18,21 @@ const NO_PORT: u8 = 3;
 struct Queue {
     changes: Mutex<Vec<Change>>,
     ended: Mutex<Vec<u8>>,
+    root: OnceLock<Weak<PciRoot>>,
+    /// For each of `ended`, whether there was a device behind the port at that moment.
+    had_device: Mutex<Vec<bool>>,
 }
 
 impl Ports for Queue {
     fn change_ended(&self, port: u8) {
         self.ended.lock().unwrap().push(port);
+        let root = self.root.get().unwrap().upgrade();
+        let is_there = |slot: PciSlot| slot != port.into() && slot.device() == port;
+        let has_device = root.is_some_and(|root| {
+            let list = root.list();
+            list.functions().any(|(slot, _)| is_there(slot))
+        });
+        self.had_device.lock().unwrap().push(has_device);
     }
 }
 
@@ -34,6 +45,7 @@ struct Machine {
     bus: DeviceBus,
     handle: ControlHandle,
     queue: Arc<Queue>,
+    disks: PausingDisks,
     events: mpsc::Receiver<Event>,
     ended: mpsc::Receiver<ControlEnd>,
 }
@@ -73,12 +85,15 @@ impl Machine {
         let begun = Arc::clone(&queue);
         control.on_device_changes(move || mem::take(&mut *begun.changes.lock().unwrap()));
         let root = Arc::clone(control.editor.pci.as_ref().unwrap().root());
+        queue.root.set(Arc::downgrade(&root)).unwrap();
+        let disks = control.pausing_disks();
         let machine = Self {
             functions,
             root,
             bus,
             handle,
             queue,
+            disks,
             events,
             ended: spawn(move || control.run()),
         };
@@ -189,7 +204,7 @@ fn a_device_goes_and_another_one_comes() {
         let device = removed(&machine.remove(1));
         assert_eq!(machine.values(1), [0xff; 2]);
         assert_eq!(machine.values(2), [2; 2]);
-        let [function] = &device.functions[..] else {
+        let [function] = device.functions() else {
             panic!("there was one function");
         };
         assert!(std::ptr::addr_eq(Arc::as_ptr(function), Arc::as_ptr(&last)));
@@ -204,6 +219,9 @@ fn a_device_goes_and_another_one_comes() {
         last = endpoint(value);
         assert!(matches!(machine.add(1, &last), End::Added));
         assert_eq!(machine.ended(), [1]);
+        // Whoever learns that the port is free finds what the change has done.
+        let had_device = mem::take(&mut *machine.queue.had_device.lock().unwrap());
+        assert_eq!(had_device, [false, true]);
         // It has no address yet.
         assert_eq!(machine.values(1), [0xff, 0xff]);
         let mut id = [0xff];
@@ -418,5 +436,90 @@ fn the_events_of_a_new_device_do_not_wait_for_those_of_the_last_one() {
         let failed = events.filter(|event| matches!(event, Event::BarFailed { .. }));
         assert_eq!(failed.count(), 1);
         *new.operations.lock().unwrap() = Ok(0);
+    }
+}
+
+/// Nor is a device affected by one that did not get its place.
+#[test]
+fn a_refused_device_does_not_change_the_limits_for_the_events() {
+    let machine = Machine::new();
+    let slow_down = || {
+        machine.set_command(at(1, 0, COMMAND), 0b100);
+        *machine.functions[0].operations.lock().unwrap() = Err(0);
+        machine.use_device(1);
+        *machine.functions[0].operations.lock().unwrap() = Ok(0);
+        let events = machine.events.try_iter();
+        let failed = events.filter(|event| matches!(event, Event::BarFailed { .. }));
+        failed.count()
+    };
+    assert_eq!(slow_down(), 1);
+    assert_eq!(slow_down(), 0);
+    let end = machine.add(1, &endpoint(3));
+    let expected = NotMade::Refused(NotChanged::InUse);
+    assert!(matches!(end, End::NotMade(e, _) if e == expected));
+    assert_eq!(slow_down(), 0);
+}
+
+/// The devices report failures from the moment when they come until they are removed. After that, they
+/// only report what is lost.
+#[test]
+fn a_new_device_reports_failures_and_a_removed_one_only_losses() {
+    fn fail(device: &Endpoint) {
+        let reporter = device.failures.get().expect("it is connected");
+        reporter.report_waiting_disk("no space".into(), WaitCause::NoSpace);
+        reporter.pause_for_disk();
+    }
+    let machine = Machine::new();
+    let slot = PciSlot::behind_port(1, 0);
+    let next_event = || loop {
+        let event = machine.events.recv_timeout(TIMEOUT).unwrap();
+        if let Event::DeviceFailed { .. } | Event::DiskWaits { .. } | Event::DiskError { .. } =
+            event
+        {
+            return event;
+        }
+    };
+    let writes = |waiting: &[PciSlot], dropped: &[PciSlot]| FailedWrites {
+        waiting: waiting.into(),
+        unknown: Vec::new(),
+        dropped: dropped.into(),
+    };
+    let mut device = Arc::clone(&machine.functions[0]);
+    let mut dropped: &[PciSlot] = &[];
+    for value in 3..6 {
+        let reporter = device.failures.get().expect("it is connected");
+        reporter.report("broken".into());
+        let event = next_event();
+        assert!(
+            matches!(event, Event::DeviceFailed { slot: s, .. } if s == slot),
+            "{event:?}"
+        );
+        reporter.recovered();
+        fail(&device);
+        let event = next_event();
+        assert!(
+            matches!(event, Event::DiskWaits { slot: s, .. } if s == slot),
+            "{event:?}"
+        );
+        assert_eq!(machine.disks.failed_writes(), writes(&[slot], dropped));
+        if value == 4 {
+            // Then only the later failure is a loss.
+            reporter.disk_tries_again();
+            reporter.disk_works();
+        }
+        let result = machine.remove(1);
+        let removed = removed(&result);
+        dropped = std::slice::from_ref(&slot);
+        assert_eq!(machine.disks.failed_writes(), writes(&[], dropped));
+        fail(&device);
+        let event = next_event();
+        assert!(
+            matches!(event, Event::DiskError { slot: s, .. } if s == slot),
+            "{event:?}"
+        );
+        assert_eq!(machine.disks.failed_writes(), writes(&[], dropped));
+        drop(removed);
+        device = endpoint(value);
+        assert!(matches!(machine.add(1, &device), End::Added));
     }
 }

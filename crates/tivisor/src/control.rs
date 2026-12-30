@@ -472,7 +472,7 @@ pub enum Event {
         error: String,
     },
     /// The host returned an error for a request to the disk in this slot, and the guest got an
-    /// error too (S-J3, S-J5). After a failed flush, data can be lost that the guest wrote
+    /// error too, unless the disk was removed before (S-J3, S-J5). After a failed flush, data can be lost that the guest wrote
     /// earlier, also if the next flush succeeds. This is sent at most once a minute for each
     /// disk, with the last error, but possibly once more when no other VM follows, and before
     /// [`Self::Failed`].
@@ -1440,18 +1440,22 @@ impl Control {
         reply: &mpsc::Sender<hotplug::End>,
         in_use: PortInUse,
     ) -> Result<(), UpdateError> {
-        // Nothing of an earlier device there is left, or this change could not have begun. So its events
-        // do not delay those of the new one.
-        self.limits.forget_device(port);
         let control = Weak::<mpsc::Sender<_>>::clone(&self.wake) as Weak<dyn Wake>;
         let mut end = hotplug::End::Added;
+        let mut is_added = false;
         let result = self.change_pci(|pci, editor, work| {
             if let Err((e, functions)) = pci.add(port, functions, &control) {
                 end = hotplug::End::NotMade(NotMade::Refused(e), Wanted::Add(functions));
                 return Ok(());
             }
+            is_added = true;
             pci.update(editor, work)
         });
+        if is_added {
+            // Nothing of an earlier device there is left, or this change could not have begun. So its
+            // events do not delay those of the new one. That has none yet: its BARs are off.
+            self.limits.forget_device(port);
+        }
         // First, so that whoever gets the result can ask for the next change.
         drop(in_use);
         let _ = reply.send(end);
@@ -1473,11 +1477,7 @@ impl Control {
         let (reason, result) = match result {
             Ok(Some((Ok(functions), _))) => {
                 self.removals.push(Removal {
-                    device: RemovedDevice {
-                        functions,
-                        vm_has_ended: false,
-                        in_use,
-                    },
+                    device: RemovedDevice::new(functions, in_use),
                     port,
                     users,
                     reply,
@@ -1509,6 +1509,9 @@ impl Control {
             !has_io(removal.port) && removal.users.iter().all(OldList::is_gone)
         };
         for removal in self.removals.extract_if(.., is_unused) {
+            debug_assert!(self.editor.pci.as_ref().is_none_or(|pci| {
+                !pci.device_failures().has_failed_writes_behind(removal.port)
+            }));
             let _ = removal.reply.send(hotplug::End::Removed(removal.device));
         }
     }
