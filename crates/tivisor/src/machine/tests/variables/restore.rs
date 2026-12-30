@@ -608,6 +608,12 @@ fn the_time_of_the_wait_passes_for_the_guest() {
             guest.orders.timer_started.load(SeqCst) > 0
         });
         guest.order(IDLE);
+        // The guest repeats an order until it reads another one. If the save came between its last
+        // read and the start of the timer, the restored guest would start the timer again.
+        let reads = guest.orders.reads.load(SeqCst);
+        wait_until("the guest has read the new order", || {
+            guest.orders.reads.load(SeqCst) > reads
+        });
         let before = Snapshot::new(&guest.handle);
         guest.assert_ended_by_operator();
         let clocks = before.state.contents.clocks.clone();
@@ -637,6 +643,7 @@ fn the_time_of_the_wait_passes_for_the_guest() {
             });
             assert_eq!(guest.orders.timer_ended.load(SeqCst), 0);
         }
+        assert_eq!(guest.orders.timer_started.load(SeqCst), 0);
         let after = Snapshot::new(&guest.handle);
         let most = start.elapsed().as_secs_f64();
         guest.assert_ended_by_operator();
