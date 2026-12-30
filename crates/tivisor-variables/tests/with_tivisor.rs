@@ -4,13 +4,14 @@
 //! it creates it, replaces it, deletes it, and begins again. If it ever got older variables, a step would
 //! come twice.
 //!
-//! All tests are ignored, because they need the image of `scripts/build-firmware.sh variables` and minutes.
+//! Most tests are ignored, because they need the image of `scripts/build-firmware.sh variables` and minutes.
 //! `scripts/long-tests.sh variables` also builds the program `tivisor` that they use.
 
 use std::fs;
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
@@ -40,6 +41,8 @@ mod pass;
 mod requests;
 #[path = "with_tivisor/restore.rs"]
 mod restore;
+#[path = "with_tivisor/users.rs"]
+mod users;
 #[path = "../../tivisor-common/tests/common/variable_peer.rs"]
 #[allow(dead_code, reason = "other crates use the rest")]
 mod variable_peer;
@@ -95,6 +98,8 @@ struct Vm {
     delay: Duration,
     /// The kind of the message that does not arrive any more. The test learns when it was sent.
     stops_at: Option<(u16, Sender<()>)>,
+    /// Of `tivisor` and of `tivisor-variables`. By default, that of the test.
+    users: Option<[u32; 2]>,
 }
 
 impl Vm {
@@ -120,6 +125,7 @@ impl Vm {
             store: PathBuf::new(),
             delay: Duration::ZERO,
             stops_at: None,
+            users: None,
             files,
         };
         let generation = vm.create_store("store");
@@ -202,9 +208,18 @@ impl Vm {
         vmm.arg("--disk").arg(self.path("linux"));
         vmm.arg("--ownership").arg(self.path("record"));
         vmm.args(["--ownership-claim", claim]);
-        vmm.arg("--api").arg(self.path("api"));
+        let api = match self.users {
+            None => self.path("api"),
+            // The user of the VMM can only create files here.
+            Some(_) => self.path("run/api"),
+        };
+        vmm.arg("--api").arg(&api);
         // A VMM that was killed leaves it.
-        let _ = fs::remove_file(self.path("api"));
+        let _ = fs::remove_file(&api);
+        if let Some([user, variables]) = self.users {
+            vmm.uid(user).gid(user);
+            service.uid(variables).gid(variables);
+        }
         let ends = pair();
         if has_name {
             let socket = self.path("variables");
@@ -234,7 +249,7 @@ impl Vm {
         let processes = Processes {
             service: Process::start(&mut service),
             vmm: Process::start(&mut vmm),
-            api: self.path("api"),
+            api,
         };
         // Each process notices when the other one has gone.
         drop((ends, others));

@@ -168,7 +168,7 @@ fi
 image=$work/root
 mkdir -p "$image"/bin "$image"/sbin "$image"/usr/bin "$image"/dev "$image"/proc "$image"/sys \
     "$image"/etc "$image"/tmp "$image"/tests "$image"/small \
-    "$image$root/crates/tivisor" \
+    "$image$root/crates/tivisor" "$image$root/crates/tivisor-variables" \
     "$image$root/target/tmp" "$image$root/.tmp"
 chmod 1777 "$image/tmp"
 
