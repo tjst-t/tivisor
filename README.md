@@ -40,6 +40,7 @@ Most of the right column is planned, some of it for much later. [The scope](docs
 On Debian and Ubuntu, this installs what the build needs. The [installer of Rust](https://rustup.rs) runs as your user, and `rust-toolchain.toml` in this repository selects the version of Rust, about 700 MB:
 
 ```sh
+sudo apt-get update
 sudo apt-get install build-essential curl git
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
 . "$HOME/.cargo/env"

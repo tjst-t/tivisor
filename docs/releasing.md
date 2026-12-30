@@ -32,11 +32,18 @@ This creates two files in `.tmp/release/VERSION/`, and publishes nothing:
 
 ## Steps
 
-1. Set the version in `Cargo.toml`, run `cargo build` so that `Cargo.lock` has it too, and write its section in the changelog, with the date instead of `not released yet`. Before the first release, also correct the status at the top of the README. Compare what the README says about tested systems with the results.
+1. Set the version in `Cargo.toml`, run `cargo build` so that `Cargo.lock` has it too, and write its section in the changelog, with the date instead of `not released yet`. If the release takes until another day, correct the date. Compare what the README says about tested systems with the results. Before the first release, the version is already right, and the README needs this:
+   - In the status at the top, remove that there is no release yet, and that the format of saved VMs can still change. The arguments and the management API can.
+   - In "Get TiVisor", make "release" in `With the archive of a release` a link to `https://github.com/tjst-t/tivisor/releases`.
 2. Copy the description of what this version saves, and commit it: `cp -r crates/tivisor/tests/saved_formats/current crates/tivisor/tests/saved_formats/VERSION`. From then on, `cargo test` fails if a later change would make these saved VMs unreadable. Never change or remove this copy after the release: `scripts/build-release.sh` compares the copies of earlier releases with their tags, so it needs all tags (`git fetch --tags`).
 3. Run [all tests](testing.md#before-a-release) with this commit. From the second release on, this includes `scripts/release-compat.sh`.
-4. Extract the archive on a fresh host without the repository, and follow the README and [Try TiVisor with Ubuntu](try-ubuntu.md) with it.
-5. Push the commit and the tag `vVERSION`, and create the release on GitHub with both files and the section of the changelog.
+4. Extract the archive on a fresh host without the repository, and follow the README and [Try TiVisor with Ubuntu](try-ubuntu.md) with it, exactly as they are written. Type nothing that they do not say, and write down where that does not work. A VM with the cloud image of Debian 13 and nested virtualization is enough. Do the same with the source. The new commit is not on GitHub yet, so let `git clone` take it from a file, and compare `git log -1` with the commit of the release:
+
+   ```sh
+   git branch release-test HEAD && git bundle create tivisor.bundle release-test   # in the repository
+   git clone -b release-test tivisor.bundle tivisor   # on the fresh host, instead of the line in the README
+   ```
+5. Push the commit and the tag `vVERSION`, each by its name. **Never use `git push --tags` or `--mirror`:** the repository can have other tags and branches that are not for the public. Check with `git ls-remote` that only `main` and the tags of releases are there. Then create the release on GitHub with both files and the section of the changelog.
 6. Download both files from there, and run `sha256sum --check SHA256SUMS`.
 7. Add the version and the checksum of the archive to the table `releases` in `scripts/release-compat.sh`, and run it. `cargo test` fails if this was forgotten when the version in `Cargo.toml` changes. It downloads the release, saves VMs with it, and continues them with the current source.
 8. **When the next series begins** (`Cargo.toml` changes from 0.N to 0.(N+1)), remove the versions of 0.(N-1) from that table and from `crates/tivisor/tests/saved_formats/`, and the code that only reads these.

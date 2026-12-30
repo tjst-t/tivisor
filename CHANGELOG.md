@@ -27,6 +27,6 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 
 - UEFI variables are lost at every restart, except with the experimental `--variables-with`. Secure Boot does not protect the VM.
 - Before you install a later version, save the VMs or turn them off. That version can [restore the saved VMs](docs/save-restore.md#updating-tivisor).
-- If you limit the number of threads yourself, for example in a container, compare the limit with [what a VM needs](docs/running.md#threads). If you have copied an older version of the examples for systemd, change `TasksMax=600` to `TasksMax=1024`.
+- If you limit the number of threads yourself, for example in a container, compare the limit with [what a VM needs](docs/running.md#threads).
 - The firmware is not in the archive. `scripts/build-firmware.sh` builds it.
 - The [README](README.md) says what is missing and what was tested.

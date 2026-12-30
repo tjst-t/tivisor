@@ -13,7 +13,7 @@ In short:
 
 ## Example
 
-This example needs [the source of TiVisor](../README.md#get-tivisor), not only the archive of a release. It uses the kernel of the tests and a small initramfs with a static [BusyBox](https://busybox.net/) (`busybox-static` on Ubuntu):
+This example needs [the source of TiVisor](../README.md#get-tivisor), not only the archive of a release. It uses the kernel of the tests and a small initramfs with a static [BusyBox](https://busybox.net/) (`busybox-static` on Debian and Ubuntu):
 
 ```sh
 scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel in .tmp/
