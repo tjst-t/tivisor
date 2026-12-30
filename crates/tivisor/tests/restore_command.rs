@@ -43,8 +43,11 @@ mod refuse;
 mod stuck;
 #[path = "common/uefi.rs"]
 mod uefi;
+#[path = "common/unlocked.rs"]
+mod unlocked;
 use directory::Directory;
 use refuse::refuse;
+use unlocked::{can_lock, wait_until_unlocked};
 
 /// Only for something that has gone wrong, also on a busy host.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -1392,7 +1395,7 @@ fn a_saved_vm_can_come_from_descriptors_alone() {
     for file in &mut files {
         file.seek(SeekFrom::Start(1000)).unwrap();
         // The lock belongs to the open file, so it shows whether anybody still has it.
-        file.lock().unwrap();
+        assert!(can_lock(file, libc::F_RDLCK));
     }
     let with_names = |restricted| {
         let mut command = command_with_files(&saved, &files[0], &files[1]);
@@ -1424,11 +1427,17 @@ fn a_saved_vm_can_come_from_descriptors_alone() {
     console.send(b"b");
     console.output.wait_for("bB");
     // The process does not keep the memory of the guest at the save.
+    let others = ["ram", "state"].map(|name| {
+        let mut options = File::options();
+        let path = saved.path().join(name);
+        options.read(true).write(true).open(path).unwrap()
+    });
+    for other in &others {
+        assert!(!can_lock(other, libc::F_WRLCK));
+    }
     drop(files);
-    for name in ["ram", "state"] {
-        let file = File::open(saved.path().join(name)).unwrap();
-        file.try_lock()
-            .unwrap_or_else(|e| panic!("somebody has {name}: {e}"));
+    for other in &others {
+        wait_until_unlocked(other);
     }
     // The next VM needs none of the files.
     console.send(RESTART);
