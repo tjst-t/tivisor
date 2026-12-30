@@ -321,6 +321,20 @@ impl Process {
         wait_until("the API", || self.ask("status").0 == 0);
     }
 
+    /// Waits until the VMM has decided that the VM ends.
+    #[track_caller]
+    fn wait_until_it_ends_soon(&self) {
+        wait_until("the decision to end", || {
+            let mut command = tivisor(&[&"status", &"--api", &self.socket]);
+            let (_, status, _) = run_to_end(&mut command);
+            let mut values = status.lines().filter_map(|line| line.split_once(':'));
+            // Between the two, the VM can be gone at any time.
+            values.any(|(name, value)| {
+                [("Activity", "ending"), ("State", "ended")].contains(&(name, value.trim()))
+            })
+        });
+    }
+
     #[track_caller]
     fn wait_for_end(&mut self) {
         wait_until("the end", || self.child.try_wait().unwrap().is_some());
@@ -702,7 +716,7 @@ fn end(case: &Case, process: &mut Process, go_on: &Sender<()>) {
     if case.fault == Waits && case.at == "Activate" && case.end != Nobody {
         // It is the first answer that comes after the end was asked for, which does not wait for it.
         // No message tells that a signal has arrived: the one about it comes after the answer.
-        thread::sleep(Duration::from_millis(500));
+        process.wait_until_it_ends_soon();
         go_on.send(()).unwrap();
     }
 }
