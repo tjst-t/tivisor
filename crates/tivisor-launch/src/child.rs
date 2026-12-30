@@ -64,9 +64,16 @@ fn run(vmm: &Vmm, program: &OsStr) -> Result<bool, String> {
     let child = child as libc::pid_t;
     let problem = match wait(child, LIMIT) {
         Ok(Some(status)) => {
-            return match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
-                Some(0) => Ok(true),
-                Some(NOT_ALONE) => Ok(false),
+            if libc::WIFSIGNALED(status) {
+                return Err(format!(
+                    "a test as the user of the VMM was ended by the signal {}. A process of the same \
+                     user may be left, and may have sent it",
+                    libc::WTERMSIG(status)
+                ));
+            }
+            return match libc::WEXITSTATUS(status) {
+                0 => Ok(true),
+                NOT_ALONE => Ok(false),
                 _ => Err(
                     "a test as the user of the VMM has failed, so the VMM was not started".into(),
                 ),
@@ -144,7 +151,12 @@ fn look_around(vmm: &Vmm, program: &OsStr) -> Result<bool, String> {
         if !matches!(value, Ok(0 | 2)) {
             return Err("other processes of the user of the VMM could trace this one".into());
         }
-        if !is_alone()? {
+        let failed = |e| format!("cannot count the processes of the user of the VMM: {e}");
+        // Nothing would be found if the limit had no effect.
+        if starts_another(1).map_err(failed)? {
+            return Err("the kernel does not limit the processes of the user of the VMM".into());
+        }
+        if !starts_another(2).map_err(failed)? {
             return Ok(false);
         }
     }
@@ -156,18 +168,18 @@ fn look_around(vmm: &Vmm, program: &OsStr) -> Result<bool, String> {
         .map_err(|e| format!("the user of the VMM cannot run {program:?}: {e}"))
 }
 
-/// Lets the kernel count, which does not miss a process that starts another one and ends, nor a thread
+/// Whether another process can start if the user may have this many. With two, there is only this one.
+///
+/// So the kernel counts, which does not miss a process that starts another one and ends, nor a thread
 /// with a user of its own. It counts by the real user, and also those that have ended while nobody has
 /// waited for them.
-fn is_alone() -> Result<bool, String> {
-    let failed = |e: io::Error| format!("cannot count the processes of the user of the VMM: {e}");
-    // This process and the next one.
-    let two = libc::rlimit {
-        rlim_cur: 2,
+fn starts_another(limit: libc::rlim_t) -> io::Result<bool> {
+    let limit = libc::rlimit {
+        rlim_cur: limit,
         rlim_max: 2,
     };
     // SAFETY: the kernel only reads the structure.
-    check(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const two) }).map_err(failed)?;
+    check(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &raw const limit) })?;
     #[expect(clippy::disallowed_methods, reason = "it ends before the VMM starts")]
     // SAFETY: the new process only ends.
     let other = match check(unsafe { libc::fork() }) {
@@ -175,8 +187,8 @@ fn is_alone() -> Result<bool, String> {
         Ok(0) => unsafe { libc::_exit(0) },
         Ok(other) => other as libc::pid_t,
         Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return Ok(false),
-        Err(e) => return Err(failed(e)),
+        Err(e) => return Err(e),
     };
-    reap(other).map_err(failed)?;
+    reap(other)?;
     Ok(true)
 }

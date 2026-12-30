@@ -3,7 +3,8 @@
 //! It could trace the new VMM as soon as that is no longer root. Two different ways have to find none:
 //! `/proc` shows the numbers of the processes, but misses one that ends while its child begins, and a
 //! single thread with another user. A child can let the kernel count, which misses neither, but this has
-//! no numbers. Both only find what exists now, in the own namespaces.
+//! no numbers. Both only find what exists now, `/proc` in the own PID namespace and those inside of it,
+//! and the kernel in the own user namespace.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::users::Vmm;
 use crate::{check as check_call, child};
 
-/// How long a process can be left that `/proc` does not show, such as one that has just ended.
+/// How long a process can be left, such as that of a VM that is just ending.
 const LIMIT: Duration = Duration::from_secs(1);
 
 /// `/proc` can hide processes with `hidepid`. The kernel shows them to root nevertheless only with
@@ -144,22 +145,23 @@ pub(crate) fn check(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
     let uid = user.uid;
     let who = format!("the user of the VMM ({uid})");
     const ADVICE: &str = "They could take over the new VMM, and the last VM may still run. Every VM needs a \
-                          user of its own, and all of its processes have to end first";
+                          user of its own, and all of its processes have to end first. A process in a container \
+                          can have the same number as user too";
     check_protection()?;
     let start = Instant::now();
     loop {
         let found = find(uid).map_err(|reason| {
             format!("it is not known whether a process of {who} is left: {reason}")
         })?;
-        if !found.is_empty() {
-            let found: Vec<_> = found.iter().map(u32::to_string).collect();
-            let found = found.join(", ");
-            return Err(format!("there are processes of {who}: {found}. {ADVICE}"));
-        }
-        if child::try_start(vmm, program)? {
+        if found.is_empty() && child::try_start(vmm, program)? {
             return Ok(());
         }
         if start.elapsed() >= LIMIT {
+            if !found.is_empty() {
+                let found: Vec<_> = found.iter().map(u32::to_string).collect();
+                let found = found.join(", ");
+                return Err(format!("there are processes of {who}: {found}. {ADVICE}"));
+            }
             return Err(format!(
                 "there are processes of {who}, but /proc does not show them. {ADVICE}. One that has \
                  ended also counts until its parent has waited for it. This message also appears if the \

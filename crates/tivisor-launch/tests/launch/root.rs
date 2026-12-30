@@ -77,7 +77,7 @@ fn create_block(file: &Path) -> String {
 }
 
 /// Runs this before the program.
-fn before(command: &mut Command, action: fn()) -> &mut Command {
+fn before(command: &mut Command, mut action: impl FnMut() + Send + Sync + 'static) -> &mut Command {
     let action = move || {
         action();
         Ok(())
@@ -558,9 +558,15 @@ fn the_user_must_not_have_another_process() {
     State::of(&start(None));
 
     let mut left = [sleep(VMM), sleep(VMM)];
+    let begin = Instant::now();
     let ended = start(None);
     println!("{}", ended.errors);
+    assert!(begin.elapsed() >= Duration::from_secs(1));
     ended.is_refused(1, "there are processes of the user of the VMM (50001): ");
+    ended.is_refused(
+        1,
+        "A process in a container can have the same number as user too",
+    );
     for left in &left {
         ended.is_refused(1, &left.0.id().to_string());
     }
@@ -578,13 +584,16 @@ fn the_user_must_not_have_another_process() {
     let begin = Instant::now();
     is_hidden(start(None));
     assert!(begin.elapsed() >= Duration::from_secs(1));
-    // One that goes away in time is not a problem.
-    let waiting = thread::spawn(|| {
-        thread::sleep(Duration::from_millis(300));
-        drop(left);
-    });
-    State::of(&start(None));
-    waiting.join().unwrap();
+    // Those that go away in time are not a problem, whether `/proc` shows them or not.
+    for left in [Some(Vec::from(left)), None] {
+        let left = left.unwrap_or_else(|| vec![sleep(VMM)]);
+        let waiting = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            drop(left);
+        });
+        State::of(&start(None));
+        waiting.join().unwrap();
+    }
 
     // One thread of this process, and `/proc` shows the user of the first one.
     let (send, stop) = std::sync::mpsc::channel::<()>();
@@ -689,52 +698,75 @@ fn a_child_that_does_not_end_is_killed() {
     assert!(was_killed && !api.exists());
 }
 
+/// Starts the shell with a filter for these system calls, if the second argument has this value. The VMM
+/// keeps the filter.
+fn start_with_filter(calls: &[(i64, Option<u32>, u32)]) -> Ended {
+    let new = |code, jt, jf, k| {
+        let code = code as u16;
+        libc::sock_filter { code, jt, jf, k }
+    };
+    let load = |place| new(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, place);
+    let is = |value, no| new(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, no, value);
+    let end = |result| new(libc::BPF_RET | libc::BPF_K, 0, 0, result);
+    let mut filter = Vec::new();
+    for (number, argument, result) in calls {
+        let number = *number as u32;
+        match argument {
+            None => filter.extend([load(0), is(number, 1), end(*result)]),
+            Some(value) => {
+                let second = std::mem::offset_of!(libc::seccomp_data, args) as u32 + 8;
+                filter.extend([load(0), is(number, 3), load(second)]);
+                filter.extend([is(*value, 1), end(*result)]);
+            }
+        }
+    }
+    filter.push(end(libc::SECCOMP_RET_ALLOW));
+    let mut command = launch();
+    command.arg(format!("--vmm-user={VMM}:{VMM}"));
+    super::add_shell(command.args(NO_LIMITS), &[]);
+    run(before(&mut command, move || {
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        let mode = libc::SECCOMP_MODE_FILTER;
+        // SAFETY: the kernel only reads the filter.
+        check(unsafe { libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program) });
+    }))
+}
+
+/// Otherwise a process that `/proc` does not show would not be found.
+#[test]
+fn a_limit_without_an_effect_is_noticed() {
+    if !is_possible() {
+        return;
+    }
+    let limit = Some(libc::RLIMIT_NPROC);
+    // The call says that it has worked, but does nothing.
+    let ended = start_with_filter(&[(libc::SYS_prlimit64, limit, libc::SECCOMP_RET_ERRNO)]);
+    ended.is_refused(
+        1,
+        "the kernel does not limit the processes of the user of the VMM",
+    );
+    // The child ends, as if somebody had sent a signal.
+    let ended = start_with_filter(&[(libc::SYS_prlimit64, limit, libc::SECCOMP_RET_KILL_PROCESS)]);
+    ended.is_refused(
+        1,
+        "was ended by the signal 31. A process of the same user may be left",
+    );
+    State::of(&start_with_filter(&[]));
+}
+
 /// A filter as in a container, which the VMM keeps.
 #[test]
 fn a_session_keyring_that_stays_is_told() {
     if !is_possible() {
         return;
     }
-    // The numbers of the system calls that fail.
     let start = |numbers: &[i64]| {
-        let mut filter = vec![libc::sock_filter {
-            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        }];
-        let end = |value| libc::sock_filter {
-            code: (libc::BPF_RET | libc::BPF_K) as u16,
-            jt: 0,
-            jf: 0,
-            k: value,
-        };
-        for number in numbers {
-            filter.push(libc::sock_filter {
-                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-                jt: 0,
-                jf: 1,
-                k: *number as u32,
-            });
-            filter.push(end(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32));
-        }
-        filter.push(end(libc::SECCOMP_RET_ALLOW));
-        let mut command = launch();
-        command.arg(format!("--vmm-user={VMM}:{VMM}"));
-        super::add_shell(command.args(NO_LIMITS), &[]);
-        // SAFETY: the closure only makes system calls, and owns the filter.
-        unsafe {
-            command.pre_exec(move || {
-                let program = libc::sock_fprog {
-                    len: filter.len() as u16,
-                    filter: filter.as_mut_ptr(),
-                };
-                let mode = libc::SECCOMP_MODE_FILTER;
-                check(libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program));
-                Ok(())
-            });
-        }
-        run(&mut command)
+        let refuse = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        let calls: Vec<_> = numbers.iter().map(|n| (*n, None, refuse)).collect();
+        start_with_filter(&calls)
     };
     const WARNING: &str = "warning: the VMM keeps the session keyring";
     let ended = start(&[libc::SYS_keyctl, libc::SYS_request_key]);

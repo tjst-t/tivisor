@@ -83,9 +83,11 @@ setpriv --reuid tiop-vm1 --regid tiop-vm1 --clear-groups tivisor status --api /r
 
 ## Processes that are left
 
-`tivisor-launch` refuses to start if a process of the user of the VMM exists, and shows its number. It could be the last VMM, and it could take over the new one while that starts. This is why every VM needs a user of its own.
+`tivisor-launch` refuses to start if a process of the user of the VMM exists, and shows its number. It could be the last VMM, and it could take over the new one while that starts. This is why every VM needs a user of its own. `tivisor-launch` tries again for one second before it refuses, so the end of the last VM is normally no problem.
 
-The message may also say that `/proc` does not show the processes. Then the kernel counts one, but its number is not known, for example because it always starts another one and ends. A process that has ended also counts until its parent has waited for it. `tivisor-launch` tries again for one second before it refuses, so the end of the last VM is normally no problem. Stop what has started the process, or restart the host.
+**A process in a container counts too, if it has the same number as user.** Programs in containers often use numbers such as 1000. So give each VM a number that nothing else on the host uses, also not in a container. If a user namespace gives other numbers to the container, those that the host shows matter.
+
+The message may also say that `/proc` does not show the processes. Then the kernel counts one, but its number is not known, for example because it always starts another one and ends. A process that has ended also counts until its parent has waited for it. Stop what has started the process, or restart the host.
 
 This does not replace the check of the control group. It cannot find:
 
