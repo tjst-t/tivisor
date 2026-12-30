@@ -1,6 +1,6 @@
-//! What the VMM has after `execve` (3.3).
+//! What the VMM and `tivisor-variables` have after `execve` (3.3).
 //!
-//! Every privilege is read again after it was given up. If one is wrong, the VMM does not start.
+//! Every privilege is read again after it was given up. If one is wrong, the program does not start.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use tivisor_common::process::{close_other_descriptors, drop_capabilities};
 use tivisor_common::seccomp::no_new_privileges;
 
-use crate::users::Vmm;
+use crate::users::{Identity, Program};
 use crate::{check, warn};
 
 /// New files are only for their owner.
@@ -50,16 +50,30 @@ pub(crate) fn prepare_process() -> Result<(), String> {
 }
 
 /// Moves this process into a network namespace without interfaces.
-pub(crate) fn leave_network() -> Result<(), String> {
+pub(crate) fn leave_network(program: Program) -> Result<(), String> {
     // SAFETY: the call has no memory operand.
     check(unsafe { libc::unshare(libc::CLONE_NEWNET) })
         .map(|_| ())
         .map_err(|e| {
             format!(
                 "cannot create a network namespace: {e}. It needs CAP_SYS_ADMIN. With \
-                 --share-network, the VMM stays in that of the host"
+                 --share-network, {program} stays in that of the host"
             )
         })
+}
+
+/// How much address space `tivisor-variables` can use (5 and 12.1). It cannot use up the memory of the VM.
+pub(crate) const VARIABLES_MEMORY: libc::rlim_t = 64 << 20;
+
+pub(crate) fn limit_memory(limit: libc::rlim_t) -> Result<(), String> {
+    let limit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    // SAFETY: the kernel only reads the structure.
+    check(unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) })
+        .map(|_| ())
+        .map_err(|e| format!("cannot limit the memory: {e}"))
 }
 
 /// Lets a file stay open after `execve`.
@@ -67,31 +81,31 @@ pub(crate) fn keep_open(file: &OwnedFd) -> Result<(), String> {
     // SAFETY: the call has no memory operand.
     check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) })
         .map(|_| ())
-        .map_err(|e| format!("cannot pass a descriptor to the VMM: {e}"))
+        .map_err(|e| format!("cannot pass a descriptor to another program: {e}"))
 }
 
-/// Gives up everything that the VMM does not need, for good. The error is a message for the user, and
-/// this process must not start the VMM then.
-pub(crate) fn become_vmm(vmm: &Vmm) -> Result<(), String> {
-    if !give_up(vmm)? {
-        warn(
-            "the VMM keeps the session keyring of whoever has started it, because this kernel or a \
-             container does not allow a new one. The usual ways to read the keys do not work here either",
-        );
+/// Gives up everything that the program does not need, for good. The error is a message for the user, and
+/// this process must not start the program then.
+pub(crate) fn become_user(program: Program, identity: &Identity) -> Result<(), String> {
+    if !give_up(program, identity)? {
+        warn(format_args!(
+            "{program} keeps the session keyring of whoever has started it, because this kernel or a \
+             container does not allow a new one. The usual ways to read the keys do not work here either"
+        ));
     }
     Ok(())
 }
 
-/// As `become_vmm`, for a child too, which does not warn. Returns whether the session keyring is new.
-pub(crate) fn give_up(vmm: &Vmm) -> Result<bool, String> {
+/// As `become_user`, for a test, which does not warn. Returns whether the session keyring is new.
+pub(crate) fn give_up(program: Program, identity: &Identity) -> Result<bool, String> {
     let has_new_keyring =
-        change(vmm).map_err(|e| format!("cannot become the user of the VMM: {e}"))?;
-    verify(vmm)?;
+        change(identity).map_err(|e| format!("cannot become the user of {program}: {e}"))?;
+    verify(identity)?;
     Ok(has_new_keyring)
 }
 
-fn change(vmm: &Vmm) -> io::Result<bool> {
-    if let Vmm::Separate { user, groups } = vmm {
+fn change(identity: &Identity) -> io::Result<bool> {
+    if let Identity::Separate { user, groups } = identity {
         // The user is the last one, because the others need the privileges of root.
         // SAFETY: the list is valid for the call and has this length.
         check(unsafe { libc::setgroups(groups.len(), groups.as_ptr()) })?;
@@ -150,10 +164,10 @@ fn keyring(e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("cannot use a new session keyring: {e}"))
 }
 
-fn verify(vmm: &Vmm) -> Result<(), String> {
+fn verify(identity: &Identity) -> Result<(), String> {
     let failed = |e: io::Error| format!("cannot read the own privileges: {e}");
     let wrong = |what: &str| Err(format!("{what} of this process did not change as expected"));
-    if let Vmm::Separate { user, groups } = vmm {
+    if let Identity::Separate { user, groups } = identity {
         let mut ids = [u32::MAX; 3];
         let [real, effective, saved] = &mut ids;
         // SAFETY: the kernel writes one number to each of them.

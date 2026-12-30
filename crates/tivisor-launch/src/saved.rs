@@ -32,7 +32,7 @@ impl Saved {
                 "cannot use the saved VM in {path:?}: {e}. See \"Restoring a VM\" in docs/launcher.md"
             )
         };
-        let directory = Directory::of_operator(path, operator).map_err(failed)?;
+        let directory = Directory::of_user(path, operator, "the operator").map_err(failed)?;
         let open = |name: &std::ffi::CStr| {
             let shown = name.to_string_lossy();
             let file = directory.open(name);

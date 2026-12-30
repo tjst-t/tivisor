@@ -15,6 +15,8 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[macro_use]
 #[path = "../../tivisor/tests/common/mod.rs"]
@@ -39,6 +41,8 @@ mod root;
 mod stuck;
 #[path = "launch/trace.rs"]
 mod trace;
+#[path = "launch/variables.rs"]
+mod variables;
 #[path = "../../tivisor/tests/common/wait.rs"]
 mod wait;
 
@@ -57,6 +61,39 @@ echo "memory $(cat /proc/$$/oom_score_adj)"
 sed 's/^/key /' /proc/keys
 sed 's/^/variable /; s/\x00$//; s/\x00/\nvariable /g' /proc/$$/environ
 "#;
+
+/// Instead of `tivisor-variables`: shows its state in this file, and ends like the real one, when nobody
+/// has the other side of its connection any more.
+fn show_service(state: &Path) -> String {
+    format!(
+        "({SHOW}) >{}\nfor connection; do :; done\ncat <&$connection",
+        state.display()
+    )
+}
+
+/// Creates a program that is a script for the shell, which gets the arguments after the first one, such as
+/// `restore`.
+///
+/// Another process writes it. A file that is open for writing cannot run, and the children of other tests
+/// can have the files of this process open for a moment.
+fn write_script(path: &Path, script: &str) {
+    let code = path.with_extension("code");
+    // The first shell has this file open and sets a variable, and the second one has neither.
+    let start = format!(
+        "#!/bin/sh\nshift; unset PWD; exec /bin/sh -c \"$(/bin/cat {})\" show \"$@\"\n",
+        code.display()
+    );
+    for (path, text) in [(&*code, script), (path, &start)] {
+        write_program(path, text);
+    }
+}
+
+/// The same for any text.
+fn write_program(path: &Path, text: &str) {
+    let write = "rm -f \"$1\" && printf %s \"$2\" >\"$1\" && chmod 755 \"$1\"";
+    let path = path.to_str().unwrap();
+    must_run("/bin/sh", &["-c", write, "write", path, text]);
+}
 
 /// Nothing to do with limits.
 const NO_LIMITS: [&str; 6] = [
@@ -132,6 +169,8 @@ struct State {
     /// Some lines of `/proc/PID/status`, with single spaces.
     status: Vec<String>,
     core: String,
+    /// `RLIMIT_AS`.
+    memory_limit: String,
     /// The numbers of the open files and what they are, without the numbers of objects in the kernel.
     /// Those after the standard streams are `#3`, `#4` and so on, here and in the arguments, where they
     /// are alone or follow `fd=`.
@@ -205,6 +244,7 @@ impl State {
             arguments,
             status: status.into(),
             core: spaces(&all("Max core file size")[0]),
+            memory_limit: spaces(&all("Max address space")[0]),
             files: files
                 .map(|file| file.split(":[").next().unwrap().to_owned())
                 .collect(),
@@ -219,6 +259,16 @@ impl State {
             // The shell itself cannot change these.
             variables: all("variable "),
         }
+    }
+
+    /// From a program that is no VMM.
+    #[track_caller]
+    fn of_output(output: &str) -> Self {
+        Self::of(&Ended {
+            code: Some(0),
+            output: output.into(),
+            errors: String::new(),
+        })
     }
 
     fn status(&self, name: &str) -> &str {
@@ -567,14 +617,8 @@ fn a_failure_at_any_time_leaves_nothing_unknown() {
         println!("NOT TESTED, see root::a_failure_at_any_time_leaves_nothing_unknown");
         return;
     }
-    let files = Directory::for_sockets();
-    let api = files.0.join("api");
-    trace::every_failure(&api, &|| {
-        let mut command = launch_as_same_user();
-        command.arg("--api").arg(&api);
-        add_shell(&mut command, &[]);
-        command
-    });
+    let files = variables::Files::new();
+    trace::every_failure(&files.api(), &files.state(), &|| files.launch());
 }
 
 /// `tivisor-launch` with the real `tivisor`.
@@ -597,6 +641,18 @@ fn give(path: &Path, user: u32) {
 fn must_run(program: impl AsRef<OsStr>, arguments: &[&str]) {
     let output = Command::new(program).args(arguments).output().unwrap();
     assert!(output.status.success(), "{arguments:?}: {output:?}");
+}
+
+/// Only for something that has gone wrong, also on a busy host.
+const TIMEOUT: Duration = Duration::from_secs(300);
+
+#[track_caller]
+fn wait_until(what: &str, mut is_true: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_true() {
+        assert!(start.elapsed() < TIMEOUT, "not true in time: {what}");
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[track_caller]

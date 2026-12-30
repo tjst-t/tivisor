@@ -1,7 +1,7 @@
 //! Finds files for root, one directory after the other, so that nobody else can choose what root uses.
 //!
 //! Every directory on the way must belong to root, and nobody else may be able to write to it. Only for
-//! files of the operator, the directories can belong to the operator too. What was
+//! files of the operator and for the UEFI variables, the directories can belong to their user too. What was
 //! checked is what is used: each step begins at a descriptor of the checked directory, and no path is
 //! read again.
 
@@ -18,7 +18,7 @@ use crate::check;
 /// Links that lead to links. The ones of udev need one step.
 const MOST_LINKS: usize = 8;
 
-/// A directory that only root can change, or also the operator.
+/// A directory that only root can change, or also one other user.
 pub(crate) struct Directory {
     file: OwnedFd,
     path: PathBuf,
@@ -180,9 +180,9 @@ impl Directory {
         Ok((walk.end()?, string(name)?))
     }
 
-    /// The directory with this path, which has to belong to this user. Those on the way can belong to the
-    /// user or to root.
-    pub(crate) fn of_operator(path: &Path, user: u32) -> Result<Self, String> {
+    /// The directory with this path, which has to belong to this user, whose name is for messages. Those
+    /// on the way can belong to the user or to root.
+    pub(crate) fn of_user(path: &Path, user: u32, name: &str) -> Result<Self, String> {
         let mut walk = Walk::new(Some(user))?;
         for part in parts(path)? {
             walk.enter(part)?;
@@ -191,11 +191,23 @@ impl Directory {
         let status = status(&directory.file).map_err(|e| e.to_string())?;
         if status.st_uid != user {
             return Err(format!(
-                "the directory belongs to the user {}, and not to the operator ({user})",
+                "the directory belongs to the user {}, and not to {name} ({user})",
                 status.st_uid
             ));
         }
         Ok(directory)
+    }
+
+    /// Whether nobody but the owner has any permission. `of_user` lets others read. The error continues a
+    /// sentence.
+    pub(crate) fn check_private(&self) -> Result<(), String> {
+        let status = status(&self.file).map_err(|e| e.to_string())?;
+        match status.st_mode & 0o7777 {
+            mode if mode & 0o077 != 0 => Err(format!(
+                "only its owner may have access to it, but it has the permissions {mode:03o}"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Opens a file for reading, whatever it is. This does not follow a link, and does not wait for
@@ -281,6 +293,20 @@ impl Node {
             names.reverse();
         }
         Err("this is a directory".into())
+    }
+
+    /// Whether this is a program that only root can change, or the user of this process without root.
+    /// `find` has the same conditions for its directories. The error continues a sentence.
+    pub(crate) fn check_program(&self) -> Result<(), String> {
+        // SAFETY: the call has no operands.
+        let user = unsafe { libc::getuid() };
+        if self.status.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err("is not a regular file".into());
+        }
+        if ![0, user].contains(&self.status.st_uid) || self.status.st_mode & 0o022 != 0 {
+            return Err("can be changed by other users".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn path(&self) -> &Path {

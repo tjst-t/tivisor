@@ -809,34 +809,85 @@ fn a_hostile_guest_does_not_end_the_process() {
     assert_eq!((code, text.as_str()), (0, ""));
 }
 
-/// The memory for each request is limited, whatever the VMM sends.
+/// `RLIMIT_AS` that `tivisor-launch` sets (05-isolation/03-launcher.md, 5).
+const ADDRESS_SPACE: libc::rlim_t = 64 << 20;
+
+/// The memory for each request is limited, whatever the VMM sends. So the process also works with the limit
+/// of `tivisor-launch`, which would end it in the middle of a run, and with it the VM.
 #[test]
 fn the_most_that_a_guest_can_store_needs_little_memory() {
     let (place, first) = Place::with_store();
-    let (process, socket) = Process::connected(&place.store(), &[]);
-    let mut vmm = Vmm::new(socket);
+    let connected = |arguments: &[&str]| {
+        let (own, other) = pair();
+        let mut command = serve(&place.store());
+        command
+            .arg("--fd")
+            .arg(other.as_raw_fd().to_string())
+            .args(arguments);
+        give(&mut command, &other);
+        let limit = libc::rlimit {
+            rlim_cur: ADDRESS_SPACE,
+            rlim_max: ADDRESS_SPACE,
+        };
+        // SAFETY: the closure only makes a system call, and the kernel only reads the structure.
+        unsafe {
+            command.pre_exec(
+                move || match libc::setrlimit(libc::RLIMIT_AS, &raw const limit) {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                },
+            )
+        };
+        (Process::start(&mut command), Vmm::new(own))
+    };
+    let check = |process: &Process, step: &str| {
+        let size = |name| -> u64 {
+            let size = process.status(name);
+            size.strip_suffix(" kB").unwrap().parse().unwrap()
+        };
+        let (space, memory) = (size("VmPeak"), size("VmHWM"));
+        println!("{step}: {space} KiB of address space, {memory} KiB of memory");
+        // The program itself needs a part of that. Another libc could need more.
+        assert!(space < 32 << 10 && memory < 16 << 10);
+    };
+    let change = |vmm: &mut Vmm| {
+        for i in 0..10 {
+            assert_eq!(vmm.result(set("last", 7, &vec![i; 30_000])), 0);
+        }
+    };
+
+    let (process, mut vmm) = connected(&[]);
     vmm.open(&first);
     vmm.activate(false);
-    // 384 KiB and 256 KiB, in long and in short ones.
+    check(&process, "started");
+    change(&mut vmm);
+    // 384 KiB and 256 KiB, in long and in short ones. Then the one of `change` is the last long one.
     for (attributes, count) in [(7, 5), (6, 3)] {
         for i in 0..count {
             let request = set(&format!("{attributes}{i}"), attributes, &vec![i; 65_000]);
             assert_eq!(vmm.result(request), 0);
         }
+        // Those that stay are written to the disk, and only some of them in each second.
+        let value = vec![1; if attributes == 7 { 500 } else { 1 }];
+        let mut shorts = (0..2_000).map(|i| set(&format!("{attributes} {i}"), attributes, &value));
+        let stored = shorts.position(|request| vmm.result(request) == error(9));
+        println!("{stored:?} short ones");
+        assert!(stored.unwrap() > 50);
     }
-    for i in 0..500_u32 {
-        let result = vmm.result(set(&format!("short {i}"), 6, &[1]));
-        assert!([0, error(9)].contains(&result));
-    }
-    for i in 0..60_u32 {
-        assert_eq!(vmm.result(set("last", 7, &vec![i as u8; 30_000])), 0);
-    }
-    vmm.save();
-    let peak = process.status("VmHWM");
-    println!("{peak}");
-    let peak: u32 = peak.strip_suffix(" kB").unwrap().parse().unwrap();
-    // The program itself needs a part of that.
-    assert!(peak < 32 << 10, "{peak} KiB");
+    check(&process, "full");
+    change(&mut vmm);
+    let saved = vmm.save();
+    check(&process, "saved");
+    let last = vmm.finish();
+    assert_eq!(process.end().0, 0);
+
+    let (process, mut vmm) = connected(&["--for-restore"]);
+    vmm.open(&last);
+    vmm.ask(Request::Load(saved.clone()));
+    vmm.activate(true);
+    change(&mut vmm);
+    assert_eq!(vmm.save().state.len(), saved.state.len());
+    check(&process, "restored");
     vmm.finish();
     assert_eq!(process.end().0, 0);
 }

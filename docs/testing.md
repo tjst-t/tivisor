@@ -133,7 +133,7 @@ An ordinary user has no capabilities, so only root can show that `tivisor-variab
 TEST_AS_ROOT=1 TEST_NAME=the_process_has_restrictions scripts/test-on-kernel.sh 6.12
 ```
 
-<a id="tivisor-launch"></a>`tivisor-launch` starts as root, and its tests create taps, block devices and control groups. They run only in that VM, one at a time:
+<a id="tivisor-launch"></a>`tivisor-launch` starts as root, and its tests create taps, block devices and control groups. They run only in that VM, one at a time. They need both images of the firmware, `scripts/build-firmware.sh` and `scripts/build-firmware.sh variables`:
 
 ```sh
 for test in root::nothing_of_root_is_left root::a_failure_at_any_time_leaves_nothing_unknown \
@@ -141,6 +141,10 @@ for test in root::nothing_of_root_is_left root::a_failure_at_any_time_leaves_not
     root::wrong_devices_are_refused root::the_user_must_not_have_another_process \
     root::a_child_that_does_not_end_is_killed root::a_limit_without_an_effect_is_noticed \
     root::a_session_keyring_that_stays_is_told \
+    root::variables::only_its_own_user_can_change_the_process_and_the_store \
+    root::variables::a_program_that_starts_too_late_ends \
+    root::variables::a_process_that_has_ended_stays_only_as_long_as_the_vmm \
+    root::variables::linux_keeps_its_variables_with_three_users \
     root::limits_of_real_control_groups_are_found root::linux_runs_with_a_disk_and_a_network \
     tests::a_directory_of_the_effective_user_is_not_safe without_root_less_has_to_be_wanted; do
     TEST_CPUS=8 TEST_MEMORY_GIB=8 TEST_AS_ROOT=1 TEST_NAME=$test scripts/test-on-kernel.sh 6.12 || break

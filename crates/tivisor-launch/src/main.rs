@@ -12,6 +12,7 @@
 //! - [`devices`]: taps and block devices
 //! - [`saved`]: the files of a saved VM
 //! - [`processes`]: whether a process of an earlier VMM is left
+//! - [`variables`]: the process with the UEFI variables
 //! - [`child`]: what a child as the user of the VMM can find out
 //! - [`privileges`]: what is left after `execve`
 
@@ -34,21 +35,24 @@ mod socket;
 #[cfg(test)]
 mod tests;
 mod users;
+mod variables;
 
+use std::convert::Infallible;
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::Display;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::ExitCode;
 
 use arguments::{Arguments, Command};
 use saved::Saved;
 use socket::Socket;
-use users::Users;
+use users::{Program, Users};
+use variables::Service;
 
-/// The VMM reads these variables, and nothing else.
-const VARIABLES: [&str; 2] = ["GLIBC_TUNABLES", "MALLOC_ARENA_MAX"];
+/// The VMM reads these variables of the environment, and nothing else.
+const ENVIRONMENT: [&str; 2] = ["GLIBC_TUNABLES", "MALLOC_ARENA_MAX"];
 
 /// What went wrong before the VMM has started, as a message for the user.
 enum Failure {
@@ -56,6 +60,9 @@ enum Failure {
     Arguments(String),
     /// Something else. Exit code 1.
     Other(String),
+    /// A process that was started here may still exist, so nobody may believe that everything is as
+    /// before. Exit code 3.
+    Left(String),
 }
 
 impl From<String> for Failure {
@@ -89,11 +96,23 @@ fn main() -> ExitCode {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(Failure::Arguments(message))) => (2, message),
         Ok(Err(Failure::Other(message))) => (1, message),
-        Err(_) => return ExitCode::from(3),
+        Ok(Err(Failure::Left(message))) => (3, message),
+        Err(_) => (
+            3,
+            "this is a defect of tivisor-launch. The socket of the API and a process of \
+             tivisor-variables may be left"
+                .into(),
+        ),
     };
     tell("error: ", message);
-    if code == 2 {
-        tell("", "see tivisor-launch --help");
+    match code {
+        2 => tell("", "see tivisor-launch --help"),
+        3 => tell(
+            "",
+            "the VM has not started. Before anybody starts it again, read \"If the exit code is 3\" in \
+             docs/launcher.md",
+        ),
+        _ => {}
     }
     ExitCode::from(code)
 }
@@ -109,8 +128,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), Failure> {
     };
     let users =
         users::find(&arguments.users, arguments.share_network).map_err(Failure::Arguments)?;
-    start(&arguments, &users)?;
-    Ok(())
+    match start(&arguments, &users)? {}
 }
 
 /// The order is that of 3.1 in the specification. Three rules must stay true:
@@ -118,57 +136,103 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), Failure> {
 /// - Every child is started before a device is opened. Otherwise it could keep the device.
 /// - Root opens nothing in a place that the users of the VM can change.
 /// - Nothing here takes a lock as evidence that a VM has ended.
-fn start(arguments: &Arguments, users: &Users) -> Result<(), String> {
+fn start(arguments: &Arguments, users: &Users) -> Result<Infallible, Failure> {
     privileges::prepare_process()?;
     limits::check(&arguments.limits)?;
+    let old_handler = child::handle_ends(libc::SIG_DFL)?;
     // This also finds mistakes while everything can still be undone.
-    processes::check(&users.vmm, &arguments.program[0])?;
+    processes::check(Program::Vmm, &users.vmm, &arguments.program[0])?;
+    // The arguments were checked, so there is a user for them.
+    let service = arguments.variables.as_ref().zip(users.variables.as_ref());
+    let service = service
+        .map(|(variables, identity)| Service::check(arguments, variables, identity))
+        .transpose()?;
 
     let socket = arguments.api.as_deref();
     let socket = socket
         .map(|path| Socket::create(path, users.operator))
         .transpose()?;
-    // The arguments were checked, so there is an operator.
-    let saved = arguments.saved.as_deref().zip(users.operator);
-    let saved = saved
-        .map(|(directory, operator)| Saved::open(directory, operator))
-        .transpose()?;
-    let devices = arguments.devices.iter();
-    let devices: Vec<_> = devices
-        .map(|device| device.open(&users.vmm))
-        .collect::<Result<_, _>>()?;
-    match arguments.share_network {
-        false => privileges::leave_network()?,
-        true => warn("the VMM can use the network of the host (--share-network)"),
-    }
-
-    privileges::become_vmm(&users.vmm)?;
-    let mut program = arguments.fill(&devices.iter().map(|d| d.value).collect::<Vec<_>>())?;
-    if let Some(saved) = &saved {
-        program.extend(saved.arguments().map(OsString::from));
-    }
-    if let Some(socket) = &socket {
-        program.push("--api-fd".into());
-        program.push(socket.listener.as_raw_fd().to_string().into());
-        if let Some(operator) = users.operator {
-            program.push("--api-user".into());
-            program.push(operator.uid.to_string().into());
+    let (child, connection) = match service {
+        Some(service) => {
+            let (child, connection) = service.start(old_handler);
+            (child, connection.map(Some))
         }
-    }
-    let given = devices.iter().map(|device| &device.file);
-    let given = given.chain(socket.as_ref().map(|socket| &socket.listener));
-    let saved = saved.iter().flat_map(|saved| [&saved.ram, &saved.state]);
-    for file in given.chain(saved) {
-        privileges::keep_open(file)?;
-    }
-    Err(execute(&program))
+        None => (None, Ok(None)),
+    };
+    // All that is open ends here after a failure, so the child ends too.
+    let problem = match connection {
+        Ok(connection) => become_vmm(arguments, users, socket, connection, old_handler),
+        Err(problem) => {
+            drop(socket);
+            problem
+        }
+    };
+    Err(match child {
+        Some(child) => child.end(problem),
+        None => Failure::Other(problem),
+    })
 }
 
-/// Becomes the program, or returns why that is not possible.
-fn execute(program: &[OsString]) -> String {
+/// The rest of the start. Returns only without a VMM, and why.
+fn become_vmm(
+    arguments: &Arguments,
+    users: &Users,
+    socket: Option<Socket>,
+    connection: Option<OwnedFd>,
+    old_handler: libc::sighandler_t,
+) -> String {
+    let become_it = || -> Result<Infallible, String> {
+        // The arguments were checked, so there is an operator.
+        let saved = arguments.saved.as_deref().zip(users.operator);
+        let saved = saved
+            .map(|(directory, operator)| Saved::open(directory, operator))
+            .transpose()?;
+        let devices = arguments.devices.iter();
+        let devices: Vec<_> = devices
+            .map(|device| device.open(&users.vmm))
+            .collect::<Result<_, _>>()?;
+        match arguments.share_network {
+            false => privileges::leave_network(Program::Vmm)?,
+            true => warn("the VMM can use the network of the host (--share-network)"),
+        }
+
+        privileges::become_user(Program::Vmm, &users.vmm)?;
+        let mut program = arguments.fill(&devices.iter().map(|d| d.value).collect::<Vec<_>>())?;
+        if let Some(saved) = &saved {
+            program.extend(saved.arguments().map(OsString::from));
+        }
+        if let Some(connection) = &connection {
+            program.push("--variables-with".into());
+            program.push(format!("fd={}", connection.as_raw_fd()).into());
+        }
+        if let Some(socket) = &socket {
+            program.push("--api-fd".into());
+            program.push(socket.listener.as_raw_fd().to_string().into());
+            if let Some(operator) = users.operator {
+                program.push("--api-user".into());
+                program.push(operator.uid.to_string().into());
+            }
+        }
+        let given = devices.iter().map(|device| &device.file);
+        let given = given.chain(socket.as_ref().map(|socket| &socket.listener));
+        let given = given.chain(&connection);
+        let saved = saved.iter().flat_map(|saved| [&saved.ram, &saved.state]);
+        for file in given.chain(saved) {
+            privileges::keep_open(file)?;
+        }
+        child::handle_ends(old_handler)?;
+        Err(execute(&program, &ENVIRONMENT))
+    };
+    let Err(problem) = become_it();
+    problem
+}
+
+/// Becomes the program, or returns why that is not possible. It gets these variables of the environment, as
+/// far as they exist, and no others.
+fn execute(program: &[OsString], environment: &[&str]) -> String {
     let string = |text: &OsStr| CString::new(text.as_bytes());
     let arguments: Result<Vec<_>, _> = program.iter().map(|text| string(text)).collect();
-    let variables = VARIABLES.iter().filter_map(|name| {
+    let variables = environment.iter().filter_map(|name| {
         let value = std::env::var_os(name)?;
         let mut text = OsString::from(name);
         text.push("=");

@@ -14,6 +14,7 @@ This is experimental: the arguments can change in any version.
 Usage:
   tivisor-launch --vmm-user USER [--vmm-group GROUP] [--operator-user USER --api PATH]
                  [--tap NAME=TAP]... [--block NAME=PATH]... [--read-only-block NAME=PATH]...
+                 [--variables-user USER --variables STORE [--for-restore [--new-store]]]
                  [--saved DIR] [--share-network] [--no-limit WHAT]... [--limit-set-outside WHAT]...
                  -- /PATH/OF/tivisor run|restore ...
 
@@ -35,6 +36,15 @@ UID:GID, and GROUP is a name in /etc/group or a number. Use users of their own f
   --saved DIR             Opens the files of this saved VM for tivisor restore, which gets them with
                           --saved-with. DIR and the files have to belong to the operator, and only root
                           and the operator may be able to change the directories of DIR.
+  --variables-user USER   Keeps the UEFI variables of the VM, in a process of its own. Only this user can
+                          have access to them.
+  --variables STORE       The directory with the UEFI variables. It has to belong to that user, and only
+                          root and that user may be able to change its directories. This starts
+                          tivisor-variables from the same directory as tivisor, and passes the
+                          connection with --variables-with.
+  --for-restore           Necessary with --variables for tivisor restore, and only for that: the VMM may
+                          replace all variables with the saved ones.
+  --new-store             STORE is empty, and gets the saved variables.
   --share-network         The VMM stays in the network namespace of the host. Without this, it gets an
                           empty one.
 
@@ -46,18 +56,20 @@ WHAT is memory, tasks or cpu:
                           around a container.
 
 Without root, both of these are necessary, and there is no --vmm-user, --vmm-group,
---operator-user or --saved:
-  --same-user             The VMM keeps the user of this process. This separates nothing.
+--variables-user, --operator-user or --saved:
+  --same-user             All keep the user of this process. This separates nothing.
   --share-network
 
 Exit codes, until tivisor runs:
   1  Something has failed. The VM has not started, and none of its data have changed.
   2  The same, because the arguments are wrong.
-  3  A defect of tivisor-launch. The VM has not started.
+  3  The VM has not started, but it is not certain that nothing is left, such as a process that
+     cannot end, or after a defect. See \"If the exit code is 3\" in docs/launcher.md.
 ";
 
 /// What to do.
 #[derive(Debug, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "there is only one")]
 pub(crate) enum Command {
     /// Only print this.
     Show(String),
@@ -73,9 +85,23 @@ pub(crate) enum UserNames {
     Separate {
         vmm: String,
         vmm_group: Option<String>,
+        /// Whoever keeps the UEFI variables.
+        variables: Option<String>,
         operator: Option<String>,
     },
 }
+
+/// The process that keeps the UEFI variables.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Variables {
+    /// The directory with them.
+    pub(crate) store: PathBuf,
+    /// More arguments for the process.
+    pub(crate) flags: Vec<&'static str>,
+}
+
+const FOR_RESTORE: &str = "--for-restore";
+const NEW_STORE: &str = "--new-store";
 
 /// Something that is opened for the VMM.
 #[derive(Debug, PartialEq, Eq)]
@@ -109,6 +135,7 @@ pub(crate) struct Arguments {
     pub(crate) api: Option<PathBuf>,
     /// The directory with a saved VM of the operator.
     pub(crate) saved: Option<PathBuf>,
+    pub(crate) variables: Option<Variables>,
     pub(crate) share_network: bool,
     pub(crate) devices: Vec<Device>,
     pub(crate) limits: Exceptions,
@@ -129,8 +156,9 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
     }
 
     let (mut vmm, mut vmm_group, mut operator, mut api) = (None, None, None, None);
-    let mut saved = None;
+    let (mut saved, mut variables_user, mut store) = (None, None, None);
     let (mut same_user, mut share_network) = (false, false);
+    let (mut for_restore, mut new_store) = (false, false);
     let mut devices: Vec<Device> = Vec::new();
     let mut limits = Exceptions::default();
     let program = loop {
@@ -150,6 +178,8 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
         let flag = match name {
             "--same-user" => Some(&mut same_user),
             "--share-network" => Some(&mut share_network),
+            FOR_RESTORE => Some(&mut for_restore),
+            NEW_STORE => Some(&mut new_store),
             _ => None,
         };
         if let Some(flag) = flag {
@@ -159,12 +189,14 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
             *flag = true;
             continue;
         }
-        const WITH_VALUE: [&str; 10] = [
+        const WITH_VALUE: [&str; 12] = [
             "--vmm-user",
             "--vmm-group",
             "--operator-user",
             "--api",
             "--saved",
+            "--variables-user",
+            "--variables",
             "--tap",
             "--block",
             "--read-only-block",
@@ -187,6 +219,8 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
             "--operator-user" => operator.replace(text()?).is_none(),
             "--api" => api.replace(PathBuf::from(&value)).is_none(),
             "--saved" => saved.replace(PathBuf::from(&value)).is_none(),
+            "--variables-user" => variables_user.replace(text()?).is_none(),
+            "--variables" => store.replace(PathBuf::from(&value)).is_none(),
             "--no-limit" | "--limit-set-outside" => {
                 let resource = Resource::parse(&text()?).ok_or_else(|| {
                     format!("{name} is for memory, tasks or cpu, and not for {value:?}")
@@ -219,15 +253,22 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
     };
 
     let users = match vmm {
-        _ if same_user && (vmm.is_some() || vmm_group.is_some() || operator.is_some()) => {
+        _ if same_user
+            && [&vmm, &vmm_group, &variables_user, &operator]
+                .iter()
+                .any(|user| user.is_some()) =>
+        {
             return Err(
-                "--same-user cannot be used with --vmm-user, --vmm-group or --operator-user".into(),
+                "--same-user cannot be used with --vmm-user, --vmm-group, --variables-user or \
+                 --operator-user"
+                    .into(),
             );
         }
         _ if same_user => UserNames::Same,
         Some(vmm) => UserNames::Separate {
             vmm,
             vmm_group,
+            variables: variables_user,
             operator,
         },
         None => return Err("--vmm-user is missing".into()),
@@ -257,6 +298,17 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
     if saved.is_some() {
         check_restore(&program)?;
     }
+    match &users {
+        UserNames::Separate { variables, .. } if variables.is_some() != store.is_some() => {
+            return Err(
+                "--variables and --variables-user need each other: a user of its own keeps the UEFI \
+                 variables"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    let variables = check_variables(store, for_restore, new_store, program.get(1))?;
     if !program
         .first()
         .is_some_and(|path| path.as_bytes().starts_with(b"/"))
@@ -267,6 +319,7 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
         users,
         api,
         saved,
+        variables,
         share_network,
         devices,
         limits,
@@ -275,6 +328,43 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
     // Finds all mistakes in the placeholders.
     arguments.fill(&vec![Value::default(); arguments.devices.len()])?;
     Ok(Command::Start(arguments))
+}
+
+/// The process that keeps the UEFI variables is another one for a restore, so the command of `tivisor` has to
+/// be the right one. Otherwise a VMM could replace all variables without need, or could not start.
+fn check_variables(
+    store: Option<PathBuf>,
+    for_restore: bool,
+    new_store: bool,
+    command: Option<&OsString>,
+) -> Result<Option<Variables>, String> {
+    let Some(store) = store else {
+        return match for_restore || new_store {
+            true => Err(format!("{FOR_RESTORE} and {NEW_STORE} need --variables")),
+            false => Ok(None),
+        };
+    };
+    if new_store && !for_restore {
+        return Err(format!("{NEW_STORE} needs {FOR_RESTORE}"));
+    }
+    match command.and_then(|command| command.to_str()) {
+        Some("run") if for_restore => Err(format!(
+            "{FOR_RESTORE} is only for tivisor restore, and not for tivisor run"
+        )),
+        Some("restore") if !for_restore => Err(format!(
+            "tivisor restore with --variables needs {FOR_RESTORE}"
+        )),
+        Some("run" | "restore") => Ok(Some(Variables {
+            store,
+            flags: [(for_restore, FOR_RESTORE), (new_store, NEW_STORE)]
+                .into_iter()
+                .filter_map(|(is_there, flag)| is_there.then_some(flag))
+                .collect(),
+        })),
+        _ => {
+            Err("--variables is only for the commands run and restore of tivisor, after --".into())
+        }
+    }
 }
 
 /// Refuses what cannot restore the files of `--saved`. Later, the error would come from `tivisor`, and
@@ -367,7 +457,8 @@ impl Arguments {
                 }
                 b"--variables-with" => {
                     return Err(format!(
-                        "{argument:?} cannot be used with tivisor-launch yet"
+                        "{argument:?} cannot be used after --, because tivisor-launch starts \
+                         tivisor-variables: write --variables STORE before --"
                     ));
                 }
                 b"--nic" if !self.share_network => {

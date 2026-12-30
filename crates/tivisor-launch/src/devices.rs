@@ -9,7 +9,7 @@ use tivisor_common::open_file::{identity, status};
 
 use crate::arguments::{Device, Source, Value};
 use crate::paths::{Node, parts};
-use crate::users::{Vmm, with_effective};
+use crate::users::{Identity, with_effective};
 use crate::{check, warn};
 
 /// A device that the VMM gets.
@@ -20,7 +20,7 @@ pub(crate) struct Opened {
 
 impl Device {
     /// The error is a message for the user.
-    pub(crate) fn open(&self, vmm: &Vmm) -> Result<Opened, String> {
+    pub(crate) fn open(&self, vmm: &Identity) -> Result<Opened, String> {
         let (file, mtu) = match &self.source {
             Source::Tap(name) => open_tap(name, vmm)?,
             Source::Block { path, read_only } => (open_block(path, *read_only)?, 0),
@@ -34,7 +34,7 @@ impl Device {
 }
 
 /// Opens an existing tap as the user of the VMM, who owns it, and finds its MTU.
-fn open_tap(name: &str, vmm: &Vmm) -> Result<(OwnedFd, u32), String> {
+fn open_tap(name: &str, vmm: &Identity) -> Result<(OwnedFd, u32), String> {
     let failed = |e: &dyn Display| format!("cannot use the tap {name:?}: {e}");
     // SAFETY: all bytes of this structure can be zero.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
@@ -75,8 +75,8 @@ fn open_tap(name: &str, vmm: &Vmm) -> Result<(OwnedFd, u32), String> {
         })
     };
     match vmm {
-        Vmm::Same => choose()?,
-        Vmm::Separate { user, .. } => with_effective(*user, choose)?,
+        Identity::Same => choose()?,
+        Identity::Separate { user, .. } => with_effective(*user, choose)?,
     };
     Ok((tap, mtu))
 }

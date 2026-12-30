@@ -19,7 +19,7 @@ use crate::paths::{Directory, Node};
 use crate::processes::{can_act, check_mount, is_own_namespace};
 use crate::saved::Saved;
 use crate::socket::Socket;
-use crate::users::{Names, User, Vmm};
+use crate::users::{Identity, Names, User};
 
 fn parse_text(text: &str) -> Result<Command, String> {
     parse(text.split_whitespace().map(OsString::from))
@@ -56,6 +56,7 @@ fn all_arguments_are_read() {
         UserNames::Separate {
             vmm: "vmm".into(),
             vmm_group: Some("kvm".into()),
+            variables: None,
             operator: Some("op".into()),
         }
     );
@@ -89,6 +90,24 @@ fn all_arguments_are_read() {
     let restore =
         "restore --kernel /k --paused --cmdline=x --time saved --disk /d --failure-timeout 9";
     start(&format!("{SEPARATE} --saved /s -- /x {restore}"));
+
+    for (text, flags) in [
+        ("--variables /s -- /x run", &[][..]),
+        (
+            "--variables=/s --for-restore -- /x restore",
+            &["--for-restore"],
+        ),
+        (
+            "--new-store --variables /s --for-restore -- /x restore",
+            &["--for-restore", "--new-store"],
+        ),
+    ] {
+        for users in ["--same-user", "--vmm-user a --variables-user b"] {
+            let variables = start(&format!("{users} {text}")).variables.unwrap();
+            assert_eq!(variables.store, PathBuf::from("/s"));
+            assert_eq!(variables.flags, flags);
+        }
+    }
 
     let arguments = start("--same-user --share-network --api /a -- /x --nic tap0,M");
     assert_eq!(arguments.users, UserNames::Same);
@@ -147,8 +166,46 @@ fn wrong_arguments_are_refused() {
         ("--vmm-user a --api /a -- /x", "need each other"),
         ("--vmm-user a --operator-user b -- /x", "need each other"),
         (
-            "--variables /x --same-user -- /x",
-            "there is no argument \"--variables\"",
+            "--same-user --variables-user a --variables /s -- /x run",
+            "--same-user cannot be used with",
+        ),
+        ("--vmm-user a --variables /s -- /x run", "need each other"),
+        (
+            "--vmm-user a --variables-user b -- /x run",
+            "need each other",
+        ),
+        (
+            "--same-user --variables /s --variables /t -- /x run",
+            "--variables is there twice",
+        ),
+        (
+            "--same-user --for-restore -- /x restore",
+            "need --variables",
+        ),
+        ("--same-user --new-store -- /x run", "need --variables"),
+        (
+            "--same-user --variables /s --new-store -- /x restore",
+            "--new-store needs --for-restore",
+        ),
+        (
+            "--same-user --variables /s --for-restore -- /x run",
+            "--for-restore is only for tivisor restore",
+        ),
+        (
+            "--same-user --variables /s -- /x restore",
+            "tivisor restore with --variables needs --for-restore",
+        ),
+        (
+            "--same-user --variables /s -- /x",
+            "--variables is only for the commands run and restore",
+        ),
+        (
+            "--same-user --variables /s --for-restore -- /x status",
+            "--variables is only for the commands run and restore",
+        ),
+        (
+            "--same-user --variables /s -- /x run --variables-with=fd=3",
+            "write --variables STORE before --",
         ),
         (
             "--same-user --saved /s -- /x restore",
@@ -247,10 +304,7 @@ fn every_device_is_used_once_and_in_the_right_way() {
         ("--api=/x", "opens the socket"),
         ("--api-fd 3", "opens the socket"),
         ("--api-user 3", "opens the socket"),
-        (
-            "--variables-with fd=3",
-            "cannot be used with tivisor-launch yet",
-        ),
+        ("--variables-with fd=3", "write --variables STORE before --"),
         (
             "--saved-with ram-fd=3,state-fd=4",
             "closes what it has inherited: give the directory to tivisor restore",
@@ -450,6 +504,7 @@ fn separate(vmm: &str, vmm_group: Option<&str>, operator: Option<&str>) -> UserN
     UserNames::Separate {
         vmm: vmm.into(),
         vmm_group: vmm_group.map(str::to_owned),
+        variables: None,
         operator: operator.map(str::to_owned),
     }
 }
@@ -463,7 +518,7 @@ fn users_are_found_by_name_and_number() {
         ("vmm", None, "101:201", vec![]),
     ] {
         let (users, warning) = names().find(&separate(vmm, group, Some(operator))).unwrap();
-        let expected = Vmm::Separate {
+        let expected = Identity::Separate {
             user: user(100, 200),
             groups: expected_groups,
         };
@@ -486,6 +541,46 @@ fn users_are_found_by_name_and_number() {
     ] {
         let error = without_files.find(&wrong).unwrap_err();
         assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn the_uefi_variables_have_a_user_of_their_own() {
+    let find = |variables: &str| {
+        names().find(&UserNames::Separate {
+            vmm: "vmm".into(),
+            vmm_group: Some("kvm".into()),
+            variables: Some(variables.into()),
+            operator: Some("op".into()),
+        })
+    };
+    let (users, _) = find("102:202").unwrap();
+    let expected = Identity::Separate {
+        user: User { uid: 102, gid: 202 },
+        groups: vec![],
+    };
+    assert_eq!(users.variables, Some(expected));
+    // Only they can use the store, so the group does not matter.
+    assert!(find("other").is_ok());
+    for (wrong, expected) in [
+        ("vmm", "--vmm-user and --variables-user are the same user"),
+        (
+            "op",
+            "--variables-user and --operator-user are the same user",
+        ),
+        (
+            "102:201",
+            "--variables-user and --operator-user have the same primary group",
+        ),
+        (
+            "missing",
+            "--variables-user \"missing\": there is no such user",
+        ),
+        ("root", "is root"),
+        ("nobody", "can stand for anybody"),
+    ] {
+        let error = find(wrong).unwrap_err();
+        assert!(error.contains(expected), "{wrong}: {error}");
     }
 }
 

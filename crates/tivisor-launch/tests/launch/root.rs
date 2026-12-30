@@ -7,19 +7,20 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::process::Child;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use super::*;
 
-const VMM: u32 = 50_001;
+#[path = "root_variables.rs"]
+mod variables;
+
+pub const VMM: u32 = 50_001;
+/// Of `tivisor-variables`.
+pub const VARIABLES: u32 = 50_002;
 /// Whoever is in it can connect, but has no other rights.
 const OPERATOR: u32 = 50_003;
 const STRANGER: u32 = 50_004;
 /// Of `/dev/kvm`.
 const KVM: u32 = 50_010;
-
-const TIMEOUT: Duration = Duration::from_secs(300);
 
 fn is_possible() -> bool {
     let is_possible = is_root() && std::env::var_os("TIVISOR_TEST_VM").is_some();
@@ -86,16 +87,18 @@ fn before(command: &mut Command, mut action: impl FnMut() + Send + Sync + 'stati
     unsafe { command.pre_exec(action) }
 }
 
+/// Whether there is a process of this user, also one that has ended until it is gone.
+pub fn is_left(user: u32) -> bool {
+    fs::read_dir("/proc").unwrap().any(|entry| {
+        let status = fs::read_to_string(entry.unwrap().path().join("status"));
+        status.is_ok_and(|status| status.contains(&format!("Uid:\t{user}\t")))
+    })
+}
+
 /// Also processes that nobody waits for any more, and those that have ended until they are gone.
-pub fn wait_for_the_end_of_the_vmm() {
+pub fn wait_for_the_end() {
     let start = Instant::now();
-    let is_left = || {
-        fs::read_dir("/proc").unwrap().any(|entry| {
-            let status = fs::read_to_string(entry.unwrap().path().join("status"));
-            status.is_ok_and(|status| status.contains(&format!("Uid:\t{VMM}\t")))
-        })
-    };
-    while is_left() {
+    while is_left(VMM) || is_left(VARIABLES) {
         assert!(start.elapsed() < TIMEOUT);
         thread::sleep(Duration::from_millis(1));
     }
@@ -114,18 +117,10 @@ fn create_saved(directory: &Path) {
     give(directory, OPERATOR);
 }
 
-/// The command `restore` of another program than `tivisor`, which is a script for the shell. The shell gets
-/// the arguments after `restore`.
+/// The command `restore` of another program than `tivisor`.
 fn add_restore(files: &Directory, script: &str, command: &mut Command) {
-    let [code, program] = ["code", "program"].map(|name| files.0.join(name));
-    fs::write(&code, script).unwrap();
-    // The first shell has this file open and sets a variable, and the second one has neither.
-    let start = format!(
-        "#!/bin/sh\nshift; unset PWD; exec /bin/sh -c \"$(cat {})\" show \"$@\"\n",
-        code.display()
-    );
-    fs::write(&program, start).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let program = files.0.join("program");
+    write_script(&program, script);
     command.arg("--").arg(program).arg("restore");
 }
 
@@ -153,7 +148,21 @@ impl Setup {
         let tap = create_tap(VMM, libc::IFF_TAP);
         busybox(&["ip", "link", "set", &tap, "mtu", "1400"]);
         create_saved(&files.0.join("saved"));
-        Self { files, tap, blocks }
+        let store = files.0.join("store");
+        fs::create_dir(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        give(&store, VARIABLES);
+        let setup = Self { files, tap, blocks };
+        let service = setup.files.0.join("tivisor-variables");
+        write_script(&service, &show_service(&setup.state_of_service()));
+        fs::write(setup.state_of_service(), "").unwrap();
+        give(&setup.state_of_service(), VARIABLES);
+        setup
+    }
+
+    /// What `tivisor-variables` has got.
+    fn state_of_service(&self) -> PathBuf {
+        self.files.0.join("state-of-service")
     }
 
     fn api(&self) -> PathBuf {
@@ -167,6 +176,9 @@ impl Setup {
         command.arg(format!("--operator-user={OPERATOR}:{OPERATOR}"));
         command.arg("--api").arg(self.api());
         command.arg("--saved").arg(self.files.0.join("saved"));
+        command.arg(format!("--variables-user={VARIABLES}:{VARIABLES}"));
+        command.arg("--variables").arg(self.files.0.join("store"));
+        command.args(["--for-restore", "--new-store"]);
         command.arg(format!("--tap=lan={}", self.tap));
         command.arg(format!("--block=data={}", self.blocks[0].0));
         command.arg(format!("--read-only-block=cd={}", self.blocks[1].0));
@@ -201,7 +213,7 @@ fn add_key() {
     }
 }
 
-/// The two tables of 3.3 for the VMM, with only the capabilities of 10.2.
+/// The two tables of 3.3 for the VMM and that for `tivisor-variables`, with only the capabilities of 10.2.
 #[test]
 fn nothing_of_root_is_left() {
     if !is_possible() {
@@ -247,13 +259,15 @@ fn nothing_of_root_is_left() {
     let operator = OPERATOR.to_string();
     let expected = [
         "--nic-with",
-        "mac=M,mtu=1400,fd=#6",
+        "mac=M,mtu=1400,fd=#7",
         "--disk-with",
-        "discard,fd=#7",
+        "discard,fd=#8",
         "--disk-with",
-        "read-only,fd=#8",
+        "read-only,fd=#9",
         "--saved-with",
-        "ram-fd=#4,state-fd=#5",
+        "ram-fd=#5,state-fd=#6",
+        "--variables-with",
+        "fd=#4",
         "--api-fd",
         "#3",
         "--api-user",
@@ -279,15 +293,16 @@ fn nothing_of_root_is_left() {
         "1 pipe",
         "2 pipe",
         "#3 socket",
-        &format!("#4 {}", saved("ram")),
-        &format!("#5 {}", saved("state")),
-        "#6 /dev/net/tun",
-        &format!("#7 {}", setup.blocks[0].1),
-        &format!("#8 {}", setup.blocks[1].1),
+        "#4 socket",
+        &format!("#5 {}", saved("ram")),
+        &format!("#6 {}", saved("state")),
+        "#7 /dev/net/tun",
+        &format!("#8 {}", setup.blocks[0].1),
+        &format!("#9 {}", setup.blocks[1].1),
     ];
     assert_eq!(state.files, files);
     // Without O_CLOEXEC (02000000), which would not have let them stay open.
-    let access: Vec<_> = state.flags[4..]
+    let access: Vec<_> = state.flags[5..]
         .iter()
         .map(|flags| &flags[flags.len() - 1..])
         .collect();
@@ -297,12 +312,37 @@ fn nothing_of_root_is_left() {
     assert!(ended.output.contains("\nkey "), "{}", ended.output);
     assert!(!ended.output.contains(KEY), "{}", ended.output);
     assert_eq!(state.memory, "-500");
+    assert_eq!(state.memory_limit, "unlimited unlimited bytes");
     let expected = "warning: /proc/self/oom_score_adj is -500, also for the VMM";
     assert!(ended.errors.contains(expected));
     let socket = fs::symlink_metadata(setup.api()).unwrap();
     let found = (socket.uid(), socket.gid(), socket.mode());
     assert_eq!(found, (0, OPERATOR, libc::S_IFSOCK | 0o660));
     fs::remove_file(setup.api()).unwrap();
+
+    let output = fs::read_to_string(setup.state_of_service()).unwrap();
+    assert!(output.contains("\nkey ") && !output.contains(KEY));
+    let service = State::of_output(&output);
+    println!("{service:?}");
+    let store = setup.files.0.join("store");
+    let expected = [
+        store.to_str().unwrap(),
+        "--for-restore",
+        "--new-store",
+        "--fd",
+        "#3",
+    ];
+    assert_eq!(service.arguments, expected);
+    assert_eq!(
+        service.files,
+        ["0 /dev/null", "1 pipe", "2 pipe", "#3 socket"]
+    );
+    let ids = format!("{VARIABLES} {VARIABLES} {VARIABLES} {VARIABLES}");
+    assert_eq!(service.status("Uid"), ids);
+    assert_eq!(service.status("Gid"), ids);
+    assert_eq!(service.status("Groups"), "");
+    super::variables::has_what_every_user_gets(&service);
+    assert!(!service.has_network);
 
     // Each of the capabilities is needed, and nothing is left without one.
     for (capabilities, expected) in [
@@ -316,6 +356,8 @@ fn nothing_of_root_is_left() {
     // This one is only for the network namespace.
     let ended = start(",+setuid,+setgid", &["--share-network"]);
     assert!(State::of(&ended).has_network);
+    let output = fs::read_to_string(setup.state_of_service()).unwrap();
+    assert!(State::of_output(&output).has_network);
     assert!(
         ended
             .errors
@@ -329,7 +371,7 @@ fn a_failure_at_any_time_leaves_nothing_unknown() {
         return;
     }
     let setup = Setup::new();
-    trace::every_failure(&setup.api(), &|| {
+    trace::every_failure(&setup.api(), &setup.state_of_service(), &|| {
         let mut command = launch();
         setup.add_arguments(&mut command);
         setup.add_shell(&mut command);
@@ -789,7 +831,7 @@ fn the_user_must_not_have_another_process() {
     }
     println!("{without_number} of 100 without a number");
     fs::remove_file(&goes_on).unwrap();
-    wait_for_the_end_of_the_vmm();
+    wait_for_the_end();
     State::of(&start(None));
 
     // A process that could trace a child of the program could also change what it says.

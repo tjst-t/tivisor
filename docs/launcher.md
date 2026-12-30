@@ -3,12 +3,13 @@
 **This is experimental.** `tivisor-launch` starts `tivisor` with a user, a network namespace and open devices, so that a guest that has taken over `tivisor` can reach less of the host. Its arguments can change in any version. What is missing:
 
 - It is not in the archive of a release, and the examples for systemd do not use it. Build it from the source: `cargo build --release`.
-- It cannot start `tivisor-variables`, so a VM with `--variables-with` cannot use it yet.
+- If `tivisor-variables` ends while the VM runs, the VM ends too. It cannot be started again for the same VM.
 
 **Build it as an ordinary user, but do not run it as root from `target/`.** Whoever can write there could replace it. Install a copy that only root can change, and use that:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/tivisor target/release/tivisor-launch /usr/local/bin/
+sudo install -o root -g root -m 0755 target/release/tivisor target/release/tivisor-launch \
+    target/release/tivisor-variables /usr/local/bin/
 ```
 
 For most VMs, [the services for systemd](systemd.md) are easier, and need no program that runs as root.
@@ -17,12 +18,13 @@ For most VMs, [the services for systemd](systemd.md) are easier, and need no pro
 
 It starts as root, prepares what follows, and then becomes `tivisor`. While the VM runs, no process of TiVisor is root.
 
-1. It checks that the memory, the number of tasks and the CPU time of the VM are limited, and that no process of the user of the VMM is left.
+1. It checks that the memory, the number of tasks and the CPU time of the VM are limited, and that no process of the user of the VMM is left, nor of the user of `tivisor-variables`.
 2. It creates the socket for the API.
-3. It opens the taps and the block devices, and before them the files of a saved VM.
-4. It moves into a new network namespace, which has no interfaces.
-5. It becomes the user of the VMM, and gives up all privileges.
-6. It becomes `tivisor`, with the same process ID.
+3. If the VM keeps its [UEFI variables](#uefi-variables), it starts `tivisor-variables` as another user.
+4. It opens the taps and the block devices, and before them the files of a saved VM.
+5. It moves into a new network namespace, which has no interfaces.
+6. It becomes the user of the VMM, and gives up all privileges.
+7. It becomes `tivisor`, with the same process ID.
 
 ## Start a VM
 
@@ -126,6 +128,44 @@ chown -h tiop-vm1:tiop-vm1 /var/lib/tivisor/vm1/copy
 
 **Keep this order: the directory is the last one.** As soon as it belongs to the operator, the operator can replace the files in it by links to other files of the host. After that, do not use `chmod`, `chown` or `cp` in it as root.
 
+## UEFI variables
+
+A VM can keep its [UEFI variables](uefi-variables.md) in a directory, the store. Another process, `tivisor-variables`, is the only one that uses it. With a user of its own for this process, a guest that has taken over `tivisor` can neither read nor write the files of the store. It can still change variables that need no signature, such as the boot order. `tivisor-launch` starts this process and connects the two.
+
+This VM needs a third user, and a store and a record that fit to each other. As root, for a new VM:
+
+```sh
+useradd --system --user-group --shell /usr/sbin/nologin tivars-vm1
+(
+    set -e
+    install -d -m 0711 /var/lib/tivisor /var/lib/tivisor/vm1
+    install -d -m 0700 -o tivars-vm1 -g tivars-vm1 /var/lib/tivisor/vm1/variables
+    sync /var/lib/tivisor/vm1
+    generation=$(setpriv --reuid tivars-vm1 --regid tivars-vm1 --clear-groups \
+        tivisor-variables create /var/lib/tivisor/vm1/variables --template none)
+    tivisor ownership create /var/lib/tivisor/vm1/ownership --variables "$generation"
+    chown -R tivisor-vm1:tivisor-vm1 /var/lib/tivisor/vm1/ownership
+)
+```
+
+Then start the VM as above, with these arguments in addition. The memory is 64 MiB more, so `-p MemoryMax=2400M`. The firmware is [the image that keeps variables](uefi-variables.md#start-a-vm-that-keeps-its-variables):
+
+```sh
+    --variables-user tivars-vm1 --variables /var/lib/tivisor/vm1/variables \
+    ... \
+    -- /usr/local/bin/tivisor run ... \
+    --firmware /usr/local/share/tivisor/OVMF-variables.fd \
+    --ownership /var/lib/tivisor/vm1/ownership --ownership-claim continues
+```
+
+- **Do not write `--variables-with` yourself.** `tivisor-launch` adds it.
+- **For `tivisor restore`, add `--for-restore` before `--`,** and only for that. [Saving and restoring](uefi-variables.md#save-and-restore-such-a-vm) explains what it allows. `--new-store` in addition means that the store is a new, empty directory.
+- **`tivisor-launch` starts the `tivisor-variables` that is next to `tivisor`,** in the directory of the path after `--`. If that path is a link, the directory of the link counts, and not the one to which it leads. Only root may be able to change the program and the directories of its path. Install both programs from the same version.
+- The store belongs to the user of `tivisor-variables`, and has the permissions `0700`. If they are wrong, [these steps](uefi-variables.md#if-the-owner-or-the-permissions-of-the-store-are-wrong) correct them. The directories of its path belong to root or that user, and only their owner may write to them. **Do not put the store into a directory that belongs to the user of the VMM.** Links are refused.
+- All three users are different, and each VM has its own ones. The operator also needs a primary group of its own.
+- `tivisor-variables` gets no other group, no network, no variables of the environment, and at most 64 MiB of address space.
+- If `tivisor-variables` ends or does not answer while the VM runs, the VM ends with the exit code 3, as [without `tivisor-launch`](uefi-variables.md). Start it again in the usual way.
+
 ## The socket stays after the VM
 
 `tivisor` cannot remove the socket, because it belongs to root. While the file exists, the next start is refused, and changes nothing. This is also so if a start fails late, and then a message says it.
@@ -137,6 +177,8 @@ chown -h tiop-vm1:tiop-vm1 /var/lib/tivisor/vm1/copy
 ## Processes that are left
 
 `tivisor-launch` refuses to start if a process of the user of the VMM exists, and shows its number. It could be the last VMM, and it could take over the new one while that starts. This is why every VM needs a user of its own. `tivisor-launch` tries again for one second before it refuses, so the end of the last VM is normally no problem.
+
+The same is true for the user of `tivisor-variables`. That process first completes what it writes, so `tivisor-launch` waits up to five seconds for its end.
 
 **A process in a container counts too, if it has the same number as user.** Programs in containers often use numbers such as 1000. So give each VM a number that nothing else on the host uses, also not in a container. If a user namespace gives other numbers to the container, those that the host shows matter.
 
@@ -185,11 +227,28 @@ Both arguments exist for `memory`, `tasks` and `cpu`, one at a time.
 
 ## Without root
 
-`tivisor-launch --same-user --share-network -- /usr/local/bin/tivisor run …` also works for an ordinary user, for example in a container. **It separates nothing:** the VMM has the same user and the same network as you. It only checks the limits, passes the devices and removes the environment.
+`tivisor-launch --same-user --share-network -- /usr/local/bin/tivisor run …` also works for an ordinary user, for example in a container. **It separates nothing:** the VMM has the same user and the same network as you. It only checks the limits, passes the devices and removes the environment. `--variables STORE` works without `--variables-user` then, and `tivisor-variables` has your user too: whoever takes over the VMM can change the store.
 
 ## If the session keyring stays
 
 The VMM normally gets a new, empty session keyring. A container can forbid that. If the usual ways to read keys are forbidden too, `tivisor-launch` warns and continues. This does not show that no other way exists. If whoever starts the VM has secrets in this keyring, start it from a session without them.
+
+## If the exit code is 3
+
+This is about an exit code 3 with the message `tivisor-launch: the VM has not started`. Without this message, the exit code is [that of `tivisor`](running.md), and the guest may have run.
+
+The guest has not run, and `tivisor-launch` has not changed the disks, the record or a saved VM. **But a process may be left,** because `tivisor-launch` could not find out that it has ended. The message has its number, except after a defect of `tivisor-launch`. Usually it waits for a disk that does not answer. The socket of the API can be left too.
+
+**The same is true, without a message, if a signal has ended `tivisor-launch` before `tivisor` runs,** for example Ctrl+C or SIGTERM: after a failure, `tivisor-launch` can wait up to 30 seconds for the end of `tivisor-variables`, and the signal ends this wait.
+
+**So do not simply start the VM again, and do not let anything do it automatically** (for systemd, no `Restart=`):
+
+1. Find out whether a process is left. With systemd, none is left when the control group of the service is gone, or when its file `cgroup.events` says `populated 0`. A service that has failed or a lock that is free does not show it.
+2. If one is left, wait for its end. If it does not end, find out what it waits for, such as a file system that does not answer. If that cannot be repaired, restart the host. Do not use the store, the disks or copies of them for another VM before that.
+3. If the socket is still there, [remove it](#the-socket-stays-after-the-vm).
+4. Start the VM again in the same way.
+
+After a defect, please report it with the messages.
 
 ## Exit codes
 
@@ -197,6 +256,6 @@ Until `tivisor` runs, these are from `tivisor-launch`. Later, they are [those of
 
 | Code | Meaning |
 |---|---|
-| 1 | Something has failed. The VM has not started, and none of its data have changed |
+| 1 | Something has failed. The VM has not started, none of its data have changed, and no process of `tivisor-launch` is left |
 | 2 | The same, because the arguments are wrong |
-| 3 | A defect of `tivisor-launch`. The VM has not started |
+| 3 | The VM has not started, but a process may be left, or this is a defect of `tivisor-launch`. [What to do](#if-the-exit-code-is-3) |

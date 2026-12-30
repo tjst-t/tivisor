@@ -1,6 +1,6 @@
-//! Whether a process of the user of the VMM is left (3.1.2).
+//! Whether a process of the user of the VMM, or of `tivisor-variables`, is left (3.1.2).
 //!
-//! It could trace the new VMM as soon as that is no longer root. Two different ways have to find none:
+//! It could trace the new one as soon as that is no longer root. Two different ways have to find none:
 //! `/proc` shows the numbers of the processes, but misses one that ends while its child begins, and a
 //! single thread with another user. A child can let the kernel count, which misses neither, but this has
 //! no numbers. Both only find what exists now, `/proc` in the own PID namespace and those inside of it,
@@ -12,11 +12,17 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use crate::users::Vmm;
-use crate::{check as check_call, child};
+use crate::users::{Identity, Program};
+use crate::{Failure, check as check_call, child};
 
-/// How long a process can be left, such as that of a VM that is just ending.
-const LIMIT: Duration = Duration::from_secs(1);
+/// How long a process can be left, such as that of a VM that is just ending. `tivisor-variables` ends a
+/// bit after its VMM, and first completes what it writes.
+fn limit(program: Program) -> Duration {
+    Duration::from_secs(match program {
+        Program::Vmm => 1,
+        Program::Variables => 5,
+    })
+}
 
 /// `/proc` can hide processes with `hidepid`. The kernel shows them to root nevertheless only with
 /// CAP_SYS_PTRACE, which this program does not ask for. So it never relies on that. `id` is the number of
@@ -134,39 +140,45 @@ fn check_protection() -> Result<(), String> {
     }
 }
 
-/// Refuses the start if a process of the user is left, or if the VMM cannot run the program. The error is
-/// a message for the user, and only has the numbers of the processes, because whoever controls them can
+/// Refuses the start if a process of the user is left, or if the user cannot run the file. The error is a
+/// message for the user, and only has the numbers of the processes, because whoever controls them can
 /// choose their names.
-pub(crate) fn check(vmm: &Vmm, program: &OsStr) -> Result<(), String> {
-    let Vmm::Separate { user, .. } = vmm else {
+pub(crate) fn check(program: Program, identity: &Identity, file: &OsStr) -> Result<(), Failure> {
+    let Identity::Separate { user, .. } = identity else {
         // There is always one: whoever has started this program.
-        return child::try_start(vmm, program).map(|_| ());
+        return child::try_start(program, identity, file).map(|_| ());
     };
     let uid = user.uid;
-    let who = format!("the user of the VMM ({uid})");
-    const ADVICE: &str = "They could take over the new VMM, and the last VM may still run. Every VM needs a \
-                          user of its own, and all of its processes have to end first. A process in a container \
-                          can have the same number as user too";
+    let who = format!("the user of {program} ({uid})");
+    let what = match program {
+        Program::Vmm => "the new VMM",
+        Program::Variables => "the new process with the UEFI variables",
+    };
+    let advice = format!(
+        "They could take over {what}, and the last VM may still run. Every VM needs users of its own, and all \
+         of its processes have to end first. A process in a container can have the same number as user too"
+    );
     check_protection()?;
     let start = Instant::now();
     loop {
         let found = find(uid).map_err(|reason| {
             format!("it is not known whether a process of {who} is left: {reason}")
         })?;
-        if found.is_empty() && child::try_start(vmm, program)? {
+        if found.is_empty() && child::try_start(program, identity, file)? {
             return Ok(());
         }
-        if start.elapsed() >= LIMIT {
+        if start.elapsed() >= limit(program) {
             if !found.is_empty() {
                 let found: Vec<_> = found.iter().map(u32::to_string).collect();
                 let found = found.join(", ");
-                return Err(format!("there are processes of {who}: {found}. {ADVICE}"));
+                return Err(format!("there are processes of {who}: {found}. {advice}").into());
             }
             return Err(format!(
-                "there are processes of {who}, but /proc does not show them. {ADVICE}. One that has \
+                "there are processes of {who}, but /proc does not show them. {advice}. One that has \
                  ended also counts until its parent has waited for it. This message also appears if the \
                  control group allows too few tasks"
-            ));
+            )
+            .into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }

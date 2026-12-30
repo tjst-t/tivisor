@@ -16,9 +16,26 @@ pub(crate) struct User {
     pub(crate) gid: u32,
 }
 
-/// What the VMM becomes.
+/// The two programs that this one starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Program {
+    Vmm,
+    Variables,
+}
+
+/// For messages.
+impl fmt::Display for Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Vmm => "the VMM",
+            Self::Variables => "tivisor-variables",
+        })
+    }
+}
+
+/// What a program becomes.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Vmm {
+pub(crate) enum Identity {
     /// Without root, this process cannot become somebody else.
     Same,
     Separate {
@@ -30,8 +47,21 @@ pub(crate) enum Vmm {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Users {
-    pub(crate) vmm: Vmm,
+    pub(crate) vmm: Identity,
+    /// Whoever keeps the UEFI variables, if the VM has any.
+    pub(crate) variables: Option<Identity>,
     pub(crate) operator: Option<User>,
+}
+
+impl Users {
+    /// Everybody has the user of this process.
+    fn same() -> Self {
+        Self {
+            vmm: Identity::Same,
+            variables: Some(Identity::Same),
+            operator: None,
+        }
+    }
 }
 
 /// The files with the names of this host. Only root can change them.
@@ -139,14 +169,11 @@ impl Names {
         let UserNames::Separate {
             vmm,
             vmm_group,
+            variables,
             operator,
         } = names
         else {
-            let users = Users {
-                vmm: Vmm::Same,
-                operator: None,
-            };
-            return Ok((users, None));
+            return Ok((Users::same(), None));
         };
         let user = self.user("--vmm-user", vmm)?;
         let groups = vmm_group.iter().map(|group| self.group(group));
@@ -155,12 +182,38 @@ impl Names {
         let operator = operator
             .map(|operator| self.user("--operator-user", operator))
             .transpose()?;
+        let variables = variables.as_deref();
+        let variables = variables
+            .map(|variables| self.user("--variables-user", variables))
+            .transpose()?;
+        if variables.is_some_and(|variables| variables.uid == user.uid) {
+            return Err(
+                "--vmm-user and --variables-user are the same user. Whoever takes the VMM over could \
+                 change the UEFI variables"
+                    .into(),
+            );
+        }
         let mut warning = None;
         if let Some(operator) = operator {
             if operator.uid == user.uid {
                 return Err(
                     "--vmm-user and --operator-user are the same user. Whoever takes the VMM over \
                      could use the commands of the operator"
+                        .into(),
+                );
+            }
+            if variables.is_some_and(|variables| variables.uid == operator.uid) {
+                return Err(
+                    "--variables-user and --operator-user are the same user. Give the UEFI variables a \
+                     user of their own"
+                        .into(),
+                );
+            }
+            // As for the VMM: it could connect to the socket.
+            if variables.is_some_and(|variables| variables.gid == operator.gid) {
+                return Err(
+                    "--variables-user and --operator-user have the same primary group. Give the operator \
+                     a group of its own"
                         .into(),
                 );
             }
@@ -181,8 +234,18 @@ impl Names {
                 ));
             }
         }
-        let vmm = Vmm::Separate { user, groups };
-        Ok((Users { vmm, operator }, warning))
+        let vmm = Identity::Separate { user, groups };
+        // Nothing else belongs to it, so it needs no other group.
+        let variables = variables.map(|user| Identity::Separate {
+            user,
+            groups: Vec::new(),
+        });
+        let users = Users {
+            vmm,
+            variables,
+            operator,
+        };
+        Ok((users, warning))
     }
 }
 
@@ -228,11 +291,7 @@ pub(crate) fn find(names: &UserNames, share_network: bool) -> Result<Users, Stri
                 "the VMM has the same user as whoever has started it (--same-user). Whoever takes it \
                  over can do everything that this user can do, unless its other restrictions stop that",
             );
-            let users = Users {
-                vmm: Vmm::Same,
-                operator: None,
-            };
-            (users, None)
+            (Users::same(), None)
         }
         UserNames::Separate { .. } => Names::of_host()?.find(names)?,
     };
