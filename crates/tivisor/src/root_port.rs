@@ -98,7 +98,7 @@ impl RootPort {
         space.note_change_of_presence();
     }
 
-    fn space(&self) -> MutexGuard<'_, ConfigSpace> {
+    pub(crate) fn space(&self) -> MutexGuard<'_, ConfigSpace> {
         lock(&self.space)
     }
 

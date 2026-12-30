@@ -895,8 +895,11 @@ impl Device for ConfigPorts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+    use std::time::Duration;
+
     use crate::bus::{Bus, DeviceBus};
-    use crate::config_space::{Bar, BarKind};
+    use crate::config_space::{Bar, BarKind, ExpressKind};
 
     const SLOT: u8 = 3;
     const DATA_PORT: u16 = 0xcfc;
@@ -911,6 +914,55 @@ mod tests {
         space.set(0x40, std::array::from_fn::<u8, 0xc0, _>(|i| i as u8 + 0x40));
         space.make_writable(0x40, [0xff; 0xc0]);
         space
+    }
+
+    /// The guest finds a device behind a port for hotplug as long as the port says that there is one.
+    #[test]
+    fn a_device_is_there_while_the_port_says_so() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        const LINK_ACTIVE: u8 = 1 << 5;
+        let mut space = test_function();
+        space.make_express(ExpressKind::Endpoint);
+        let function: Arc<dyn PciFunction> = Arc::new(Mutex::new(space));
+        let mut root = PciRoot::new();
+        root.add_hotplug_port(SLOT, vec![Arc::clone(&function)])
+            .unwrap();
+        let root = &root;
+        let slot = root.list().slots()[usize::from(SLOT)].clone();
+        let port = slot.unwrap().port.unwrap().port;
+        let wait_until = |condition: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !condition() {
+                assert!(start.elapsed() < TIMEOUT);
+                thread::yield_now();
+            }
+        };
+        let place = PciSlot::behind_port(SLOT, 0);
+        let is_there = |list: &List| list.functions().any(|(slot, _)| slot == place);
+        let replace = |functions: Vec<Function>| {
+            root.replace_behind_port(SLOT, functions).unwrap();
+        };
+        thread::scope(|scope| {
+            // The device cannot leave the list yet, but the port says already that it is gone.
+            let list = root.list.read().unwrap();
+            let end = scope.spawn(|| replace(Vec::new()));
+            wait_until(&|| {
+                let mut data = [0];
+                port.config_read(0x40 + 0x13, &mut data);
+                data[0] & LINK_ACTIVE == 0
+            });
+            assert!(is_there(&list));
+            drop(list);
+            end.join().unwrap();
+            assert!(!is_there(&root.list()));
+
+            // The registers of the port cannot change yet, but the device is there already.
+            let registers = port.space();
+            let end = scope.spawn(|| replace(vec![Function::new(function)]));
+            wait_until(&|| is_there(&root.list()));
+            drop(registers);
+            end.join().unwrap();
+        });
     }
 
     struct Machine {
