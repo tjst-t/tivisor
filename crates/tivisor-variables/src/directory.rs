@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tivisor_common::generation::GenerationNumber;
@@ -152,6 +152,11 @@ pub struct Directory {
     user: libc::uid_t,
 }
 
+/// What a message says about a wrong owner or wrong permissions. It names no commands: as root, `chmod`
+/// and `chown` follow links that the owner of the store can have put there. The steps avoid that.
+pub(crate) const ACCESS_STEPS: &str = "\"If the owner or the permissions of the store are wrong\" in \
+                                       docs/uefi-variables.md has the steps";
+
 /// Why a directory cannot be a store.
 #[derive(Debug)]
 pub enum DirectoryError {
@@ -161,8 +166,6 @@ pub enum DirectoryError {
     Parent(io::Error),
     /// Other people have access to it, or it belongs to one of them.
     Access {
-        /// The directory.
-        path: PathBuf,
         /// The user of this process.
         user: u32,
         /// To whom it belongs.
@@ -186,38 +189,16 @@ impl fmt::Display for DirectoryError {
                 f,
                 "cannot write the name of the directory for the UEFI variables to the disk: {e}"
             ),
-            Self::Access {
-                path,
-                user,
-                owner,
-                mode,
-            } => write!(
+            Self::Access { user, owner, mode } => write!(
                 f,
                 "only user {user} may have access to the directory with the UEFI variables, but it \
-                 belongs to user {owner} and has the permissions {mode:03o}. If nobody else can \
-                 have changed the files in it, use: chown {user} {path}; chmod 700 {path}",
-                path = Quoted(path),
+                 belongs to user {owner} and has the permissions {mode:03o}. {ACCESS_STEPS}"
             ),
         }
     }
 }
 
 impl std::error::Error for DirectoryError {}
-
-/// A path for a shell, without control characters for the terminal.
-struct Quoted<'a>(&'a Path);
-
-impl fmt::Display for Quoted<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = self.0.to_string_lossy();
-        let is_simple = |c: char| c.is_ascii_alphanumeric() || "/._-+@".contains(c);
-        match text.starts_with('/') && text.chars().all(is_simple) {
-            true => write!(f, "{text}"),
-            // Nobody should copy a name that was changed for the message.
-            false => write!(f, "DIRECTORY"),
-        }
-    }
-}
 
 impl Directory {
     /// Opens a directory that exists, and checks who has access to it.
@@ -282,7 +263,6 @@ impl Directory {
             let mode = metadata.mode() & 0o7777;
             match metadata.uid() != user || mode & 0o077 != 0 {
                 true => Err(DirectoryError::Access {
-                    path: path.into(),
                     user,
                     owner: metadata.uid(),
                     mode,

@@ -14,7 +14,7 @@ use tivisor_common::seccomp::Allowed;
 
 use super::vm::{Host, Record, Truth, Use, run};
 use super::*;
-use crate::directory::Files;
+use crate::directory::{ACCESS_STEPS, Files};
 
 /// Is removed with everything in it. Nobody else has access.
 pub(crate) struct TestDirectory(pub(crate) PathBuf);
@@ -132,6 +132,15 @@ fn a_store_is_created_used_and_opened_again() {
     assert!(![store, StoreId::from_bytes([0; 16])].contains(&opened.store().unwrap()));
 }
 
+/// As root, the commands could change a file outside of the store. The steps tell when they are safe.
+fn assert_no_commands(text: &str) {
+    assert!(text.ends_with(ACCESS_STEPS), "{text}");
+    assert!(!text.contains("chmod") && !text.contains("chown"), "{text}");
+    let title = ACCESS_STEPS.split('"').nth(1).unwrap();
+    let page = include_str!("../../../../docs/uefi-variables.md");
+    assert!(page.contains(&format!("\n## {title}\n")), "{title}");
+}
+
 #[test]
 fn only_the_owner_may_have_access_to_the_directory() {
     let test = TestDirectory::new();
@@ -140,14 +149,7 @@ fn only_the_owner_may_have_access_to_the_directory() {
         let error = Directory::open(&test.0).unwrap_err();
         let shown = matches!(&error, DirectoryError::Access { mode: found, .. } if *found == mode);
         assert!(shown, "{error:?}");
-        // The commands that it shows are the solution.
-        let text = error.to_string();
-        let (_, command) = text.split_once("; ").unwrap();
-        assert_eq!(command, format!("chmod 700 {}", test.0.display()));
-        // SAFETY: the call has no operands.
-        let user = unsafe { libc::geteuid() };
-        let command = format!("use: chown {user} {}; ", test.0.display());
-        assert!(text.contains(&command), "{text}");
+        assert_no_commands(&error.to_string());
     }
     for mode in [0o700, 0o500] {
         test.set_mode(".", mode);
@@ -155,14 +157,6 @@ fn only_the_owner_may_have_access_to_the_directory() {
     }
     test.set_mode(".", 0o700);
 
-    // Nobody can use a changed name in a command.
-    for name in ["a b", "a;b", "a\nb"] {
-        let path = test.0.join(name);
-        fs::create_dir(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let text = Directory::open(&path).unwrap_err().to_string();
-        assert!(text.ends_with("; chmod 700 DIRECTORY"), "{text}");
-    }
     let is_io = |path: &Path| matches!(Directory::open(path), Err(DirectoryError::Io(_)));
     assert!(is_io(&test.0.join("missing")));
     test.write("file", b"");
@@ -185,7 +179,7 @@ fn a_file_that_others_can_change_is_refused() {
         test.set_mode(ONE, mode);
         let error = test.locked().open(recorded(&one)).unwrap_err();
         assert!(matches!(error, OpenError::Access(_)), "{error:?}");
-        assert!(error.to_string().ends_with(&format!("chmod 600 {ONE}")));
+        assert_no_commands(&error.to_string());
     }
     // Reading is prevented by the directory. A second name does not let anybody else write.
     test.set_mode(ONE, 0o644);

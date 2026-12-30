@@ -29,7 +29,7 @@ use tivisor_common::generation::{Generation, GenerationNumber, StoreId};
 pub use crate::directory::{Directory, DirectoryError, Kind, Name};
 
 use crate::content::{About, Content, FormatError, Problem, Stored};
-use crate::directory::{Files, LoadError, Parsed, printable};
+use crate::directory::{ACCESS_STEPS, Files, LoadError, Parsed, printable};
 
 /// The most generations that are shown because the record does not name them. The VMM accepts as many.
 pub const MAX_UNUSED: usize = 16;
@@ -199,8 +199,7 @@ impl fmt::Display for OpenError {
             Self::Access(name) => write!(
                 f,
                 "{name} has to belong to the user of this process, and nobody else may be able to \
-                 change it. If nobody else can have changed it, give it to that user (chown), and \
-                 use: chmod 600 {name}"
+                 change it. {ACCESS_STEPS}"
             ),
             Self::Version(name, found) => write!(
                 f,

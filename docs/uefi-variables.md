@@ -77,6 +77,81 @@ tivisor ownership set-variables record --revision REVISION --to GENERATION-FROM-
 
 Then start the VM with `tivisor run` and `--ownership-claim continues`.
 
+## If the owner or the permissions of the store are wrong
+
+`tivisor-variables` only uses a store that nobody else can change: the directory belongs to the user of `tivisor-variables`, with the permissions `0700`, and each file in it belongs to this user too, and nobody else may write to it. It refuses any other store, and changes nothing. The usual reason is that root has copied the store back from a backup.
+
+**If the store is your own,** you do not need the steps below. The directory and all files in it have to belong to you, no VM may use it, and you have to know that nobody else has changed anything in it. Then correct the permissions, as yourself and **not as root**:
+
+```sh
+chmod 700 store
+chmod 600 store/*
+```
+
+**All other commands in this section are for root,** so use for example `sudo -i` first. In them, the store is `/var/lib/tivisor/vm1/variables`, and its user and group are both `tivars-vm1`. If the main group of the user has another name, which `id -gn tivars-vm1` prints, use that one.
+
+**They are only for a store in a directory that belongs to root:** in the whole path above the store, nobody but root may be able to write. Otherwise somebody could replace a directory while the commands run, and they would read or change other files of the host. If your store is somewhere else, for example in a home directory, do not use the commands there. Create such a directory, for example with `install -d -m 0711 /var/lib/tivisor /var/lib/tivisor/vm1`, and copy the store from the backup into it instead. Then use the steps, and start the VM with the new path.
+
+If `tivisor-variables create` has refused a new, empty directory, this is enough, and then `create` again:
+
+```sh
+install -d -m 0700 -o tivars-vm1 -g tivars-vm1 /var/lib/tivisor/vm1/variables
+```
+
+For a store with files in it:
+
+1. **Make sure that nothing uses the store.** The VM has ended ([how to check it with systemd](systemd.md#if-a-process-is-left)), nothing starts it by itself, and `pgrep -l -u tivars-vm1` prints nothing.
+
+2. **Find out whether somebody else can have changed the store.** `ls -lan /var/lib/tivisor/vm1/variables` shows the owners and the permissions.
+
+    - Somebody else can have changed it if another user than root and `tivars-vm1` can write to the directory or to a file, or owns one of them. If you are not certain that this user has changed nothing, for example because it is your own account, do not use this store. It could have other keys, and TiVisor cannot notice that. Go to [If TiVisor refuses to start a VM](#if-tivisor-refuses-to-start-a-vm), and treat this store as lost.
+    - Except for `.` and `..`, each line has to begin with `-`, for a normal file, and the number after the permissions has to be 1. TiVisor puts no directories and no links into a store, so if there are any, treat it as lost too. A larger number means that the file has another name somewhere, and the copy in step 4 could give the user a file that is not its own. Only go on if you know that you have made all these names yourself, for example with `cp -al` for a backup, and use step 4 then, not step 3.
+
+3. **If the directory and all files in it belong to the right user,** and only the permissions are wrong, let this user correct them:
+
+    ```sh
+    setpriv --reuid tivars-vm1 --regid tivars-vm1 --clear-groups \
+        sh -c 'chmod 0700 /var/lib/tivisor/vm1/variables && chmod 0600 /var/lib/tivisor/vm1/variables/*'
+    ```
+
+    **Never use this `chmod` as root.** This user can have put a link into the directory, and `chmod` would change the file to which it leads.
+
+4. **Otherwise, make a new copy,** and give it to the user only when it is complete. First make sure that `/var/lib/tivisor/vm1` contains no `variables.new` and no `variables.old`: give a `variables.old` from before another name.
+
+    ```sh
+    (
+        set -e
+        umask 077
+        cd /var/lib/tivisor/vm1
+        chown -h root:root variables
+        chmod 0700 variables
+        mkdir variables.new
+        cp -RPT --no-preserve=mode variables variables.new
+        chown -h tivars-vm1:tivars-vm1 variables.new/*
+        chown -h tivars-vm1:tivars-vm1 variables.new
+        sync
+        mv -T variables variables.old
+        mv -T variables.new variables
+        sync
+        echo "the store is ready"
+    )
+    ```
+
+    **Keep the order.** First, root takes the old directory, so that nobody can replace a file in it while it is copied. The user gets the new directory last. After that, do not use `chmod`, `chown` or `cp` in it as root any more.
+
+    **Only go on if it has printed `the store is ready`.** Otherwise, correct the reason of the error first. What to do next depends on the names in `/var/lib/tivisor/vm1`:
+
+    | `variables` | `variables.new` | `variables.old` | What to do |
+    |---|---|---|---|
+    | yes | no | no | Nothing was copied. Use the commands of this step again |
+    | yes | yes | no | The copy is perhaps not complete. Remove it with `rm -r /var/lib/tivisor/vm1/variables.new`, and use the commands of this step again |
+    | no | yes | yes | The copy is complete. Use `mv -T /var/lib/tivisor/vm1/variables.new /var/lib/tivisor/vm1/variables`, and then `sync` |
+    | yes | no | yes | Everything is in its place. Only use `sync` |
+
+    In all other cases, a name is from before these commands: do not remove anything until you know what it is. **When you use the commands again, begin with this step, and not with step 3:** `variables` can belong to root now, which is right.
+
+5. Start the VM in the usual way. This has not changed any variable, so the claims for the ownership record are the same as before. **If the store comes from a backup, first make sure that it is the newest one** ([how to find out](#2-find-out-which-ones-belong-together)): TiVisor refuses an older one only if the record is newer. When the VM runs, never use `variables.old` again, because the VM changes only the new one. When you have checked the VM, you can remove it with `rm -r /var/lib/tivisor/vm1/variables.old`.
+
 ## If TiVisor refuses to start a VM
 
 A VM that keeps its UEFI variables consists of four things that have to fit to each other:

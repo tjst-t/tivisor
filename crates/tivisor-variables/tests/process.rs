@@ -860,7 +860,7 @@ fn only_new_and_private_directories_get_a_store() {
     refuse(&place.0.join("a\u{1b}[2Jb"), "No such file");
     let open = place.private("open");
     fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
-    refuse(&open, "chmod 700");
+    refuse(&open, "docs/uefi-variables.md has the steps");
     // Without the name, nobody can use it.
     let output = program()
         .arg("create")
