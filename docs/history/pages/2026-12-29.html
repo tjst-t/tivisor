@@ -23,7 +23,7 @@
       <div class="dayhead-date">12/29<small>2026 年・火曜日</small></div>
       <div>
         <h1>UEFI 変数を保存する VM が、試験段階で動いた</h1>
-        <div class="counts">main へのコミット 53、追加された機能 8、修正されたバグ 6</div>
+        <div class="counts">main へのコミット 54、追加された機能 8、修正されたバグ 7</div>
       </div>
     </div>
     <p class="lede">再起動しても UEFI 変数が残る VM を、試験段階として起動できるようになった。変数は VMM とは別のプロセスが検査して保存し、このプロセスが故障したら VM を止める。virtio の装置は 1 台ごとに別のスレッドで処理するようになり、忙しい装置がほかを待たせなくなった。実行権の記録を書けないときの案内など、終わり際の誤りも直した。</p>
@@ -44,6 +44,7 @@
         <li><a href="#b-order">終わりの記録より早い通知</a></li>
         <li><a href="#b-panic">装置用スレッドの異常</a></li>
         <li><a href="#b-last">最後の応答の取りこぼし</a></li>
+        <li><a href="#b-close">ファイルを閉じる間の応答</a></li>
         <li><a href="#b-minor">そのほかの修正</a></li>
         <li><a href="#b-tests">テストの見逃しと誤った失敗</a></li>
       </ul></div>
@@ -411,6 +412,39 @@
     </figure>
   </article>
 
+  <article class="entry bug c-api" id="b-close">
+    <h3>クライアントのファイルを閉じる間、管理 API が応答しない</h3>
+    <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">79c143c</span></span><span>Backlog #179</span><span><code>crates/tivisor/src/api/stream.rs</code></span><span>VMM のソケット 4 章</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>あるクライアントが、閉じるのに時間のかかるファイルの記述子を送ると、その間、ほかの接続に応答できないことがあった。</dd>
+      <dt>原因</dt><dd>受け取った記述子は、専用のスレッド <code>api-close</code> で閉じていた。しかし、受け取る前の記述子が残った接続を閉じたときと、記述子が多すぎたときは、カーネルがスレッド <code>api</code> の中でファイルを閉じていた。</dd>
+      <dt>修正</dt><dd>読む前に、<code>MSG_PEEK</code> で記述子の有無を調べる。4 個までなら受け取り、5 個以上なら読まずに接続を閉じる。記述子が残った接続は、<code>api-close</code> で閉じる。</dd>
+      <dt>上限</dt><dd>閉じ終えていない記述子と接続は、合わせて 64 個までとする。空きがなければ、記述子の付いた要求と新しい接続だけが待つ。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="修正前。api スレッドがファイルを閉じ、ほかの接続が待つ">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="api"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75.0" y="67.0" text-anchor="middle" class="t-b">接続を閉じる</text><text x="75.0" y="84.0" text-anchor="middle" class="t-s">記述子が残る</text></g>
+        <path class="ln-bug" d="M140,70 H196" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="200" y="44" width="150" height="52" rx="4"/><text x="275.0" y="67.0" text-anchor="middle" class="t-b">api が閉じる</text><text x="275.0" y="84.0" text-anchor="middle" class="t-s">終わるまで待つ</text></g>
+        <text x="200" y="122" text-anchor="start" class="t-s">ほかの接続に</text>
+        <text x="200" y="140" text-anchor="start" class="t-s">応答できない</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="修正後。先に調べ、記述子が残った接続は api-close が閉じる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="api"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75.0" y="67.0" text-anchor="middle" class="t-b">先に調べる</text><text x="75.0" y="84.0" text-anchor="middle" class="t-s">MSG_PEEK</text></g>
+        <path class="ln" d="M140,70 H196" marker-end="url(#ah)"/>
+        <g class="api"><rect class="tint" x="200" y="44" width="150" height="52" rx="4"/><text x="275.0" y="67.0" text-anchor="middle" class="t-b">api-close が閉じる</text><text x="275.0" y="84.0" text-anchor="middle" class="t-s">時間がかかってもよい</text></g>
+        <text x="200" y="122" text-anchor="start" class="t-s">api は、ほかの接続に</text>
+        <text x="200" y="140" text-anchor="start" class="t-s">応答を続ける</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
   <article class="entry bug c-base" id="b-minor">
     <h3>そのほかの修正</h3>
     <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">2221473</span>、<span class="hash">6b0c6ed</span>、<span class="hash">f67a57e</span>、<span class="hash">0470742</span>、<span class="hash">026892d</span>、<span class="hash">6980abe</span></span><span>Backlog #350、#363、#368、#344、#331</span></p>
@@ -437,7 +471,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>53 件の一覧（時刻は日本時間）</summary>
+    <summary>54 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">d2f069f</span><span class="time">00:01</span><span>開発の履歴を 12/28 の変更に合わせて更新（#20）</span></li>
       <li><span class="hash">71854a8</span><span class="time">00:38</span><span>スレッドの一覧をすべて固定の値と比べる（#335）</span></li>
@@ -492,6 +526,7 @@
       <li><span class="hash">593cad3</span><span class="time">21:16</span><span>像がリンクのときも種類を調べ、待つ間も知らせを出す（#344）</span></li>
       <li><span class="hash">6980abe</span><span class="time">21:46</span><span>装置用スレッドの誤りを、その装置だけの故障にする（#331）</span></li>
       <li><span class="hash">f34398a</span><span class="time">22:27</span><span>保存データを復元せずに確かめるコマンド（#371）</span></li>
+      <li><span class="hash">79c143c</span><span class="time">23:14</span><span>クライアントのファイルを、応答するスレッドで閉じない（#179）</span></li>
     </ol>
   </details>
 

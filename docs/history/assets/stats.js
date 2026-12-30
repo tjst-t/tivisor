@@ -1,45 +1,44 @@
 // collect.py stats が書き出す。手で編集しない
 window.HISTORY_STATS = {
- "generatedAt": "2026-12-30 00:00",
- "head": "075b6247",
+ "generatedAt": "2026-12-31 00:01",
+ "head": "dddbe1d6",
  "firstDay": "2026-12-24",
- "lastDay": "2026-12-29",
- "commits": 476,
- "activeDays": 6,
+ "lastDay": "2026-12-30",
+ "commits": 519,
+ "activeDays": 7,
  "tags": {
   "ci": {
-   "count": 41,
-   "last": "ci-pass-20261229-f017e079"
+   "count": 44,
+   "last": "ci-pass-20261230-4b8ab144"
   }
  },
  "now": {
-  "rust": 120301,
-  "rustTest": 111735,
-  "doc": 13699,
-  "lines": 245735,
-  "files": 479,
-  "modules": 306,
-  "tests": 2765
+  "rust": 123035,
+  "rustTest": 118668,
+  "doc": 15444,
+  "lines": 257147,
+  "files": 507,
+  "modules": 313,
+  "tests": 2867
  },
  "backlog": {
   "story": {
-   "in-progress": 3,
-   "backlog": 6,
-   "done": 2,
+   "done": 4,
+   "backlog": 7,
+   "in-progress": 1,
    "ready": 2
   },
   "task": {
-   "done": 148,
+   "done": 159,
    "dropped": 2,
-   "in-progress": 3,
-   "backlog": 14,
-   "ready": 20
+   "backlog": 26,
+   "ready": 19,
+   "in-progress": 2
   },
   "bug": {
-   "done": 167,
-   "backlog": 2,
-   "ready": 1,
-   "in-progress": 1
+   "done": 174,
+   "backlog": 3,
+   "in-progress": 4
   }
  },
  "series": [
@@ -97,29 +96,42 @@ window.HISTORY_STATS = {
   },
   {
    "date": "2026-12-28",
-   "commits": 70,
-   "cumCommits": 423,
+   "commits": 71,
+   "cumCommits": 424,
    "backlogDone": 288,
    "bugsFixed": 20,
-   "rust": 103589,
-   "rustTest": 94349,
-   "doc": 12913,
-   "lines": 210851,
-   "files": 401,
-   "modules": 239
+   "rust": 121953,
+   "rustTest": 115781,
+   "doc": 15320,
+   "lines": 253054,
+   "files": 497,
+   "modules": 311
   },
   {
    "date": "2026-12-29",
-   "commits": 53,
-   "cumCommits": 476,
+   "commits": 54,
+   "cumCommits": 478,
    "backlogDone": 317,
    "bugsFixed": 15,
-   "rust": 120301,
-   "rustTest": 111735,
-   "doc": 13699,
-   "lines": 245735,
-   "files": 479,
-   "modules": 306
+   "rust": 120823,
+   "rustTest": 112402,
+   "doc": 13722,
+   "lines": 246947,
+   "files": 481,
+   "modules": 308
+  },
+  {
+   "date": "2026-12-30",
+   "commits": 41,
+   "cumCommits": 519,
+   "backlogDone": 337,
+   "bugsFixed": 7,
+   "rust": 123035,
+   "rustTest": 118668,
+   "doc": 15444,
+   "lines": 257147,
+   "files": 507,
+   "modules": 313
   }
  ]
 };

@@ -23,7 +23,7 @@
       <div class="dayhead-date">12/28<small>2026 年・月曜日</small></div>
       <div>
         <h1>ディスクの容量不足で VM を止めて待ち、公開の準備を進めた</h1>
-        <div class="counts">main へのコミット 70、追加された機能 11、修正されたバグ 8、設計の決定 4</div>
+        <div class="counts">main へのコミット 71、追加された機能 11、修正されたバグ 8、設計の決定 4</div>
       </div>
     </div>
     <p class="lede">ホストの空き容量がなくなったとき、ゲストにエラーを見せずに VM を止め、直してから続けられるようになった。ディスクごとの設定、開いた記述子での起動、systemd 用の操作のスクリプトも加わった。保存と復元では、案内の誤りを多く直した。最初のリリースのための文書とビルドのスクリプトを用意し、装置の直接割り当てと UEFI 変数の設計案を書き、その準備としてルートポートと共通のクレートを作った。</p>
@@ -273,11 +273,12 @@
 
   <article class="entry c-base" id="f-release">
     <h3>最初のリリースのための文書とファイルを用意する</h3>
-    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">d6dbcf4</span>、<span class="hash">eb9a00c</span></span><span>Backlog #295、#301、#311</span><span><code>docs/releasing.md</code>、<code>docs/testing.md</code></span></p>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">d6dbcf4</span>、<span class="hash">eb9a00c</span>、<span class="hash">850dd66</span></span><span>Backlog #295、#301、#311</span><span><code>docs/releasing.md</code>、<code>docs/testing.md</code></span></p>
     <dl class="why">
       <dt>課題</dt><dd>README だけでは、必要なカーネル、パッケージの入れ方、<code>/dev/kvm</code> の権限、復元の手順が分からず、初めて使う人が途中で止まった。</dd>
       <dt>文書</dt><dd>README は、できることとできないこと、必要なホスト、入手方法、文書の一覧だけにした。詳しい説明は <code>docs/</code> の各ページに移し、<code>CHANGELOG.md</code> を加えた。</dd>
       <dt>リリースのファイル</dt><dd><code>scripts/build-release.sh</code> が、実行ファイル、文書、ライセンスのアーカイブと <code>SHA256SUMS</code> を作る。何も公開しない。知らないライセンスの依存があれば失敗する。リリースは、この日の時点でまだない。</dd>
+      <dt>脆弱性の報告</dt><dd>報告の方法と守る対象を <code>SECURITY.md</code> に書いた。main に入れたのは、GitHub で非公開の報告を受けられるようにした後の <a data-day="2026-12-30">12/30</a> である。</dd>
       <dt>Ubuntu で試す</dt><dd><code>scripts/try-ubuntu.sh</code> に <code>save</code> と <code>restore</code> を加えた。保存データは 1 回だけ使い、使えるかもしれない保存データがある間は <code>start</code> を断る。</dd>
       <dt>コマンド</dt><dd><code>tivisor --version</code> を加えた。<code>/dev/kvm</code> を開けないときは、直し方を表示する。</dd>
       <dt>確認</dt><dd>Debian 13 の使い捨ての VM で、前提を知らない AI が、文書だけを読んで Ubuntu の起動、保存、復元、終了まで行えた。AMD の CPU と、glibc 2.39 より古い環境では確かめていない。</dd>
@@ -616,7 +617,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>70 件の一覧（時刻は日本時間）</summary>
+    <summary>71 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">9d6dcf3</span><span class="time">00:04</span><span>開発の履歴を 12/27 の変更に合わせて更新（#20）</span></li>
       <li><span class="hash">f62a97e</span><span class="time">00:21</span><span>起動に失敗したときの、保存データについての誤った警告を修正（#287）</span></li>
@@ -650,6 +651,7 @@
       <li><span class="hash">11f7948</span><span class="time">12:02</span><span>再試行の途中で終わったことを警告し、API にも知らせる（#305）</span></li>
       <li><span class="hash">f18946b</span><span class="time">12:26</span><span>入れ替えられた要求を結果として数える（#309）</span></li>
       <li><span class="hash">239781c</span><span class="time">12:32</span><span>動かずに終わったときの警告を、ディスクを戻していない場合にも正しくする（#308）</span></li>
+      <li><span class="hash">850dd66</span><span class="time">13:09</span><span>欠陥の報告方法と、守る対象の範囲を <code>SECURITY.md</code> に書く（#295）</span></li>
       <li><span class="hash">e26024f</span><span class="time">13:11</span><span>コンテナの設定の組み合わせについての説明を修正（#307）</span></li>
       <li><span class="hash">a0cfc73</span><span class="time">13:20</span><span>シグナルを送れない環境では、VM を作る前に断る（#307）</span></li>
       <li><span class="hash">3160db9</span><span class="time">13:20</span><span>時計を進める上限のテストから、待ち時間をなくす（#304）</span></li>

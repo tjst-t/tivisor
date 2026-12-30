@@ -68,7 +68,7 @@
       <h1>いまの全体像</h1>
       <div class="asof">データの時点 <span data-stat="generatedAt">—</span><br>main の <span class="hash" data-stat="head">—</span></div>
     </div>
-    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルからの直接起動か、UEFI のファームウェアからディスクの Linux を起動できる。virtio のディスクとネットワークを使え、動いている VM は、管理 API とシリアルコンソールで操作できる。VM をファイルに保存し、後で続きを動かすこともできる。UEFI 変数を保存する VM は、試験段階である。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルからの直接起動か、UEFI のファームウェアからディスクの Linux を起動できる。virtio のディスクとネットワークを使え、動いている VM は、管理 API とシリアルコンソールで操作できる。VM をファイルに保存し、後で続きを動かすこともできる。UEFI 変数を保存する VM は、試験段階である。最初のバージョン v0.1.0 は <a data-day="2026-12-30">2026-12-30</a> に公開した。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
   </header>
 
   <figure class="hero">
@@ -172,6 +172,7 @@
       <li><code>tivisor restore</code> がファイルとディスクを開き、プロセス全体に制限をかけてから、状態を検査して VM を作る。</li>
       <li>ディスクの一部を保存したときの値と比べ、時計を決め、装置、vCPU の順に動かす。</li>
       <li>実行権の記録を使うときは、動かす直前に「使用中」、終わった後に「停止」と書く。</li>
+      <li>UEFI 変数を保存する VM では、復元のときに変数も <code>tivisor-variables</code> に渡し、使い始めたと確かめてから装置を動かす。</li>
     </ol>
 
     <h3>装置の構成の変更<small>S-E4、D-5、D-27、D-28</small></h3>
@@ -193,9 +194,9 @@
     <ol>
       <li>ゲストの電源断、リセット、トリプルフォールト、管理側の要求のどれかで、すべての vCPU を終わらせる。</li>
       <li>リセットなら、前の VM の I/O と参照がなくなるまで待ち、同じ手順で新しい VM を作る。電源断なら、<code>tivisor run</code> は終了コード 0 で終わる。</li>
-      <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、最大 30 秒待つ。一時停止中なら、頼まずに終わる。</li>
+      <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、<code>--shutdown-timeout</code> の時間（既定は 30 秒）まで待つ。一時停止中なら、頼まずに終わる。</li>
     </ol>
-    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a> のページにある。</p>
+    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a> のページにある。</p>
   </div>
 
   <h2>コンポーネント</h2>
@@ -245,7 +246,7 @@
       <tr class="c-save"><td><i></i>saved_files.rs</td><td>保存データのファイル名と、作り方、開き方</td></tr>
       <tr class="c-save"><td><i></i>saved_command.rs、ownership_command.rs</td><td>保存データの ID の表示と、実行権の記録の作成と表示</td></tr>
       <tr class="c-save"><td><i></i>blockers.rs</td><td>保存できない理由</td></tr>
-      <tr class="c-save"><td><i></i>saved/</td><td>状態のファイルと RAM のファイル</td></tr>
+      <tr class="c-save"><td><i></i>saved/</td><td>状態のファイルと RAM のファイル、保存したバージョン</td></tr>
       <tr class="c-save"><td><i></i>ownership/、run/ownership.rs</td><td>実行権の記録と、起動してよいかの判定</td></tr>
       <tr class="c-fw"><td><i></i>firmware.rs</td><td>UEFI のファームウェアからの起動の準備</td></tr>
       <tr class="c-fw"><td><i></i>fw_cfg.rs、table_loader.rs</td><td>ファームウェアに渡す構成と、表を置く命令</td></tr>
