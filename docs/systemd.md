@@ -110,9 +110,10 @@ sudo systemctl stop tivisor@vm1 tivisor-restore@vm1
 
 This names both services, because a [restored](#save-and-restore) VM runs in the second one. It presses the power button of the guest. If the guest has not turned its power off after 30 seconds, TiVisor ends the VM, and the guest loses what it has not flushed to its disks. The same happens when the host shuts down.
 
-- `TimeoutStopSec=90` is longer than the 74 seconds that TiVisor needs [at most](running.md#time-until-the-end). Do not make it shorter: systemd would then kill the process, perhaps while it writes to a disk.
-- For a guest that needs more than 30 seconds, press the button first and wait: `sudo tivisor-vm power-button vm1`. The service ends when the guest is off.
 - **Wait until the guest has started before you stop the VM or the host.** Until then, the guest may not react to the button. Without a network interface, the start can take longer than you expect, because many guests wait for a network: about 130 seconds in a test with the cloud image of Debian 13.
+- **For a guest that needs more than 30 seconds,** add for example `--shutdown-timeout 180` to `TIVISOR_BOTH` in `vm.conf`, and run `sudo systemctl daemon-reload`. This applies from the next start of the VM. If the VM already runs, press the button first and wait: `sudo tivisor-vm power-button vm1`. The service ends when the guest is off.
+- **`TimeoutStopSec=` must be at least 60 seconds longer than the time for the guest.** The 240 seconds of the services are enough for up to 180. For more, add a line such as `TimeoutStopSec=660` to the `[Service]` section of `vm.conf`. If it is too short, systemd kills the process, perhaps while it writes to a disk. The guest then loses what it has not flushed, and an [ownership record](#ownership-record) still says that the VM runs.
+- **If the storage of the host does not answer, a stop can take several times `TimeoutStopSec=`,** up to about 20 minutes with 240 seconds, because not even systemd can end the process then. A process can then still use the disks after the stop: see [below](#if-a-process-is-left). A shutdown of the host waits for this too. If that is too long for you, you can make `TimeoutStopSec=` shorter in `vm.conf`, within the rule above.
 - A VM that ends because of a signal (exit codes 130 and 143) is not a failure of the service. All other exit codes except for 0 are, and `systemctl is-failed tivisor@vm1` tells it.
 - **The VM never starts again by itself,** except with the host if it is enabled. A restart by the guest stays in the same process. If you change `Restart=` in `tivisor@.service`, a guest that turns its power off must stay off, so do not use `Restart=always`.
 
@@ -326,7 +327,7 @@ In `vm.conf`, remove the `#` before `Environment="TIVISOR_OWNERSHIP=` and `ReadW
 - Do not change the path of the record, because `start-from-disk` always uses this one. If the host gets another machine ID, both services refuse the VM. If it is saved, [read this first](#if-the-record-refuses-a-saved-vm). Otherwise, [make a new record](#a-new-record).
 - **If `/var/lib/tivisor/vm1/ownership/record` is missing later, do not create it again at once.** Check first whether a file system is not mounted, or whether the VM has moved to another host and still runs there. A new record cannot notice that, and two VMs with the same disks destroy them. The conditions are in [a new record](#a-new-record).
 - **Do not use the commands and arguments that `tivisor` itself suggests in the output or the journal,** such as `--ownership-claim rolled-back` or a record in another directory. They are for a VM without these services.
-- The end of a VM can take 5 seconds longer. `TimeoutStopSec=90` is still enough.
+- The end of a VM can take 5 seconds longer. The [rule for `TimeoutStopSec=`](#stop) already includes them.
 - **Do not let anything continue a saved VM automatically,** also not with a record.
 
 ### If the record refuses a saved VM
@@ -429,6 +430,7 @@ LogNamespace=tivisor-%i
 - the blocks of commands on this page, as a normal user with `sudo`, except for the build and the console
 - what a process with these settings can open, read and write
 - start, reset, stop, a killed process, too little memory, the limits for CPU time and threads, and five saves with all of the RAM in use
+- a guest that needs 100 seconds to turn its power off, with `--shutdown-timeout 180`
 - a saved VM when the host restarts, a crash of the host at the start of a restore, failed restores, and a restored VM that is killed
 - `tivisor-vm` twice, at once, killed, or at the wrong time: for example, to continue a VM that runs, whose restore has failed, or that was saved again while the old data was still there
 - a service that has failed while a process of its VM is left
@@ -439,7 +441,7 @@ LogNamespace=tivisor-%i
 
 `cargo test` runs `tivisor-vm` with programs that only imitate systemd and `tivisor`. It kills it before and after each step, and tries it in all states of the VM and its data.
 
-On Ubuntu 24.04 (systemd 255, Linux 7.0), only `systemd-analyze verify` and services of a normal user were used, mostly for the measurements of memory. Not tested:
+On Ubuntu 24.04 (systemd 255, Linux 7.0), only `systemd-analyze verify` and services of a normal user were used, mostly for the measurements of memory. How long a stop takes when the storage does not answer was only measured once for each service, with `TimeoutStopSec=10`. Not tested:
 
 - the units as services of the system on systemd 255, and on a physical host
 - SELinux in enforcing mode, and hosts with swap

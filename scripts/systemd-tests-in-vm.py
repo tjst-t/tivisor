@@ -452,6 +452,24 @@ def normal():
     say(f"     after {time.monotonic() - begin:.0f} s")
     check("the socket has gone", not Path(debian.api).parent.exists())
 
+    say("== a guest that needs 100 seconds to turn its power off")
+    text = (debian.settings / "vm.conf").read_text()
+    debian.add("vm.conf", text.replace("TIVISOR_BOTH=", "TIVISOR_BOTH=--shutdown-timeout 180 "))
+    boots = len(debian.counts())
+    must("systemctl", "start", debian.unit)
+    check("the guest runs", wait(lambda: len(debian.counts()) > boots, 400) and ping(),
+          debian.text()[-1000:], debian.why())
+    time.sleep(20)
+    must("ip", "address", "add", "10.0.0.9/24", "dev", "debian")
+    begin = time.monotonic()
+    must("systemctl", "stop", debian.unit)
+    seconds = time.monotonic() - begin
+    check("--shutdown-timeout 180 gives it the time", debian.end() == GOOD and seconds > 95,
+          seconds, debian.end(), debian.why(), debian.text()[-2000:])
+    say(f"     after {seconds:.0f} s")
+    must("ip", "address", "delete", "10.0.0.9/24", "dev", "debian")
+    debian.add("vm.conf", text)
+
     say("== a guest that does not react to the power button")
     must("systemctl", "start", small.unit)
     check("the guest runs", wait(lambda: "GUEST filled" in small.text(), 200), small.text()[-800:],

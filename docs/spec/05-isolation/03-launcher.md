@@ -568,7 +568,7 @@ G は記録にある世代、N は `Prepare` の後に使う世代とする。�
 | `DeviceAllow=` | `/dev/kvm`、`/dev/net/tun`、使うブロックデバイス | |
 | `RuntimeDirectoryMode=` | `0711` | `tiop-NAME` がソケットまでたどれるようにする。接続は、ソケットの権限で絞る |
 | `KillMode=` | 書かない（`control-group`） | 9.2 |
-| `TimeoutStopSec=` | 130 秒（案） | VMM が終わるまで最長 74 秒。その後、`serve` の終わりを待つ 30 秒と、強制終了を確かめる 10 秒。余裕が 16 秒。`tivisor@` の 90 秒では、最後の書き込みの途中で SIGKILL になり得る。`tivisor-vm` が保存の後に待つ時間（いまは 120 秒）も、これより長くする |
+| `TimeoutStopSec=` | 130 秒（案）。`--shutdown-timeout` を N 秒にするときは、N＋100 秒以上 | VMM が終わるまで最長 74 秒（既定の 30 秒のとき）。その後、`serve` の終わりを待つ 30 秒と、強制終了を確かめる 10 秒。余裕が 16 秒。`tivisor@` の規則（N＋60 秒）では、最後の書き込みの途中で SIGKILL になり得る。`tivisor-vm` が保存の後に待つ時間（いまは 120 秒）も、これより長くする |
 | `ReadWritePaths=` | ディスク、記録、変数の保存先 | |
 | ほか | `tivisor@` と同じ | |
 

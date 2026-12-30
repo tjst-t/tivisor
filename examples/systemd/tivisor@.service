@@ -44,9 +44,10 @@ ExecStopPost=+/usr/bin/rm -f /run/tivisor-vm/%i.from-disk
 Restart=no
 # SIGINT and SIGTERM have ended the VM.
 SuccessExitStatus=130 143
-# SIGTERM presses the power button. TiVisor ends after 74 seconds at the latest, if the storage of
-# the host responds.
-TimeoutStopSec=90
+# SIGTERM presses the power button. The guest has 30 seconds, or the time of --shutdown-timeout.
+# TiVisor needs up to 49 seconds more, if the storage of the host responds. So this is enough for
+# up to 180 seconds. docs/systemd.md tells what to do for more.
+TimeoutStopSec=240
 # The guest can print whatever it wants, and as much. `tivisor console` shows it.
 StandardOutput=null
 StandardError=journal

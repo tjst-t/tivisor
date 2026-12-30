@@ -135,8 +135,21 @@ write_files:
       ExecStart=/bin/sh -c 'n=0; while :; do n=$$((n+1)); echo "GUEST $$(cut -c1-8 /proc/sys/kernel/random/boot_id) $$n" >/dev/ttyS0; sleep 1; done'
       [Install]
       WantedBy=multi-user.target
+  # The shutdown takes 100 seconds if the host has this address at that time.
+  - path: /etc/systemd/system/slow.service
+    content: |
+      [Unit]
+      After=systemd-networkd.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/bin/true
+      ExecStop=/bin/sh -c '! ping -c1 -W1 10.0.0.9 || sleep 100'
+      TimeoutStopSec=200
+      [Install]
+      WantedBy=multi-user.target
 runcmd:
-  - [systemctl, enable, --now, count.service]
+  - [systemctl, enable, --now, count.service, slow.service]
   - [sync]
 EOF
 genisoimage -quiet -output "$files/seed.iso" -volid cidata -joliet -rock "$work/inner"
