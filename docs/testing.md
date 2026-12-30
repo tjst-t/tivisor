@@ -9,7 +9,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | Command | What it covers | Time | Needs |
 |---|---|---|---|
 | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | Format, warnings, and the links in the documentation of the code | 1 minute | |
-| `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 10 minutes | |
+| `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 15 minutes | |
 | `cargo test` | The same tests with the checks of a debug build, for example for forbidden system calls | 10 minutes | |
 | `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 2 hours | 16 GiB of memory, and `scripts/build-firmware.sh variables` |
 | `TEST_AS_ROOT=1 TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power scripts/test-on-kernel.sh 6.12` | The files with UEFI variables after a simulated loss of power | 10 minutes | Nested virtualization, QEMU |
@@ -19,11 +19,11 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `scripts/uapi-tests.sh` | The definitions for device assignment, which no VM uses yet | 1 minute | A C compiler, and the headers of Linux (package `linux-libc-dev`) |
 | `scripts/console-tests.py` | Ubuntu at the serial console | 7 minutes | tmux |
 | `scripts/systemd-tests.sh` | The examples for systemd, and the commands of their page | 25 minutes | Nested virtualization, QEMU |
-| `scripts/test-on-kernel.sh 6.12` and `6.18` | The normal tests on older kernels | 1 hour each | Nested virtualization, QEMU |
+| `scripts/test-on-kernel.sh 6.12` and `6.18` | The normal tests on older kernels | 30 minutes to 1 hour each | Nested virtualization, QEMU |
 | `TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12` | `--api-user` | 5 minutes | The same |
 | `TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` | That `tivisor` gives up the privileges of root | 5 minutes | The same |
 | `TEST_NAME=linux_does_not_notice_that_the_host_had_no_space scripts/test-on-kernel.sh 6.12` | `--write-errors pause` on a full file system | 5 minutes | The same |
-| The commands of [the README](../README.md#get-tivisor) and [Try TiVisor with Ubuntu](try-ubuntu.md), on a fresh Debian 13, once with the source and once with the archive | What a new user does | 30 minutes | A VM |
+| The commands of [the README](../README.md#get-tivisor) and [Try TiVisor with Ubuntu](try-ubuntu.md), on a fresh Debian 13, once with the source and once with the archive | What a new user does | 1 hour | A VM |
 
 These are not covered by any test: AMD CPUs, physical hosts with a kernel other than Linux 7.0, and a power failure of a host.
 

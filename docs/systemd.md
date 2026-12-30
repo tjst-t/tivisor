@@ -51,7 +51,7 @@ If `sudo` does not find `tivisor-vm` later, write `/usr/local/sbin/tivisor-vm`.
 
 **The files of all VMs are in `/var/lib/tivisor`.** If they need a larger file system, mount it there now, before you create the first VM, and with a line in `/etc/fstab`. This page does not describe how to move VMs that exist already, because that is not tested.
 
-Then create a VM from `disk.raw`, a raw disk with a system that starts with UEFI and that you can log in to. `qemu-img convert -O raw IMAGE disk.raw` converts other formats. Most cloud images have no password. They need a second disk for cloud-init with your settings, and `qemu-img resize` before the first start, because they are small.
+Then create a VM from `disk.raw`, a raw disk with a system that starts with UEFI and that you can log in to. `qemu-img convert -O raw IMAGE disk.raw` converts other formats. Most cloud images have no password. They need a second disk for cloud-init with your settings, and `qemu-img resize` before the first start, because they are small. After the next command, and also before the first start, add the second disk to the settings with `--read-only-disk`, see [Other disks, and the network](#other-disks-and-the-network).
 
 ```sh
 sudo tivisor-vm create vm1 disk.raw
