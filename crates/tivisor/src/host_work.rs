@@ -772,6 +772,8 @@ mod tests {
             fail(&next);
             assert!(pausing.take_new());
             assert!(failures.has_failed_writes_behind(3));
+            // The limit delays the event. Only the next disk itself could say that nobody needs it.
+            assert_eq!(failures.take(|_| false), []);
             [retry, work, resume, broken]
                 .iter()
                 .for_each(|step| step(&disk));
