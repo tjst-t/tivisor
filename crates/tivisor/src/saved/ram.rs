@@ -376,10 +376,10 @@ fn read_from(
     source: &impl Source,
     canceled: &dyn Fn() -> bool,
 ) -> Result<(GuestMemory, RamStatus), RamFileError> {
-    let (memory, ranges) = ram.file();
-    if memory.seek(0, Content::Data)?.is_some() {
+    if !ram.is_new()? {
         return Err(RamFileError::UsedRam);
     }
+    let (_, ranges) = ram.file();
     let layout = Layout::new(ranges.iter().map(|&(guest, _)| guest))?;
     layout.check(id, source)?;
     let status = ram.prepare(allocation, canceled).map_err(|e| match e {

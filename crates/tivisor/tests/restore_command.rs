@@ -26,6 +26,7 @@ use tivisor::saved::{DeviceKind, DeviceSlot, FirmwareState, SavedState};
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
 use tivisor::virtio::{Disk, DiskOptions, VirtioPci};
+use tivisor::vm::{HugePageSize, RamAllocation};
 
 #[macro_use]
 mod common;
@@ -227,6 +228,8 @@ struct Saved {
     has_firmware: bool,
     /// Whether the guest can give back space of the disks that it can write.
     discard: bool,
+    /// The bytes of RAM, and how they were allocated for the save.
+    ram: (u64, RamAllocation),
 }
 
 impl Saved {
@@ -241,6 +244,17 @@ impl Saved {
     }
 
     fn with_start(disks: &[bool], has_firmware: bool, discard: bool) -> Self {
+        let ram = if has_firmware { FIRMWARE_RAM } else { RAM };
+        let allocation = RamAllocation::default();
+        Self::with_ram(disks, has_firmware, discard, (ram, allocation))
+    }
+
+    fn with_ram(
+        disks: &[bool],
+        has_firmware: bool,
+        discard: bool,
+        ram: (u64, RamAllocation),
+    ) -> Self {
         // The directory for temporary files can be on a file system without direct I/O.
         let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
         let disks = disks.iter().enumerate().map(|(i, read_only)| {
@@ -253,6 +267,7 @@ impl Saved {
             directory,
             has_firmware,
             discard,
+            ram,
         };
         fs::write(saved.kernel(), boot::bzimage(echo())).unwrap();
         fs::create_dir(saved.path()).unwrap();
@@ -271,11 +286,12 @@ impl Saved {
         } else {
             BootSource::Kernel(Kernel::new(boot::bzimage(echo())))
         };
-        let ram = if self.has_firmware { FIRMWARE_RAM } else { RAM };
+        let (ram, allocation) = self.ram;
         let mut config = Config::new(Topology::one_package(2), ram, boot, Duration::ZERO);
         let (output, input) = (Bytes::default(), SerialInput::new());
         config.serial = Box::new(output.clone());
         config.serial_input = input.clone();
+        config.ram_allocation = allocation;
         let disks = self.disks.iter();
         let disks = disks.map(|(path, ro)| open_disk(path, *ro, self.discard));
         let disks: Vec<_> = disks.collect();
@@ -643,6 +659,39 @@ fn a_saved_guest_continues_with_everything() {
     let stopped = number_before(&errors, " s before the save");
     assert!((0.0..600.0).contains(&stopped), "{errors}");
     assert!(!errors.contains(DO_NOT_REPEAT), "{errors}");
+}
+
+/// The saved data do not depend on the pages of the RAM, so the host of a restore can use others.
+#[test]
+fn a_guest_continues_in_other_pages() {
+    if std::env::var_os("TIVISOR_HUGE_PAGES").is_none() {
+        println!("NOT TESTED, because TIVISOR_HUGE_PAGES is not set");
+        return;
+    }
+    let two_mib = RamAllocation::Reserved(HugePageSize::TwoMib);
+    let one_gib = RamAllocation::Reserved(HugePageSize::OneGib);
+    for (has_firmware, allocation) in [
+        (false, RamAllocation::OnDemand),
+        (false, two_mib),
+        (false, one_gib),
+        (true, two_mib),
+    ] {
+        let saved = Saved::with_ram(&[], has_firmware, false, (1 << 30, allocation));
+        for name in ["on-demand", "prepared", "hugetlb-2m", "hugetlb-1g"] {
+            println!("{has_firmware}, {allocation:?}, {name}");
+            let restored = saved.restore(&["--memory-allocation", name]);
+            let console = restored.console();
+            console.send(b"b");
+            console.output.wait_for("bB");
+            console.send(RESTART);
+            console.output.wait_for("ready.\n");
+            console.send(b"d");
+            console.output.wait_for("dA");
+            console.send(POWER_OFF);
+            let (code, output, errors) = restored.wait();
+            assert_eq!((code, &*output), (Some(0), "bBready.\ndA"), "{errors}");
+        }
+    }
 }
 
 /// The VM has everything that is necessary after a reset, although the process cannot open files then.

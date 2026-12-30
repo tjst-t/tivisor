@@ -124,7 +124,7 @@ fn pagemap() -> io::Result<File> {
 }
 
 /// Checks and prepares the RAM.
-fn prepare_ram(
+pub(crate) fn prepare_ram(
     ram: &GuestMemory,
     allocation: RamAllocation,
     canceled: &dyn Fn() -> bool,
@@ -488,7 +488,7 @@ fn every_page_is_allocated_and_no_other() {
             for combines in [false, true] {
                 let ram = FakeRam::default();
                 let advise = |range, advice| ram.advise(range, advice, combines);
-                let error = allocate_all(&advise, &ranges, threads, &|| false).unwrap();
+                let error = allocate_all(&advise, &ranges, threads, None, &|| false).unwrap();
                 let has_blocks = ranges.iter().any(|r| !whole_blocks(r).is_empty());
                 assert_eq!(error.is_some(), has_blocks && !combines, "{ranges:x?}");
                 let expected = ranges.iter().flat_map(|r| r.clone().step_by(PAGE));
@@ -545,7 +545,7 @@ fn fewer_threads_allocate_everything_too() {
             ram.wait_for_threads(expected);
             ram.advise(range, advice, true)
         };
-        let result = allocate_all(&advise, &ranges, 8, &|| false);
+        let result = allocate_all(&advise, &ranges, 8, None, &|| false);
         MOST_HELPERS.set(usize::MAX);
         assert!(result.unwrap().is_none());
         assert_eq!(ram.threads.lock().unwrap().len(), expected);
@@ -590,7 +590,7 @@ fn a_process_that_may_have_no_more_threads_prepares_its_ram() {
     let len = 3 * PART;
     let mapping = Mapping::new(sealed_memfd(len as u64).unwrap(), len).unwrap();
     let advise = |range, advice| mapping.advise(range, advice);
-    allocate_all(&advise, std::slice::from_ref(&(0..len)), 8, &|| false).unwrap();
+    allocate_all(&advise, std::slice::from_ref(&(0..len)), 8, None, &|| false).unwrap();
     assert!(smaps(&mapping).0 >= len);
 }
 
@@ -606,7 +606,7 @@ fn a_panic_of_another_thread_is_not_lost() {
     };
     let ranges = std::slice::from_ref(&(0..4 * PART));
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = allocate_all(&advise, ranges, 2, &|| false);
+        let _ = allocate_all(&advise, ranges, 2, None, &|| false);
     }));
     let payload = result.unwrap_err();
     assert_eq!(payload.downcast_ref(), Some(&"a defect"));
@@ -621,12 +621,12 @@ fn all_threads_stop_if_one_does() {
         matches!(done.end, Err(VmError::Canceled))
     };
     let advise = |_, _| Ok(());
-    let work = Work::new(&advise, ranges);
+    let work = Work::new(&advise, ranges, None);
     assert!(is_canceled(work.run(&|| true)));
     assert!(is_canceled(work.run(&|| false)));
 
     let advise = |_, _| Err(io::Error::from_raw_os_error(libc::EFAULT));
-    let work = Work::new(&advise, ranges);
+    let work = Work::new(&advise, ranges, None);
     let end = work.run(&|| false).end;
     assert!(matches!(end, Err(VmError::AllocateRam(_))), "{end:?}");
     assert!(is_canceled(work.run(&|| false)));
@@ -636,7 +636,7 @@ fn all_threads_stop_if_one_does() {
         assert!(!fails.swap(false, Ordering::Relaxed), "a defect");
         Ok(())
     };
-    let work = Work::new(&advise, ranges);
+    let work = Work::new(&advise, ranges, None);
     assert!(panic::catch_unwind(AssertUnwindSafe(|| work.run(&|| false))).is_err());
     assert!(is_canceled(work.run(&|| false)));
 }
@@ -659,8 +659,59 @@ fn the_error_of_another_thread_is_returned() {
         Ok(())
     };
     let ranges = std::slice::from_ref(&(0..4 * PART));
-    let result = allocate_all(&advise, ranges, 2, &|| false);
+    let result = allocate_all(&advise, ranges, 2, None, &|| false);
     assert!(matches!(result, Err(VmError::AllocateRam(_))), "{result:?}");
+}
+
+/// Each of them belongs to one thread, and is allocated at once. The error of the kernel stays, because
+/// it has another reason than for the usual pages.
+#[test]
+fn reserved_pages_are_allocated_as_they_are() {
+    const GIB: usize = 1 << 30;
+    for (page, len) in [(HugePageSize::TwoMib, PART), (HugePageSize::OneGib, GIB)] {
+        // The second range is behind a hole.
+        let ranges = [0..2 * len + HUGE_PAGE, 4 * len..5 * len];
+        let calls = Mutex::new(Vec::new());
+        let advise = |range: Range<usize>, advice| {
+            assert_eq!(advice, libc::MADV_POPULATE_WRITE);
+            calls.lock().unwrap().push((range.start, range.end));
+            Ok(())
+        };
+        assert!(
+            allocate_all(&advise, &ranges, 8, Some(page), &|| false)
+                .unwrap()
+                .is_none()
+        );
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort_unstable();
+        let expected = [
+            (0, len),
+            (len, 2 * len),
+            (2 * len, 2 * len + HUGE_PAGE),
+            (4 * len, 5 * len),
+        ];
+        assert_eq!(calls, expected);
+        for (code, is_missing) in [
+            (libc::EFAULT, true),
+            (libc::ENOMEM, true),
+            (libc::EPERM, false),
+        ] {
+            let advise = |_, _| Err(io::Error::from_raw_os_error(code));
+            let error = allocate_all(&advise, &ranges, 8, Some(page), &|| false).unwrap_err();
+            let (VmError::HugePages(HugePageError::NotAllocated { error, .. })
+            | VmError::AllocateRam(error)) = &error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert!(
+                matches!(
+                    allocate_all(&advise, &ranges, 1, Some(page), &|| false),
+                    Err(VmError::HugePages(_))
+                ) == is_missing
+            );
+        }
+    }
 }
 
 /// The answer of this thread is for all of them.
@@ -677,7 +728,7 @@ fn a_request_to_end_cancels_all_threads() {
         true
     };
     let ranges = std::slice::from_ref(&(0..4 * PART));
-    let result = allocate_all(&advise, ranges, 4, &canceled);
+    let result = allocate_all(&advise, ranges, 4, None, &canceled);
     assert!(matches!(result, Err(VmError::Canceled)), "{result:?}");
 }
 

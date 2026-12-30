@@ -34,7 +34,9 @@ use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::stop::{self, SignalCheckError};
 use tivisor::topology::Topology;
 use tivisor::virtio::{OffloadLimit, VirtioPci, WriteErrors};
-use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
+use tivisor::vm::{
+    HiddenFeatures, HugePageError, HugePageSize, RamAllocation, VmError, multiples_around,
+};
 
 use crate::disk_file::{self, DiskArgument, MOST_IO_THREADS};
 use crate::nic::{self, NicArgument};
@@ -487,12 +489,20 @@ impl Arguments {
             None => RamAllocation::default(),
             Some(value) if value == "on-demand" => RamAllocation::OnDemand,
             Some(value) if value == "prepared" => RamAllocation::Prepared,
+            Some(value) if value == "hugetlb-2m" => RamAllocation::Reserved(HugePageSize::TwoMib),
+            Some(value) if value == "hugetlb-1g" => RamAllocation::Reserved(HugePageSize::OneGib),
             Some(value) => {
                 return Err(format!(
-                    "--memory-allocation is on-demand or prepared, not {value:?}"
+                    "--memory-allocation is on-demand, prepared, hugetlb-2m or hugetlb-1g, not \
+                     {value:?}"
                 ));
             }
         };
+        if let (VmSource::New(NewVm { memory, .. }), Some(page)) =
+            (&source, allocation.reserved_page())
+        {
+            check_pages(*memory, page)?;
+        }
         let isolation = match isolation {
             None => true,
             Some(value) if value == "on" => true,
@@ -865,8 +875,32 @@ fn read_up_to(file: &mut Input, limit: u64) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Checks that RAM consists of whole pages, and tells what is possible otherwise.
+fn check_pages(memory: u64, page: HugePageSize) -> Result<(), String> {
+    if memory.is_multiple_of(page.bytes()) && memory > 0 {
+        return Ok(());
+    }
+    let near = match multiples_around(memory, page) {
+        (below @ 1.., Some(above)) => format!("{} or {}", below >> 20, above >> 20),
+        (0, Some(above)) => (above >> 20).to_string(),
+        (below, None) => (below >> 20).to_string(),
+    };
+    let name = match page {
+        HugePageSize::TwoMib => "hugetlb-2m",
+        HugePageSize::OneGib => "hugetlb-1g",
+    };
+    Err(format!(
+        "with --memory-allocation {name}, --memory-mib has to be a multiple of {}, not {}; use {near}",
+        page.bytes() >> 20,
+        memory >> 20
+    ))
+}
+
 /// Where the image of the firmware comes from.
 const FIRMWARE_ADVICE: &str = "use the image that scripts/build-firmware.sh makes";
+
+/// If the host cannot provide its reserved pages.
+const HUGE_PAGES_ADVICE: &str = "use --memory-allocation with another value";
 
 /// What the user can change, if the error does not say it.
 fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static str> {
@@ -885,12 +919,17 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
             "the limit for the size of files (ulimit -f) has to be at least as large as the RAM"
         }
         MachineError::Vm(VmError::AllocateRam(_)) => match allocation {
-            RamAllocation::OnDemand => "decrease --memory-mib",
+            RamAllocation::OnDemand | RamAllocation::Reserved(_) => "decrease --memory-mib",
             RamAllocation::Prepared => {
                 "decrease --memory-mib, or use --memory-allocation on-demand, which only needs \
                  the memory that the guest uses"
             }
         },
+        MachineError::Vm(VmError::HugePages(HugePageError::NotReserved { .. })) => {
+            "the administrator of the host can reserve more pages. Otherwise, decrease --memory-mib, \
+             or use --memory-allocation with another value"
+        }
+        MachineError::Vm(VmError::HugePages(_)) => HUGE_PAGES_ADVICE,
         MachineError::Vm(VmError::AvailableMemoryUnknown(_)) => {
             "use --memory-allocation on-demand, which does not need to know that"
         }
@@ -1098,6 +1137,9 @@ fn create(
     isolation: &Isolation,
 ) -> Result<Created, String> {
     let mut host = Host::open().map_err(|e| e.to_string())?;
+    if let Some(page) = arguments.allocation.reserved_page() {
+        host.open_huge_page_counters(page);
+    }
     let describe = |e: MachineError| describe(&e, arguments);
     // What this version does not know, for a new VM. A restored one has the features that it had.
     let mut unknown = None;
@@ -1121,7 +1163,7 @@ fn create(
             }
         }
         VmSource::Saved(saved) => {
-            let limit = saved.ram_limit(&host)?;
+            let limit = saved.ram_limit(&host, arguments.allocation)?;
             ram_limit = Some(limit);
             Memory {
                 bytes: limit.bytes,
@@ -1887,6 +1929,86 @@ mod tests {
         assert!(text.contains(hint), "{text}");
     }
 
+    /// The kernel would only say that the argument is invalid.
+    #[test]
+    fn reserved_pages_need_a_multiple_of_their_size() {
+        let parse = |allocation: &str, memory: &str| {
+            let memory = format!("--memory-mib={memory}");
+            let start = ["--kernel=k", "--cpus=1", &memory, "--memory-allocation"];
+            parse(&[&start[..], &[allocation]].concat()).map(|a| a.allocation)
+        };
+        for (allocation, memory, page) in [
+            ("hugetlb-2m", "2", HugePageSize::TwoMib),
+            ("hugetlb-2m", "1022", HugePageSize::TwoMib),
+            ("hugetlb-1g", "3072", HugePageSize::OneGib),
+        ] {
+            let expected = RamAllocation::Reserved(page);
+            assert_eq!(parse(allocation, memory), Ok(expected));
+        }
+        for (allocation, memory, text) in [
+            ("hugetlb-2m", "65", "a multiple of 2, not 65; use 64 or 66"),
+            ("hugetlb-2m", "1", "a multiple of 2, not 1; use 2"),
+            (
+                "hugetlb-1g",
+                "3000",
+                "a multiple of 1024, not 3000; use 2048 or 3072",
+            ),
+            ("hugetlb-1g", "512", "a multiple of 1024, not 512; use 1024"),
+        ] {
+            let error = parse(allocation, memory).unwrap_err();
+            let start = format!("with --memory-allocation {allocation}, --memory-mib has to be ");
+            assert_eq!(error, start + text);
+        }
+        // The usual pages do not need that.
+        assert_eq!(parse("prepared", "65"), Ok(RamAllocation::Prepared));
+    }
+
+    /// `prepared` and more RAM would not help, and the numbers of the host are not a limit of this
+    /// program.
+    #[test]
+    fn an_error_about_reserved_pages_tells_what_to_change() {
+        let page = HugePageSize::TwoMib;
+        let error = || io::Error::from_raw_os_error(libc::ENOMEM);
+        let not_reserved = || {
+            VmError::HugePages(HugePageError::NotReserved {
+                page,
+                needed: 8,
+                pool: None,
+                error: error(),
+            })
+        };
+        let not_allocated = || {
+            VmError::HugePages(HugePageError::NotAllocated {
+                page,
+                error: error(),
+            })
+        };
+        let allocation = RamAllocation::Reserved(page);
+        let other = "\nhint: use --memory-allocation with another value";
+        let more = "\nhint: the administrator of the host can reserve more pages. Otherwise, ";
+        let text = describe_new(&MachineError::Vm(not_reserved()), allocation);
+        assert!(
+            text.contains(&format!("{more}decrease --memory-mib, or ")),
+            "{text}"
+        );
+        let text = describe_new(&MachineError::Vm(not_allocated()), allocation);
+        assert!(text.contains(other), "{text}");
+        let restore = |error| {
+            let error = MachineError::NotRestored(error);
+            saved::describe(&error, allocation, &Boot::SavedFirmware, &[])
+        };
+        let text = restore(VmNotRestored::Vm(not_reserved()));
+        // A restore cannot change the size.
+        assert!(
+            text.contains(&format!("{more}use --memory-allocation")),
+            "{text}"
+        );
+        let text = restore(VmNotRestored::Ram(tivisor::saved::RamFileError::Prepare(
+            not_allocated(),
+        )));
+        assert!(text.contains(other), "{text}");
+    }
+
     /// The advice is about the command line, which is not what the management API has.
     #[test]
     fn the_api_gets_the_error_without_the_advice() {
@@ -2596,7 +2718,7 @@ mod tests {
             (&["--api=a", "--api=a"], "--api is given twice"),
             (
                 &["--memory-allocation=all"],
-                "--memory-allocation is on-demand or prepared",
+                "--memory-allocation is on-demand, prepared, hugetlb-2m or hugetlb-1g, not \"all\"",
             ),
             (&["--cmdline", "--cpus"], "--cmdline needs a value, but"),
             (

@@ -191,13 +191,17 @@ Arguments:
                       for Secure Boot.
   --cpus N            Number of vCPUs, from 1 to 255
   --memory-mib N      RAM in MiB
-  --memory-allocation on-demand|prepared
+  --memory-allocation on-demand|prepared|hugetlb-2m|hugetlb-1g
                       How the RAM is allocated (optional). on-demand, the default, only
                       uses what the guest needs, and 2 MiB pages if the settings
                       shmem_enabled and hugepages-2048kB/shmem_enabled of the host allow
                       them. prepared allocates all RAM at once and combines it to 2 MiB
                       pages, which works unless the settings forbid it. Every start and
                       restart takes longer then.
+                      hugetlb-2m and hugetlb-1g use pages of 2 MiB or 1 GiB that the
+                      administrator of the host has reserved (hugetlb). The RAM has to be a
+                      multiple of that. If there are not enough, the VM does not start, or ends
+                      with an error when it restarts.
   --uuid UUID         UUID of the system, which programs in the guest can read (optional).
                       Without it, the guest is told that there is none. It should never
                       change for a VM, and TiVisor does not store it.
@@ -334,9 +338,10 @@ Arguments. For \"as for run\", see tivisor run --help:
   --paused            Do not continue the guest before the command resume (optional, only with
                       --api or --api-fd). Until then, the saved VM is as if it was not used.
   --max-memory-mib N  Refuse a VM with more RAM (optional). Without it, the limit is what the host
-                      has available (MemAvailable). This finds damaged files and mistakes early. It
-                      does not promise that the memory is enough: a container, for example, can have
-                      a lower limit, which this does not see.
+                      has available (MemAvailable, or the free pages for hugetlb-2m and
+                      hugetlb-1g). This finds damaged files and mistakes early. It does not promise
+                      that the memory is enough: a container, for example, can have a lower limit,
+                      which this does not see.
   --time saved|real   saved, the default, continues the clocks of the guest where they were. The
                       guest has to correct its time then, for example with NTP. real advances them
                       by the time since the save, so the clocks of both hosts have to be right.

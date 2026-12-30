@@ -9,6 +9,8 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
 use std::thread;
 
+use crate::memory::{HugePagePool, HugePageSize, PoolFiles};
+
 /// The largest difference between the TSC frequencies that KVM ignores. The host can change it.
 pub(crate) const KVM_TOLERANCE_PATH: &str = "/sys/module/kvm/parameters/tsc_tolerance_ppm";
 
@@ -17,7 +19,7 @@ pub(crate) const KVM_TOLERANCE_PATH: &str = "/sys/module/kvm/parameters/tsc_tole
 pub(crate) struct HostFile(io::Result<File>);
 
 impl HostFile {
-    fn open(path: &str) -> Self {
+    pub(crate) fn open(path: &str) -> Self {
         Self(File::open(path))
     }
 
@@ -66,6 +68,8 @@ pub(crate) struct HostFiles {
     /// How many CPUs this process could use when it began, with the limit of its cgroup. A limit
     /// that changes later has no effect here.
     pub(crate) cpus: usize,
+    /// The numbers of the pages that the host has reserved. Only for VMs that use them.
+    pub(crate) huge_pages: Option<PoolFiles>,
 }
 
 impl HostFiles {
@@ -77,7 +81,14 @@ impl HostFiles {
             meminfo: HostFile::open("/proc/meminfo"),
             kvm_tolerance: HostFile::open(KVM_TOLERANCE_PATH),
             cpus: thread::available_parallelism().map_or(1, usize::from),
+            huge_pages: None,
         }
+    }
+
+    /// How many pages of this size the host has now. An error if nobody has opened the files for it.
+    pub(crate) fn huge_page_pool(&self, page: HugePageSize) -> io::Result<HugePagePool> {
+        let files = self.huge_pages.as_ref().filter(|files| files.page == page);
+        files.ok_or(ErrorKind::NotFound)?.read()
     }
 
     /// The privileges of this moment decide what the file tells.

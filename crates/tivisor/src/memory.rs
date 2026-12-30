@@ -11,16 +11,25 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
+#[cfg(not(miri))]
+use tivisor_common::open_file;
+
 use crate::dirty::{ChangedPages, WriteRecord};
 use crate::range_map::AddressRange;
+use crate::vm::VmError;
 
 mod huge_pages;
+mod hugetlb;
 
 use huge_pages::HUGE_PAGE;
 #[cfg(test)]
 pub(crate) use huge_pages::tests::{MEMINFO, create_huge, shmem_thp_is_allowed};
 pub(crate) use huge_pages::{CheckedAllocation, available_memory};
 pub use huge_pages::{RamAllocation, RamStatus};
+pub(crate) use hugetlb::PoolFiles;
+#[cfg(test)]
+pub(crate) use hugetlb::tests::pages_for_tests;
+pub use hugetlb::{HugePageError, HugePagePool, HugePageSize, multiples_around};
 
 const NAME: &CStr = c"tivisor-ram";
 
@@ -29,25 +38,31 @@ const NAME: &CStr = c"tivisor-ram";
 /// Without the seals, a process that shares the file could shrink it, and the next
 /// access of the VMM would end in SIGBUS (S-M3).
 pub(crate) fn sealed_memfd(len: u64) -> io::Result<File> {
+    let file = memfd(0)?;
+    seal(&file, len)?;
+    Ok(file)
+}
+
+fn memfd(flags: libc::c_uint) -> io::Result<File> {
+    let flags = flags | libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_NOEXEC_SEAL;
     // SAFETY: `NAME` is a valid C string and the call has no other memory operand.
-    let fd = unsafe {
-        libc::memfd_create(
-            NAME.as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_NOEXEC_SEAL,
-        )
-    };
+    let fd = unsafe { libc::memfd_create(NAME.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `fd` was just created and has no other owner.
-    let file = unsafe { File::from_raw_fd(fd) };
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Sets the final size of shared memory.
+fn seal(file: &File, len: u64) -> io::Result<()> {
     file.set_len(len)?;
     let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
     // SAFETY: the call has no memory operand.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Tells when something is gone.
@@ -115,6 +130,8 @@ struct Mapping {
     len: usize,
     /// It also keeps the memory, so it is closed before `presence` tells that the memory is gone.
     file: File,
+    /// The size of the pages, if the host has reserved them for the file.
+    reserved: Option<HugePageSize>,
     #[cfg(test)]
     after_unmap: DropHook,
     /// Drops after the memory is unmapped and the file is closed.
@@ -167,12 +184,46 @@ impl Mapping {
             libc::munmap(host.byte_add(len), HUGE_PAGE - before);
             host
         };
+        Self::finish(host, file, len, None)
+    }
+
+    /// As [`Self::new`], for a file in pages that the host has reserved. This reserves them, so it
+    /// fails if the host does not have enough.
+    #[cfg(not(miri))]
+    fn reserving(file: File, len: usize, page: HugePageSize) -> io::Result<Self> {
+        // The kernel chooses an address that fits to such pages. Nothing has to be replaced, so
+        // nothing else can be lost if this fails, which it often does.
+        // SAFETY: a new mapping at an address chosen by the kernel does not affect existing memory.
+        // The result is checked below.
+        let host = unsafe {
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let file = file.as_raw_fd();
+            libc::mmap(ptr::null_mut(), len, access, libc::MAP_SHARED, file, 0)
+        };
+        if host == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        assert!(
+            (host.addr() as u64).is_multiple_of(page.bytes()),
+            "the kernel maps such pages only at their multiples"
+        );
+        Self::finish(host, file, len, Some(page))
+    }
+
+    /// Takes a mapping of the whole file that was just created.
+    fn finish(
+        host: *mut libc::c_void,
+        file: File,
+        len: usize,
+        reserved: Option<HugePageSize>,
+    ) -> io::Result<Self> {
         let host = NonNull::new(host.cast())
             .ok_or_else(|| io::Error::other("mmap returned a null address"))?;
         let mapping = Self {
             host,
             len,
             file,
+            reserved,
             #[cfg(test)]
             after_unmap: DropHook::default(),
             presence: Presence::default(),
@@ -264,10 +315,46 @@ fn allocate(len: usize) -> io::Result<Mapping> {
         len,
         // Any file, because nothing uses it.
         file: io::stderr().as_fd().try_clone_to_owned()?.into(),
+        reserved: None,
         #[cfg(test)]
         after_unmap: DropHook::default(),
         presence: Presence::default(),
     })
+}
+
+/// The same in pages that the host has reserved. `pool` tells how many it has, for the error.
+#[cfg(not(miri))]
+fn allocate_reserved(
+    len: usize,
+    page: HugePageSize,
+    pool: &dyn Fn() -> io::Result<HugePagePool>,
+) -> Result<Mapping, VmError> {
+    let file = memfd(page.memfd_flags()).map_err(|error| match error.raw_os_error() {
+        // No pages of this size, or no such pages at all.
+        Some(libc::ENODEV | libc::EINVAL | libc::ENOSYS) => {
+            VmError::HugePages(HugePageError::Unsupported { page, error })
+        }
+        _ => VmError::AllocateRam(error),
+    })?;
+    seal(&file, len as u64).map_err(VmError::AllocateRam)?;
+    Mapping::reserving(file, len, page).map_err(|error| match error.raw_os_error() {
+        Some(libc::ENOMEM) => VmError::HugePages(HugePageError::NotReserved {
+            page,
+            needed: (len as u64).div_ceil(page.bytes()),
+            pool: pool().ok(),
+            error,
+        }),
+        _ => VmError::AllocateRam(error),
+    })
+}
+
+#[cfg(miri)]
+fn allocate_reserved(
+    len: usize,
+    page: HugePageSize,
+    pool: &dyn Fn() -> io::Result<HugePagePool>,
+) -> Result<Mapping, VmError> {
+    unreachable!("Miri has no such pages: {len:#x} {page} {:?}", pool())
 }
 
 /// The image of the firmware, for a memslot that the guest cannot write to (S-F1).
@@ -375,6 +462,25 @@ pub(crate) struct GuestMemory {
     changed: WriteRecord,
 }
 
+/// Chooses the place of each range in the file, and the length up to the last one. Addresses and
+/// places have the same position in a block of the size `block`.
+fn place(ranges: &[AddressRange], block: usize) -> io::Result<(Vec<Placement>, usize)> {
+    let mut placements = Vec::new();
+    let mut len = 0usize;
+    for &guest in ranges {
+        let position = guest.start() as usize % block;
+        let hole = (position + block - len % block) % block;
+        let offset = len.checked_add(hole);
+        let end = offset.and_then(|o| o.checked_add(usize::try_from(guest.len()).ok()?));
+        let (Some(offset), Some(end)) = (offset, end) else {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        };
+        placements.push(Placement { guest, offset });
+        len = end;
+    }
+    Ok((placements, len))
+}
+
 impl GuestMemory {
     /// Allocates zeroed RAM for ranges that do not overlap.
     ///
@@ -382,24 +488,43 @@ impl GuestMemory {
     /// block of 2 MiB (D-11). The file can therefore have holes, which never use memory
     /// unless a 2 MiB page covers them, and which no guest can access.
     pub(crate) fn new(ranges: &[AddressRange]) -> io::Result<Self> {
-        let mut placements = Vec::new();
-        let mut len = 0usize;
-        for &guest in ranges {
-            let position = guest.start() as usize % HUGE_PAGE;
-            let hole = (position + HUGE_PAGE - len % HUGE_PAGE) % HUGE_PAGE;
-            let offset = len.checked_add(hole);
-            let end = offset.and_then(|o| o.checked_add(usize::try_from(guest.len()).ok()?));
-            let (Some(offset), Some(end)) = (offset, end) else {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            };
-            placements.push(Placement { guest, offset });
-            len = end;
-        }
+        let (placements, len) = place(ranges, HUGE_PAGE)?;
         Ok(Self {
             mapping: allocate(len)?,
             placements,
             changed: WriteRecord::new(ranges.to_vec()),
         })
+    }
+
+    /// The same in pages that the host has reserved (hugetlb), and with the same position in a
+    /// block of that size. `pool` tells how many of them the host has.
+    ///
+    /// If a range does not begin or end at such a block, the guest can only use smaller pages
+    /// there. No layout of this crate is like that if the size of the RAM is a multiple.
+    fn in_reserved_pages(
+        ranges: &[AddressRange],
+        page: HugePageSize,
+        pool: &dyn Fn() -> io::Result<HugePagePool>,
+    ) -> Result<Self, VmError> {
+        let block = page.bytes() as usize;
+        let (placements, len) = place(ranges, block).map_err(VmError::AllocateRam)?;
+        let len = len.checked_next_multiple_of(block);
+        let len = len.ok_or_else(|| VmError::AllocateRam(io::ErrorKind::FileTooLarge.into()))?;
+        Ok(Self {
+            mapping: allocate_reserved(len, page, pool)?,
+            placements,
+            changed: WriteRecord::new(ranges.to_vec()),
+        })
+    }
+
+    /// Whether nobody has used any of the RAM, so that all of it is still zero.
+    ///
+    /// Each page that somebody has used belongs to the file, even if it was only read. Looking for
+    /// data in the file would find the same, but not for pages that the host has reserved: the
+    /// kernel says that the whole file is data.
+    #[cfg(not(miri))]
+    pub(crate) fn is_new(&self) -> io::Result<bool> {
+        Ok(open_file::status(&self.mapping.file)?.st_blocks == 0)
     }
 
     /// For checking later that the memory is unmapped.

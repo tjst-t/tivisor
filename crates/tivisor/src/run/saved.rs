@@ -13,7 +13,7 @@ use tivisor::pci::{
 };
 use tivisor::restore::{Restored, VmNotRestored};
 use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
-use tivisor::vm::{RamAllocation, VmError};
+use tivisor::vm::{HugePageError, HugePageSize, RamAllocation, VmError};
 use tivisor::vmgenid::OnRestore;
 
 use super::variables::NAME;
@@ -122,13 +122,30 @@ impl SavedArguments {
     ///
     /// This only finds damaged data and mistakes early. It does not promise that the memory is
     /// enough.
-    pub(super) fn ram_limit(&self, host: &Host) -> Result<RamLimit, String> {
-        Ok(match self.max_ram {
-            Some(bytes) => RamLimit {
+    pub(super) fn ram_limit(
+        &self,
+        host: &Host,
+        allocation: RamAllocation,
+    ) -> Result<RamLimit, String> {
+        let page = allocation.reserved_page();
+        Ok(match (self.max_ram, page) {
+            (Some(bytes), _) => RamLimit {
                 bytes,
                 is_chosen: true,
+                page,
             },
-            None => RamLimit {
+            // Also those that the kernel may add. Only the attempt shows whether it can.
+            (None, Some(page_size)) => RamLimit {
+                bytes: host.available_huge_pages(page_size).map_err(|e| {
+                    format!(
+                        "cannot find out how many reserved pages of {page_size} the host has: {e}\n\
+                         hint: set the largest RAM for the VM with --max-memory-mib"
+                    )
+                })?,
+                is_chosen: false,
+                page,
+            },
+            (None, None) => RamLimit {
                 bytes: host.available_memory().map_err(|e| {
                     format!(
                         "cannot find out from /proc/meminfo how much memory the host has \
@@ -137,6 +154,7 @@ impl SavedArguments {
                     )
                 })?,
                 is_chosen: false,
+                page,
             },
         })
     }
@@ -148,6 +166,8 @@ pub(super) struct RamLimit {
     pub(super) bytes: u64,
     /// The user has set it.
     is_chosen: bool,
+    /// The size of the pages for the RAM, if the host has to reserve them.
+    page: Option<HugePageSize>,
 }
 
 impl RamLimit {
@@ -156,10 +176,19 @@ impl RamLimit {
             return Ok(());
         }
         let (limit, hint) = if self.is_chosen {
-            ("--max-memory-mib allows", "increase --max-memory-mib")
+            (
+                "--max-memory-mib allows".to_string(),
+                "increase --max-memory-mib",
+            )
+        } else if let Some(page) = self.page {
+            (
+                format!("the host has available in reserved pages of {page}"),
+                "if the saved data are from a VM of this size, the administrator of the host can \
+                 reserve more pages. Otherwise, use --memory-allocation with another value",
+            )
         } else {
             (
-                "the host has available",
+                "the host has available".into(),
                 "if the saved data are from a VM of this size, stop something else, or allow it \
                  with --max-memory-mib",
             )
@@ -478,6 +507,16 @@ fn advice(
         VmNotRestored::OtherFirmwareItem { .. } => VERSION_ADVICE,
         VmNotRestored::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {
             "the limit for the size of files (ulimit -f) has to be at least as large as the RAM"
+        }
+        // The first is about the reservation, and the second about the pages themselves, which only
+        // belong to the RAM when its content is read.
+        VmNotRestored::Vm(VmError::HugePages(HugePageError::NotReserved { .. })) => {
+            "the administrator of the host can reserve more pages. Otherwise, use \
+             --memory-allocation with another value"
+        }
+        VmNotRestored::Vm(VmError::HugePages(_))
+        | VmNotRestored::Ram(RamFileError::Prepare(VmError::HugePages(_))) => {
+            super::HUGE_PAGES_ADVICE
         }
         VmNotRestored::Vm(VmError::AllocateRam(_) | VmError::AvailableMemoryUnknown(_))
             if allocation == RamAllocation::Prepared =>

@@ -26,6 +26,9 @@
 #   KVM_OPTIONS      parameters for the module kvm_intel in the VM, such as preemption_timer=0
 #   SHMEM_ENABLED    the setting of that name in /sys/kernel/mm/transparent_hugepage in the VM, for
 #                    example advise, which lets guest RAM have 2 MiB pages when it is first used
+#   HUGE_PAGES_2M, HUGE_PAGES_1G
+#                    how many pages of 2 MiB and of 1 GiB the VM reserves. Some tests need them, and
+#                    say NOT TESTED otherwise: HUGE_PAGES_2M=1024 HUGE_PAGES_1G=4 TEST_AS_ROOT=1
 #   TIVISOR_MEASURE  also run the long tests that only measure, see tests/common/measure.rs
 set -eu
 
@@ -69,6 +72,11 @@ cd "$root"
 export CARGO_TARGET_DIR="$root/target"
 qemu=${QEMU:-qemu-system-x86_64}
 limit=${TEST_LIMIT:-3600}
+case ${HUGE_PAGES_2M:+a}${HUGE_PAGES_1G:+b} in
+"") huge_pages= ;;
+ab) huge_pages="export TIVISOR_HUGE_PAGES=1" ;;
+*) fail "the tests need both HUGE_PAGES_2M and HUGE_PAGES_1G" ;;
+esac
 user=$(id -u)
 group=$(id -g)
 [ -z "${TEST_AS_ROOT-}" ] || {
@@ -268,6 +276,7 @@ user="$user"
 group="$group"
 directory="$root/crates/tivisor"
 ${TIVISOR_MEASURE:+export TIVISOR_MEASURE=1}
+$huge_pages
 tivisor="$root/target/$profile/tivisor"
 EOF
 cat >>"$image/tests/run" <<'EOF'
@@ -350,6 +359,8 @@ case ${KVM_OPTIONS-} in
 esac
 sed "s/^kvm-intel\$/& ${KVM_OPTIONS-}/" "$work/loaded" >"$initramfs/modules/order"
 [ -z "${SHMEM_ENABLED-}" ] || echo "$SHMEM_ENABLED" >"$initramfs/modules/shmem_enabled"
+[ -z "${HUGE_PAGES_2M-}" ] || echo "$HUGE_PAGES_2M" >"$initramfs/modules/huge_pages_2048"
+[ -z "${HUGE_PAGES_1G-}" ] || echo "$HUGE_PAGES_1G" >"$initramfs/modules/huge_pages_1048576"
 cat >"$initramfs/init" <<'EOF'
 #!/busybox sh
 b=/busybox
@@ -374,6 +385,13 @@ $b echo madvise >/sys/kernel/mm/transparent_hugepage/enabled
 [ ! -e /modules/shmem_enabled ] ||
     $b cat /modules/shmem_enabled >/sys/kernel/mm/transparent_hugepage/shmem_enabled ||
     stop "SHMEM_ENABLED"
+# The kernel reserves fewer if it does not find the memory, and tells no error.
+for size in 2048 1048576; do
+    [ -e "/modules/huge_pages_$size" ] || continue
+    count=/sys/kernel/mm/hugepages/hugepages-${size}kB/nr_hugepages
+    $b cat "/modules/huge_pages_$size" >"$count"
+    $b cmp "/modules/huge_pages_$size" "$count" || stop "no huge pages of $size KiB"
+done
 $b mount -t ext4 /dev/vda /root || stop "disk"
 $b ln -s /proc/self/fd /dev/fd
 $b ln -s /proc/self/fd/0 /dev/stdin

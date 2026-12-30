@@ -112,6 +112,7 @@
 | `/proc/self/pagemap` | TiVisor | VM を作るたび。**リセットでも** | RAM が 2 MiB ページになったかを調べる（D-11） | 2.1 の手順 5 で開き、記述子を使い回す。後から作ったマッピングも調べられることを確かめた |
 | `/proc/meminfo` | TiVisor | 同上 | RAM を全部先に確保する方式で、空きメモリを調べる | 準備のときに開き、毎回 `pread64` で先頭から読む。新しい値が読めることを確かめた |
 | `/sys/module/kvm/parameters/tsc_tolerance_ppm` | TiVisor | 復元で TSC の周波数を変えるとき | 周波数の差が許される範囲かを調べる | 同上 |
+| `/sys/kernel/mm/hugepages/hugepages-<大きさ>/` の 4 ファイル | TiVisor | hugetlb の VM を作るたび。**リセットでも** | 足りないときのエラーに数を示し、復元では RAM の上限を決める（D-11） | 準備のときに開き、毎回 `pread64` で先頭から読む。開けなくても起動でき、数を示さないだけである。復元では、`--max-memory-mib` がなければ断る |
 | `/sys/devices/system/cpu/online` | glibc | スレッドがメモリを確保したとき。vCPU、ディスク、装置、タイマーのスレッドで見られた | メモリの領域（アリーナ）の数の上限を決める | 起動の最初に、`mallopt` の `M_ARENA_MAX` を 1 にする（3.4）。利用者が `MALLOC_ARENA_MAX` か `GLIBC_TUNABLES` で 1 以上の値を選んでいれば、その値を `mallopt` に渡す。glibc が `08` のような値を無効とみなし、上限を計算することがあるためである。値の読み方は 3.4 |
 | `/proc/sys/vm/overcommit_memory` | glibc | まれに、メモリを返すとき。テストのスレッドだけで見られ、`tivisor run` では見られていない | 返し方を選ぶ（推測） | アリーナが 1 つなら開かない（3.4）。利用者が 2 以上を選んだときのために、`EACCES` を返す。返された後も、`madvise`（`MADV_DONTNEED`）でメモリを返す処理が続き、使用量が減ることを確かめた（glibc 2.39） |
 | 実行ファイル、`/proc/self/maps` | 標準ライブラリ | パニックのとき。`RUST_BACKTRACE` を設定した場合だけ | 関数名を調べる | 設定されている場合だけ、`backtraces` のスレッドに制限をかける前に、1 度バックトレースを作る。読んだ内容が残る。メインスレッドは、これが終わるのを待ってから VM を作る。その後のパニックで、ファイルを開かずに関数名が出ることを確かめた |
@@ -201,7 +202,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
 | メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`） | NIC があれば、tap を調べる `ioctl`（`TUNGETIFF`）。ディスクがあれば、内容を比べる `preadv2`（第 3 回の S-J9） |
-| `ram`（最大 7 つ。`--memory-allocation prepared` で、VM を作る間だけ） | 共通だけ。RAM の確保は `madvise` | |
+| `ram`（最大 7 つ。`--memory-allocation` の `prepared`、`hugetlb-2m`、`hugetlb-1g` で、VM を作る間だけ） | 共通だけ。RAM の確保は `madvise` | |
 | `virtio`（ディスクと乱数の装置に 1 つずつ） | `epoll_wait`（自分の epoll だけ）、`ioctl`（自分の VM への `KVM_SIGNAL_MSI` だけ） | |
 | `virtio-nic`（NIC に 1 つずつ） | `virtio` と同じ | 自分の tap への `readv` と `writev` |
 | `disk` | `preadv2`、`pwritev2`、`fdatasync`（保存のためのものも。第 3 回の S-J8 と S-J9）、`fallocate` | ブロックデバイスでは `ioctl`（`BLKDISCARD`） |
@@ -509,7 +510,7 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 
 - **測った値（`pids.peak`、Linux 7.0、2026-12-29）：** 255 vCPU、ディスク 4 台に 64 本ずつ、API あり、`prepared` で 528 だった。表の計算（12＋255＋256＋4＋1）と一致する。リセットの繰り返し、保存、復元でも増えなかった。NIC と変数の分は、計算で足した。
 - **リセットで、前と次の VM のスレッドは重ならない。** 次の VM は、前の VM の I/O がすべて終わり、装置のスレッドが手放してから作るためである。書き込みを 1 回 3 秒に遅らせ、書き続けながらリセットしても増えなかった。終わりを待たずに手放すのは、`disk`（最大 256）と `nic`（最大 26）である。これがすべて終わりかけて残っていても、581＋256＋26＝863 である。
-- `prepared` の手伝いのスレッド（最大 7 つ）は、vCPU と装置のスレッドがないときだけあるので、最大値は増えない。
+- RAM を先に確保するときの手伝いのスレッド（最大 7 つ）は、vCPU と装置のスレッドがないときだけあるので、最大値は増えない。
 - 1024 は、この最大に余裕を足した値である。足りないと、VM を作れず、リセットでは VM が終わる（終了コード 3）。`tivisor-variables` も同じサービスで動かすなら、そのスレッドも数に入る（#347 で決める）。
 
 - `PrivateNetwork=yes` は、tap を開く前に使うと、ホストの tap が見えなくなる。`--nic-with …,fd=N` なら使えるが、systemd とシェルだけでは、tap を選ぶ `ioctl` を終えた記述子を作れない。起動用の部品（#174）で使う。
@@ -556,6 +557,7 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 | `/sys/module/kvm` | KVM の設定。復元で、vCPU の時計の周波数を変えるとき |
 | `/dev/kvm` | VM の作成。記述子で受け取る方法は用意しない |
 | `/sys/fs/cgroup` | 任意。cgroup の CPU の上限（`cpu.max`）。読めなければ上限を反映せず、使える CPU の数だけで、RAM を先に確保するスレッドの数を決める（3.1）。テストでは、これを開けない状態で起動する |
+| `/sys/kernel/mm/hugepages` | 任意。hugetlb のページを選んだときだけ、空きの数（3.1）。テストでは使わない |
 
 ## 6. 実装の分け方
 

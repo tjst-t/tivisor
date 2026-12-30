@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use super::{GuestMemory, Mapping};
+use super::{GuestMemory, HugePageError, HugePageSize, Mapping};
 use crate::host_files::HostFiles;
 use crate::range_map::AddressRange;
 use crate::seccomp::{self, Allowed};
@@ -70,6 +70,28 @@ pub enum RamAllocation {
     /// cgroup has a lower limit, or other processes use the memory at the same time, the
     /// kernel can end this process instead.
     Prepared,
+    /// All pages are allocated before the VM starts, from those of this size that the
+    /// administrator of the host has reserved (hugetlb). Nobody else can use the reserved pages, and
+    /// the fragmentation of the memory does not matter.
+    ///
+    /// The RAM has to be a multiple of the size. If the host does not have or give enough pages,
+    /// this fails, and no other pages are used instead. A reset returns the pages before it takes new
+    /// ones, so it fails too if somebody else was faster. A request to end waits until each
+    /// thread has its current page, which can take some seconds for 1 GiB.
+    ///
+    /// [`Host::open_huge_page_counters`](crate::host::Host::open_huge_page_counters) lets the error
+    /// tell how many pages the host has.
+    Reserved(HugePageSize),
+}
+
+impl RamAllocation {
+    /// The size of the pages that the host has to reserve.
+    pub fn reserved_page(self) -> Option<HugePageSize> {
+        match self {
+            Self::OnDemand | Self::Prepared => None,
+            Self::Reserved(page) => Some(page),
+        }
+    }
 }
 
 /// Which 2 MiB pages a VM had when its RAM was allocated.
@@ -84,9 +106,9 @@ pub struct RamStatus {
     /// can be in 2 MiB pages is checked. With [`RamAllocation::OnDemand`], it is only the
     /// first block of 2 MiB, as a sample, and nothing is known about the rest. What the
     /// kernel did not tell is not here but in [`Self::unknown`]. Both are 0 if the RAM is too
-    /// small for such a page.
+    /// small for such a page. With [`RamAllocation::Reserved`], it is all of the RAM.
     pub checked: u64,
-    /// How many of the checked bytes were in 2 MiB pages.
+    /// How many of the checked bytes were in 2 MiB pages, or in the reserved ones.
     pub checked_huge: u64,
     /// Bytes that should have been checked too, but the kernel did not tell their state.
     pub unknown: u64,
@@ -126,7 +148,8 @@ impl fmt::Display for RamStatus {
                  \"advise\" in shmem_enabled and \"inherit\" in hugepages-2048kB/shmem_enabled, \
                  or other settings that allow it"
             )?,
-            RamAllocation::Prepared => write!(
+            // Reserved pages are never missing.
+            RamAllocation::Prepared | RamAllocation::Reserved(_) => write!(
                 f,
                 "the host gave 2 MiB pages for only {} of {} MiB of guest RAM, which makes the VM \
                  slower",
@@ -176,11 +199,26 @@ impl<'a> CheckedAllocation<'a> {
             let available = available_memory(files).map_err(VmError::AvailableMemoryUnknown)?;
             check_available(len, available).map_err(VmError::AllocateRam)?;
         }
+        if let Some(page) = allocation.reserved_page()
+            && !len.is_multiple_of(page.bytes())
+        {
+            return Err(VmError::HugePages(HugePageError::Size { ram: len, page }));
+        }
         Ok(Self {
             allocation,
             len,
             files,
         })
+    }
+
+    /// Creates the RAM in the right kind of pages. They still have to be prepared.
+    pub(crate) fn create(&self, ranges: &[AddressRange]) -> Result<GuestMemory, VmError> {
+        match self.allocation.reserved_page() {
+            None => GuestMemory::new(ranges).map_err(VmError::AllocateRam),
+            Some(page) => {
+                GuestMemory::in_reserved_pages(ranges, page, &|| self.files.huge_page_pool(page))
+            }
+        }
     }
 }
 
@@ -194,7 +232,7 @@ impl GuestMemory {
     ///
     /// # Panics
     ///
-    /// If `allocation` was checked for less RAM.
+    /// If `allocation` was checked for less RAM, or the RAM has pages for another one.
     pub(crate) fn prepare(
         &self,
         allocation: &CheckedAllocation<'_>,
@@ -204,6 +242,11 @@ impl GuestMemory {
         assert!(
             len <= allocation.len,
             "the RAM is larger than what was checked"
+        );
+        assert_eq!(
+            self.mapping.reserved,
+            allocation.allocation.reserved_page(),
+            "the RAM has other pages than what was checked"
         );
         // Miri knows neither the advice nor the pages of the host.
         if cfg!(miri) {
@@ -262,6 +305,17 @@ fn prepare(
 ) -> Result<RamStatus, VmError> {
     let mut error = None;
     let advise = |range, advice| mapping.advise(range, advice);
+    if let Some(page) = mapping.reserved {
+        allocate_all(&advise, ranges, threads, Some(page), canceled)?;
+        // The file has no other pages.
+        let len = ranges.iter().map(|r| r.len() as u64).sum();
+        return Ok(RamStatus {
+            allocation,
+            checked: len,
+            checked_huge: len,
+            ..RamStatus::default()
+        });
+    }
     // This fails only if the kernel has no support for such pages.
     if let Err(e) = advise(0..mapping.len, libc::MADV_HUGEPAGE) {
         error = Some(e);
@@ -279,8 +333,9 @@ fn prepare(
             }
             sample.into_iter().collect()
         }
+        RamAllocation::Reserved(_) => unreachable!("the mapping has other pages"),
         RamAllocation::Prepared => {
-            let combining = allocate_all(&advise, ranges, threads, canceled)?;
+            let combining = allocate_all(&advise, ranges, threads, None, canceled)?;
             error = error.or(combining);
             ranges.iter().map(whole_blocks).collect()
         }
@@ -330,7 +385,7 @@ fn allowed() -> Allowed {
 }
 
 /// Allocates all pages of `ranges` and combines them. Returns the error if some could not be
-/// combined.
+/// combined. Pages that the host has `reserved` need not be combined.
 ///
 /// Up to `threads` threads do it, and fewer if the process may not create so many. Only this one
 /// asks `canceled`, and all others have ended when this returns.
@@ -342,9 +397,12 @@ fn allocate_all(
     advise: &Advise<'_>,
     ranges: &[Range<usize>],
     threads: usize,
+    reserved: Option<HugePageSize>,
     canceled: &dyn Fn() -> bool,
 ) -> Result<Option<io::Error>, VmError> {
-    let work = Work::new(advise, ranges);
+    let work = Work::new(advise, ranges, reserved);
+    // The others would find nothing to do.
+    let threads = threads.min(work.parts.len()).max(1);
     let (own, others) = seccomp::with_helpers(
         "ram",
         &allowed(),
@@ -372,6 +430,8 @@ fn allocate_all(
 /// RAM that several threads prepare. Each of them takes the next part when it has done one.
 struct Work<'a> {
     advise: &'a Advise<'a>,
+    /// The size of the pages, if the host has reserved them.
+    reserved: Option<HugePageSize>,
     parts: Vec<Range<usize>>,
     /// Index of the next part.
     next: AtomicUsize,
@@ -389,18 +449,25 @@ struct Done {
 }
 
 impl<'a> Work<'a> {
-    fn new(advise: &'a Advise<'a>, ranges: &[Range<usize>]) -> Self {
+    fn new(
+        advise: &'a Advise<'a>,
+        ranges: &[Range<usize>],
+        reserved: Option<HugePageSize>,
+    ) -> Self {
+        // Two threads must not wait for the same page.
+        let size = reserved.map_or(PART, |page| PART.max(page.bytes() as usize));
         let mut parts = Vec::new();
         for range in ranges {
             let mut start = range.start;
             while start < range.end {
-                let end = range.end.min((start + 1).next_multiple_of(PART));
+                let end = range.end.min((start + 1).next_multiple_of(size));
                 parts.push(start..end);
                 start = end;
             }
         }
         Self {
             advise,
+            reserved,
             parts,
             next: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
@@ -452,6 +519,10 @@ impl<'a> Work<'a> {
     ) -> Result<(), VmError> {
         if canceled() {
             return Err(VmError::Canceled);
+        }
+        if let Some(page) = self.reserved {
+            return populate_with(self.advise, part.clone())
+                .map_err(|error| not_allocated(page, error));
         }
         let blocks = whole_blocks(part);
         for block in blocks.clone().step_by(HUGE_PAGE) {
@@ -514,18 +585,34 @@ fn combine_block(
 /// Allocates all pages of a range. Without this, a lack of memory would end the process at
 /// the first access.
 fn populate(advise: &Advise<'_>, range: Range<usize>) -> io::Result<()> {
+    populate_with(advise, range).map_err(|e| match e.raw_os_error() {
+        // An access would have caused SIGBUS.
+        Some(libc::EFAULT) => io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "the host does not allow more shared memory",
+        ),
+        _ => e,
+    })
+}
+
+/// The same with the error of the kernel.
+fn populate_with(advise: &Advise<'_>, range: Range<usize>) -> io::Result<()> {
     loop {
         match advise(range.clone(), libc::MADV_POPULATE_WRITE) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            // An access would have caused SIGBUS.
-            Err(e) if e.raw_os_error() == Some(libc::EFAULT) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "the host does not allow more shared memory",
-                ));
-            }
             result => return result,
         }
+    }
+}
+
+/// Why pages that the host has reserved are missing.
+fn not_allocated(page: HugePageSize, error: io::Error) -> VmError {
+    match error.raw_os_error() {
+        // The first one is for a place where an access would have caused SIGBUS.
+        Some(libc::EFAULT | libc::ENOMEM) => {
+            VmError::HugePages(HugePageError::NotAllocated { page, error })
+        }
+        _ => VmError::AllocateRam(error),
     }
 }
 

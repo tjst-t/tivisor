@@ -24,7 +24,7 @@ use tivisor::machine::{
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
 use tivisor::virtio::VirtioPci;
-use tivisor::vm::Vm;
+use tivisor::vm::{RamAllocation, Vm};
 
 use super::boot::{cpio_files, elf, has_no_problems, kernel, program_output, virtio_rng_module};
 use super::remote::{Output, TIMEOUT};
@@ -197,9 +197,15 @@ pub struct Guest {
 impl Guest {
     /// If `fills_ram`, every page of the RAM is used from the start.
     pub fn new(ram: u64, fills_ram: bool) -> Self {
+        Self::with_allocation(ram, fills_ram, RamAllocation::default())
+    }
+
+    /// The same with this kind of pages.
+    pub fn with_allocation(ram: u64, fills_ram: bool, allocation: RamAllocation) -> Self {
         let output = Output::default();
         let (sender, events) = channel();
         let mut config = config(ram, &output);
+        config.ram_allocation = allocation;
         config.add_devices = Box::new(move |vm, root, _| {
             if fills_ram {
                 for page in (1 << 20..ram).step_by(4096) {

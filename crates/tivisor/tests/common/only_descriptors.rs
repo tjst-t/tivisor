@@ -13,7 +13,7 @@ use std::process::Command;
 const READABLE: [&str; 4] = ["/lib", "/lib64", "/proc", "/sys/module/kvm"];
 const KVM: &str = "/dev/kvm";
 /// What the process can do without. The tests do not allow it, so they show that it starts then.
-const OPTIONAL: [&str; 1] = ["/sys/fs/cgroup"];
+const OPTIONAL: [&str; 2] = ["/sys/fs/cgroup", "/sys/kernel/mm/hugepages"];
 
 /// Restricts the process that the command starts. Everything that it inherits stays usable. The host
 /// must have Landlock.

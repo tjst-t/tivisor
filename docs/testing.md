@@ -24,6 +24,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` | That `tivisor` gives up the privileges of root | 5 minutes | The same |
 | The tests of `tivisor-launch` [below](#tivisor-launch), with `scripts/test-on-kernel.sh 6.12` | The start of the VMM as another user, its devices, and the limits | 5 minutes | The same, and `scripts/build-firmware.sh` |
 | `TEST_NAME=linux_does_not_notice_that_the_host_had_no_space scripts/test-on-kernel.sh 6.12` | `--write-errors pause` on a full file system | 5 minutes | The same |
+| `HUGE_PAGES_2M=1024 HUGE_PAGES_1G=4 TEST_AS_ROOT=1 TEST_NAME=NAME scripts/test-on-kernel.sh 6.12`, for each NAME [below](#the-tests-one-by-one) | RAM in reserved pages (hugetlb) | 3 minutes each | The same |
 | The commands of [the README](../README.md#get-tivisor) and [Try TiVisor with Ubuntu](try-ubuntu.md), on a fresh Debian 13, once with the source and once with the archive | What a new user does | 1 hour | A VM |
 
 These are not covered by any test: AMD CPUs, physical hosts with a kernel other than Linux 7.0, and a power failure of a host.
@@ -171,6 +172,14 @@ The kernel in that VM does not give 2 MiB pages for shared memory by default. `S
 ```sh
 SHMEM_ENABLED=advise TEST_NAME=memory::huge_pages::tests::ram_on_demand_depends_on_the_host scripts/test-on-kernel.sh 6.12
 ```
+
+The tests of `--memory-allocation hugetlb-2m` and `hugetlb-1g` need pages that the host has reserved. Elsewhere, most of them say `NOT TESTED` and succeed. `HUGE_PAGES_2M` and `HUGE_PAGES_1G` reserve such pages, only in that VM, and root can also change their number and limit them with a cgroup:
+
+```sh
+HUGE_PAGES_2M=1024 HUGE_PAGES_1G=4 TEST_AS_ROOT=1 TEST_NAME=a_limit_of_the_cgroup_is_an_error_before_the_guest_runs scripts/test-on-kernel.sh 6.12
+```
+
+The others are `every_reset_returns_the_pages_and_takes_new_ones`, `linux_runs_in_reserved_pages`, `a_reset_without_pages_is_an_error`, `a_guest_continues_in_other_pages`, `memory::hugetlb::tests::ram_gets_all_of_its_pages` and `saved::ram::tests::ram_in_reserved_pages_is_saved_and_read`. Run all of them after changes to `memory/hugetlb.rs` or to how the RAM is allocated or saved.
 
 This one compares the time of `--memory-allocation prepared` with the method before it was made faster. The VM needs 26 GiB for it, and without `TIVISOR_MEASURE` or with too little memory, it only says `NOT MEASURED`:
 

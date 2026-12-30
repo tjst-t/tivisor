@@ -254,6 +254,8 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
 The largest VM in the measurements had 16 GiB, so the last value is only calculated. This is enough for 64 vCPUs and 8 disks. Add 0.5 MiB for each vCPU and 10 MiB for each disk above that, 1.25 MiB for each thread above 8 of a disk with `io-threads=N` (70 MiB for a disk with 64), and the size of the kernel and the initramfs if you start them directly and they are larger than 64 MiB together. Most of it is for `tivisor save`, which writes through the page cache: with 64 MiB more than the RAM, the kernel killed a VM of 2 GiB during a save. The numbers come from [measurements](spec/05-isolation/02-design.md#51-systemd-の設定例に入れるもの).
 
+The same values are enough for `--memory-allocation hugetlb-2m` and `hugetlb-1g`, but then `MemoryMax=` does not limit the RAM: by default, [reserved pages](running.md#ram) do not count for it. systemd has no setting for their limits `hugetlb.2MB.max` and `hugetlb.1GB.max`. The example services were not tested with such pages.
+
 **CPU time:** `CPUQuota=` limits the vCPUs together with the threads for disks, the network and the API. With 100% for each vCPU, a guest that uses all its vCPUs and its disks gets a little less than the full vCPUs. A smaller value slows the VM down.
 
 **Threads:** `TasksMax=1024` is enough for the largest VM, also with the most `io-threads`. If you have set a smaller limit yourself, compare it with [the number of threads](running.md#threads) that your VM needs. If the limit is too small, the VM does not start, or ends when the guest restarts.

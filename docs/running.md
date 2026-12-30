@@ -160,6 +160,24 @@ A VM is faster if the host backs its RAM with 2 MiB pages. By default (`--memory
 
 How long `prepared` takes depends on the CPUs and on the free memory of the host. In a test VM with 16 CPUs and enough free memory, it took about 0.1 seconds for each GiB with 8 threads, and 0.3 to 0.4 seconds with one. It was not measured with more than 16 GiB, and it takes longer on a busy host or if the memory is fragmented. TiVisor uses one thread for each 256 MiB, but at most 8, and not more than the CPUs that the process may use, including the limit of its cgroup such as `CPUQuota=`. It only looks at the number of CPUs when the process starts, so a later change of the limit does not change the number of threads for a restart.
 
+**Reserved pages (hugetlb):** `--memory-allocation hugetlb-2m` and `hugetlb-1g` take the RAM from pages of 2 MiB or 1 GiB that the administrator of the host has reserved. Only programs that ask for such pages can take them, and once they are reserved, it does not matter whether the memory is fragmented. The RAM (`--memory-mib`) has to be a multiple of 2 or of 1024. For example, for one VM with 4 GiB, as root:
+
+```sh
+echo 4 > /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages   # hugetlb-1g
+echo 2048 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages   # or hugetlb-2m
+cat /sys/kernel/mm/hugepages/hugepages-*/nr_hugepages                # what the host really has
+```
+
+The kernel only reserves as many as it finds, so check the number. This is easiest directly after the host has started. For many pages of 1 GiB, reserve them with the kernel parameters `hugepagesz=1G hugepages=N`. Not every CPU has pages of 1 GiB.
+
+- TiVisor allocates all of the pages before the VM starts. If there are not enough, it ends with an error, and never uses other pages instead.
+- A restart of the VM returns the pages and takes them again. If something else has taken them in between, the VM ends with an error. So reserve enough for all VMs together.
+- The kernel can add pages when they are needed, if `nr_overcommit_hugepages` is not 0. TiVisor uses them too. But they are not reserved, so a start or restart can fail if the memory is fragmented.
+- These pages do not count for the memory limit of a cgroup by default, such as `MemoryMax=` of systemd. The limits for them are `hugetlb.2MB.max` and `hugetlb.1GB.max`, and `hugetlb.2MB.rsvd.max` and `hugetlb.1GB.rsvd.max` for the reservation. With a limit that is too low, the VM does not start.
+- While TiVisor allocates a page of 1 GiB, a signal has to wait. In a test VM, one page took up to 2.6 seconds.
+
+This was tested in a VM with Linux 6.12 and up to 2 GiB of RAM. The speed was not compared with `prepared`, and neither physical hosts nor several NUMA nodes were tested.
+
 On a host with several NUMA nodes, the kernel chooses the nodes, and the RAM can be on several of them. To keep a VM on one node, limit both its CPUs and its memory from outside, for example with `CPUAffinity=` and `NUMAPolicy=` of systemd. How much this matters for large VMs was not measured.
 
 The argument `--memory-allocation` can still change, like the others.

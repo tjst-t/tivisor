@@ -9,7 +9,7 @@ use super::*;
 use crate::address_map::AddressMap;
 use crate::device_state::random_numbers;
 use crate::host_files::HostFiles;
-use crate::memory::{RamAllocation, shmem_thp_is_allowed};
+use crate::memory::{HugePageSize, RamAllocation, pages_for_tests, shmem_thp_is_allowed};
 use crate::virtio::tests::OnDrop;
 
 const KIB: u64 = 1 << 10;
@@ -722,11 +722,62 @@ fn only_new_ram_is_accepted() {
     let used = small();
     used.write(4 * GIB, &[0]).unwrap();
     refused(used);
+    // A page that somebody has only read.
     let used = small();
-    prepare(&used, RamAllocation::OnDemand).unwrap();
+    used.read(4 * GIB, &mut [0]).unwrap();
     refused(used);
+    for allocation in [RamAllocation::OnDemand, RamAllocation::Prepared] {
+        let used = small();
+        prepare(&used, allocation).unwrap();
+        refused(used);
+    }
     // What `read_ram` returns has the content.
     refused(read_to_new(small(), &file, &never).unwrap());
+}
+
+/// The kernel says that a file in such pages is data everywhere, also where nobody has used it.
+#[test]
+fn ram_in_reserved_pages_is_saved_and_read() {
+    let Some(_pages) = pages_for_tests() else {
+        return;
+    };
+    let files = HostFiles::open();
+    for page in [HugePageSize::TwoMib, HugePageSize::OneGib] {
+        let len = 2 * page.bytes();
+        let ranges = [AddressRange::new(0, len).unwrap()];
+        let allocation = RamAllocation::Reserved(page);
+        let checked = CheckedAllocation::new(&files, allocation, &ranges).unwrap();
+        let new = || checked.create(&ranges).unwrap();
+        let usual = memory(&[(0, len)]);
+        fill(&usual, MIB..MIB + 20 * KIB, 1);
+        fill(&usual, len - 8 * KIB..len - 4 * KIB, 2);
+        let file = written(&usual);
+        let (ram, status) = read_with(new(), allocation, &file, &never).unwrap();
+        assert!(status.check_passed());
+        assert_same(&ram, &usual);
+        // The pages without content need no space.
+        let again = written(&ram);
+        assert_eq!(used(&again), used(&file));
+        drop(ram);
+        assert_same(
+            &read_to_new(memory(&[(0, len)]), &again, &never).unwrap(),
+            &usual,
+        );
+        // One access to one page is enough to refuse it.
+        let accesses: [fn(&GuestMemory, u64); 3] = [
+            |ram, at| ram.write(at, &[1]).unwrap(),
+            |ram, at| ram.write(at, &[0]).unwrap(),
+            |ram, at| ram.read(at, &mut [0]).unwrap(),
+        ];
+        for access in accesses {
+            for at in [0, len - 1] {
+                let ram = new();
+                access(&ram, at);
+                let error = read_with(ram, allocation, &file, &never).unwrap_err();
+                assert!(matches!(error, RamFileError::UsedRam), "{error}");
+            }
+        }
+    }
 }
 
 /// A file whose system calls have unusual results.

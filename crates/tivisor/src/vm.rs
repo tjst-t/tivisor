@@ -25,7 +25,9 @@ use crate::interrupts::{Interrupts, RESERVED_GSIS};
 #[cfg(test)]
 use crate::memory::DropHook;
 use crate::memory::{CheckedAllocation, FirmwareMemory, GuestMemory, Presence, Watch};
-pub use crate::memory::{RamAllocation, RamStatus};
+pub use crate::memory::{
+    HugePageError, HugePagePool, HugePageSize, RamAllocation, RamStatus, multiples_around,
+};
 use crate::pm_timer::PmTimer;
 use crate::range_map::AddressRange;
 use crate::saved::{Configuration, VcpuConfiguration};
@@ -49,6 +51,8 @@ pub enum VmError {
     /// All guest RAM should be allocated at once, but nobody knows whether the host has enough
     /// memory. Nothing was allocated.
     AvailableMemoryUnknown(std::io::Error),
+    /// The host cannot provide the reserved pages for the guest RAM.
+    HugePages(HugePageError),
     /// The VM was no longer wanted before its RAM was complete.
     Canceled,
     /// The state that KVM shares with a vCPU could not be mapped.
@@ -122,6 +126,7 @@ impl fmt::Display for VmError {
                 "cannot find out from /proc/meminfo whether the host has enough memory for the \
                  guest RAM: {e}"
             ),
+            Self::HugePages(e) => e.fmt(f),
             Self::Canceled => write!(f, "the creation of the VM was canceled"),
             Self::MapVcpu(e) => write!(f, "cannot map the state of a vCPU: {e}"),
             Self::Topology(e) => e.fmt(f),
@@ -173,6 +178,7 @@ impl std::error::Error for VmError {
             | Self::AvailableMemoryUnknown(e)
             | Self::MapVcpu(e)
             | Self::StartThread(e) => Some(e),
+            Self::HugePages(e) => Some(e),
             Self::Topology(_)
             | Self::AddressTooHigh { .. }
             | Self::SavedCpuid { .. }
@@ -381,7 +387,7 @@ impl VmBuilder {
         check_addresses(map, &offer.supported_cpuid)?;
         let ranges = map.ram_ranges();
         let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
-        let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
+        let ram = allocation.create(&ranges)?;
         let ram_status = ram.prepare(&allocation, canceled)?;
         Self::with_prepared(host, offer, map, topology, (ram, ram_status), image)
     }
@@ -410,7 +416,7 @@ impl VmBuilder {
         offer.check_saved(configuration)?;
         let ranges = addresses.ram_ranges();
         let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
-        let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
+        let ram = allocation.create(&ranges)?;
         let ram = read(ram, &allocation)?;
         Ok(Self::with_prepared(
             host, offer, addresses, *topology, ram, image,

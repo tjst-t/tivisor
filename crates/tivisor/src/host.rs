@@ -26,6 +26,7 @@ use kvm_ioctls::Kvm;
 use crate::cpuid::{self, HiddenFeatures};
 use crate::host_files::HostFiles;
 use crate::isolation;
+use crate::memory::{HugePageSize, PoolFiles};
 use crate::vm::{VmError, kvm_error};
 
 const KVM_PATH: &CStr = c"/dev/kvm";
@@ -416,6 +417,29 @@ impl Host {
     pub(crate) fn open_page_map(&mut self) {
         let files = Arc::get_mut(&mut self.files).expect("no VM uses the files yet");
         files.pagemap = HostFiles::open_page_map();
+    }
+
+    /// Opens the files that tell how many pages of this size the host has reserved.
+    ///
+    /// VMs with [`RamAllocation::Reserved`](crate::vm::RamAllocation::Reserved) do not need them,
+    /// but an error can then tell the numbers. If a file cannot be opened, only the numbers are
+    /// missing.
+    ///
+    /// # Panics
+    ///
+    /// If this host has VMs already.
+    pub fn open_huge_page_counters(&mut self, page: HugePageSize) {
+        let files = Arc::get_mut(&mut self.files).expect("no VM uses the files yet");
+        files.huge_pages = Some(PoolFiles::open(page));
+    }
+
+    /// Bytes that this host could give to a VM in reserved pages of this size now, with those that the
+    /// kernel may add if it finds memory for them. A cgroup can have a lower limit.
+    ///
+    /// This needs [`Self::open_huge_page_counters`] for the same size.
+    pub fn available_huge_pages(&self, page: HugePageSize) -> std::io::Result<u64> {
+        let pool = self.files.huge_page_pool(page)?;
+        Ok(pool.available().saturating_mul(page.bytes()))
     }
 
     /// Lets the next VMs use other files.
