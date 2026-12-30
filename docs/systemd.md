@@ -117,13 +117,25 @@ This names both services, because a [restored](#save-and-restore) VM runs in the
 
 ### If a process is left
 
-**`failed` or `inactive` does not mean that nothing uses the disks any more.** If the storage of the host does not respond, a process can hang in the kernel, and systemd gives up waiting for it. It can still write to the disks later. `tivisor-vm` changes nothing then, and says so. Before you use the disks of a VM anywhere else, for example on another host, check it yourself:
+**`failed` or `inactive` does not mean that nothing uses the disks any more.** If the storage of the host does not respond, a process can hang in the kernel, and systemd gives up waiting for it. It can still write to the disks later. `tivisor-vm` changes nothing then, and says so. Before you use the disks of a VM anywhere else, for example on another host, do this **on the host where the VM ran last**:
 
-```sh
-systemctl show -P ControlGroup tivisor@vm1 tivisor-restore@vm1
-```
+1. Stop the VM as above, or save it. Then make sure that it does not start again with this host:
 
-If this succeeds and only prints empty lines, no process is left. If it prints a path, the VM still runs, or a process of it is left. Correct the problem of the storage: the process then ends, and the path disappears. **If that does not help, or if you cannot run the command, turn the old host off before you use the disks anywhere else.** That another host starts the VM without an error proves nothing.
+   ```sh
+   sudo systemctl disable tivisor@vm1
+   ```
+
+2. Check whether a process is left:
+
+   ```sh
+   sudo ls -d /var/lib/tivisor/vm1 &&
+       systemctl show -P ControlGroup tivisor@vm1 tivisor-restore@vm1
+   ```
+
+   If this succeeds, and prints only empty lines after the directory, no process is left. **If the directory is not there, you have checked nothing:** the name or the host is wrong, and `systemctl` would print empty lines for that too. If there is another path, a process of the VM is left. Correct the problem of the storage: the process then ends, and the path disappears.
+3. Take the disks away from this host, so that nobody can start the VM with them here.
+
+**If a process stays, or if you cannot run these commands, turn the host off before you use the disks anywhere else.** Before it starts again, take the disks away from it: it could start the VM again. That another host starts the VM without an error proves nothing.
 
 ## Save and restore
 
@@ -390,7 +402,7 @@ Whether the VM has continued, or has started from its disks or from the copies: 
 
 ### A new record
 
-Only do this if the VM is stopped and cannot run on any other host. A new record knows nothing about a saved VM, so `continue` refuses that afterwards. Put the old record aside:
+Only do this if the VM is stopped and cannot run on any other host ([how to check it](#if-a-process-is-left)). A new record knows nothing about a saved VM, so `continue` refuses that afterwards. Put the old record aside:
 
 ```sh
 sudo mv -nT /var/lib/tivisor/vm1/ownership /var/lib/tivisor/vm1/old-ownership

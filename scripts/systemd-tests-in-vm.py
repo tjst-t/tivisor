@@ -604,6 +604,7 @@ RETRY = "--retry-disks"
 UDEV = "udevadm trigger"
 KEEP_OLD = "sudo mkdir -m 755 $old.part"
 LEFT = "systemctl show -P ControlGroup"
+LEAVE = "sudo systemctl disable tivisor@vm1"
 OLD_BACK = "sudo install -m 755 $old/tivisor "
 
 # The blocks that documented() has returned.
@@ -1864,9 +1865,12 @@ def process_left():
         check(f"{unit} has failed, and a process is left", state(unit) == "failed" and len(pids) == 1
               and "populated 1" in (group / "cgroup.events").read_text()
               and not Path(small.api).exists(), small.why())
+        code, text = follow(small, LEAVE)
+        check("the documented command before it does not end the process", code == 0 and state(unit) == "failed"
+              and group.exists(), text)
         code, text = follow(small, LEFT)
-        check("the documented command shows it", code == 0
-              and text.split() == [str(group).removeprefix("/sys/fs/cgroup")], text)
+        check("the documented command shows it", code == 0 and text.split()
+              == [str(small.directory), str(group).removeprefix("/sys/fs/cgroup")], text)
         return group
 
     def refused(what, unit):
@@ -1883,7 +1887,11 @@ def process_left():
         check("the group disappears with its process", wait(lambda: not group.exists(), 10)
               and not show(unit, "ControlGroup"))
         code, text = follow(small, LEFT)
-        check("the documented command shows nothing", code == 0 and not text.strip(), text)
+        check("the documented command shows no process", code == 0
+              and text.split() == [str(small.directory)], text)
+        # systemd says nothing about it, so this must not look the same.
+        code, text = Shell(HOME).run(for_vm("nothere", LEFT))
+        check("the documented command fails for a wrong name", code != 0 and "nothere" in text, text)
 
     code, text = follow(small, FROM_DISK)
     check("the VM starts", code == 0, text)

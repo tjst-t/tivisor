@@ -216,7 +216,10 @@ tivisor)
         begin
         ! has_record || echo saved >record
         # The process of the VM can need a moment more than this command. It does not have its lock.
-        if [ -e slow ]; then (/usr/bin/sleep 0.3; end_vm) >/dev/null 2>&1 9>&- & else end_vm; fi
+        if [ -e stays ]; then
+            # The service, or only its directory.
+            [ ! -s stays ] || { end_vm; mkdir -p run/vm1; }
+        elif [ -e slow ]; then (/usr/bin/sleep 0.3; end_vm) >/dev/null 2>&1 9>&- & else end_vm; fi
         end
         ;;
     resume)
@@ -1717,11 +1720,15 @@ fn a_process_that_hangs_at_the_end() {
     fs::create_dir(host.path("cgroup/vm1")).unwrap();
     host.set("cgroup/vm1/cgroup.events", "populated 1\n");
     host.check("start-from-disk", 0, "runs already");
-    host.check(
-        "save",
-        1,
-        "the VM is saved, but tivisor@vm1 still has a process",
-    );
+    let sleeps = || {
+        let text = fs::read_to_string(host.path("sleeps")).unwrap_or_default();
+        text.lines().count()
+    };
+    let before = sleeps();
+    let text = format!("the VM is saved, and tivisor@vm1 has ended for systemd, but {LEFT}");
+    host.check("save", 1, &text);
+    // Not as long as for a service that still ends.
+    assert!((10..=12).contains(&(sleeps() - before)), "{}", sleeps());
     assert_eq!(host.places(), ["saved"]);
     host.set("cgroup/vm1/cgroup.events", "populated 0\n");
     host.check("save", 0, "is saved already");
@@ -1740,6 +1747,42 @@ fn a_process_that_hangs_at_the_end() {
     fs::remove_dir_all(host.path("cgroup/vm1")).unwrap();
     host.check("continue", 0, "the saved VM is back");
     assert!(!host.is_corrupted());
+
+    // A start from the disk that ends at once.
+    host.crash_vm();
+    host.set("units/tivisor-restore@vm1.ControlGroup", "");
+    host.set("start", "1");
+    host.set("hangs", "");
+    let text = format!("ended again already: tivisor@vm1 has ended for systemd, but {LEFT}");
+    host.check("start-from-disk", 1, &text);
+    fs::remove_dir_all(host.path("cgroup/vm1")).unwrap();
+    host.check(
+        "start-from-disk",
+        1,
+        "ended again already. Correct the reason",
+    );
+}
+
+/// The wait for the end of the service has an end, whatever is missing.
+#[test]
+fn a_service_that_does_not_end_after_a_save() {
+    for stays in ["", "directory"] {
+        let host = Host::new();
+        host.start_vm();
+        // Normal for a service that is active.
+        host.set("units/tivisor@vm1.ControlGroup", "/vm1");
+        fs::create_dir(host.path("cgroup/vm1")).unwrap();
+        let events = if stays.is_empty() {
+            "populated 1\n"
+        } else {
+            "populated 0\n"
+        };
+        host.set("cgroup/vm1/cgroup.events", events);
+        host.set("stays", stays);
+        let text = "the VM is saved, but its service has not ended yet";
+        host.check("save", 1, text);
+        assert_eq!(host.places(), ["saved"]);
+    }
 }
 
 /// Finding 5 of #283, and other states in which nobody can use the VM.

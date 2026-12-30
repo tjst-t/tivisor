@@ -61,7 +61,7 @@ If they do not fit, TiVisor refuses to start or to restore the VM. The VM has no
 ### 1. Keep everything as it is
 
 1. Do not start or restore the VM, and turn off whatever does that by itself.
-2. Make sure that the VM does not run on another host, and that nobody starts it there.
+2. Make sure that the VM does not run on another host, and that nobody starts it there ([how to check it with systemd](systemd.md#if-a-process-is-left)).
 3. Copy all four things to another place, each to its own directory. Do the same with all older copies that you find. Do not delete or overwrite any of them before the VM has run again and you have checked it.
 
 ### 2. Find out which ones belong together
