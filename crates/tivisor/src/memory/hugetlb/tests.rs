@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::address_map::AddressMap;
 use crate::host_files::HostFiles;
-use crate::memory::huge_pages::tests::prepare_ram;
+use crate::memory::huge_pages::tests::{MEMINFO, prepare_ram};
 use crate::memory::{CheckedAllocation, GuestMemory, RamAllocation, place};
 use crate::range_map::AddressRange;
 use crate::vm::VmError;
@@ -94,6 +94,60 @@ fn ram_has_to_be_a_multiple() {
     assert_eq!(multiples_around(u64::MAX, OneGib).1, None);
 }
 
+/// The kernel would end other processes to find the memory for the pages that it may add.
+#[test]
+fn pages_for_which_the_host_has_no_memory_are_refused() {
+    let files = |numbers: [&str; 4]| {
+        let mut files = HostFiles::open();
+        files.huge_pages = Some(PoolFiles {
+            page: TwoMib,
+            files: numbers.map(file),
+        });
+        files
+    };
+    let check = |files: &HostFiles, pages: u64| {
+        let ranges = [range(0, pages * TwoMib.bytes())];
+        CheckedAllocation::new(files, RamAllocation::Reserved(TwoMib), &ranges).map(|_| ())
+    };
+    // 4 pages are free and not promised, and the kernel may add 100.
+    let some = files(["7\n", "3\n", "101\n", "1\n"]);
+    let none = files(["7\n", "3\n", "0\n", "0\n"]);
+    let unknown = files(["7\n", "3\n", "x\n", "0\n"]);
+    // Enough for 3 pages.
+    MEMINFO.set(Some(|| Ok("MemAvailable: 6144 kB".into())));
+    let results = [4, 7].map(|pages| check(&some, pages));
+    let refused = [8, 104, 105].map(|pages| check(&some, pages));
+    // It cannot add any, so it finds that out at once.
+    let others = [check(&none, 1000), check(&unknown, 1000)];
+    let limit = some.huge_page_pool(TwoMib).unwrap();
+    let limit = limit.available_with(TwoMib, || crate::memory::available_memory(&some));
+    MEMINFO.set(Some(|| Err(io::ErrorKind::PermissionDenied.into())));
+    let without = [check(&some, 4), check(&none, 5)];
+    let not_known = check(&some, 5);
+    MEMINFO.set(None);
+    for result in results.into_iter().chain(others).chain(without) {
+        result.unwrap();
+    }
+    assert!(matches!(not_known, Err(VmError::AvailableMemoryUnknown(_))));
+    assert_eq!(limit.unwrap(), 7);
+    for (result, mib) in refused.into_iter().zip([8, 200, 200]) {
+        let error = result.unwrap_err();
+        let VmError::HugePages(HugePageError::TooLittleMemory { .. }) = &error else {
+            panic!("{error:?}");
+        };
+        let error = error.to_string();
+        let expected = format!(
+            "only 4 free ones that are not promised to others. It may add more, but {mib} MiB are \
+             necessary for that, and only 6 MiB"
+        );
+        assert!(error.contains(&expected), "{error}");
+    }
+    // The kernel would say so without a limit: no memory is needed for what cannot be added.
+    let pool = none.huge_page_pool(TwoMib).unwrap();
+    let limit = pool.available_with(TwoMib, || panic!("nobody needs this"));
+    assert_eq!(limit.unwrap(), 4);
+}
+
 /// Each page of 1 GiB fits to addresses of the guest, so the CPU can use it as a whole.
 #[test]
 fn the_ram_of_every_vm_consists_of_whole_pages() {
@@ -179,6 +233,7 @@ fn an_error_tells_what_can_be_the_reason() {
         "{enough}"
     );
     assert!(!enough.contains("too little free memory"), "{enough}");
+    assert!(enough.contains("a NUMA policy or cpuset"), "{enough}");
     let added = text(9, 2, 1);
     assert!(added.contains("may add 1 if it has the memory"), "{added}");
     assert!(added.contains("too little free memory"), "{added}");
@@ -232,6 +287,7 @@ fn ram_gets_all_of_its_pages() {
         };
         assert_eq!(pool(), allocated);
         assert!(!ram.is_new().unwrap());
+        assert!(is_not_dumped(ram.mapping.host.as_ptr() as u64));
         // All of it is zero, separate, and usable up to the end.
         for place in [0, page.bytes() - 1, page.bytes(), len - 1] {
             let mut byte = [9];
@@ -254,6 +310,44 @@ fn ram_gets_all_of_its_pages() {
         let ram = create(&files, page, len).unwrap();
         ram.read(page.bytes(), &mut [0]).unwrap();
         assert!(!ram.is_new().unwrap());
+    }
+}
+
+/// Whether the mapping at this address stays out of core dumps, which it does because of `dd`.
+#[cfg(not(miri))]
+fn is_not_dumped(address: u64) -> bool {
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let start = format!("{address:x}-");
+    let mut lines = maps.lines().skip_while(|line| !line.starts_with(&start));
+    let flags = lines.find_map(|line| line.strip_prefix("VmFlags:"));
+    let flags = flags.expect("the mapping begins at the address");
+    assert!(flags.split_whitespace().any(|flag| flag == "ht"), "{flags}");
+    flags.split_whitespace().any(|flag| flag == "dd")
+}
+
+/// RAM above 4 GiB is a range of its own. A page that is missing there would end the process later.
+#[test]
+#[cfg(not(miri))]
+fn every_range_gets_its_pages() {
+    let Some(_pages) = pages_for_tests() else {
+        return;
+    };
+    let mut files = HostFiles::open();
+    for page in [TwoMib, OneGib] {
+        files.huge_pages = Some(PoolFiles::open(page));
+        let before = files.huge_page_pool(page).unwrap();
+        let ranges = [range(0, page.bytes()), range(4 * GIB, 2 * page.bytes())];
+        let allocation = RamAllocation::Reserved(page);
+        let checked = CheckedAllocation::new(&files, allocation, &ranges).unwrap();
+        let ram = checked.create(&ranges).unwrap();
+        ram.prepare(&checked, &|| false).unwrap();
+        let expected = HugePagePool {
+            free: before.free - 3,
+            ..before
+        };
+        assert_eq!(files.huge_page_pool(page).unwrap(), expected);
+        drop(ram);
+        assert_eq!(files.huge_page_pool(page).unwrap(), before);
     }
 }
 

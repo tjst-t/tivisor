@@ -348,6 +348,89 @@ fn a_reset_without_pages_is_an_error() {
     }
 }
 
+/// Lets the kernel add this many pages, and has no others, until this is dropped.
+struct OnlyAdded {
+    page: HugePageSize,
+    count: u64,
+}
+
+impl OnlyAdded {
+    /// `None` if the kernel does not add pages of this size.
+    fn new(page: HugePageSize, most: u64) -> Option<Self> {
+        let count = number(page, "nr_hugepages");
+        let this = Self { page, count };
+        if let Err(e) = this.set("nr_overcommit_hugepages", most) {
+            println!("this kernel does not add pages of {page}: {e}");
+            return None;
+        }
+        this.set("nr_hugepages", 0).unwrap();
+        assert_eq!(number(page, "nr_hugepages"), 0);
+        Some(this)
+    }
+
+    fn set(&self, name: &str, value: u64) -> std::io::Result<()> {
+        fs::write(directory_of(self.page).join(name), value.to_string())
+    }
+}
+
+impl Drop for OnlyAdded {
+    fn drop(&mut self) {
+        let _ = self.set("nr_overcommit_hugepages", 0);
+        let _ = self.set("nr_hugepages", self.count);
+        // The next test would find too few.
+        assert_eq!(number(self.page, "nr_hugepages"), self.count);
+    }
+}
+
+#[test]
+fn a_vm_can_use_pages_that_the_kernel_adds() {
+    let Some(_pages) = pages_for_root() else {
+        return;
+    };
+    for page in [TwoMib, OneGib] {
+        let needed = RAM / page.bytes();
+        let Some(_added) = OnlyAdded::new(page, needed) else {
+            // Linux 6.12 only adds the smaller ones.
+            assert_eq!(page, OneGib);
+            continue;
+        };
+        let mut process = Process::new(page, RAM, |_| ());
+        process.wait_for_guest();
+        assert_eq!(number(page, "surplus_hugepages"), needed);
+        process.operate(Operation::Reset);
+        process.wait_for_guest();
+        assert_eq!(number(page, "surplus_hugepages"), needed);
+        // SAFETY: the call has no memory operand, and the process is a child of this one.
+        let result = unsafe { libc::kill(process.child.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(result, 0);
+        let (code, errors) = process.finish();
+        assert_eq!(code, Some(143), "{errors}");
+        assert_eq!(number(page, "surplus_hugepages"), 0);
+        // One more than the kernel may add.
+        let (code, errors) = Process::new(page, RAM + page.bytes(), |_| ()).finish();
+        assert_eq!(code, Some(1), "{errors}");
+        assert!(errors.contains("did not reserve"), "{errors}");
+        assert_eq!(number(page, "surplus_hugepages"), 0);
+    }
+}
+
+/// The kernel would end processes, this one or others, to find the memory for the pages.
+#[test]
+fn more_pages_than_the_memory_of_the_host_are_refused() {
+    let Some(_pages) = pages_for_root() else {
+        return;
+    };
+    let _added = OnlyAdded::new(TwoMib, 100_000_000).unwrap();
+    let start = Instant::now();
+    let (code, errors) = Process::new(TwoMib, 200 << 30, |_| ()).finish();
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(
+        errors.contains("It may add more, but 204800 MiB are"),
+        "{errors}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(10), "{errors}");
+}
+
 /// A cgroup of its own, which is removed at the end.
 struct Group(PathBuf);
 

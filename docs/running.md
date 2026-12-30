@@ -172,9 +172,9 @@ The kernel only reserves as many as it finds, so check the number. This is easie
 
 - TiVisor allocates all of the pages before the VM starts. If there are not enough, it ends with an error, and never uses other pages instead.
 - A restart of the VM returns the pages and takes them again. If something else has taken them in between, the VM ends with an error. So reserve enough for all VMs together.
-- The kernel can add pages when they are needed, if `nr_overcommit_hugepages` is not 0. TiVisor uses them too. But they are not reserved, so a start or restart can fail if the memory is fragmented.
+- The kernel can add pages when they are needed, if `nr_overcommit_hugepages` is not 0. TiVisor uses them too. But they are not reserved, so a start or restart can fail if the memory is fragmented. If the host has less memory available than these pages need, TiVisor refuses to start, or ends with an error when it restarts. This is only an estimate, like for `prepared`: if other programs take the memory at the same time, the kernel can kill this process or others, for example another VM. To be safe, reserve all pages and leave this number at 0. Linux 6.12 does not add pages of 1 GiB.
 - These pages do not count for the memory limit of a cgroup by default, such as `MemoryMax=` of systemd. The limits for them are `hugetlb.2MB.max` and `hugetlb.1GB.max`, and `hugetlb.2MB.rsvd.max` and `hugetlb.1GB.rsvd.max` for the reservation. With a limit that is too low, the VM does not start.
-- While TiVisor allocates a page of 1 GiB, a signal has to wait. In a test VM, one page took up to 2.6 seconds.
+- While TiVisor allocates a page of 1 GiB, a signal has to wait. In a test VM, one page took up to 2.6 seconds. While the kernel looks for memory for all the pages that it adds, a signal has to wait too, and that can take longer.
 
 This was tested in a VM with Linux 6.12 and up to 2 GiB of RAM. The speed was not compared with `prepared`, and neither physical hosts nor several NUMA nodes were tested.
 

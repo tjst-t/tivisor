@@ -925,7 +925,9 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
                  the memory that the guest uses"
             }
         },
-        MachineError::Vm(VmError::HugePages(HugePageError::NotReserved { .. })) => {
+        MachineError::Vm(VmError::HugePages(
+            HugePageError::NotReserved { .. } | HugePageError::TooLittleMemory { .. },
+        )) => {
             "the administrator of the host can reserve more pages. Otherwise, decrease --memory-mib, \
              or use --memory-allocation with another value"
         }

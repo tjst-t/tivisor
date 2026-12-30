@@ -9,7 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -661,13 +661,88 @@ fn a_saved_guest_continues_with_everything() {
     assert!(!errors.contains(DO_NOT_REPEAT), "{errors}");
 }
 
+/// Lets one test after the other use the pages of the host, or says that nothing is tested.
+fn pages_for_tests() -> Option<MutexGuard<'static, ()>> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    if std::env::var_os("TIVISOR_HUGE_PAGES").is_none() {
+        println!("NOT TESTED, because TIVISOR_HUGE_PAGES is not set");
+        return None;
+    }
+    Some(LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Takes pages of 2 MiB from the host until only `left` of them are free. They come back when the
+/// mapping is gone.
+struct TakenPages(*mut libc::c_void, usize);
+
+impl TakenPages {
+    fn all_but(left: usize) -> Self {
+        let directory = Path::new("/sys/kernel/mm/hugepages/hugepages-2048kB");
+        let number = |name| -> usize {
+            let text = fs::read_to_string(directory.join(name)).unwrap();
+            text.trim().parse().unwrap()
+        };
+        let free = number("free_hugepages") - number("resv_hugepages");
+        let length = (free - left) << 21;
+        // SAFETY: a new mapping at an address that the kernel chooses changes no other memory.
+        let start = unsafe {
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let flags =
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB | libc::MAP_HUGE_2MB;
+            libc::mmap(std::ptr::null_mut(), length, access, flags, -1, 0)
+        };
+        assert_ne!(
+            start,
+            libc::MAP_FAILED,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        Self(start, length)
+    }
+}
+
+impl Drop for TakenPages {
+    fn drop(&mut self) {
+        // SAFETY: the mapping belongs to this value, and nobody has used it.
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
+
+#[test]
+fn a_restore_needs_enough_reserved_pages() {
+    let Some(_pages) = pages_for_tests() else {
+        return;
+    };
+    let ram = 64 << 20;
+    let saved = Saved::with_ram(&[], false, false, (ram, RamAllocation::OnDemand));
+    let taken = TakenPages::all_but(31);
+    let pages = ["--memory-allocation", "hugetlb-2m"];
+    let mut command = saved.command();
+    let errors = saved.is_refused(
+        command.args(pages),
+        "the host has available in reserved pages of 2 MiB only 62 MiB",
+    );
+    assert!(errors.contains("can reserve more pages"), "{errors}");
+    // The limit of the user is not a promise.
+    let mut command = saved.command();
+    command.args(pages).arg("--max-memory-mib=64");
+    let errors = saved.is_refused(&mut command, "did not reserve 32 pages of 2 MiB");
+    assert!(errors.contains("can reserve more pages"), "{errors}");
+    drop(taken);
+    let _taken = TakenPages::all_but(32);
+    let restored = saved.restore(&pages);
+    let console = restored.console();
+    console.send(POWER_OFF);
+    let (code, _, errors) = restored.wait();
+    assert_eq!(code, Some(0), "{errors}");
+}
+
 /// The saved data do not depend on the pages of the RAM, so the host of a restore can use others.
 #[test]
 fn a_guest_continues_in_other_pages() {
-    if std::env::var_os("TIVISOR_HUGE_PAGES").is_none() {
-        println!("NOT TESTED, because TIVISOR_HUGE_PAGES is not set");
+    let Some(_pages) = pages_for_tests() else {
         return;
-    }
+    };
     let two_mib = RamAllocation::Reserved(HugePageSize::TwoMib);
     let one_gib = RamAllocation::Reserved(HugePageSize::OneGib);
     for (has_firmware, allocation) in [

@@ -434,12 +434,18 @@ impl Host {
     }
 
     /// Bytes that this host could give to a VM in reserved pages of this size now, with those that the
-    /// kernel may add if it finds memory for them. A cgroup can have a lower limit.
+    /// kernel may add, as far as the host has memory for them. A cgroup can have a lower limit.
     ///
-    /// This needs [`Self::open_huge_page_counters`] for the same size.
+    /// This needs [`Self::open_huge_page_counters`] for the same size. The kind of the error is
+    /// `NotFound` if the host does not have such pages.
     pub fn available_huge_pages(&self, page: HugePageSize) -> std::io::Result<u64> {
         let pool = self.files.huge_page_pool(page)?;
-        Ok(pool.available().saturating_mul(page.bytes()))
+        let memory = || {
+            let memory = self.available_memory();
+            memory.map_err(|e| std::io::Error::other(format!("/proc/meminfo: {e}")))
+        };
+        let pages = pool.available_with(page, memory)?;
+        Ok(pages.saturating_mul(page.bytes()))
     }
 
     /// Lets the next VMs use other files.

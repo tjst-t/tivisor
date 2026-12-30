@@ -199,10 +199,11 @@ impl<'a> CheckedAllocation<'a> {
             let available = available_memory(files).map_err(VmError::AvailableMemoryUnknown)?;
             check_available(len, available).map_err(VmError::AllocateRam)?;
         }
-        if let Some(page) = allocation.reserved_page()
-            && !len.is_multiple_of(page.bytes())
-        {
-            return Err(VmError::HugePages(HugePageError::Size { ram: len, page }));
+        if let Some(page) = allocation.reserved_page() {
+            if !len.is_multiple_of(page.bytes()) {
+                return Err(VmError::HugePages(HugePageError::Size { ram: len, page }));
+            }
+            check_added_pages(files, len / page.bytes(), page)?;
         }
         Ok(Self {
             allocation,
@@ -614,6 +615,31 @@ fn not_allocated(page: HugePageSize, error: io::Error) -> VmError {
         }
         _ => VmError::AllocateRam(error),
     }
+}
+
+/// Refuses RAM for which the kernel would have to add more reserved pages than it has memory for. It
+/// would end processes to find that, and not even react to signals meanwhile.
+///
+/// Like [`check_available`], this is only an estimate. If the numbers of the pages are unknown, there is
+/// no check, because the pages can be there.
+fn check_added_pages(files: &HostFiles, needed: u64, page: HugePageSize) -> Result<(), VmError> {
+    let Ok(pool) = files.huge_page_pool(page) else {
+        return Ok(());
+    };
+    let added = pool.added_for(needed, page);
+    if added == 0 {
+        return Ok(());
+    }
+    let available = available_memory(files).map_err(VmError::AvailableMemoryUnknown)?;
+    if added > available {
+        return Err(VmError::HugePages(HugePageError::TooLittleMemory {
+            page,
+            needed,
+            pool,
+            available,
+        }));
+    }
+    Ok(())
 }
 
 /// Refuses RAM that the host cannot have. The kernel would not refuse it, but end processes

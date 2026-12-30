@@ -77,8 +77,33 @@ pub struct HugePagePool {
 impl HugePagePool {
     /// How many pages somebody could get, if the kernel finds memory for all that it may add.
     pub(crate) fn available(self) -> u64 {
-        let free = self.free.saturating_sub(self.reserved);
-        free.saturating_add(self.can_add)
+        self.unused().saturating_add(self.can_add)
+    }
+
+    /// The free ones that nobody was promised.
+    fn unused(self) -> u64 {
+        self.free.saturating_sub(self.reserved)
+    }
+
+    /// How many pages somebody could get, if the host has this many bytes for those that the kernel
+    /// may add. `memory` is only called if there can be such pages.
+    pub(crate) fn available_with(
+        self,
+        page: HugePageSize,
+        memory: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        if self.can_add == 0 {
+            return Ok(self.unused());
+        }
+        let most = memory()? / page.bytes();
+        Ok(self.unused().saturating_add(self.can_add.min(most)))
+    }
+
+    /// How many bytes the kernel would try to find for more pages, if somebody wants this many. It
+    /// also tries that if it cannot add enough of them.
+    pub(super) fn added_for(self, needed: u64, page: HugePageSize) -> u64 {
+        let missing = needed.saturating_sub(self.unused());
+        missing.min(self.can_add).saturating_mul(page.bytes())
     }
 }
 
@@ -141,6 +166,18 @@ pub enum HugePageError {
         /// The error of the kernel.
         error: io::Error,
     },
+    /// The host would have to add pages, and has too little memory for them. The kernel was not
+    /// asked, because it would end processes until there is enough, and these can be other VMs.
+    TooLittleMemory {
+        /// The size of the pages.
+        page: HugePageSize,
+        /// How many pages the RAM needs.
+        needed: u64,
+        /// What the host has.
+        pool: HugePagePool,
+        /// Bytes of memory that the host has available for more pages.
+        available: u64,
+    },
     /// The host did not reserve the pages. Nothing was allocated.
     NotReserved {
         /// The size of the pages.
@@ -186,6 +223,20 @@ impl fmt::Display for HugePageError {
             Self::Unsupported { page, error } => {
                 write!(f, "the host has no reserved pages of {page}: {error}")
             }
+            Self::TooLittleMemory {
+                page,
+                needed,
+                pool,
+                available,
+            } => write!(
+                f,
+                "the guest RAM needs {needed} pages of {page}, but the host has only {} free ones that \
+                 are not promised to others. It may add more, but {} MiB are necessary for that, and \
+                 only {} MiB of memory are available",
+                pool.unused(),
+                pool.added_for(*needed, *page) >> 20,
+                available >> 20
+            ),
             Self::NotReserved {
                 page,
                 needed,
@@ -215,8 +266,9 @@ impl fmt::Display for HugePageError {
                     write!(
                         f,
                         ". This looks like enough, so possible reasons are the limit {}.rsvd.max of \
-                         the cgroup, a limit for the addresses of the process (ulimit -v), or that \
-                         the numbers have just changed",
+                         the cgroup, a NUMA policy or cpuset that does not allow the nodes with free \
+                         pages, a limit for the addresses of the process (ulimit -v), or that the \
+                         numbers have just changed",
                         page.limit()
                     )?;
                     if *can_add > 0 {
@@ -229,7 +281,7 @@ impl fmt::Display for HugePageError {
                 f,
                 "the host has reserved the pages of {page} for the guest RAM, but did not give all \
                  of them: {error}. Possible reasons are the limits {}.max and memory.max of the \
-                 cgroup, or a NUMA policy that does not allow the nodes with free pages",
+                 cgroup, or a NUMA policy or cpuset that does not allow the nodes with free pages",
                 page.limit()
             ),
         }
@@ -239,7 +291,7 @@ impl fmt::Display for HugePageError {
 impl std::error::Error for HugePageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Size { .. } => None,
+            Self::Size { .. } | Self::TooLittleMemory { .. } => None,
             Self::Unsupported { error, .. }
             | Self::NotReserved { error, .. }
             | Self::NotAllocated { error, .. } => Some(error),
