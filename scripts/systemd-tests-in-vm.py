@@ -1686,6 +1686,9 @@ def guide():
     check("the journal of the VM has the documented name", [
         path for place in ("/var/log/journal", "/run/log/journal")
         for path in Path(place).glob("*.tivisor-vm1")])
+    # 2 GB, and the copy of a whole disk comes next.
+    for path in [*VMS.glob("removed-vm*"), *STATE.glob("update-old-*")]:
+        shutil.rmtree(path)
     must("fstrim", "/")
 
 
@@ -1853,7 +1856,8 @@ def process_left():
     """systemd gives up waiting for the process, as for one that hangs in the kernel."""
     say("== a service that has failed while a process is left")
     delete_old(small)
-    small.add("zz-left.conf", "[Service]\nSendSIGKILL=no\nTimeoutStopSec=1\n")
+    # Without a signal that ends it, because TiVisor ends at once if the guest has no power button.
+    small.add("zz-left.conf", "[Service]\nKillSignal=SIGCONT\nSendSIGKILL=no\nTimeoutStopSec=1\n")
 
     def leave(unit):
         """The control group, whose process does nothing until it is killed."""
@@ -1971,6 +1975,9 @@ def main():
                 part()
             except Exception:
                 check(part.__name__, False, traceback.format_exc())
+            # The script limits the size of this disk.
+            used = shutil.disk_usage("/").used // 2**20
+            say(f"     after {part.__name__}: {used} MiB of the disk are in use")
         os.sync()
     if phase + 1 < len(PHASES):
         must("systemctl", "reboot")
