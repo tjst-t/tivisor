@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM. One process runs one virtual machine, like QEMU does, but with far fewer devices and features. It is written in Rust.
 
-> **TiVisor is new. Use it to try it, not for guests that you do not trust or for data that you cannot lose.** There is no release yet, so you build it yourself. Everything can still change: arguments, the management API, and until the first release also the format of saved VMs. After it, [a new version can restore what the version before it has saved](docs/save-restore.md#updating-tivisor).
+> **TiVisor is new. Use it to try it, not for guests that you do not trust or for data that you cannot lose.** Later versions can still change the arguments and the management API. [They can restore what the version before them has saved](docs/save-restore.md#updating-tivisor).
 
 ## What works, and what does not
 
@@ -58,7 +58,7 @@ tivisor check
 
 `tivisor check` lists what the host must have. If something is missing, it ends with an error that tells what. The variable `PATH` is only for the commands in this documentation. `sudo install -m 755 target/release/tivisor /usr/local/bin/tivisor` makes the command available to everybody instead.
 
-**With the archive of a release,** you need neither Rust nor `cargo`, but a system with glibc 2.34 or newer. It was tested with Ubuntu 24.04 (glibc 2.39) and Debian 13, and not with older ones. Put the archive and `SHA256SUMS` in one directory, and run this there:
+**With the archive of a [release](https://github.com/tjst-t/tivisor/releases),** you need neither Rust nor `cargo`, but a system with glibc 2.34 or newer. It was tested with Ubuntu 24.04 (glibc 2.39) and Debian 13, and not with older ones. Put the archive and `SHA256SUMS` in one directory, and run this there:
 
 ```sh
 sha256sum --check SHA256SUMS

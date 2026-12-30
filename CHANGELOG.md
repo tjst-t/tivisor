@@ -2,7 +2,7 @@
 
 Before version 1.0, every version can change the arguments and the management API. The section of a version says what you have to change. Saved VMs of a version 0.N can be restored by all versions 0.N and 0.(N+1) that were released later, as [this page](docs/save-restore.md#updating-tivisor) explains. That begins with 0.1.0.
 
-## 0.1.0 (not released yet)
+## 0.1.0 (2026-12-30)
 
 The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 
