@@ -701,11 +701,8 @@ fn end(case: &Case, process: &mut Process, go_on: &Sender<()>) {
     }
     if case.fault == Waits && case.at == "Activate" && case.end != Nobody {
         // It is the first answer that comes after the end was asked for, which does not wait for it.
-        process.wait_for_message(match case.end {
-            End::Signal(_) => "the VM",
-            _ => "",
-        });
-        thread::sleep(Duration::from_millis(100));
+        // No message tells that a signal has arrived: the one about it comes after the answer.
+        thread::sleep(Duration::from_millis(500));
         go_on.send(()).unwrap();
     }
 }
