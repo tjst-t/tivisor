@@ -454,7 +454,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
   - 記録のパスは変えられない。`start-from-disk` が、設定の文字列を解釈せずに、いつも同じパスを渡すためである。新しい記録が要るときは、古いディレクトリの名前を変えて、同じパスに作り直す。
 - 既にある VM を別のファイルシステムに移す手順は載せない。大きいファイルシステムを使うときは、最初の VM を作る前に `/var/lib/tivisor` にマウントする。
 
-スクリプトだけのテストは `tests/systemd_script.rs` にある。KVM も root も要らず、`cargo test` で実行される。systemd と `tivisor` の代わりをするプログラムを使い、上の表のすべての組み合わせと、すべてのステップの前後での強制終了、`systemctl show` の何回目が失敗しても続きからやり直せること、`journalctl` に渡す引数を調べる。設定のひな形に `--uuid UUID` がなければ `create` が何も変えずに断ること、ファイルの権限、`sync` の順序も調べる。
+スクリプトだけのテストは `tests/systemd_script.rs` にある（`scripts/try-ubuntu.sh` の同じ形のテストは `tests/try_ubuntu_script.rs`）。KVM も root も要らず、`cargo test` で実行される。systemd と `tivisor` の代わりをするプログラムを使い、上の表のすべての組み合わせと、すべてのステップの前後での強制終了、`systemctl show` の何回目が失敗しても続きからやり直せること、`journalctl` に渡す引数を調べる。設定のひな形に `--uuid UUID` がなければ `create` が何も変えずに断ること、ファイルの権限、`sync` の順序も調べる。
 
 **`MemoryMax=` は、RAM ＋ RAM の 1/64 ＋ 256 MiB とする。** 64 vCPU、8 ディスクまでの値で、それを超える分は、vCPU 1 個に 0.5 MiB、ディスク 1 台に 10 MiB を足す。I/O 用のスレッドを 8 本より増やしたディスクでは、増やした 1 本につき 1.25 MiB を足す（64 本なら 70 MiB）。直接起動のカーネルと initramfs が合わせて 64 MiB を超えるときは、その大きさも足す。根拠は次の測定である。
 

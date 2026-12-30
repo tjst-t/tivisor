@@ -35,8 +35,9 @@ Commands:
   ssh [COMMAND]              Log in to the running VM, or run a command in it. Waits until
                              the VM is ready.
   console [--take-over]      Connect this terminal to the serial port of the running VM, also
-                             if SSH does not work. Ctrl+] and then q leaves it. --take-over
-                             closes the connection of another terminal.
+                             if SSH does not work. Waits until the VM has started. Ctrl+] and
+                             then q leaves it. --take-over closes the connection of another
+                             terminal.
   save                       Save the running VM with everything in its memory, and end it
   restore                    Continue the saved VM, like start
   remove                     Delete the disk, the keys, the password and the saved data of the
@@ -78,10 +79,38 @@ wait_for() {
 # these also cover programs that still write to the files after a signal has ended the shell.
 # The third one keeps `save` from giving its files a name in the meantime. `launch` releases it,
 # because `save` needs it while the VM runs.
+#
+# This waits a little, because is_locked() has the locks for a moment. So everything that depends on
+# the files of the VM has to be checked after this.
 lock_files() {
     exec 6>save.lock 8>start.lock 9>lock
-    flock --nonblock 8 && flock --nonblock 9 || fail "the VM is running, or a start prepares it"
+    flock --timeout 2 8 && flock --timeout 2 9 || fail "the VM is running, or a start prepares it"
     flock --nonblock 6 || fail "a save has not ended yet. Try again when its terminal says so"
+}
+
+# Whether another command has this lock. This takes it for a moment, but shared, so that several can
+# look at the same time.
+is_locked() {
+    ! flock --shared --nonblock "$1" true
+}
+
+# Waits until the VM has started, which creates this socket. A start has one of the locks from the
+# beginning until its VM has ended, also while it downloads, so this ends if the start does.
+wait_for_vm() {
+    cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
+    told=
+    tries=0
+    until is_locked lock && [ -S "$1" ]; do
+        is_locked start.lock || is_locked lock ||
+            fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
+        # With this file, the preparation is over, and the socket only needs a moment. If it does not
+        # come, something is wrong.
+        [ ! -s pid ] || tries=$((tries + 1))
+        [ "$tries" -lt 150 ] || fail "the VM has started, but without $directory/$1"
+        [ -n "$told" ] || echo "The VM has not started yet, so this waits for it. Ctrl-C ends this." >&2
+        told=yes
+        sleep 0.2
+    done
 }
 
 # Prints a path of this VM for a command that somebody can copy.
@@ -276,7 +305,7 @@ Host try-ubuntu
     GlobalKnownHostsFile none
     StrictHostKeyChecking yes
     UpdateHostKeys no
-    ProxyCommand socat - UNIX-CONNECT:ssh.sock
+    ProxyCommand socat - UNIX-CONNECT:ssh.sock,retry=5,interval=0.2
     ConnectTimeout 120
     ServerAliveInterval 5
     ServerAliveCountMax 3
@@ -351,6 +380,12 @@ prepare() {
         unshare
     [ -x "$tivisor" ] || fail "there is no $tivisor. Run: cargo build --release"
     "$tivisor" check >/dev/null || fail "this host cannot run TiVisor. Run: $tivisor check"
+    # Before the download. This only opens it, and must not create it.
+    { [ -e /dev/net/tun ] && (: <>/dev/net/tun) 2>/dev/null; } ||
+        fail "you cannot use /dev/net/tun, which the network of the VM needs. If it does not exist, run:
+sudo modprobe tun
+Otherwise your user needs the permission to read and write it. This shows who has it:
+ls -l /dev/net/tun"
     umask 077
     mkdir -p "$downloads"
     cd "$directory"
@@ -539,25 +574,21 @@ save)
     need flock
     umask 077
     cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
-    ! flock --nonblock lock true || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
+    is_locked lock || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
     [ -S "$api" ] || fail "the VM has not started yet. Try again when the other terminal shows it"
     save
     ;;
 ssh)
     shift
     need flock socat ssh
-    cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
-    ! flock --nonblock lock true || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
-    [ -S ssh.sock ] || fail "the VM has not started yet. Try again when the other terminal shows it"
+    wait_for_vm ssh.sock
     exec ssh -F ssh_config try-ubuntu "$@"
     ;;
 console)
     shift
     need flock
     [ $# -eq 0 ] || [ "$*" = --take-over ] || fail "the only argument can be --take-over"
-    cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
-    ! flock --nonblock lock true || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
-    [ -S "$api" ] || fail "the VM has not started yet, or an earlier version of this script did it"
+    wait_for_vm "$api"
     if [ -f console-password ]; then
         echo "The user is ubuntu. The password is in $directory/console-password"
     else

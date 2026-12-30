@@ -87,7 +87,7 @@ The message says what the VM does now. If files stay in `.tmp/try-ubuntu/saving`
 ## Serial console
 
 ```sh
-scripts/try-ubuntu.sh console        # while the VM runs, in another terminal than `start`
+scripts/try-ubuntu.sh console        # in another terminal than `start`, waits until the VM has started
 ```
 
 This connects your terminal to the serial port, as with a cable. Press Enter if there is no login prompt. The user is `ubuntu`, and the password is in the file `.tmp/try-ubuntu/console-password`, as the text above the prompt says. It is random, different for each VM, and only for the console. If you change it in the guest, the file stays as it is.

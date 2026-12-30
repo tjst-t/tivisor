@@ -1,0 +1,381 @@
+//! `scripts/try-ubuntu.sh`, with programs that imitate TiVisor, the network and the download.
+//!
+//! No KVM and no network are needed. The locks are real. Nothing here checks the real VM: follow
+//! docs/try-ubuntu.md for that.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[path = "common/directory.rs"]
+mod directory;
+use directory::Directory;
+
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/try-ubuntu.sh");
+
+/// Has the name of each program. @ROOT@ is the directory of the test.
+///
+/// The file `block` stops the download as long as it exists, and `no-download` lets it fail. The VM
+/// runs until there is the file `off`. The sockets are normal files, see [`Host::new`].
+const PROGRAMS: &str = r##"#!/bin/sh
+set -eu
+root=@ROOT@
+case ${0##*/} in
+tivisor)
+    case $1 in
+    check) ;;
+    run)
+        : >api/socket
+        while [ -e "$root" ] && [ ! -e "$root/off" ]; do /usr/bin/sleep 0.02; done
+        ;;
+    console) echo "console of the VM" ;;
+    esac
+    ;;
+curl)
+    while [ "$1" != --output ]; do shift; done
+    echo download >>"$root/log"
+    while [ -e "$root/block" ]; do /usr/bin/sleep 0.02; done
+    [ ! -e "$root/no-download" ] || exit 22
+    printf image >"$2"
+    ;;
+genisoimage) : >"$3" ;;
+openssl) echo hash ;;
+ssh-keygen)
+    while [ "$1" != -f ]; do shift; done
+    echo key | tee "$2" >"$2.pub"
+    ;;
+qemu-img) while [ $# -gt 1 ]; do shift; done; echo disk >"$1" ;;
+unshare)
+    while [ "${1#--}" != "$1" ]; do shift; done
+    [ "$1" = ip ] || export NEW_NAMESPACE=yes
+    exec "$@"
+    ;;
+readlink) echo "net:${NEW_NAMESPACE-}" ;;
+ip) ;;
+setpriv)
+    while [ "${1#--}" != "$1" ]; do
+        [ "$1" != --pdeathsig ] || shift
+        shift
+    done
+    exec "$@"
+    ;;
+socat)
+    [ -e "$root/no-socket" ] || : >ssh.sock
+    while [ -e "$root" ]; do /usr/bin/sleep 0.1; done
+    ;;
+ssh)
+    [ -e ssh.sock ] && [ -s id_ed25519 ] || exit 9
+    shift 3
+    echo "in the guest: $*"
+    ;;
+# Not the short time of the script, so that a wait for something that never comes is over soon.
+sleep) /usr/bin/sleep 0.02 ;;
+esac
+"##;
+
+struct Host(Directory);
+
+/// A command, and everything that it has started.
+struct Started(Child);
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.signal(libc::SIGKILL);
+        let _ = self.0.wait();
+    }
+}
+
+impl Started {
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: this only sends a signal to the process group of the child, which was not waited for.
+        unsafe { libc::kill(-(self.0.id() as libc::pid_t), signal) };
+    }
+
+    fn has_ended(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_some()
+    }
+
+    /// The exit code, the output and the errors.
+    fn end(mut self) -> (Option<i32>, String, String) {
+        let start = Instant::now();
+        while !self.has_ended() {
+            assert!(start.elapsed() < Duration::from_secs(60), "it does not end");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let code = self.0.wait().unwrap().code();
+        let (mut output, mut errors) = (String::new(), String::new());
+        let mut stdout = self.0.stdout.take().unwrap();
+        stdout.read_to_string(&mut output).unwrap();
+        let mut stderr = self.0.stderr.take().unwrap();
+        stderr.read_to_string(&mut errors).unwrap();
+        (code, output, errors)
+    }
+}
+
+const WAITS: &str = "The VM has not started yet, so this waits for it. Ctrl-C ends this.\n";
+const NOT_RUNNING: &str = "error: the VM is not running. Run: scripts/try-ubuntu.sh start\n";
+const RUNNING: &str = "error: the VM is running, or a start prepares it\n";
+
+impl Host {
+    fn new() -> Self {
+        let host = Self(Directory::new_in(&std::env::temp_dir()));
+        let root = host.0.0.to_str().unwrap();
+        for directory in ["bin", "scripts", "programs"] {
+            fs::create_dir(host.path(directory)).unwrap();
+        }
+        let mut script = fs::read_to_string(SCRIPT).unwrap();
+        // The checksum of the word that the imitated download contains.
+        let sum = Command::new("sh")
+            .args(["-c", "printf image | sha256sum | cut -d' ' -f1"])
+            .output()
+            .unwrap();
+        let sum = String::from_utf8(sum.stdout).unwrap();
+        for name in ["image", "kernel", "initramfs"] {
+            let start = script.find(&format!("\n{name}_sum=")).unwrap() + 1;
+            let end = start + script[start..].find('\n').unwrap();
+            script.replace_range(start..end, &format!("{name}_sum={}", sum.trim()));
+        }
+        // A shell cannot create a socket.
+        let script = script.replace("[ -S ", "[ -e ");
+        assert!(script.contains("/dev/net/tun"));
+        let script = script.replace("/dev/net/tun", &format!("{root}/tun"));
+        host.set("tun", "");
+        host.set("log", "");
+        host.set("new-script", &script);
+        host.set("new-programs", &PROGRAMS.replace("@ROOT@", root));
+        // Another process writes the files, see `systemd_script.rs`.
+        for (from, to) in [
+            ("new-script", "scripts/try-ubuntu.sh"),
+            ("new-programs", "bin/tivisor"),
+        ] {
+            let mut install = Command::new("install");
+            install.args(["-m", "755", from, to]).current_dir(root);
+            assert!(install.status().unwrap().success());
+        }
+        for name in [
+            "curl",
+            "genisoimage",
+            "openssl",
+            "ssh-keygen",
+            "qemu-img",
+            "unshare",
+            "readlink",
+            "ip",
+            "setpriv",
+            "socat",
+            "ssh",
+            "sleep",
+        ] {
+            symlink("../bin/tivisor", host.path("programs").join(name)).unwrap();
+        }
+        host
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.0.join(name)
+    }
+
+    /// A file of the VM.
+    fn file(&self, name: &str) -> PathBuf {
+        self.path(".tmp/try-ubuntu").join(name)
+    }
+
+    fn set(&self, name: &str, text: &str) {
+        fs::write(self.path(name), text).unwrap();
+    }
+
+    fn remove(&self, name: &str) {
+        fs::remove_file(self.path(name)).unwrap();
+    }
+
+    fn spawn(&self, arguments: &[&str]) -> Started {
+        let path = format!(
+            "{}:/usr/sbin:/usr/bin:/sbin:/bin",
+            self.path("programs").display()
+        );
+        let mut command = Command::new(self.path("scripts/try-ubuntu.sh"));
+        command.args(arguments).env("PATH", path).process_group(0);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Started(command.spawn().unwrap())
+    }
+
+    fn run(&self, arguments: &[&str]) -> (Option<i32>, String, String) {
+        self.spawn(arguments).end()
+    }
+
+    fn wait(&self, name: &str) {
+        let start = Instant::now();
+        while !self.path(name).exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{name} does not come"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// As another terminal that looks whether the VM runs, but for longer.
+    fn hold(&self, name: &str) -> File {
+        fs::create_dir_all(self.file("")).unwrap();
+        let file = File::create(self.file(name)).unwrap();
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) }, 0);
+        file
+    }
+
+    fn start(&self) -> Started {
+        let vm = self.spawn(&["start", "--direct"]);
+        self.wait(".tmp/try-ubuntu/api/socket");
+        vm
+    }
+}
+
+/// #398: a look at the lock made `start` fail, as if the VM was running.
+#[test]
+fn a_start_while_others_look_whether_the_vm_runs() {
+    for lock in ["lock", "start.lock"] {
+        let host = Host::new();
+        let held = host.hold(lock);
+        let mut vm = host.spawn(&["start", "--direct"]);
+        thread::sleep(Duration::from_millis(400));
+        assert!(!vm.has_ended(), "{:?}", vm.end());
+        drop(held);
+        host.wait(".tmp/try-ubuntu/api/socket");
+        host.set("off", "");
+        let (code, _, errors) = vm.end();
+        assert_eq!((code, &*errors), (Some(0), ""));
+    }
+}
+
+/// What `start` checks can change until it has the locks.
+#[test]
+fn a_vm_that_is_saved_while_a_start_waits() {
+    let host = Host::new();
+    let held = host.hold("lock");
+    let vm = host.spawn(&["start", "--direct"]);
+    thread::sleep(Duration::from_millis(400));
+    fs::create_dir(host.file("saved")).unwrap();
+    drop(held);
+    let (code, _, errors) = vm.end();
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(
+        errors.starts_with("error: there is a saved VM."),
+        "{errors}"
+    );
+    assert!(!host.file("disk.raw").exists());
+}
+
+#[test]
+fn many_logins_at_the_same_time_as_a_start() {
+    for _ in 0..5 {
+        let host = Host::new();
+        host.set("block", "");
+        let vm = host.spawn(&["start", "--direct"]);
+        // From here on, the start has the lock.
+        while fs::read_to_string(host.path("log")).unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let logins: Vec<_> = (0..6)
+            .map(|_| host.spawn(&["ssh", "uname", "-a"]))
+            .collect();
+        let console = host.spawn(&["console"]);
+        thread::sleep(Duration::from_millis(300));
+        host.remove("block");
+        for login in logins {
+            let (code, output, errors) = login.end();
+            assert_eq!(code, Some(0), "{errors}");
+            // The output is only that of the command.
+            assert_eq!(output, "in the guest: uname -a\n");
+            assert_eq!(errors, WAITS);
+        }
+        let (code, output, errors) = console.end();
+        assert_eq!((code, &*errors), (Some(0), WAITS));
+        assert!(output.ends_with("console of the VM\n"), "{output}");
+        host.set("off", "");
+        let (code, _, errors) = vm.end();
+        assert_eq!((code, &*errors), (Some(0), ""));
+        assert_eq!(host.run(&["ssh"]), (Some(1), "".into(), NOT_RUNNING.into()));
+    }
+}
+
+/// Otherwise a login would wait for ever.
+#[test]
+fn a_start_that_fails_ends_the_wait() {
+    let host = Host::new();
+    host.set("block", "");
+    host.set("no-download", "");
+    let vm = host.spawn(&["start", "--direct"]);
+    while fs::read_to_string(host.path("log")).unwrap().is_empty() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let interrupted = host.spawn(&["ssh"]);
+    let waiting = [host.spawn(&["ssh"]), host.spawn(&["console"])];
+    thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    interrupted.signal(libc::SIGINT);
+    let (code, _, errors) = interrupted.end();
+    assert_ne!(code, Some(0), "{errors}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    host.remove("block");
+    for command in waiting {
+        let (code, output, errors) = command.end();
+        assert_eq!((code, &*output), (Some(1), ""));
+        assert_eq!(errors, format!("{WAITS}{NOT_RUNNING}"));
+    }
+    assert_ne!(vm.end().0, Some(0));
+}
+
+#[test]
+fn a_vm_without_its_socket() {
+    let host = Host::new();
+    host.set("no-socket", "");
+    let _vm = host.start();
+    let (code, _, errors) = host.run(&["ssh"]);
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(
+        errors.contains("the VM has started, but without"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn a_running_vm_is_not_disturbed() {
+    let host = Host::new();
+    let mut vm = host.start();
+    for arguments in [&["start", "--direct"][..], &["restore"], &["remove"]] {
+        assert_eq!(host.run(arguments), (Some(1), "".into(), RUNNING.into()));
+    }
+    let (code, output, errors) = host.run(&["ssh"]);
+    assert_eq!((code, &*errors), (Some(0), ""), "{output}");
+    assert!(!vm.has_ended() && host.file("disk.raw").exists());
+}
+
+/// #403: this must not only fail after a long download.
+#[test]
+fn a_host_without_access_to_the_network_device() {
+    for exists in [true, false] {
+        let host = Host::new();
+        match exists {
+            true => {
+                let mode = fs::Permissions::from_mode(0o444);
+                fs::set_permissions(host.path("tun"), mode).unwrap();
+            }
+            false => host.remove("tun"),
+        }
+        let (code, output, errors) = host.run(&["start", "--direct"]);
+        assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+        assert!(errors.starts_with("error: you cannot use "), "{errors}");
+        assert!(errors.contains("modprobe tun"), "{errors}");
+        assert!(!host.path("tun").exists() || exists, "it was created");
+        assert_eq!(fs::read_to_string(host.path("log")).unwrap(), "");
+    }
+}
