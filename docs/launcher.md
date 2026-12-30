@@ -4,7 +4,6 @@
 
 - It is not in the archive of a release, and the examples for systemd do not use it. Build it from the source: `cargo build --release`.
 - It cannot start `tivisor-variables`, so a VM with `--variables-with` cannot use it yet.
-- It can start `tivisor restore`, but only if the user of the VMM can read the saved VM. That is not so after a save by the operator, who owns the files.
 
 **Build it as an ordinary user, but do not run it as root from `target/`.** Whoever can write there could replace it. Install a copy that only root can change, and use that:
 
@@ -20,7 +19,7 @@ It starts as root, prepares what follows, and then becomes `tivisor`. While the 
 
 1. It checks that the memory, the number of tasks and the CPU time of the VM are limited, and that no process of the user of the VMM is left.
 2. It creates the socket for the API.
-3. It opens the taps and the block devices.
+3. It opens the taps and the block devices, and before them the files of a saved VM.
 4. It moves into a new network namespace, which has no interfaces.
 5. It becomes the user of the VMM, and gives up all privileges.
 6. It becomes `tivisor`, with the same process ID.
@@ -73,6 +72,55 @@ setpriv --reuid tiop-vm1 --regid tiop-vm1 --clear-groups tivisor status --api /r
 
 `save`, `console`, `resume`, `terminate` and the others work in the same way. `tivisor save` needs a directory that belongs to the operator. Whoever is in the primary group of the operator can connect to the socket, but gets no answer.
 
+## Restoring a VM
+
+The operator owns what `tivisor save` creates, and the VMM must not read it: the files contain all of the memory of the guest, also its keys. So `tivisor-launch --saved DIR` opens the files with the rights of the operator, and gives them to `tivisor restore`, which can only read them.
+
+Create the directory as root if the operator may not do that. It is empty and belongs to the operator:
+
+```sh
+install -d -m 0711 /var/lib/tivisor /var/lib/tivisor/vm1
+install -d -m 0700 -o tiop-vm1 -g tiop-vm1 /var/lib/tivisor/vm1/saved
+sync /var/lib/tivisor/vm1
+setpriv --reuid tiop-vm1 --regid tiop-vm1 --clear-groups \
+    tivisor save /var/lib/tivisor/vm1/saved --api /run/tivisor-vm1/api --terminate
+```
+
+When no process of the VM is left, remove [the socket](#the-socket-stays-after-the-vm) and create the tap again. Then start the VM as above, but with `--saved` before `--`, and `restore` instead of `run`:
+
+```sh
+systemd-run --unit tivisor-vm1 -p MemoryMax=2336M -p MemorySwapMax=0 -p CPUQuota=200% -p TasksMax=1024 \
+    /usr/local/bin/tivisor-launch \
+    --vmm-user tivisor-vm1 --vmm-group kvm \
+    --operator-user tiop-vm1 --api /run/tivisor-vm1/api \
+    --saved /var/lib/tivisor/vm1/saved \
+    --tap lan=vm1-tap0 \
+    --block data=/dev/vg0/vm1 \
+    -- /usr/local/bin/tivisor restore \
+    --disk-with fd=@data \
+    --nic-with mac=52:54:00:12:34:56,mtu=@lan,fd=@lan
+```
+
+- Give neither a directory nor `--saved-with` after `--`: `tivisor-launch` adds `--saved-with` itself. What else `restore` needs is in [Restoring a saved VM](save-restore.md#restoring-a-saved-vm).
+- **`--saved` does not make a second restore safe.** Do not use the same saved VM again after the guest has run, and do not let anything start this again automatically. [Restoring a saved VM](save-restore.md#restoring-a-saved-vm) explains when it can be used again.
+- If `tivisor-launch` or `tivisor` refuses the files, the exit code is 1, and nothing has changed.
+
+`tivisor-launch` refuses the saved VM unless all of this is true:
+
+- `DIR` is an absolute path without links. Every directory on the way belongs to root or the operator, and nobody else may write to it, except for one such as `/tmp`.
+- `DIR`, `ram` and `state` belong to the operator, and nobody else may write to them. A group that may write counts too.
+- `ram` and `state` are regular files, and not links.
+
+`tivisor save` creates files that only the operator can read. `tivisor-launch` does not check whether others can read them, so keep it like that.
+
+**If you have copied the files as root, they belong to root and are refused.** Give them to the operator, but only if you have made the copy yourself:
+
+```sh
+chown -h tiop-vm1:tiop-vm1 DIR DIR/ram DIR/state
+chmod 0700 DIR
+chmod 0600 DIR/ram DIR/state
+```
+
 ## The socket stays after the VM
 
 `tivisor` cannot remove the socket, because it belongs to root. While the file exists, the next start is refused, and changes nothing. This is also so if a start fails late, and then a message says it.
@@ -99,7 +147,7 @@ If `/proc` does not show all processes, the start is refused too. So do not use 
 
 ## Paths that only root can change
 
-`tivisor-launch` opens the socket and the block devices as root. So it refuses a path if somebody else could replace a part of it:
+`tivisor-launch` opens the socket and the block devices as root. (For a saved VM, [the operator counts too](#restoring-a-vm).) So it refuses a path if somebody else could replace a part of it:
 
 - Every directory of the path has to belong to root, and only root may write to it. Links to directories are refused. A directory such as `/tmp`, where everybody can create files, can be on the way, but not at the end.
 - A block device can be a link, as in `/dev/disk/by-id`. The place to which it leads needs the same conditions.

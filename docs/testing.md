@@ -136,6 +136,7 @@ TEST_AS_ROOT=1 TEST_NAME=the_process_has_restrictions scripts/test-on-kernel.sh 
 
 ```sh
 for test in root::nothing_of_root_is_left root::a_failure_at_any_time_leaves_nothing_unknown \
+    root::only_saved_data_of_the_operator_are_used \
     root::wrong_devices_are_refused root::the_user_must_not_have_another_process \
     root::a_child_that_does_not_end_is_killed root::a_limit_without_an_effect_is_noticed \
     root::a_session_keyring_that_stays_is_told \

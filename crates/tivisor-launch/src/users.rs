@@ -242,6 +242,20 @@ pub(crate) fn find(names: &UserNames, share_network: bool) -> Result<Users, Stri
     Ok(users)
 }
 
+/// Asks the kernel, because a wrong answer here would decide what this process can open.
+fn check_effective(expected: User) -> Result<(), String> {
+    // SAFETY: the calls have no operands.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    match (User { uid, gid }) == expected {
+        true => Ok(()),
+        false => Err(format!(
+            "cannot use another user for a moment (CAP_SETUID, CAP_SETGID): this process has the user \
+             {uid} and the group {gid} instead of {} and {}",
+            expected.uid, expected.gid
+        )),
+    }
+}
+
 /// Does something with another effective user and group, as only root can. After an error, this process
 /// may have any of them, and has to end. Its real user is always root.
 pub(crate) fn with_effective<T>(
@@ -259,7 +273,9 @@ pub(crate) fn with_effective<T>(
     set_group(user.gid)
         .and_then(|_| set_user(user.uid))
         .map_err(failed)?;
+    check_effective(user)?;
     let result = action();
     set_user(uid).and_then(|_| set_group(gid)).map_err(failed)?;
+    check_effective(User { uid, gid })?;
     result
 }

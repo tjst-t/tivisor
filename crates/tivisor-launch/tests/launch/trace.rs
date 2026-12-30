@@ -62,6 +62,34 @@ const NECESSARY: [i64; 5] = [
     libc::SYS_capset,
 ];
 
+/// Whether the last call sets another effective user or group than the process has, which begins as root.
+fn changes_effective(calls: &[Call]) -> bool {
+    let Some((last, before)) = calls.split_last() else {
+        return false;
+    };
+    let mut before = before.iter().rev();
+    let old = before.find(|call| call.number == last.number);
+    [libc::SYS_setresuid, libc::SYS_setresgid].contains(&last.number)
+        && old.map_or(0, |call| call.second) != last.second
+}
+
+/// Directories are opened with only one of these flags.
+fn opens_saved(call: &Call) -> bool {
+    let flags = (libc::O_NONBLOCK | libc::O_NOFOLLOW) as u64;
+    call.number == libc::SYS_openat && call.third & flags == flags
+}
+
+/// What the message for this is, if the last call looks at a file of the saved VM that the one before has
+/// opened, or at a block device.
+fn looks_at_file(calls: &[Call]) -> Option<&'static str> {
+    let is_saved = matches!(calls, [.., open, look]
+        if opens_saved(open) && look.number == libc::SYS_fstat);
+    match is_saved {
+        true => Some("is not a regular file"),
+        false => looks_at_disk(calls).then_some("another file was opened than"),
+    }
+}
+
 /// Whether the last one of these looks at the block device that the one before has opened.
 fn looks_at_disk(calls: &[Call]) -> bool {
     matches!(calls, [.., open, look]
@@ -171,7 +199,7 @@ fn run(mut command: Command, change: Option<(usize, Change)>) -> (ExitStatus, En
             Change::Kill => true,
             Change::Error(_) => !NEVER_FAIL.contains(&number),
             Change::Pretend => VERIFIED.contains(&number),
-            Change::OtherFile => looks_at_disk(&calls),
+            Change::OtherFile => looks_at_file(&calls).is_some(),
         };
         if !is_possible {
             continue;
@@ -233,11 +261,13 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
     let tap = calls
         .iter()
         .position(|call| call.number == libc::SYS_ioctl && call.second == libc::TUNSETIFF);
+    let saved = calls.iter().position(opens_saved);
     let steps = [
         Some(first(libc::SYS_close_range)),
         Some(first(libc::SYS_prlimit64)),
         Some(fork),
         Some(first(libc::SYS_bind)),
+        super::is_root().then_some(saved),
         super::is_root().then_some(tap),
         super::is_root().then_some(first(libc::SYS_unshare)),
         super::is_root().then_some(first(libc::SYS_setgroups)),
@@ -260,7 +290,7 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
         if VERIFIED.contains(&call.number) {
             changes.push(Change::Pretend);
         }
-        if looks_at_disk(&calls[..=at]) {
+        if looks_at_file(&calls[..=at]).is_some() {
             changes.push(Change::OtherFile);
             other_files += 1;
         }
@@ -274,12 +304,12 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
             // The number of this run counts, because the calls can differ a bit.
             let message = before.get(at).and_then(|call| match (change, call.number) {
                 (Change::Kill, _) => None,
-                (Change::OtherFile, _) => {
-                    looks_at_disk(&before[..=at]).then_some("another file was opened than")
-                }
+                (Change::OtherFile, _) => looks_at_file(&before[..=at]),
                 // Elsewhere, a filter of a container may forbid it anyway.
                 (_, libc::SYS_keyctl) if !super::is_root() => None,
                 (_, libc::SYS_keyctl) => Some("cannot become the user of the VMM: "),
+                // Otherwise it would open or keep something as the wrong user.
+                (Change::Pretend, _) if changes_effective(&before[..=at]) => Some(""),
                 (Change::Pretend, _) => None,
                 (_, libc::SYS_openat | libc::SYS_read) if call.is_in_list => {
                     in_list += 1;
@@ -295,6 +325,7 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
                     "" => {
                         errors.contains("cannot become the user of the VMM: ")
                             || errors.contains("cannot use another user for a moment ")
+                            || errors.contains(" of this process did not change as expected")
                     }
                     message => errors.contains(message),
                 };
@@ -344,8 +375,8 @@ pub fn every_failure(api: &Path, command: &dyn Fn() -> Command) {
     // Most of those of root come after the socket exists, and some after it cannot be removed any more.
     if super::is_root() {
         assert!(results["leaves the socket"] > 50);
-        // Both disks, and at least one process.
-        assert_eq!(other_files, 2);
+        // Both disks, both files of the saved VM, and at least one process.
+        assert_eq!(other_files, 4);
         assert!(in_list >= 4, "{in_list}");
     }
     // The last state shows that all devices are free again.

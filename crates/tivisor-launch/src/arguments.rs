@@ -14,8 +14,8 @@ This is experimental: the arguments can change in any version.
 Usage:
   tivisor-launch --vmm-user USER [--vmm-group GROUP] [--operator-user USER --api PATH]
                  [--tap NAME=TAP]... [--block NAME=PATH]... [--read-only-block NAME=PATH]...
-                 [--share-network] [--no-limit WHAT]... [--limit-set-outside WHAT]...
-                 -- /PATH/OF/tivisor run ...
+                 [--saved DIR] [--share-network] [--no-limit WHAT]... [--limit-set-outside WHAT]...
+                 -- /PATH/OF/tivisor run|restore ...
 
 It starts as root, and becomes tivisor. No process stays root. USER is a name in /etc/passwd or
 UID:GID, and GROUP is a name in /etc/group or a number. Use users of their own for each VM.
@@ -32,6 +32,9 @@ UID:GID, and GROUP is a name in /etc/group or a number. Use users of their own f
   --block NAME=PATH       Opens this block device in /dev. Write it as --disk-with fd=@NAME for tivisor.
   --read-only-block NAME=PATH
                           As --block, for --disk-with read-only,fd=@NAME.
+  --saved DIR             Opens the files of this saved VM for tivisor restore, which gets them with
+                          --saved-with. DIR and the files have to belong to the operator, and only root
+                          and the operator may be able to change the directories of DIR.
   --share-network         The VMM stays in the network namespace of the host. Without this, it gets an
                           empty one.
 
@@ -42,7 +45,8 @@ WHAT is memory, tasks or cpu:
                           Somebody has set this limit where this process cannot see it, for example
                           around a container.
 
-Without root, both of these are necessary, and there is no --vmm-user, --vmm-group or --operator-user:
+Without root, both of these are necessary, and there is no --vmm-user, --vmm-group,
+--operator-user or --saved:
   --same-user             The VMM keeps the user of this process. This separates nothing.
   --share-network
 
@@ -103,6 +107,8 @@ pub(crate) struct Value {
 pub(crate) struct Arguments {
     pub(crate) users: UserNames,
     pub(crate) api: Option<PathBuf>,
+    /// The directory with a saved VM of the operator.
+    pub(crate) saved: Option<PathBuf>,
     pub(crate) share_network: bool,
     pub(crate) devices: Vec<Device>,
     pub(crate) limits: Exceptions,
@@ -123,6 +129,7 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
     }
 
     let (mut vmm, mut vmm_group, mut operator, mut api) = (None, None, None, None);
+    let mut saved = None;
     let (mut same_user, mut share_network) = (false, false);
     let mut devices: Vec<Device> = Vec::new();
     let mut limits = Exceptions::default();
@@ -152,11 +159,12 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
             *flag = true;
             continue;
         }
-        const WITH_VALUE: [&str; 9] = [
+        const WITH_VALUE: [&str; 10] = [
             "--vmm-user",
             "--vmm-group",
             "--operator-user",
             "--api",
+            "--saved",
             "--tap",
             "--block",
             "--read-only-block",
@@ -178,6 +186,7 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
             "--vmm-group" => vmm_group.replace(text()?).is_none(),
             "--operator-user" => operator.replace(text()?).is_none(),
             "--api" => api.replace(PathBuf::from(&value)).is_none(),
+            "--saved" => saved.replace(PathBuf::from(&value)).is_none(),
             "--no-limit" | "--limit-set-outside" => {
                 let resource = Resource::parse(&text()?).ok_or_else(|| {
                     format!("{name} is for memory, tasks or cpu, and not for {value:?}")
@@ -232,6 +241,23 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
         }
         _ => {}
     }
+    let has_operator = matches!(&users, UserNames::Separate { operator, .. } if operator.is_some());
+    if saved.is_some() && !has_operator {
+        return Err(match users {
+            UserNames::Same => {
+                "--saved cannot be used with --same-user: the VMM has the same user, so \
+                                give the directory to tivisor restore"
+            }
+            UserNames::Separate { .. } => {
+                "--saved needs --operator-user, because the saved VM belongs to the operator"
+            }
+        }
+        .into());
+    }
+    // Later, the error would come from tivisor, and leave the socket there.
+    if saved.is_some() && program.get(1).is_some_and(|command| command == "run") {
+        return Err("--saved is for tivisor restore, and not for tivisor run".into());
+    }
     if !program
         .first()
         .is_some_and(|path| path.as_bytes().starts_with(b"/"))
@@ -241,6 +267,7 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
     let arguments = Arguments {
         users,
         api,
+        saved,
         share_network,
         devices,
         limits,
@@ -307,7 +334,17 @@ impl Arguments {
                          socket: write --api PATH before --"
                     ));
                 }
-                b"--variables-with" | b"--saved-with" => {
+                b"--saved-with" => {
+                    let advice = match self.users {
+                        UserNames::Same => "give the directory to tivisor restore",
+                        UserNames::Separate { .. } => "write --saved DIR before --",
+                    };
+                    return Err(format!(
+                        "{argument:?} cannot be used after --, because tivisor-launch closes what it \
+                         has inherited: {advice}"
+                    ));
+                }
+                b"--variables-with" => {
                     return Err(format!(
                         "{argument:?} cannot be used with tivisor-launch yet"
                     ));

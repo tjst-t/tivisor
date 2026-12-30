@@ -2,8 +2,10 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 #[path = "../../tivisor/tests/common/directory.rs"]
@@ -15,6 +17,7 @@ use crate::devices::{check_name, is_same_block};
 use crate::limits::{Exception, Found, Group, Resource, is_version_2, judge};
 use crate::paths::{Directory, Node};
 use crate::processes::{can_act, check_mount, is_own_namespace};
+use crate::saved::Saved;
 use crate::socket::Socket;
 use crate::users::{Names, User, Vmm};
 
@@ -78,6 +81,11 @@ fn all_arguments_are_read() {
     let expected: Vec<OsString> = expected.split_whitespace().map(OsString::from).collect();
     assert_eq!(program.unwrap(), expected);
 
+    assert_eq!(arguments.saved, None);
+
+    let arguments = start(&format!("{SEPARATE} --saved /home/op/a=b -- /x restore"));
+    assert_eq!(arguments.saved, Some("/home/op/a=b".into()));
+
     let arguments = start("--same-user --share-network --api /a -- /x --nic tap0,M");
     assert_eq!(arguments.users, UserNames::Same);
     assert!(arguments.share_network);
@@ -137,6 +145,23 @@ fn wrong_arguments_are_refused() {
         (
             "--variables /x --same-user -- /x",
             "there is no argument \"--variables\"",
+        ),
+        (
+            "--same-user --saved /s -- /x restore",
+            "--saved cannot be used with --same-user",
+        ),
+        (
+            "--vmm-user a --saved /s -- /x restore",
+            "--saved needs --operator-user",
+        ),
+        ("--saved /s --saved=/t -- /x", "--saved is there twice"),
+        (
+            "--vmm-user a --operator-user b --api /a --saved /s -- /x run --cpus 1",
+            "--saved is for tivisor restore, and not for tivisor run",
+        ),
+        (
+            "--vmm-user a --operator-user b --api /a -- /x restore --saved-with=ram-fd=3,state-fd=4",
+            "closes what it has inherited: write --saved DIR before --",
         ),
         ("run --same-user -- /x", "there is no argument \"run\""),
         ("--no-limit disk -- /x", "for memory, tasks or cpu"),
@@ -206,8 +231,8 @@ fn every_device_is_used_once_and_in_the_right_way() {
             "cannot be used with tivisor-launch yet",
         ),
         (
-            "--saved-with fd=3",
-            "cannot be used with tivisor-launch yet",
+            "--saved-with ram-fd=3,state-fd=4",
+            "closes what it has inherited: give the directory to tivisor restore",
         ),
         ("--nic tap0,M", "opens the tap too late"),
     ] {
@@ -650,6 +675,95 @@ fn a_directory_that_others_can_change_is_refused() {
         Directory::of(&path("a/b/new")),
         "other users can create files",
     );
+}
+
+/// Only the operator and root decide what the VMM gets. The user of the test is the operator.
+#[test]
+fn only_saved_data_that_nobody_else_can_change_are_used() {
+    let files = TestDirectory::for_sockets();
+    let operator = fs::metadata(&files.0).unwrap().uid();
+    let parent = files.0.join("parent");
+    let directory = parent.join("saved");
+    create_directory(&parent);
+    create_directory(&directory);
+    let path = |name: &str| directory.join(name);
+    for name in ["ram", "state"] {
+        fs::write(path(name), name).unwrap();
+        set_mode(&path(name), 0o600);
+    }
+    let open = |directory: &Path| Saved::open_as_operator(directory, operator);
+    let is_good = || {
+        let saved = open(&directory).unwrap();
+        let arguments = saved.arguments();
+        for (file, name) in [(saved.ram, "ram"), (saved.state, "state")] {
+            // SAFETY: the call has no memory operand.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+            let number = file.as_raw_fd();
+            assert!(arguments[1].contains(&format!("{name}-fd={number}")));
+            let mut text = String::new();
+            fs::File::from(file).read_to_string(&mut text).unwrap();
+            assert_eq!(text, name);
+        }
+        assert_eq!(arguments[0], "--saved-with");
+    };
+    is_good();
+
+    for (path, expected) in [
+        (&*directory.join(""), "write an absolute path"),
+        (Path::new("saved"), "write an absolute path"),
+        (&parent.join("../parent/saved"), "write an absolute path"),
+        (&parent.join("missing"), "No such file"),
+        (&path("ram"), "is not a directory"),
+        (Path::new("/tmp"), "other users can create files"),
+    ] {
+        cannot_find(open(path), expected);
+    }
+    symlink("parent", files.0.join("link")).unwrap();
+    cannot_find(open(&files.0.join("link/saved")), "is a link");
+    symlink("saved", parent.join("link")).unwrap();
+    cannot_find(open(&parent.join("link")), "is a link");
+    for directory in [&parent, &directory] {
+        for mode in [0o720, 0o702] {
+            set_mode(directory, mode);
+            cannot_find(open(&path("")), "write an absolute path");
+            cannot_find(open(&parent.join("saved")), "other users can write to");
+        }
+        set_mode(directory, 0o700);
+    }
+    // Here, others could not replace the files, but add one that is missing.
+    set_mode(&directory, 0o1777);
+    cannot_find(open(&directory), "other users can create files");
+    set_mode(&directory, 0o700);
+
+    for name in ["ram", "state"] {
+        let (file, kept) = (path(name), files.0.join("kept"));
+        for mode in [0o620, 0o602] {
+            set_mode(&file, mode);
+            cannot_find(open(&directory), "can be changed by other users");
+        }
+        set_mode(&file, 0o600);
+        fs::rename(&file, &kept).unwrap();
+        cannot_find(open(&directory), &format!("the file {name:?}: No such"));
+        symlink(&kept, &file).unwrap();
+        let expected = format!("the file {name:?} is a symbolic link");
+        cannot_find(open(&directory), &expected);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        cannot_find(open(&directory), "is not a regular file");
+        fs::remove_dir(&file).unwrap();
+        // Nobody writes to it, but this must not wait.
+        let pipe = CString::new(file.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        cannot_find(open(&directory), "is not a regular file");
+        fs::remove_file(&file).unwrap();
+        fs::rename(&kept, &file).unwrap();
+    }
+    is_good();
+    // Everything belongs to somebody else than the operator.
+    let other = Saved::open_as_operator(&directory, operator + 1);
+    cannot_find(other, &format!("belongs to the user {operator}"));
 }
 
 #[test]

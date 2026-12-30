@@ -564,7 +564,7 @@ fn source(directory: &Path) -> VmSource {
         }
     };
     VmSource::Saved(SavedArguments {
-        directory: saved,
+        files: SavedSource::Directory(saved),
         max_ram: None,
         time,
         keeps_generation_id: false,

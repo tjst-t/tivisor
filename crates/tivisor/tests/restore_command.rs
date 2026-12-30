@@ -2,10 +2,10 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, FileType, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, symlink};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -33,6 +33,8 @@ mod common;
 mod boot;
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "common/only_descriptors.rs"]
+mod only_descriptors;
 #[path = "common/pass.rs"]
 mod pass;
 #[path = "common/refuse.rs"]
@@ -471,6 +473,16 @@ impl Restored {
         let directory = Directory::for_sockets();
         let socket = directory.0.join("api");
         let command = command.arg("--api").arg(&socket);
+        Self::start_with_socket(saved, command, directory, socket)
+    }
+
+    /// The same if the arguments have the socket already, which is in the directory.
+    fn start_with_socket(
+        saved: &Saved,
+        command: &mut Command,
+        directory: Directory,
+        socket: PathBuf,
+    ) -> Self {
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut process = command.spawn().unwrap();
@@ -934,7 +946,10 @@ fn unusable_saved_data_are_refused() {
     fs::copy(other.path().join("ram"), saved.path().join("ram")).unwrap();
     saved.is_refused(&mut saved.command(), "belongs to the saved state");
     saved.is_not_shown("belongs to the saved state");
-    saved.is_refused(&mut saved.command(), "hint: both files in the directory");
+    saved.is_refused(
+        &mut saved.command(),
+        "hint: both files have to be from the same save",
+    );
     // None of this has changed anything, so the data still work.
     put_back();
     let restored = saved.restore(&[]);
@@ -1344,6 +1359,151 @@ fn received_disks_can_replace_files() {
     }
 }
 
+/// The numbers of the descriptors that the tests of `--saved-with` use.
+const RAM_FD: i32 = 980;
+const STATE_FD: i32 = 981;
+
+/// `tivisor restore` with these files as the RAM and the state.
+fn command_with_files(saved: &Saved, ram: &impl AsRawFd, state: &impl AsRawFd) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.arg("restore");
+    command.arg(format!("--saved-with=ram-fd={RAM_FD},state-fd={STATE_FD}"));
+    for (path, _) in &saved.disks {
+        command.arg(disk_with("", path));
+    }
+    command.arg("--kernel").arg(saved.kernel());
+    pass::pass(&mut command, ram, RAM_FD);
+    pass::pass(&mut command, state, STATE_FD);
+    command
+}
+
+/// The process opens nothing of the VM, so its user needs no access to the memory of the guest.
+#[test]
+fn a_saved_vm_can_come_from_descriptors_alone() {
+    let saved = Saved::new(&[false]);
+    let disk = File::options()
+        .read(true)
+        .write(true)
+        .open(&saved.disks[0].0);
+    let disk = disk.unwrap();
+    let kernel = File::open(saved.kernel()).unwrap();
+    let mut files = ["ram", "state"].map(|name| File::open(saved.path().join(name)).unwrap());
+    // Whoever has opened them can have read them.
+    for file in &mut files {
+        file.seek(SeekFrom::Start(1000)).unwrap();
+        // The lock belongs to the open file, so it shows whether anybody still has it.
+        file.lock().unwrap();
+    }
+    let with_names = |restricted| {
+        let mut command = command_with_files(&saved, &files[0], &files[1]);
+        if restricted {
+            only_descriptors::restrict(&mut command);
+        }
+        command
+    };
+    // The names of the kernel and the disk do not work, so the restriction does.
+    saved.is_refused(&mut with_names(true), "Permission denied");
+
+    let directory = Directory::for_sockets();
+    let socket = directory.0.join("api");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.arg("restore");
+    command.arg(format!("--saved-with=state-fd={STATE_FD},ram-fd={RAM_FD}"));
+    command.args(["--kernel=/dev/fd/971", "--disk-with=fd=972", "--api-fd=973"]);
+    pass::pass(&mut command, &files[0], RAM_FD);
+    pass::pass(&mut command, &files[1], STATE_FD);
+    pass::pass(&mut command, &kernel, 971);
+    pass::pass(&mut command, &disk, 972);
+    pass::pass(&mut command, &listener, 973);
+    only_descriptors::restrict(&mut command);
+    let restored = Restored::start_with_socket(&saved, &mut command, directory, socket);
+    let expected = format!("the saved VM of --saved-with ram-fd={RAM_FD},state-fd={STATE_FD} has");
+    assert!(restored.errors.text().contains(&expected));
+    let console = restored.console();
+    console.send(b"b");
+    console.output.wait_for("bB");
+    // The process does not keep the memory of the guest at the save.
+    drop(files);
+    for name in ["ram", "state"] {
+        let file = File::open(saved.path().join(name)).unwrap();
+        file.try_lock()
+            .unwrap_or_else(|e| panic!("somebody has {name}: {e}"));
+    }
+    // The next VM needs none of the files.
+    console.send(RESTART);
+    console.output.wait_for("ready.");
+    fs::remove_file(&restored.socket).unwrap();
+    console.send(POWER_OFF);
+    let (code, _, errors) = restored.wait();
+    assert_eq!(code, Some(0), "{errors}");
+}
+
+/// Nothing is changed before all of the descriptors are right, also not the record of the VM.
+#[test]
+fn wrong_descriptors_of_a_saved_vm_are_refused() {
+    let saved = Saved::new(&[false]);
+    let other = Saved::new(&[false]);
+    let record = saved.directory.0.join("ownership");
+    let mut create = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    let created = create.args(["ownership", "create"]).arg(&record).output();
+    assert!(created.unwrap().status.success());
+    let content = || fs::read(record.join("record")).unwrap();
+    let before = content();
+    let open = |vm: &Saved, name: &str| File::open(vm.path().join(name)).unwrap();
+    let good = || (open(&saved, "ram"), open(&saved, "state"));
+    let start = |ram: &File, state: &File| {
+        let mut command = command_with_files(&saved, ram, state);
+        command.arg("--ownership").arg(&record);
+        // The new record does not know this save.
+        command.arg("--ownership-claim=rolled-back");
+        command
+    };
+    let is_refused = |ram: &File, state: &File, message: &str| {
+        saved.is_refused(&mut start(ram, state), message);
+        assert_eq!(content(), before, "{message}");
+    };
+    let (ram, state) = good();
+    is_refused(&state, &ram, "not a saved state");
+    let hint = "hint: both files have to be from the same save";
+    is_refused(&open(&other, "ram"), &state, hint);
+    is_refused(&ram, &open(&other, "state"), hint);
+    // The other numbers are not those of the arguments.
+    let same = "both descriptors are for the same file";
+    is_refused(&ram, &ram, same);
+    is_refused(&open(&saved, "state"), &state, same);
+    for (at, name) in ["ram", "state"].into_iter().enumerate() {
+        let pick = |file: File| match at {
+            0 => (file, open(&saved, "state")),
+            _ => (open(&saved, "ram"), file),
+        };
+        let path = saved.path().join(name);
+        let mut options = File::options();
+        let (one, two) = pick(options.read(true).write(true).open(&path).unwrap());
+        is_refused(&one, &two, "and not for writing");
+        let (one, two) = pick(File::from(std::os::fd::OwnedFd::from(
+            std::io::pipe().unwrap().0,
+        )));
+        is_refused(&one, &two, "this is not a regular file");
+        let mut options = File::options();
+        let named = options.read(true).custom_flags(libc::O_PATH).open(&path);
+        let (one, two) = pick(named.unwrap());
+        is_refused(&one, &two, "this descriptor only names a file");
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.args(["restore", "--saved-with=ram-fd=980,state-fd=981"]);
+    command.arg("--kernel").arg(saved.kernel());
+    saved.is_refused(&mut command, "ram-fd=980: this descriptor is not open");
+
+    // So the same saved VM still works.
+    let restored = Restored::start(&saved, &mut start(&ram, &state));
+    let console = restored.console();
+    console.send(b"b");
+    console.output.wait_for("bB");
+    assert_ne!(content(), before);
+    restored.turn_off();
+}
+
 /// The guest does not ask again whether it can give back space.
 #[test]
 fn the_choice_to_give_back_space_is_the_one_of_the_saved_vm() {
@@ -1707,6 +1867,14 @@ fn wrong_arguments_are_explained() {
         (
             &["--kernel=k"][..],
             "the directory with the saved VM is missing",
+        ),
+        (
+            &["d", "--saved-with=ram-fd=3,state-fd=4"],
+            "are both a saved VM; give only one of them",
+        ),
+        (
+            &["--saved-with=ram-fd=3,state-fd=3"],
+            "the descriptor 3 is given twice",
         ),
         (&["d", "--cmdline=c"], "--cmdline needs --kernel"),
         (&["d", "--initramfs=i"], "--initramfs needs --kernel"),

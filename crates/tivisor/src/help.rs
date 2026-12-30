@@ -303,13 +303,17 @@ Arguments:
     },
     Command {
         name: "restore",
-        arguments: "DIR [ARGUMENT...]",
+        arguments: "DIR|--saved-with ram-fd=M,state-fd=N [ARGUMENT...]",
         summary: "Continue a VM that was saved, until its power is off",
         details: &[
             "\n\
 Arguments. For \"as for run\", see tivisor run --help:
   DIR                 The saved VM: a directory with the files state and ram. Do not change them
                       before the VM runs. After that, the VM does not need them any more.
+  --saved-with ram-fd=M,state-fd=N
+                      Instead of DIR: these descriptors, from 3 on, are the open files ram and
+                      state. They have to be open only for reading. The user of TiVisor needs no
+                      access to the files then.
   --kernel FILE, --initramfs FILE, --cmdline TEXT
                       As for run. The guest already has its kernel, so these are for its next
                       restart. Give the same as for the saved VM; restore does not compare them.
@@ -889,6 +893,7 @@ mod tests {
             include_str!("disk_file.rs"),
             include_str!("ownership_command.rs"),
             include_str!("saved_command.rs"),
+            include_str!("saved_files.rs"),
         ];
         let help = COMMANDS.iter().map(Command::help);
         let texts = sources.into_iter().map(str::to_owned).chain(help);

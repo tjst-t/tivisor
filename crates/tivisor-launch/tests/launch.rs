@@ -133,7 +133,8 @@ struct State {
     status: Vec<String>,
     core: String,
     /// The numbers of the open files and what they are, without the numbers of objects in the kernel.
-    /// Those after the standard streams are `#3`, `#4` and so on, here and in the arguments.
+    /// Those after the standard streams are `#3`, `#4` and so on, here and in the arguments, where they
+    /// are alone or follow `fd=`.
     files: Vec<String>,
     /// How they were opened, in octal.
     flags: Vec<String>,
@@ -174,15 +175,28 @@ impl State {
             format!("{name} {}", spaces(&line[0])).trim_end().to_owned()
         });
         let mut arguments = all("argument ");
-        let mut files = all("file ");
+        // The shell sorts the numbers as text.
+        let mut opened: Vec<_> = all("file ").into_iter().zip(all("flags")).collect();
+        assert_eq!(opened.len(), all("file ").len());
+        opened.sort_by_key(|(file, _)| {
+            let number = file.split(' ').next();
+            number.unwrap().parse::<u32>().unwrap()
+        });
+        let (mut files, flags): (Vec<_>, Vec<_>) = opened.into_iter().unzip();
         for (at, file) in files.iter_mut().enumerate().skip(3) {
             let (number, kind) = file.split_once(' ').unwrap();
             for argument in &mut arguments {
                 if argument == number {
                     *argument = format!("#{at}");
-                } else if let Some(options) = argument.strip_suffix(&format!(",fd={number}")) {
-                    *argument = format!("{options},fd=#{at}");
+                    continue;
                 }
+                let options = argument
+                    .split(',')
+                    .map(|option| match option.split_once("fd=") {
+                        Some((name, value)) if value == number => format!("{name}fd=#{at}"),
+                        _ => option.to_owned(),
+                    });
+                *argument = options.collect::<Vec<_>>().join(",");
             }
             *file = format!("#{at} {kind}");
         }
@@ -194,7 +208,7 @@ impl State {
             files: files
                 .map(|file| file.split(":[").next().unwrap().to_owned())
                 .collect(),
-            flags: all("flags").iter().map(|flags| spaces(flags)).collect(),
+            flags: flags.iter().map(|flags| spaces(flags)).collect(),
             directory: all("directory ")[0].clone(),
             has_network: all("network ")[0]
                 == fs::read_link("/proc/self/ns/net")

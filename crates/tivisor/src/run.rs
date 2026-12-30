@@ -41,7 +41,7 @@ use crate::nic::{self, NicArgument};
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
 use crate::preparation::{self, ArgumentFile, Input};
-use crate::saved_files::{self, SavedFiles};
+use crate::saved_files::{self, SavedSource};
 use crate::signals::EndSignals;
 
 mod end;
@@ -272,10 +272,10 @@ impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 24;
-        const NIC: usize = 27;
-        const NIC_WITH: usize = 28;
-        const NAMES: [&str; 29] = [
+        const DISK: usize = 25;
+        const NIC: usize = 28;
+        const NIC_WITH: usize = 29;
+        const NAMES: [&str; 30] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -296,6 +296,7 @@ impl Arguments {
             "--time",
             "--max-stopped-seconds",
             "--generation-id",
+            SavedSource::NAME,
             "--failure-timeout",
             "--shutdown-timeout",
             "--write-errors",
@@ -357,7 +358,11 @@ impl Arguments {
                 }
                 (
                     false,
-                    "--max-memory-mib" | "--time" | "--max-stopped-seconds" | "--generation-id",
+                    "--max-memory-mib"
+                    | "--time"
+                    | "--max-stopped-seconds"
+                    | "--generation-id"
+                    | SavedSource::NAME,
                 ) => return Err(format!("{name} is only for the command restore")),
                 _ => {}
             }
@@ -415,6 +420,7 @@ impl Arguments {
             time,
             max_stopped,
             generation_id,
+            saved_descriptors,
             failure_timeout,
             shutdown_timeout,
             write_errors,
@@ -446,6 +452,7 @@ impl Arguments {
         let source = match command {
             Command::Restore => VmSource::Saved(SavedArguments::new(saved::Values {
                 directory,
+                descriptors: saved_descriptors,
                 max_memory,
                 time,
                 max_stopped,
@@ -579,7 +586,9 @@ impl Arguments {
         let variables = self.variables.as_ref();
         let variables = variables.and_then(variables::Arguments::descriptor);
         let sockets = socket.into_iter().chain(variables);
-        sockets.chain(disks).chain(nics)
+        let saved = self.saved().into_iter();
+        let saved = saved.flat_map(|saved| saved.files.descriptors());
+        sockets.chain(disks).chain(nics).chain(saved)
     }
 
     /// Refuses a descriptor that is used for two things. Two paths can mean the same one. The error is a
@@ -619,7 +628,7 @@ impl Arguments {
             Boot::Firmware { image, info } => (Some(image), info.given()),
             Boot::SavedFirmware => (None, None),
         };
-        let saved = self.saved().map(|saved| saved.directory.as_path());
+        let saved = self.saved().and_then(|saved| saved.files.path());
         let ownership = self.ownership.as_ref();
         let ownership = ownership.map(|ownership| ownership.directory.as_path());
         let first = first.map(PathBuf::as_path);
@@ -633,12 +642,8 @@ impl Arguments {
             ArgumentFile::find(path).map_err(|e| cannot_read(name, path, &e))
         };
         // First, so that nobody looks for another mistake while this is the wrong directory.
-        let saved = self.saved().map(|saved| {
-            let path = &saved.directory;
-            ArgumentFile::find(path)
-                .map_err(|e| format!("cannot use the saved VM in {path:?}: {e}"))
-        });
-        let saved = saved.transpose()?;
+        let saved = self.saved().map(|saved| saved.files.find());
+        let saved = saved.transpose()?.flatten();
         let disks = self.disks.iter().map(DiskArgument::find);
         Ok(Files {
             saved,
@@ -732,7 +737,7 @@ struct Memory {
 
 /// The files of the arguments, before they are opened.
 struct Files {
-    /// The directory with the saved VM.
+    /// The directory with the saved VM, unless its files are open already.
     saved: Option<ArgumentFile>,
     boot: BootFiles,
     /// In the order of the arguments. Nothing for one that is open already.
@@ -1133,7 +1138,11 @@ fn create(
     };
     let mut files = files?;
     let ownership = files.ownership.take();
-    let saved_files = files.saved.as_ref().map(SavedFiles::open).transpose()?;
+    let saved_files = arguments.saved().map(|saved| {
+        let directory = files.saved.as_ref();
+        saved.files.open(directory, &files.inherited)
+    });
+    let saved_files = saved_files.transpose()?;
     let (disk_slots, nic_slots) = arguments
         .boot
         .assign_slots(files.disks.len(), arguments.nics.len());
@@ -1247,11 +1256,11 @@ fn create(
                 &nic_slots,
             )?;
             // Before the record can refuse them. So the user can compare the ID with another message.
-            let (directory, id) = (&saved.directory, state.id);
+            let (source, id) = (&saved.files, state.id);
             // The version helps if anything after this refuses the VM.
             let saved_by = &state.contents.saved_by;
             messages.message(&format!(
-                "the saved VM in {directory:?} has the ID {id}, and was saved by {saved_by}"
+                "the saved VM {source} has the ID {id}, and was saved by {saved_by}"
             ));
             let restored = RestoredFrom {
                 id: state.id,
@@ -2038,7 +2047,7 @@ mod tests {
         let files: Vec<_> = result.files().collect();
         assert_eq!(files, [Path::new("k"), Path::new("d")]);
         let expected = SavedArguments {
-            directory: "d".into(),
+            files: SavedSource::Directory("d".into()),
             max_ram: None,
             time: GuestTime::Saved,
             keeps_generation_id: false,
@@ -2075,7 +2084,7 @@ mod tests {
         assert_eq!((result.disks.len(), result.nics.len()), (2, 1));
         assert!(!result.isolation && result.api.is_some());
         let expected = SavedArguments {
-            directory: "d".into(),
+            files: SavedSource::Directory("d".into()),
             max_ram: Some(64 << 20),
             time: GuestTime::Real {
                 max: Duration::from_secs(700),
@@ -2099,6 +2108,22 @@ mod tests {
                 "the directory with the saved VM is missing",
             ),
             (&["d", "--kernel=k", "e"], "\"e\" is a second directory"),
+            (
+                &["d", "--saved-with=ram-fd=3,state-fd=4"],
+                "--saved-with and the directory \"d\" are both a saved VM",
+            ),
+            (
+                &["--saved-with=ram-fd=3,state-fd=3"],
+                "the descriptor 3 is given twice",
+            ),
+            (
+                &["--saved-with=ram-fd=3,state-fd=4", "--disk-with=fd=4"],
+                "the descriptor 4 is given twice",
+            ),
+            (
+                &["--saved-with=ram-fd=3,state-fd=4", "--kernel=/dev/fd/3"],
+                "the descriptor 3 is given twice",
+            ),
             (&["d", "--cpus=1"], "restore has no --cpus"),
             (&["d", "--memory-mib=1"], "restore has no --memory-mib"),
             (&["d", "--uuid=1"], "restore has no --uuid"),
@@ -2144,7 +2169,12 @@ mod tests {
             let error = parse(arguments).unwrap_err();
             assert!(error.starts_with(message), "{arguments:?}: {error}");
         }
-        for argument in ["--max-memory-mib=1", "--time=real", "--generation-id=new"] {
+        for argument in [
+            "--max-memory-mib=1",
+            "--time=real",
+            "--generation-id=new",
+            "--saved-with=ram-fd=3,state-fd=4",
+        ] {
             let error = super::Arguments::parse(Command::Run, &[argument.into()]).unwrap_err();
             assert!(
                 error.ends_with("is only for the command restore"),

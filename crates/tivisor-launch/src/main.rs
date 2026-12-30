@@ -10,6 +10,7 @@
 //! - [`paths`]: files of root, without a way for others to replace them
 //! - [`socket`]: the socket of the API
 //! - [`devices`]: taps and block devices
+//! - [`saved`]: the files of a saved VM
 //! - [`processes`]: whether a process of an earlier VMM is left
 //! - [`child`]: what a child as the user of the VMM can find out
 //! - [`privileges`]: what is left after `execve`
@@ -28,6 +29,7 @@ mod limits;
 mod paths;
 mod privileges;
 mod processes;
+mod saved;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -41,6 +43,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::ExitCode;
 
 use arguments::{Arguments, Command};
+use saved::Saved;
 use socket::Socket;
 use users::Users;
 
@@ -125,6 +128,11 @@ fn start(arguments: &Arguments, users: &Users) -> Result<(), String> {
     let socket = socket
         .map(|path| Socket::create(path, users.operator))
         .transpose()?;
+    // The arguments were checked, so there is an operator.
+    let saved = arguments.saved.as_deref().zip(users.operator);
+    let saved = saved
+        .map(|(directory, operator)| Saved::open(directory, operator))
+        .transpose()?;
     let devices = arguments.devices.iter();
     let devices: Vec<_> = devices
         .map(|device| device.open(&users.vmm))
@@ -136,6 +144,9 @@ fn start(arguments: &Arguments, users: &Users) -> Result<(), String> {
 
     privileges::become_vmm(&users.vmm)?;
     let mut program = arguments.fill(&devices.iter().map(|d| d.value).collect::<Vec<_>>())?;
+    if let Some(saved) = &saved {
+        program.extend(saved.arguments().map(OsString::from));
+    }
     if let Some(socket) = &socket {
         program.push("--api-fd".into());
         program.push(socket.listener.as_raw_fd().to_string().into());
@@ -146,7 +157,8 @@ fn start(arguments: &Arguments, users: &Users) -> Result<(), String> {
     }
     let given = devices.iter().map(|device| &device.file);
     let given = given.chain(socket.as_ref().map(|socket| &socket.listener));
-    for file in given {
+    let saved = saved.iter().flat_map(|saved| [&saved.ram, &saved.state]);
+    for file in given.chain(saved) {
         privileges::keep_open(file)?;
     }
     Err(execute(&program))

@@ -101,6 +101,19 @@ pub fn wait_for_the_end_of_the_vmm() {
     }
 }
 
+/// Only the operator can use it.
+fn create_saved(directory: &Path) {
+    fs::create_dir(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["ram", "state"] {
+        let file = directory.join(name);
+        fs::write(&file, name).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        give(&file, OPERATOR);
+    }
+    give(directory, OPERATOR);
+}
+
 /// Everything that the VMM can get.
 struct Setup {
     files: Directory,
@@ -124,6 +137,7 @@ impl Setup {
         });
         let tap = create_tap(VMM, libc::IFF_TAP);
         busybox(&["ip", "link", "set", &tap, "mtu", "1400"]);
+        create_saved(&files.0.join("saved"));
         Self { files, tap, blocks }
     }
 
@@ -137,6 +151,7 @@ impl Setup {
         command.arg(format!("--vmm-group={KVM}"));
         command.arg(format!("--operator-user={OPERATOR}:{OPERATOR}"));
         command.arg("--api").arg(self.api());
+        command.arg("--saved").arg(self.files.0.join("saved"));
         command.arg(format!("--tap=lan={}", self.tap));
         command.arg(format!("--block=data={}", self.blocks[0].0));
         command.arg(format!("--read-only-block=cd={}", self.blocks[1].0));
@@ -217,11 +232,13 @@ fn nothing_of_root_is_left() {
     let operator = OPERATOR.to_string();
     let expected = [
         "--nic-with",
-        "mac=M,mtu=1400,fd=#4",
+        "mac=M,mtu=1400,fd=#6",
         "--disk-with",
-        "discard,fd=#5",
+        "discard,fd=#7",
         "--disk-with",
-        "read-only,fd=#6",
+        "read-only,fd=#8",
+        "--saved-with",
+        "ram-fd=#4,state-fd=#5",
         "--api-fd",
         "#3",
         "--api-user",
@@ -238,14 +255,20 @@ fn nothing_of_root_is_left() {
     assert_eq!(state.status("NoNewPrivs"), "1");
     assert_eq!(state.status("Umask"), "0077");
     assert_eq!(state.core, "0 0 bytes");
+    let saved = |name: &str| {
+        let path = setup.files.0.join("saved").join(name);
+        path.into_os_string().into_string().unwrap()
+    };
     let files = [
         "0 /dev/null",
         "1 pipe",
         "2 pipe",
         "#3 socket",
-        "#4 /dev/net/tun",
-        &format!("#5 {}", setup.blocks[0].1),
-        &format!("#6 {}", setup.blocks[1].1),
+        &format!("#4 {}", saved("ram")),
+        &format!("#5 {}", saved("state")),
+        "#6 /dev/net/tun",
+        &format!("#7 {}", setup.blocks[0].1),
+        &format!("#8 {}", setup.blocks[1].1),
     ];
     assert_eq!(state.files, files);
     // Without O_CLOEXEC (02000000), which would not have let them stay open.
@@ -253,7 +276,7 @@ fn nothing_of_root_is_left() {
         .iter()
         .map(|flags| &flags[flags.len() - 1..])
         .collect();
-    assert_eq!(access, ["2", "2", "0"]);
+    assert_eq!(access, ["0", "0", "2", "2", "0"]);
     assert_eq!(state.variables, ["MALLOC_ARENA_MAX=2"]);
     assert!(!state.has_network);
     assert!(ended.output.contains("\nkey "), "{}", ended.output);
@@ -507,6 +530,109 @@ fn wrong_devices_are_refused() {
         "/dev/disk/by-id/through-vmm",
         "belongs to the user 50001",
     );
+}
+
+/// The files have the memory of a guest. Nobody but the operator and root decides which ones the VMM gets,
+/// and nothing is left after an error.
+#[test]
+fn only_saved_data_of_the_operator_are_used() {
+    if !is_possible() {
+        return;
+    }
+    let files = Directory::for_sockets();
+    fs::set_permissions(&files.0, fs::Permissions::from_mode(0o755)).unwrap();
+    let api = files.0.join("api");
+    let parent = files.0.join("parent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    give(&parent, OPERATOR);
+    let saved = parent.join("saved");
+    create_saved(&saved);
+    // The shell reads both, so what the VMM gets is usable without access to the names.
+    const READ: &str = r#"for argument; do case $argument in ram-fd=*)
+        ram=${argument%%,*}; ram=${ram#ram-fd=}; state=${argument#*,state-fd=}
+        cat "$DIRECTORY/ram" 2>/dev/null
+        cat <&"$ram"; echo; cat <&"$state"; echo; esac; done"#;
+    let read = READ.replace("$DIRECTORY", saved.to_str().unwrap());
+    let start = || {
+        let mut command = launch();
+        command.arg(format!("--vmm-user={VMM}:{VMM}"));
+        command.arg(format!("--operator-user={OPERATOR}:{OPERATOR}"));
+        command.arg("--api").arg(&api).arg("--saved").arg(&saved);
+        command.args(NO_LIMITS);
+        command.args(["--", "/bin/sh", "-c", &read, "read"]);
+        run(&mut command)
+    };
+    let is_accepted = |what: &str| {
+        let ended = start();
+        let expected = (Some(0), "ram\nstate\n");
+        let found = (ended.code, &*ended.output);
+        assert_eq!(found, expected, "{what}: {}", ended.errors);
+        fs::remove_file(&api).unwrap();
+    };
+    let is_refused = |expected: &str| {
+        let ended = start();
+        println!("{}", ended.errors);
+        ended.is_refused(1, expected);
+        ended.is_refused(1, "docs/launcher.md");
+        assert!(!api.exists());
+    };
+    is_accepted("all of the operator");
+
+    let names = [saved.join("ram"), saved.join("state"), saved.clone()];
+    for path in &names {
+        // Also not those of root, which the operator could not have saved.
+        for owner in [0, VMM, STRANGER] {
+            give(path, owner);
+            is_refused(&match (path == &saved, owner) {
+                (true, 0) => format!(
+                    "the directory belongs to the user 0, and not to the operator ({OPERATOR})"
+                ),
+                (true, _) => format!("belongs to the user {owner}, who could replace"),
+                // The operator could not open it either.
+                (false, _) => "Permission denied".into(),
+            });
+        }
+        give(path, OPERATOR);
+    }
+    // With access, the owner is the reason.
+    for path in &names[..2] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        for owner in [0, VMM] {
+            give(path, owner);
+            is_refused(&format!(
+                "belongs to the user {owner}, and not to the operator ({OPERATOR})"
+            ));
+        }
+        give(path, OPERATOR);
+        is_accepted("everybody can read them");
+    }
+    // A directory on the way can belong to root, but not to the VMM.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    for (owner, is_possible) in [(0, true), (OPERATOR, true), (VMM, false)] {
+        give(&parent, owner);
+        match is_possible {
+            true => is_accepted("a directory of root or the operator"),
+            false => is_refused("belongs to the user 50001, who could replace"),
+        }
+    }
+    give(&parent, OPERATOR);
+    // The operator cannot give the VMM what only root can read.
+    let secret = files.0.join("secret");
+    fs::write(&secret, "secret").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    for name in ["ram", "state"] {
+        let (file, kept) = (saved.join(name), files.0.join("kept"));
+        fs::rename(&file, &kept).unwrap();
+        symlink(&secret, &file).unwrap();
+        is_refused("is a symbolic link");
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(&secret, &file).unwrap();
+        is_refused("Permission denied");
+        fs::remove_file(&file).unwrap();
+        fs::rename(&kept, &file).unwrap();
+    }
+    is_accepted("everything is as before");
 }
 
 /// A process of the user could take over the new VMM.
@@ -1002,32 +1128,33 @@ fn linux_runs_with_a_disk_and_a_network() {
     give(&path("saved"), OPERATOR);
 
     let api = path("api");
-    let launch = || {
+    let launch_with = |arguments: &[&str], program: &[&str]| {
         let mut command = super::launch();
         command.args(["--vmm-user=vm", "--vmm-group=kvm", "--operator-user=op"]);
         command.arg("--api").arg(&api).args(NO_LIMITS);
         command
             .arg(format!("--tap=lan={tap}"))
             .arg("--block=data=/dev/disk/by-id/linux");
-        command.arg("--").arg(tivisor());
-        command.args([
-            "run",
-            "--cpus=2",
-            "--memory-mib=512",
-            "--disk-with=fd=@data",
-        ]);
-        command.arg("--firmware").arg(path("firmware"));
+        command.args(arguments).arg("--").arg(tivisor());
+        command.args(program).arg("--disk-with=fd=@data");
         command.args(["--nic-with", "mac=52:54:00:12:34:56,mtu=@lan,fd=@lan"]);
         command
     };
-    let mut command = launch();
-    command.stdout(File::create(path("output")).unwrap());
-    command.stderr(File::create(path("errors")).unwrap());
+    let launch = || {
+        let mut command = launch_with(&[], &["run", "--cpus=2", "--memory-mib=512"]);
+        command.arg("--firmware").arg(path("firmware"));
+        command
+    };
+    let start = |mut command: Command| {
+        command.stdout(File::create(path("output")).unwrap());
+        command.stderr(File::create(path("errors")).unwrap());
+        Vmm(command.spawn().unwrap())
+    };
     let text = || {
         let read = |name| fs::read(path(name)).unwrap();
         String::from_utf8_lossy(&[read("errors"), read("output")].concat()).into_owned()
     };
-    let mut vmm = Vmm(command.spawn().unwrap());
+    let mut vmm = start(launch());
     // Two for each start of Linux, so this includes a restart.
     for _ in 0..3 {
         let stream = accept(&listener, &mut vmm, &text);
@@ -1106,10 +1233,36 @@ fn linux_runs_with_a_disk_and_a_network() {
     // The VMM could not remove its socket, so the next start needs somebody who does it.
     run(&mut launch()).is_refused(1, "exists already");
     fs::remove_file(&api).unwrap();
-    let mut command = launch();
-    command.stdout(File::create(path("output")).unwrap());
-    command.stderr(File::create(path("errors")).unwrap());
-    let mut vmm = Vmm(command.spawn().unwrap());
+    let mut vmm = start(launch());
     let stream = accept(&listener, &mut vmm, &text);
     net_guest::exchange(&stream).unwrap();
+
+    // The operator saves the VM, and the next VMM continues it without access to the files.
+    let last = path("last");
+    fs::create_dir(&last).unwrap();
+    give(&last, OPERATOR);
+    let save = run(&mut as_operator(&[
+        "save",
+        "--terminate",
+        last.to_str().unwrap(),
+    ]));
+    assert_eq!(save.code, Some(0), "{}", save.errors);
+    assert_eq!(vmm.0.wait().unwrap().code(), Some(0), "{}", text());
+    fs::remove_file(&api).unwrap();
+    for name in ["ram", "state"] {
+        let mut command = Command::new("/bin/cat");
+        let read = run(command.arg(last.join(name)).uid(VMM).gid(VMM));
+        assert!(read.errors.contains("Permission denied"), "{}", read.errors);
+    }
+    let saved = ["--saved", last.to_str().unwrap()];
+    let mut vmm = start(launch_with(&saved, &["restore"]));
+    let stream = accept(&listener, &mut vmm, &text);
+    net_guest::exchange(&stream).unwrap();
+    let errors = text();
+    assert!(errors.contains("restored the saved VM "), "{errors}");
+    let status = run(&mut as_operator(&["status"]));
+    assert_eq!(status.code, Some(0), "{}", status.errors);
+    let end = run(&mut as_operator(&["terminate"]));
+    assert_eq!(end.code, Some(0), "{}", end.errors);
+    assert_eq!(vmm.0.wait().unwrap().code(), Some(0), "{}", text());
 }

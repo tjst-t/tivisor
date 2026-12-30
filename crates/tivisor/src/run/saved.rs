@@ -2,7 +2,6 @@
 
 use std::ffi::OsString;
 use std::fmt::Write;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use tivisor::clock::{ClockError, GuestTime};
@@ -19,7 +18,7 @@ use tivisor::vmgenid::OnRestore;
 
 use super::variables::NAME;
 use super::{Boot, DiskArgument, FIRMWARE_SLOT, RNG_SLOT, number};
-use crate::saved_files::{STATE, SavedFiles};
+use crate::saved_files::{STATE, SavedFiles, SavedSource};
 
 /// PCI slot of the host bridge.
 const HOST_BRIDGE_SLOT: u8 = 0;
@@ -39,7 +38,7 @@ pub(super) const DO_NOT_REPEAT: &str = "do not restore the same saved data again
 /// The arguments that only `restore` has.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SavedArguments {
-    pub(super) directory: PathBuf,
+    pub(super) files: SavedSource,
     /// Bytes. Without it, the limit is the memory that the host has available.
     pub(super) max_ram: Option<u64>,
     pub(super) time: GuestTime,
@@ -49,6 +48,7 @@ pub(super) struct SavedArguments {
 /// The values of these arguments, as they are on the command line.
 pub(super) struct Values {
     pub(super) directory: Option<OsString>,
+    pub(super) descriptors: Option<OsString>,
     pub(super) max_memory: Option<OsString>,
     pub(super) time: Option<OsString>,
     pub(super) max_stopped: Option<OsString>,
@@ -60,6 +60,7 @@ impl SavedArguments {
     pub(super) fn new(values: Values) -> Result<Self, String> {
         let Values {
             directory,
+            descriptors,
             max_memory,
             time,
             max_stopped,
@@ -103,10 +104,7 @@ impl SavedArguments {
             Some(value) => return Err(format!("--generation-id is new or keep, not {value:?}")),
         };
         Ok(Self {
-            directory: directory
-                .filter(|directory| !directory.is_empty())
-                .ok_or("the directory with the saved VM is missing")?
-                .into(),
+            files: SavedSource::new(directory, descriptors)?,
             max_ram,
             time,
             keeps_generation_id,
@@ -379,7 +377,7 @@ fn advice(
              read wrong times for a moment"
         }
         VmNotRestored::Ram(RamFileError::OtherState { .. }) => {
-            "both files in the directory have to be from the same save"
+            "both files have to be from the same save"
         }
         VmNotRestored::Pci(PciNotRestored::Device {
             error:

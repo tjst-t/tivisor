@@ -1,6 +1,7 @@
 //! Finds files for root, one directory after the other, so that nobody else can choose what root uses.
 //!
-//! Every directory on the way must belong to root, and nobody else may be able to write to it. What was
+//! Every directory on the way must belong to root, and nobody else may be able to write to it. Only for
+//! files of the operator, the directories can belong to the operator too. What was
 //! checked is what is used: each step begins at a descriptor of the checked directory, and no path is
 //! read again.
 
@@ -17,7 +18,7 @@ use crate::check;
 /// Links that lead to links. The ones of udev need one step.
 const MOST_LINKS: usize = 8;
 
-/// A directory that only root can change.
+/// A directory that only root can change, or also the operator.
 pub(crate) struct Directory {
     file: OwnedFd,
     path: PathBuf,
@@ -41,6 +42,10 @@ impl Entry {
         let user = unsafe { libc::getuid() };
         [0, user].contains(&self.status.st_uid)
     }
+
+    fn belongs_to(&self, user: Option<u32>) -> bool {
+        user == Some(self.status.st_uid)
+    }
 }
 
 /// Opens only the name, without following a link.
@@ -63,15 +68,17 @@ struct Walk {
     directory: Directory,
     /// Everybody can create files here, but not replace those of others (the sticky bit).
     is_shared: bool,
+    /// Whose directories are allowed besides those of root.
+    other: Option<u32>,
 }
 
 impl Walk {
-    fn new() -> Result<Self, String> {
+    fn new(other: Option<u32>) -> Result<Self, String> {
         let entry = open_entry(libc::AT_FDCWD, c"/").map_err(|e| format!("cannot open /: {e}"))?;
-        Self::at(entry, "/".into())
+        Self::at(entry, "/".into(), other)
     }
 
-    fn at(entry: Entry, path: PathBuf) -> Result<Self, String> {
+    fn at(entry: Entry, path: PathBuf, other: Option<u32>) -> Result<Self, String> {
         let mode = entry.status.st_mode;
         match entry.kind() {
             libc::S_IFDIR => {}
@@ -82,7 +89,7 @@ impl Walk {
             }
             _ => return Err(format!("{path:?} is not a directory")),
         }
-        if !entry.is_own() {
+        if !entry.is_own() && !entry.belongs_to(other) {
             return Err(format!(
                 "the directory {path:?} belongs to the user {}, who could replace what is in it",
                 entry.status.st_uid
@@ -101,6 +108,7 @@ impl Walk {
                 path,
             },
             is_shared: is_writable,
+            other,
         })
     }
 
@@ -119,7 +127,7 @@ impl Walk {
 
     fn enter(&mut self, name: &OsStr) -> Result<(), String> {
         let (entry, path) = self.entry(name)?;
-        *self = Self::at(entry, path)?;
+        *self = Self::at(entry, path, self.other)?;
         Ok(())
     }
 
@@ -153,7 +161,10 @@ pub(crate) fn parts(path: &Path) -> Result<Vec<&OsStr>, String> {
         {
             Ok(parts)
         }
-        _ => Err("write an absolute path without \"..\", \".\" or \"//\"".into()),
+        _ => Err(
+            "write an absolute path without \"..\", \".\" or \"//\", and without \"/\" at the end"
+                .into(),
+        ),
     }
 }
 
@@ -162,11 +173,45 @@ impl Directory {
     pub(crate) fn of(path: &Path) -> Result<(Self, CString), String> {
         let parts = parts(path)?;
         let (name, parents) = parts.split_last().ok_or("the path has no name")?;
-        let mut walk = Walk::new()?;
+        let mut walk = Walk::new(None)?;
         for parent in parents {
             walk.enter(parent)?;
         }
         Ok((walk.end()?, string(name)?))
+    }
+
+    /// The directory with this path, which has to belong to this user. Those on the way can belong to the
+    /// user or to root.
+    pub(crate) fn of_operator(path: &Path, user: u32) -> Result<Self, String> {
+        let mut walk = Walk::new(Some(user))?;
+        for part in parts(path)? {
+            walk.enter(part)?;
+        }
+        let directory = walk.end()?;
+        let status = status(&directory.file).map_err(|e| e.to_string())?;
+        if status.st_uid != user {
+            return Err(format!(
+                "the directory belongs to the user {}, and not to the operator ({user})",
+                status.st_uid
+            ));
+        }
+        Ok(directory)
+    }
+
+    /// Opens a file for reading, whatever it is. This does not follow a link, and does not wait for
+    /// another process.
+    pub(crate) fn open(&self, name: &CStr) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+        // SAFETY: the name ends with a zero.
+        let file = check(unsafe {
+            libc::openat(
+                self.file.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC,
+            )
+        })?;
+        // SAFETY: it was just created and has no other owner.
+        Ok(unsafe { OwnedFd::from_raw_fd(file as libc::c_int) })
     }
 
     /// A path for calls that cannot use a descriptor. It leads to this directory, whatever its name is.
@@ -200,7 +245,7 @@ impl Node {
     pub(crate) fn find(path: &Path) -> Result<Self, String> {
         let mut names: Vec<OsString> = parts(path)?.into_iter().map(OsStr::to_owned).collect();
         names.reverse();
-        let mut walk = Walk::new()?;
+        let mut walk = Walk::new(None)?;
         let mut found = Vec::new();
         while let Some(name) = names.pop() {
             if !names.is_empty() || name == ".." {
@@ -225,7 +270,7 @@ impl Node {
             let target =
                 read_link(&entry.file).map_err(|e| format!("cannot read {path:?}: {e}"))?;
             if target.is_absolute() {
-                walk = Walk::new()?;
+                walk = Walk::new(None)?;
             }
             let target = target.components().filter_map(|component| match component {
                 Component::Normal(name) => Some(name.to_owned()),

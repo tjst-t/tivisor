@@ -8,7 +8,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 /// Why a descriptor with `O_PATH` cannot be used.
-pub(crate) const ONLY_A_NAME: &str =
+pub const ONLY_A_NAME: &str =
     "this descriptor only names a file (O_PATH), and gives no access to it";
 
 /// Reads the number of a descriptor that is not a standard stream.
@@ -31,7 +31,7 @@ pub fn duplicate(inherited: &[OwnedFd], number: RawFd) -> io::Result<OwnedFd> {
 }
 
 /// The flags of the open file (`F_GETFL`).
-pub(crate) fn flags(file: BorrowedFd<'_>) -> io::Result<libc::c_int> {
+pub fn flags(file: BorrowedFd<'_>) -> io::Result<libc::c_int> {
     // SAFETY: the call has no memory operand.
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
