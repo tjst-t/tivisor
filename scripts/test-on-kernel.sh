@@ -222,8 +222,10 @@ for program in tivisor-launch tivisor-variables; do
     [ ! -f "$root/target/$profile/$program" ] || add "$root/target/$profile/$program"
 done
 cp -r .tmp/test-kernel "$image$root/.tmp/"
-# Tests compare the code with the documents, and run the script for systemd.
+# Tests compare the code with the documents, and run the scripts for systemd and Ubuntu.
 cp -r docs examples "$image$root/"
+mkdir "$image$root/scripts"
+cp scripts/try-ubuntu.sh "$image$root/scripts/"
 # One compares the source with its own lists.
 cp -r crates/tivisor/src "$image$root/crates/tivisor/"
 # The formats of the saved data, and saved data of the releases. One test looks for the announcements
@@ -239,11 +241,11 @@ cp -r crates/tivisor/tests/saved_formats "$image$root/crates/tivisor/tests/"
     done
 }
 # The first ones after `setpriv` are for the script that builds the firmware, and the last lines for
-# that for systemd.
+# those for systemd and Ubuntu.
 for program in sh cp mktemp sleep stty true timeout mke2fs setpriv \
     bash cut dirname env head nproc tail truncate wc \
     cat chmod chown cmp date flock grep id install ln ls mkdir mv readlink rm rmdir sed \
-    sha256sum stat sync touch; do
+    basename setsid sha256sum stat sync tee touch tr; do
     # Not `command -v`, because some of them are also part of the shell.
     path=$(busybox which "$program") || fail "there is no $program"
     add "$path"
