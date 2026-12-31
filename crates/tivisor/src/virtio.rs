@@ -42,6 +42,7 @@
 //! its queue.
 
 mod blk;
+mod detached;
 mod in_flight;
 mod net;
 mod pci;

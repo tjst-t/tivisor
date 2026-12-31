@@ -207,6 +207,7 @@ impl Devices {
             is_saveable: root.is_fixed(slot) || kind_of(&**function).is_some(),
             oldest_io: function.oldest_io(),
             failed_io: function.failed_io(),
+            detached: function.detached_since(),
         });
         Ok(facts.collect())
     }

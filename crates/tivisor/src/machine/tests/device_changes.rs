@@ -15,6 +15,7 @@ use super::pause::{Ram, busy_machine_with, vm_is_paused, wait_until};
 use super::restore::{Text, letters_config};
 use super::save::{Files, Guest, STEPS, TIMEOUT, never};
 use super::*;
+use crate::blockers::{Blocker, Code};
 use crate::bus::{ConfigChange, Device as _};
 use crate::clock::GuestTime;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
@@ -27,7 +28,7 @@ use crate::hotplug::{
 use crate::memory::GuestMemory;
 use crate::pci::{
     DeviceNotRestored, DeviceNotSaved, DeviceState, FailureReporter, IoCompletion, Mmconfig,
-    PciFunction, Saveable, SlowOperations, StopCompletion,
+    NotDetachable, PciFunction, Saveable, SlowOperations, StopCompletion,
 };
 use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::{DeviceKind, SavedState};
@@ -49,12 +50,29 @@ const WATCH: Duration = Duration::from_millis(5);
 struct Work {
     is_stopped: bool,
     has_ended: bool,
+    detaching: Detaching,
+}
+
+/// How far the host has got its file back.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Detaching {
+    #[default]
+    No,
+    /// The device stops for it.
+    Begun,
+    Done(Instant),
+}
+
+impl Work {
+    fn may_run(&self) -> bool {
+        !self.is_stopped && !self.has_ended && self.detaching != Detaching::Begun
+    }
 }
 
 /// What a test wants from all of these devices, and what must never happen.
 #[derive(Default)]
 struct Wishes {
-    /// The I/O of a removed device stays here.
+    /// The I/O of a device that is removed or detached stays here.
     keeps_io: AtomicBool,
     io: Mutex<Vec<IoCompletion>>,
     /// The I/O of a removed device ends a little later, for the numbers that this gives.
@@ -82,6 +100,21 @@ impl Wishes {
     fn check(&self, is_right: bool, mistake: &'static str) {
         if !is_right {
             self.mistakes.lock().unwrap().push(mistake);
+        }
+    }
+
+    /// The I/O of a device ends when the test wants it.
+    fn finish_io(&self, io: IoCompletion) {
+        if let Some(random) = &mut *self.delays_io.lock().unwrap() {
+            let time = Duration::from_micros(random.within(0..2000));
+            thread::spawn(move || {
+                thread::sleep(time);
+                io.complete();
+            });
+        } else if self.keeps_io.load(SeqCst) {
+            self.io.lock().unwrap().push(io);
+        } else {
+            io.complete();
         }
     }
 
@@ -134,7 +167,7 @@ impl Walker {
             let mut count = 0u32;
             while let (Some(memory), Some(work)) = (memory.upgrade(), for_thread.upgrade()) {
                 let work = work.lock().unwrap();
-                if !work.is_stopped && !work.has_ended {
+                if work.may_run() {
                     count = count.wrapping_add(1);
                     memory.write(place(port), &count.to_le_bytes()).unwrap();
                 }
@@ -190,16 +223,45 @@ impl PciFunction for Walker {
         if let Some(act) = act {
             act();
         }
-        if let Some(random) = &mut *self.wishes.delays_io.lock().unwrap() {
-            let time = Duration::from_micros(random.within(0..2000));
-            thread::spawn(move || {
-                thread::sleep(time);
-                work.complete();
-            });
-        } else if self.wishes.keeps_io.load(SeqCst) {
-            self.wishes.io.lock().unwrap().push(work);
-        } else {
-            work.complete();
+        self.wishes.finish_io(work);
+    }
+    fn begin_detach(&self, stopped: IoCompletion) -> Result<(), NotDetachable> {
+        let mut work = self.work.lock().unwrap();
+        let wishes = &self.wishes;
+        wishes.check(!work.is_stopped, "a change has begun during a stop");
+        wishes.check(!work.has_ended, "a removed device is detached");
+        match work.detaching {
+            Detaching::Done(_) => return Err(NotDetachable::NoFile),
+            Detaching::Begun => wishes.check(false, "a device is detached twice"),
+            Detaching::No => {}
+        }
+        work.detaching = Detaching::Begun;
+        drop(work);
+        self.wishes.finish_io(stopped);
+        Ok(())
+    }
+    fn cancel_detach(&self, _: &mut SlowOperations) {
+        let mut work = self.work.lock().unwrap();
+        let is_right = work.detaching == Detaching::Begun && !work.has_ended;
+        self.wishes.check(is_right, "it was too late to go on");
+        work.detaching = Detaching::No;
+    }
+    fn detach(&self, _: &mut SlowOperations) -> Option<LeftOpen> {
+        let mut work = self.work.lock().unwrap();
+        let is_right = work.detaching == Detaching::Begun && !work.has_ended;
+        self.wishes.check(is_right, "nobody wants the file");
+        self.wishes
+            .check(!work.is_stopped, "a device is detached during a stop");
+        work.detaching = Detaching::No;
+        drop(work);
+        let left = self.left_open();
+        self.work.lock().unwrap().detaching = Detaching::Done(Instant::now());
+        left
+    }
+    fn detached_since(&self) -> Option<Instant> {
+        match self.work.lock().unwrap().detaching {
+            Detaching::Done(since) => Some(since),
+            _ => None,
         }
     }
     fn stop(&self, stopped: StopCompletion) {
@@ -207,6 +269,8 @@ impl PciFunction for Walker {
         let wishes = &self.wishes;
         wishes.check(!work.is_stopped, "a device was stopped twice");
         wishes.check_end(work.has_ended, self, "a removed device was stopped");
+        let is_detaching = work.detaching == Detaching::Begun;
+        wishes.check(!is_detaching, "a device was stopped while it is detached");
         let may_stop = !wishes.must_not_stop.load(SeqCst);
         wishes.check(may_stop, "a device was stopped during a change");
         work.is_stopped = true;
@@ -228,6 +292,7 @@ impl PciFunction for Walker {
         work.is_stopped = false;
     }
     fn left_open(&self) -> Option<LeftOpen> {
+        self.detached_since().is_none().then_some(())?;
         let mut delays = self.wishes.delays_io.lock().unwrap();
         let time = delays.as_mut().map_or(0, |random| random.within(0..500));
         Some(LeftOpen::new(WalkerFile {
@@ -474,7 +539,10 @@ impl View {
     }
 
     fn request(&self, port: u8, is_add: bool) -> Results {
-        let wanted = self.wanted(port, is_add);
+        self.ask(port, self.wanted(port, is_add))
+    }
+
+    fn ask(&self, port: u8, wanted: Wanted) -> Results {
         self.handle()
             .change_device(port, wanted, self.boot())
             .unwrap()
@@ -516,6 +584,12 @@ impl View {
         let list = root.list();
         let functions = list.functions().map(|(slot, f)| (slot, Arc::clone(f)));
         functions.collect()
+    }
+
+    /// Whether the guest still has a device without its file.
+    fn has_detached(&self) -> bool {
+        let functions = self.functions();
+        functions.iter().any(|(_, f)| f.detached_since().is_some())
     }
 
     /// Waits until the control thread has done everything that it was asked for until now.
@@ -949,6 +1023,230 @@ fn a_save_that_waits_for_a_change_ends_as_usual() {
     }
 }
 
+/// Begins to detach the device behind this port, whose I/O does not end before the result is completed.
+fn begin_detach(machine: &TestMachine, port: u8) -> (Results, IoCompletion) {
+    machine.wishes.keeps_io.store(true, SeqCst);
+    let result = machine.ask(port, Wanted::Detach(TIMEOUT));
+    let io = &machine.wishes.io;
+    wait_until("the device stops", || !io.lock().unwrap().is_empty());
+    machine.wishes.keeps_io.store(false, SeqCst);
+    machine.wait_for_control();
+    let io = io.lock().unwrap().pop().unwrap();
+    assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+    (result, io)
+}
+
+#[track_caller]
+fn check_detached(result: &Results) {
+    let end = result.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(end, ChangeEnd::Detached(_)), "{end:?}");
+}
+
+/// The port of the only device because of which the VM cannot be saved.
+#[track_caller]
+fn check_not_saved(result: Result<Saved, SaveError>, port: u8) {
+    let error = result.unwrap_err();
+    let SaveError::Blocked(blockers) = &error else {
+        panic!("{error:?}");
+    };
+    let is_expected = |b: &Blocker| {
+        b.code == Code::DeviceDetached
+            && b.slot == Some(PciSlot::behind_port(port, 0))
+            && b.since.is_some()
+    };
+    assert!(
+        blockers.len() == 1 && is_expected(&blockers[0]),
+        "{error:?}"
+    );
+}
+
+/// The saved VM could not have the device: it is there, but its file is not. As soon as the guest has given
+/// it back, or in the next VM, there is no reason any more.
+#[test]
+fn a_vm_with_a_detached_device_cannot_be_saved() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    for (is_paused, is_reset) in [(false, false), (true, false), (false, true)] {
+        check_detached(&machine.ask(6, Wanted::Detach(TIMEOUT)));
+        // Nothing else has changed.
+        machine.check(&PORTS);
+        let state = handle.blockers(crate::blockers::IO_LIMIT);
+        assert_eq!(state.len(), 1);
+        if is_paused {
+            handle.pause(TIMEOUT).unwrap();
+        }
+        check_not_saved(machine.save(), 6);
+        if is_paused {
+            handle.resume(TIMEOUT).unwrap();
+        }
+        machine.check(&PORTS);
+        // It has nothing left that somebody could take.
+        let end = machine
+            .ask(6, Wanted::Detach(TIMEOUT))
+            .recv_timeout(TIMEOUT);
+        assert!(
+            matches!(
+                end,
+                Ok(ChangeEnd::NotMade(
+                    NotMade::Refused(NotChanged::NoFile),
+                    Wanted::Detach(_)
+                ))
+            ),
+            "{end:?}"
+        );
+        // Another device goes on.
+        machine.change(7, false);
+        machine.change(7, true);
+        if is_reset {
+            handle.reset().unwrap();
+            machine.guest.assert_works();
+        } else {
+            machine.change(6, false);
+            machine.check(&[7]);
+            machine.change(6, true);
+        }
+        assert_eq!(handle.blockers(crate::blockers::IO_LIMIT), []);
+        let saved = machine.save().unwrap();
+        machine.check_files(&saved, &PORTS);
+        handle.resume(TIMEOUT).unwrap();
+        machine.check(&PORTS);
+    }
+    machine.end();
+}
+
+/// A save waits until it is known how the change ends. If the host gets the file, the save fails; if
+/// somebody takes the change back meanwhile, it does not.
+#[test]
+fn a_save_waits_for_a_device_that_is_detached() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    for is_canceled in [true, false] {
+        let (result, io) = begin_detach(&machine, 6);
+        machine.wishes.must_not_stop.store(true, SeqCst);
+        let (for_act, wishes) = (handle.clone(), Arc::clone(&machine.wishes));
+        hook::set(Point::WaitsForChanges, move || {
+            thread::spawn(move || {
+                thread::sleep(WATCH);
+                wishes.must_not_stop.store(false, SeqCst);
+                if is_canceled {
+                    assert!(for_act.cancel_device_change(6));
+                } else {
+                    io.complete();
+                }
+            });
+        });
+        let saved = machine.save();
+        if is_canceled {
+            check_given_back(&result, false, NotMade::Canceled);
+            machine.check_files(&saved.unwrap(), &PORTS);
+            handle.resume(TIMEOUT).unwrap();
+        } else {
+            check_detached(&result);
+            check_not_saved(saved, 6);
+        }
+        machine.check(&PORTS);
+    }
+    machine.end();
+}
+
+/// While the operator pauses the VM, a change that comes waits. One that has begun goes on: the devices
+/// are not stopped.
+#[test]
+fn a_pause_holds_only_a_detach_that_has_not_begun() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    let (first, io) = begin_detach(&machine, 6);
+    handle.pause(TIMEOUT).unwrap();
+    let second = machine.ask(7, Wanted::Detach(TIMEOUT));
+    io.complete();
+    check_detached(&first);
+    thread::sleep(WATCH);
+    assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+    // The guest does not run, but its device is still there.
+    assert_eq!(machine.devices(), PORTS);
+    handle.resume(TIMEOUT).unwrap();
+    check_detached(&second);
+    machine.check(&PORTS);
+    machine.end();
+}
+
+/// The operator wants to take the disk away whose writes fail. That works while it pauses the VM, and the
+/// guest runs again when no disk is left that waits for anything.
+#[test]
+fn a_disk_that_pauses_the_vm_can_be_detached() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    let disks = PORTS.map(|port| machine.add_disk(port));
+    disks.iter().for_each(|disk| disk.fail());
+    wait_until("the disks pause the VM", || {
+        handle.status().pause_reasons == PauseReasons::DISK_ERROR
+            && vm_is_paused(&handle.0.lock())
+            && handle.failed_writes().waiting.len() == 2
+    });
+    check_detached(&machine.ask(6, Wanted::Detach(TIMEOUT)));
+    thread::sleep(WATCH);
+    assert_eq!(handle.status().pause_reasons, PauseReasons::DISK_ERROR);
+    assert!(vm_is_paused(&handle.0.lock()));
+    check_detached(&machine.ask(7, Wanted::Detach(TIMEOUT)));
+    wait_until("nothing pauses the VM", || {
+        handle.status().pause_reasons.is_empty()
+    });
+    machine.check(&PORTS);
+    // The operator still learns at the end that writes are lost.
+    let failed = handle.failed_writes();
+    assert_eq!(failed.waiting, []);
+    let slots = PORTS.map(|port| PciSlot::behind_port(port, 0));
+    assert_eq!(failed.removed, slots);
+    machine.end();
+}
+
+/// The VM is reset, ends or fails while the I/O has not ended. The device goes as one that is removed. The
+/// next VM waits for the I/O, and has its own device there.
+#[test]
+fn the_vm_ends_while_a_device_is_detached() {
+    for way in [Way::IsReset, Way::Ends, Way::Fails] {
+        let machine = TestMachine::with_failure_timeout(Duration::MAX);
+        let handle = machine.handle().clone();
+        let (result, io) = begin_detach(&machine, 6);
+        // The same I/O delays the end of the VM.
+        machine.wishes.keeps_io.store(true, SeqCst);
+        match way {
+            Way::IsReset => _ = handle.reset().unwrap(),
+            Way::Ends => assert!(handle.end()),
+            _ => {
+                let random = &machine.guest.choice.random;
+                *random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+                wait_until("the VM has failed", || handle.state() == VmState::Failed);
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+        // Too late.
+        handle.cancel_device_change(6);
+        machine.wishes.keeps_io.store(false, SeqCst);
+        io.complete();
+        let ios = std::mem::take(&mut *machine.wishes.io.lock().unwrap());
+        assert_eq!(ios.len(), PORTS.len());
+        ios.into_iter().for_each(IoCompletion::complete);
+        check_made(result, false);
+        if way == Way::Fails {
+            let random = &machine.guest.choice.random;
+            random.clear_poison();
+            *random.lock().unwrap() = Box::new(crate::device_state::random_numbers(7));
+            handle.reset().unwrap();
+        }
+        if way != Way::Ends {
+            machine.guest.assert_works();
+            machine.check(&PORTS);
+            assert!(!machine.has_detached());
+            machine.end();
+        } else {
+            machine.guest.wait_for_end();
+            machine.check_mistakes();
+        }
+    }
+}
+
 /// A device that is gone does not look like the end of the VM: only the save fails. Nobody can cause
 /// that as long as the changes wait for the stop.
 #[test]
@@ -990,7 +1288,7 @@ fn a_change_that_waits_can_be_taken_back() {
     machine.check(&[6]);
     // It is too late for one that has begun.
     let (result, io) = begin_removal(&machine, 6);
-    assert!(!handle.cancel_device_change(6));
+    assert!(handle.cancel_device_change(6));
     io.complete();
     check_made(result, false);
     machine.check(&[]);
@@ -1632,6 +1930,7 @@ fn random_round(seed: u64, steps: u64, uses_hotplug: bool) {
                 let files = &machine.files;
                 // Nobody changes the devices of a saved VM.
                 if let Ok(saved) = handle.save(&files.borrow(), timeout, &never) {
+                    assert!(!machine.has_detached());
                     let devices = machine.devices();
                     machine.check_files(&saved, &devices);
                     assert_eq!(machine.devices(), devices);
@@ -1672,8 +1971,16 @@ fn random_round(seed: u64, steps: u64, uses_hotplug: bool) {
             machine.change(port, true);
         }
     }
+    // Such a VM cannot be saved until the devices are gone.
     let devices = machine.devices();
     machine.check(&devices);
+    for (slot, function) in machine.functions() {
+        if function.detached_since().is_some() {
+            drop(function);
+            machine.change(slot.device(), false);
+        }
+    }
+    let devices = machine.devices();
     let saved = machine.save().unwrap();
     machine.check_files(&saved, &devices);
     handle.resume(TIMEOUT).unwrap();
@@ -1685,7 +1992,8 @@ fn change_randomly(machine: &View, port: u8, seed: u64, is_over: &AtomicBool) {
     let mut random = Random(seed << 8 | u64::from(port));
     let mut ends = BTreeMap::<&str, u32>::new();
     while !is_over.load(SeqCst) {
-        let is_add = random.one_in(2);
+        let what = random.within(0..6);
+        let is_add = what < 3;
         // If the VM is reset after this, it does not get the device.
         let boot = machine.boot();
         let wanted = match is_add {
@@ -1695,7 +2003,9 @@ fn change_randomly(machine: &View, port: u8, seed: u64, is_over: &AtomicBool) {
                 };
                 Wanted::Add(vec![Walker::new(&memory, port, &machine.wishes)])
             }
-            false => Wanted::Remove,
+            false if what == 3 => Wanted::Remove,
+            // Its I/O can need up to 2 ms.
+            false => Wanted::Detach(Duration::from_micros(random.within(0..4000))),
         };
         let Ok(result) = machine.handle().change_device(port, wanted, boot) else {
             *ends.entry("refused at once").or_default() += 1;
@@ -1708,12 +2018,14 @@ fn change_randomly(machine: &View, port: u8, seed: u64, is_over: &AtomicBool) {
         let end = match result.recv_timeout(TIMEOUT).expect("the change has no end") {
             ChangeEnd::Added => "added",
             ChangeEnd::Removed(_) => "removed",
+            ChangeEnd::Detached(_) => "detached",
             ChangeEnd::PassedOn(_) => unreachable!("only without a machine"),
             ChangeEnd::NotMade(NotMade::Refused(NotChanged::Stopped), _) => {
                 panic!("a change has begun while the devices were stopped")
             }
             ChangeEnd::NotMade(NotMade::Refused(_), _) => "refused",
             ChangeEnd::NotMade(NotMade::Canceled, _) => "canceled",
+            ChangeEnd::NotMade(NotMade::TimedOut, Wanted::Detach(_)) => "too late",
             ChangeEnd::NotMade(NotMade::Reset, _) => "reset",
             ChangeEnd::NotMade(reason, _) => panic!("{reason:?}"),
         };

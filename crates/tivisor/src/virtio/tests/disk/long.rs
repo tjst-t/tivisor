@@ -246,6 +246,7 @@ fn prevents_a_save(machine: &Machine, limit: Duration, now: Instant) -> bool {
         variables_have_failed: false,
         tsc_is_unknown: false,
         devices: vec![DeviceFacts {
+            detached: None,
             slot: SLOT.into(),
             is_saveable: true,
             oldest_io: tracker(machine).oldest_io(),

@@ -4,7 +4,7 @@
 //!
 //! The initramfs has the static BusyBox of the host, `busybox-static` on Debian and Ubuntu. For a kernel
 //! that `TIVISOR_TEST_KERNEL` names, `TIVISOR_TEST_MODULES` can name a directory with the drivers that
-//! are not in it. They are loaded in the order of their names.
+//! are not in it: those of virtio-blk and virtio-net, and ext4. They are loaded in the order of their names.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -28,8 +28,9 @@ use crate::save::SaveFiles;
 use crate::saved::SavedState;
 use crate::serial::SerialInput;
 use crate::uefi::{Running, firmware};
+use crate::virtio::tests::disk::{DIRECT, FakeHost};
 use crate::virtio::tests::net::{MAC, unused_nic};
-use crate::virtio::{Disk, DiskOptions, VirtioPci};
+use crate::virtio::{Disk, DiskOptions, VirtioPci, WriteErrors};
 use crate::vmgenid::OnRestore;
 use crate::{boot, efi};
 
@@ -363,6 +364,17 @@ impl Linux {
         })
     }
 
+    /// The host takes the file of the device back, whatever Linux does with the device. When this returns,
+    /// nobody has the file any more, and Linux is asked for the device.
+    #[track_caller]
+    fn detach(&self, port: u8) {
+        let handle = &self.running.handle;
+        let boot = handle.status().boot;
+        let result = handle.change_device(port, Wanted::Detach(TIMEOUT), boot);
+        let result = result.unwrap().recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(result, ChangeEnd::Detached(_)), "{result:?}");
+    }
+
     /// A new disk with this name.
     fn disk(&self, name: &str) -> TestDisk {
         let path = self.files.0.join(name);
@@ -546,6 +558,104 @@ fn devices_come_and_go_with_37_address_bits() {
         devices_come_and_go(false, true);
         devices_come_and_go(true, true);
     });
+}
+
+/// The operator does not wait until Linux has stopped to use a device. Linux gets errors, gives the device
+/// back, and uses the next one behind the same port.
+fn devices_are_detached_while_linux_uses_them(is_uefi: bool) {
+    let Some(linux) = Linux::new(is_uefi, false, Vec::new()) else {
+        return;
+    };
+    let (port, bus) = PORTS[1];
+    // A program writes to a file system all the time.
+    let disk = linux.disk("mounted");
+    let opened = disk.open();
+    let file = opened.file_for_test();
+    let device = linux.add(port, |vm| VirtioPci::disk_behind_port(vm, &opened).unwrap());
+    drop(opened);
+    linux.use_disk(bus, &disk);
+    let mounted = linux.run(
+        "mke2fs $disk >/dev/null; mkdir -p /mnt; if mount $disk /mnt; then \
+         { while echo text >/mnt/file && sync -d /mnt/file; do :; done 2>/dev/null; echo ENDED >/ended; } & \
+         until [ -s /mnt/file ]; do usleep 5000; done; echo yes; fi",
+    );
+    assert_eq!(mounted.trim(), "yes");
+    linux.detach(port);
+    assert_eq!(file.strong_count(), 0, "the file is open");
+    linux.wait_until_gone(port, &device);
+    let ended = linux.run("until [ -e /ended ]; do usleep 5000; done; cat /ended");
+    assert_eq!(ended.trim(), "ENDED");
+    linux.run("umount -l /mnt");
+    let next = linux.disk("after-the-mounted-one");
+    let device = linux.add_disk(port, &next);
+    linux.use_disk(bus, &next);
+    linux.ask_for_device(port);
+    linux.wait_until_gone(port, &device);
+
+    // An interface that is up.
+    let nic = unused_nic();
+    let file = nic.file_for_test();
+    let device = linux.add(port, |vm| VirtioPci::nic_behind_port(vm, &nic).unwrap());
+    drop(nic);
+    linux.run(&format!(
+        "wait_for {bus} net; ip link set ${{found##*/}} up; ip addr add 192.0.2.1/24 dev ${{found##*/}}"
+    ));
+    linux.run("{ while ping -c 1 -W 1 192.0.2.2; do :; done >/dev/null 2>&1; } & true");
+    linux.detach(port);
+    assert_eq!(file.strong_count(), 0, "the tap is open");
+    linux.wait_until_gone(port, &device);
+
+    // The disk pauses the VM, because its writes fail. Nobody has to repair it before.
+    let host = FakeHost::new(DIRECT);
+    let broken = host.disk(DiskOptions {
+        write_errors: WriteErrors::Pause,
+        ..DiskOptions::default()
+    });
+    let file = broken.file_for_test();
+    let device = linux.add(port, |vm| VirtioPci::disk_behind_port(vm, &broken).unwrap());
+    drop(broken);
+    linux.run(&format!("wait_for {bus} block"));
+    host.lock().full = true;
+    // The VM does not pause before this command ends.
+    linux.run(
+        "{ usleep 300000; dd if=/dev/zero of=/dev/${found##*/} bs=512 count=1 conv=fsync 2>/dev/null; \
+         echo $? >/result; } & true",
+    );
+    let handle = &linux.running.handle;
+    wait_until("the disk pauses the VM", || {
+        handle.status().pause_reasons == PauseReasons::DISK_ERROR
+    });
+    linux.detach(port);
+    assert_eq!(file.strong_count(), 0, "the file is open");
+    // The VM runs again by itself.
+    linux.wait_until_gone(port, &device);
+    let result = linux.run("until [ -s /result ]; do usleep 5000; done; cat /result");
+    assert_eq!(result.trim(), "1", "the guest does not know that it failed");
+    assert!(handle.status().pause_reasons.is_empty());
+    assert_eq!(
+        handle.failed_writes().removed,
+        [PciSlot::behind_port(port, 0)]
+    );
+    let last = linux.disk("the-last-one");
+    linux.add_disk(port, &last);
+    linux.use_disk(bus, &last);
+    linux.end();
+}
+
+#[test]
+fn devices_are_detached_while_linux_uses_them_with_direct_boot() {
+    alone(
+        "devices_are_detached_while_linux_uses_them_with_direct_boot",
+        || devices_are_detached_while_linux_uses_them(false),
+    );
+}
+
+#[test]
+fn devices_are_detached_while_linux_uses_them_with_firmware() {
+    alone(
+        "devices_are_detached_while_linux_uses_them_with_firmware",
+        || devices_are_detached_while_linux_uses_them(true),
+    );
 }
 
 /// A save and a restore between the event and the answer of Linux lose nothing (S-W6). A reset begins

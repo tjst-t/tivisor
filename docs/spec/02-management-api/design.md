@@ -221,7 +221,7 @@ TiVisor で VM を作り、動かし、調べ、移すための API を、既存
 | `busy` | 同時に実行できないジョブがある。移行の送信中と受信中を含む（S-L5、5.2） | 一時的 | 両方 | なし | ジョブの完了を待つか、取り消す |
 | `io_not_finished` | 処理中の I/O が、30 秒（D-37 の停止と保存の期限）を過ぎても終わらない（S-L5、D-21） | 一時的 | 両方 | 装置 | 終わるのを待ち、ストレージなど I/O の相手を調べる。終わらなければ VM を終了する |
 | `device_pending_destroy` | 取り外した後、破棄を待っている（S-H3）。強制の取り外しで、I/O の終わりを待っている間も含む | 一時的 | 両方 | 装置 | I/O が終わると自動で解消する。終わらなければ `io_not_finished` と同じ |
-| `device_detached`（提案） | 強制の取り外しで切り離した装置が、まだゲストから見えている（S-H3） | 操作が要る | 両方 | 装置 | ゲストが取り外しに応じると解消する。応じなければ、VM をリセットする |
+| `device_detached` | 強制の取り外しで切り離した装置が、まだゲストから見えている（S-H3） | 操作が要る | 両方 | 装置 | ゲストが取り外しに応じると解消する。応じなければ、VM をリセットする |
 | `tpm_command_not_finished` | 実行中の TPM のコマンドが、移行で待つ上限を超えた（S-P2） | 一時的 | 移行 | `tpm` | 完了を待って、移行をやり直す。繰り返し失敗するなら、VM を終了し、別のホストで起動する |
 | `ownership_record_unavailable` | 実行権の記録を読めない（D-20） | 一時的 | 移行 | なし | 記録の保存先の復旧を待つ。**それまで VM を終了しない。** 記録を読めない間は、どのホストでも起動できない |
 | `handover_unknown` | 移行の結果か、相手側の終了を確かめられず、VM を止めている（S-L4、S-R3）。移行元と移行先の両方が返す | 操作が要る | 両方 | なし | 記録を読み直し、S-R3 の条件に従って、どちらで続けるかを管理側が決める。決まるまで、通常の再開は受け付けない |
@@ -264,7 +264,7 @@ TiVisor で VM を作り、動かし、調べ、移すための API を、既存
 
 **管理デーモンなしで使う場合：** VMM の API で、その VM の `blockers` を同じ形式で読める。実行権の記録を除き、判定は VMM が行い、管理デーモンは集めるだけなので、結果は変わらない。記録を読めるかは、記録を扱う外側のプロセスが確かめる。
 
-**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown`、`uefi_vars_fault` の 8 つである。ほかは、原因になる装置や機能を作るときに足す。
+**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown`、`uefi_vars_fault`、`device_detached` の 9 つである。ほかは、原因になる装置や機能を作るときに足す。
 
 ## 7. ストレージを助ける機能
 

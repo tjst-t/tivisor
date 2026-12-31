@@ -152,10 +152,6 @@ impl HotplugRegisters {
     ///
     /// **Nobody may call this while the VM is saved.** The state of the event and the state of the ports
     /// are saved one after the other, and the saved VM could have only one of them.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the jobs that ask for removals come later")
-    )]
     pub(crate) fn ask_for_device(&self, slot: u8) -> bool {
         self.notify(|state| {
             let has_device = state.has(slot);

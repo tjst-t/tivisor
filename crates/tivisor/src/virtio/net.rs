@@ -31,6 +31,7 @@ use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::received;
 use crate::virtqueue::{Batch, DataBudget};
 use control::Control;
+pub(super) use control::ERROR as COMMAND_FAILED;
 pub use control::OffloadLimit;
 pub(super) use header::Offloads;
 use header::{HEADER_LEN, MAX_FRAME};
@@ -44,9 +45,9 @@ pub(super) use tap::Tap;
 use transmit::Sender;
 
 /// The queues.
-const RECEIVE: usize = 0;
+pub(super) const RECEIVE: usize = 0;
 const TRANSMIT: usize = 1;
-const CONTROL: usize = 2;
+pub(super) const CONTROL: usize = 2;
 const QUEUE_SIZE: u16 = 256;
 const CONTROL_QUEUE_SIZE: u16 = 64;
 
@@ -543,6 +544,21 @@ impl Nic {
         })
     }
 
+    /// Calls `leave`, and if that returns something, the device in the VM does not use the interface any
+    /// more, although the guest still sees it. No later change of the link reaches it.
+    pub(super) fn leave_device<T>(&self, leave: impl FnOnce() -> Option<T>) -> Option<T> {
+        // Until the end, so that no change comes between.
+        let mut device = lock(&self.0.device);
+        let left = leave()?;
+        *device = Device::default();
+        Some(left)
+    }
+
+    /// Takes the cable out in the configuration of a device.
+    pub(super) fn disconnect(config: &mut [u8]) {
+        config[CONFIG_STATUS..CONFIG_STATUS + 2].copy_from_slice(&link_status(false).to_le_bytes());
+    }
+
     /// Calls `act` once in [`Self::set_link`], after it has found that the link has to change and
     /// before it waits for the device.
     #[cfg(test)]
@@ -556,7 +572,7 @@ impl Nic {
     }
 
     #[cfg(test)]
-    pub(super) fn file_for_test(&self) -> Weak<OwnedFd> {
+    pub(crate) fn file_for_test(&self) -> Weak<OwnedFd> {
         Arc::downgrade(&self.0.file)
     }
 

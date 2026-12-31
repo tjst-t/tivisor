@@ -10,6 +10,7 @@
 //! - A save waits until the changes that have begun are complete, before it stops the devices. A pause
 //!   does not wait for them, because it does not stop the devices.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
@@ -118,6 +119,19 @@ impl DeviceChanges for OfMachine {
     fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change> {
         let shared = self.shared.upgrade()?;
         shared.begin_removal_by_guest(port, self.cleaner.as_deref())
+    }
+
+    fn canceled(&mut self) -> BTreeSet<u8> {
+        let shared = self.shared.upgrade();
+        shared.map_or_else(BTreeSet::new, |shared| {
+            shared.lock().changes.take_canceled()
+        })
+    }
+
+    fn detached(&mut self, port: u8) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.lock().changes.detached(port);
+        }
     }
 
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
@@ -290,15 +304,22 @@ impl MachineHandle {
         Ok(result)
     }
 
-    /// Takes back a change of this port that has not begun ([`NotMade::Canceled`]). Returns false if there
-    /// is none.
+    /// Takes back a change of this port that has not begun, or that waits for the I/O of the device that the
+    /// host wants back ([`Wanted::Detach`]). Returns false if there is no change. Otherwise the receiver of
+    /// the result learns whether it was early enough ([`NotMade::Canceled`]).
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the jobs that ask for changes come later")
     )]
     pub(crate) fn cancel_device_change(&self, port: u8) -> bool {
-        let canceled = self.0.lock().changes.cancel(port);
-        let found = canceled.is_some();
+        let mut state = self.0.lock();
+        let canceled = state.changes.cancel(port);
+        let is_running = canceled.is_none() && state.changes.cancel_running(port);
+        if is_running && let Some(vcpus) = state.announced_vcpus() {
+            vcpus.look_at_device_changes();
+        }
+        drop(state);
+        let found = canceled.is_some() || is_running;
         Withdrawn(canceled.map(|c| (port, c)).into_iter().collect()).tell(NotMade::Canceled);
         found
     }

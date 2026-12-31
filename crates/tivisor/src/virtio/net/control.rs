@@ -24,7 +24,7 @@ const SET_OFFLOADS: [u8; 2] = [5, 0];
 
 /// What the driver gets for a command.
 const OK: u8 = 0;
-const ERROR: u8 = 1;
+pub(in crate::virtio) const ERROR: u8 = 1;
 
 /// How often guests can change the offloads of a tap, with a command or because a driver starts
 /// the device with others (D-28). The host may have to lock all of its networks for that, so more

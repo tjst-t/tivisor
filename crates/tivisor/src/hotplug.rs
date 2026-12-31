@@ -14,8 +14,9 @@ mod cleanup;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Weak, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::control::Event;
 use crate::host_work::UnfinishedIo;
@@ -40,6 +41,12 @@ pub(crate) enum Wanted {
     Add(Vec<Arc<dyn PciFunction>>),
     /// Take the device away.
     Remove,
+    /// Take back what the device uses, such as the file of a disk, although the guest still has the device
+    /// (4.2 in `07-hotplug.md`). It stays there, everything that the guest asks it for fails, and the guest
+    /// is asked to give it back.
+    ///
+    /// If its I/O has not ended after this time, nothing is taken back, and the device works as before.
+    Detach(Duration),
 }
 
 impl fmt::Debug for Wanted {
@@ -47,6 +54,7 @@ impl fmt::Debug for Wanted {
         f.write_str(match self {
             Self::Add(_) => "Add",
             Self::Remove => "Remove",
+            Self::Detach(_) => "Detach",
         })
     }
 }
@@ -60,7 +68,9 @@ impl fmt::Debug for Wanted {
 pub(crate) struct Changes<W> {
     /// The ports, and since when. A change begins when the device is shown or taken away, and ends when
     /// nothing of a removed device is left. Waiting for the guest is not a part of it.
-    running: BTreeMap<u8, Instant>,
+    running: BTreeMap<u8, Running>,
+    /// The ports whose change shall be taken back, although it has begun. Only [`Wanted::Detach`] can be.
+    canceled: BTreeSet<u8>,
     /// In the order in which they came.
     waiting: Vec<(u8, W)>,
     /// The ports of the devices that came back and that nobody wanted. They were never in the list of the
@@ -68,10 +78,30 @@ pub(crate) struct Changes<W> {
     discarded: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct Running {
+    since: Instant,
+    /// How many [`PortInUse`] there are. There can be two after [`Changes::detached`].
+    parts: u32,
+    /// The guest can still give the device back.
+    is_detached: bool,
+}
+
+impl Running {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            parts: 1,
+            is_detached: false,
+        }
+    }
+}
+
 impl<W> Default for Changes<W> {
     fn default() -> Self {
         Self {
             running: BTreeMap::new(),
+            canceled: BTreeSet::new(),
             waiting: Vec::new(),
             discarded: Vec::new(),
         }
@@ -95,10 +125,9 @@ impl<W> Changes<W> {
         if is_held {
             return Vec::new();
         }
-        let now = Instant::now();
         let begun = std::mem::take(&mut self.waiting);
         self.running
-            .extend(begun.iter().map(|(port, _)| (*port, now)));
+            .extend(begun.iter().map(|(port, _)| (*port, Running::new())));
         begun
     }
 
@@ -109,16 +138,51 @@ impl<W> Changes<W> {
     /// Returns the change of this port that waited, which must get an answer. Returns an error if one has
     /// begun already.
     pub(crate) fn begin_removal_by_guest(&mut self, port: u8) -> Result<Option<W>, HasBegun> {
-        if self.running.contains_key(&port) {
-            return Err(HasBegun);
+        match self.running.get_mut(&port) {
+            Some(running) if running.is_detached => {
+                running.is_detached = false;
+                running.parts += 1;
+            }
+            Some(_) => return Err(HasBegun),
+            None => {
+                self.running.insert(port, Running::new());
+            }
         }
-        self.running.insert(port, Instant::now());
         Ok(self.cancel(port))
     }
 
-    /// The change of this port is complete.
+    /// The device of this port has nothing of the host any more, but the guest still has it, and can give
+    /// it back before the change ends.
+    pub(crate) fn detached(&mut self, port: u8) {
+        if let Some(running) = self.running.get_mut(&port) {
+            running.is_detached = true;
+        }
+    }
+
+    /// A part of the change of this port is complete. The change is if there is no other part.
     pub(crate) fn end(&mut self, port: u8) {
-        self.running.remove(&port);
+        if let Some(running) = self.running.get_mut(&port) {
+            running.parts -= 1;
+            if running.parts == 0 {
+                self.running.remove(&port);
+                self.canceled.remove(&port);
+            }
+        }
+    }
+
+    /// Asks the control thread to take back a change that has begun. It does that if it still can. Returns
+    /// false if there is none for this port.
+    pub(crate) fn cancel_running(&mut self, port: u8) -> bool {
+        let is_running = self.running.contains_key(&port);
+        if is_running {
+            self.canceled.insert(port);
+        }
+        is_running
+    }
+
+    /// Those that [`Self::cancel_running`] has got since the last call.
+    pub(crate) fn take_canceled(&mut self) -> BTreeSet<u8> {
+        std::mem::take(&mut self.canceled)
     }
 
     /// Takes back a change that has not begun.
@@ -139,7 +203,7 @@ impl<W> Changes<W> {
     /// The ports whose changes have begun, and since when. As long as there is one, nobody may stop the
     /// devices.
     pub(crate) fn running(&self) -> impl Iterator<Item = (u8, Instant)> {
-        self.running.iter().map(|(&port, &since)| (port, since))
+        self.running.iter().map(|(&port, r)| (port, r.since))
     }
 
     /// A device for this port has to be dropped, although it was never there.
@@ -256,6 +320,15 @@ impl Change {
     }
 }
 
+/// Why the host cannot take back what a device uses while the guest still has it.
+#[derive(Debug)]
+pub enum NotDetachable {
+    /// The device has no file.
+    NoFile,
+    /// It would need another thread, which the host refuses.
+    Host(io::Error),
+}
+
 /// How a change has ended.
 #[derive(Debug)]
 pub(crate) enum End {
@@ -267,6 +340,13 @@ pub(crate) enum End {
         expect(dead_code, reason = "the jobs that read this come later")
     )]
     Removed(Removed),
+    /// The device has nothing of the host any more, and its files are closed. The guest still has it, and the
+    /// port is in use until the guest gives it back or the VM is reset.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that read this come later")
+    )]
+    Detached(Removed),
     /// The device as the control thread passes it on, for the tests of that.
     #[cfg(test)]
     PassedOn(RemovedDevice),
@@ -283,6 +363,10 @@ pub(crate) enum End {
 pub(crate) enum NotMade {
     /// Somebody has taken it back.
     Canceled,
+    /// The I/O of the device did not end in time, so nothing was taken back.
+    TimedOut,
+    /// The host gave no thread for it. This is the number of the error, if it has one.
+    NoThread(Option<i32>),
     /// The VM was reset before it began. Whoever wanted it can use it for the next VM.
     Reset,
     /// It waited, and the VM has ended without another one.
@@ -303,6 +387,8 @@ pub(crate) enum NotChanged {
     InUse,
     /// There is no device to remove.
     Empty,
+    /// The device has no file that the host could take back, or has none any more.
+    NoFile,
     /// The devices are stopped. It is a defect that somebody has asked.
     Stopped,
     /// It is no device for this place.
@@ -318,6 +404,8 @@ pub(crate) enum NotChanged {
 /// must not wait for the threads and files of a device.
 pub(crate) struct RemovedDevice {
     functions: Vec<Arc<dyn PciFunction>>,
+    /// What is left of a device that the guest still has. Then there are no `functions`.
+    detached: Option<LeftOpen>,
     /// The I/O that was not finished when the VM ended. The next VM waits for it. Empty if the VM went on:
     /// then the device was removed after its I/O.
     pub(crate) io: Vec<UnfinishedIo>,
@@ -334,9 +422,18 @@ impl RemovedDevice {
     ) -> Self {
         Self {
             functions,
+            detached: None,
             io: Vec::new(),
             report_at: Some(report_at),
             in_use,
+        }
+    }
+
+    /// What is left after [`PciFunction::detach`].
+    pub(crate) fn detached(left: LeftOpen, report_at: Instant, in_use: PortInUse) -> Self {
+        Self {
+            detached: Some(left),
+            ..Self::new(Vec::new(), report_at, in_use)
         }
     }
 

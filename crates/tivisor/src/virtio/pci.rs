@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
+use super::detached::{Detached, Kind};
 use super::in_flight::KeepVm;
 use super::registers::{self, QueueRegistersState, Registers, Start, Work, common};
 use super::rng::Rng;
@@ -18,7 +19,7 @@ use crate::bus::ConfigChange;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use crate::device_state::InvalidState;
 use crate::devices::Health;
-use crate::hotplug::LeftOpen;
+use crate::hotplug::{LeftOpen, NotDetachable};
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
@@ -128,6 +129,20 @@ enum Pause {
     Stopped,
 }
 
+/// Whether the host takes the file of the device back, although the guest still uses it (4.2 in
+/// `07-hotplug.md`). This has nothing to do with [`Pause`]: the device works only if neither stops it, and
+/// the end of one never ends the other.
+enum Detach {
+    No,
+    /// The device takes no more requests, but I/O can still be in flight.
+    Stopping(IoCompletion),
+    /// The device does not access RAM. It can still continue as before. Unlike [`Pause`], this keeps no
+    /// interrupt: the guest runs, and can know at once that its last requests have ended.
+    Stopped,
+    /// The device has another backend, whose requests all fail. This stays until the device is gone.
+    Done,
+}
+
 /// Everything that the device thread and the control thread share.
 struct Engine {
     backend: Box<dyn Backend>,
@@ -136,6 +151,7 @@ struct Engine {
     /// Whether the device may access RAM.
     bus_master: bool,
     pause: Pause,
+    detach: Detach,
     /// A reset waits for the end of I/O.
     resetting: bool,
     /// The backend panicked in its reset. The device does not work again in this VM.
@@ -148,6 +164,17 @@ struct Engine {
 }
 
 impl Engine {
+    /// Whether somebody stops the device, or has stopped it.
+    fn is_held(&self) -> bool {
+        !matches!(self.pause, Pause::Off)
+            || matches!(self.detach, Detach::Stopping(_) | Detach::Stopped)
+    }
+
+    /// Whether somebody waits until the device has stopped.
+    fn is_stopping(&self) -> bool {
+        matches!(self.pause, Pause::Stopping(_)) || matches!(self.detach, Detach::Stopping(_))
+    }
+
     fn set_bus_master(&mut self, enabled: bool) {
         self.bus_master = enabled;
         for queue in self.queues.running() {
@@ -360,7 +387,7 @@ impl Core {
     }
 
     fn start_if_allowed(&self, engine: &mut Engine, operations: &mut SlowOperations) {
-        if !engine.bus_master || !matches!(engine.pause, Pause::Off) {
+        if !engine.bus_master || engine.is_held() {
             return;
         }
         let start = match std::mem::replace(&mut engine.state, State::Stopped) {
@@ -568,7 +595,7 @@ impl Core {
     /// saved already.
     fn change_config(&self, change: impl FnOnce(&mut [u8])) {
         self.contained(&mut self.engine.lock(), |engine| {
-            if matches!(engine.pause, Pause::Off) {
+            if !engine.is_held() {
                 self.change_config_now(change);
             } else {
                 let old = || self.registers().config().into();
@@ -678,8 +705,8 @@ impl Core {
 
     /// Sends the pending interrupts, if that is allowed now.
     fn allow_interrupts(&self, engine: &Engine) {
-        let stopped = matches!(engine.pause, Pause::Stopped);
-        self.msix.set_bus_master(engine.bus_master && !stopped);
+        self.msix
+            .set_bus_master(engine.bus_master && !matches!(engine.pause, Pause::Stopped));
     }
 
     /// Passes the requests whose I/O has ended to their queues, and from there to the guest if
@@ -696,9 +723,59 @@ impl Core {
 
     fn stop(&self, stopped: StopCompletion) {
         let engine = &mut *self.engine.lock();
+        let was_held = engine.is_held();
         engine.pause = Pause::Stopping(stopped);
+        self.stop_also(engine, was_held);
+    }
+
+    /// Stops the device, unless somebody else does that already or has done it.
+    fn stop_also(&self, engine: &mut Engine, was_held: bool) {
         self.io.set_stopping(true);
-        self.contained(engine, |engine| self.begin_stop(engine));
+        self.contained(engine, |engine| match was_held {
+            false => self.begin_stop(engine),
+            // The device thread does the rest if there still is I/O.
+            true => self.finish_stop(engine),
+        });
+    }
+
+    /// Stops the device, so that the host can take its file back ([`Self::detach`]). `stopped` is
+    /// complete when that is possible.
+    fn begin_detach(&self, stopped: IoCompletion) {
+        let engine = &mut *self.engine.lock();
+        let was_held = engine.is_held();
+        engine.detach = Detach::Stopping(stopped);
+        self.stop_also(engine, was_held);
+    }
+
+    /// The device works as before, with what the guest has written to its registers in the meantime. This
+    /// has no effect after [`Self::detach`].
+    fn cancel_detach(&self, operations: &mut SlowOperations) {
+        let engine = &mut *self.engine.lock();
+        if matches!(engine.detach, Detach::Stopping(_) | Detach::Stopped) {
+            engine.detach = Detach::No;
+            self.go_on(engine, operations);
+        }
+    }
+
+    /// Replaces the backend and lets the device continue: from now on, all of its requests fail. Returns the
+    /// old backend, or `None` if the device has not stopped for this.
+    ///
+    /// Only the backend begins I/O, and only with the lock of the engine. There is none now, and the
+    /// results are with the guest. So nothing of the old backend can come later, except signals to the
+    /// device thread, which only make it look at the queues.
+    fn detach(&self, kind: Kind, operations: &mut SlowOperations) -> Option<Box<dyn Backend>> {
+        let engine = &mut *self.engine.lock();
+        if !matches!(engine.detach, Detach::Stopped) || self.io.has_work() {
+            return None;
+        }
+        let old = std::mem::replace(&mut engine.backend, Box::new(Detached::new(kind)));
+        engine.detach = Detach::Done;
+        if kind == Kind::Nic {
+            let config = || self.registers().config().into();
+            Nic::disconnect(engine.new_config.get_or_insert_with(config));
+        }
+        self.go_on(engine, operations);
+        Some(old)
     }
 
     /// Stops the backend and the queues. If I/O is in flight, the device thread does the rest.
@@ -725,7 +802,7 @@ impl Core {
     /// Completes a stop if no I/O is in flight and nothing else changes on the host. Before
     /// that, this completes everything that waits for the end of I/O (S-Q9).
     fn finish_stop(&self, engine: &mut Engine) {
-        if !matches!(engine.pause, Pause::Stopping(_)) || self.io.has_work() {
+        if !engine.is_stopping() || self.io.has_work() {
             return;
         }
         // The last I/O can have ended after the caller has done this. Without the lock of the
@@ -743,9 +820,19 @@ impl Core {
                 self.fail(engine, &fault);
             }
         }
-        let pause = std::mem::replace(&mut engine.pause, Pause::Stopped);
+        let pause = match &engine.pause {
+            Pause::Stopping(_) => std::mem::replace(&mut engine.pause, Pause::Stopped),
+            _ => Pause::Off,
+        };
+        let detach = match &engine.detach {
+            Detach::Stopping(_) => std::mem::replace(&mut engine.detach, Detach::Stopped),
+            _ => Detach::No,
+        };
         self.allow_interrupts(engine);
         if let Pause::Stopping(stopped) = pause {
+            stopped.complete();
+        }
+        if let Detach::Stopping(stopped) = detach {
             stopped.complete();
         }
     }
@@ -763,6 +850,14 @@ impl Core {
     fn resume(&self, operations: &mut SlowOperations) {
         let engine = &mut *self.engine.lock();
         engine.pause = Pause::Off;
+        self.go_on(engine, operations);
+    }
+
+    /// Continues after somebody has stopped the device, unless somebody else still does.
+    fn go_on(&self, engine: &mut Engine, operations: &mut SlowOperations) {
+        if engine.is_held() {
+            return;
+        }
         self.io.set_stopping(false);
         engine.queues.running().for_each(Queue::resume);
         // Also after a panic below, this belongs only to this start.
@@ -847,7 +942,7 @@ impl Core {
     fn turn(&self, engine: &mut Engine) -> bool {
         self.finish_io(engine);
         self.finish_stop(engine);
-        if !matches!(engine.pause, Pause::Off) {
+        if engine.is_held() {
             return false;
         }
         // While a vCPU waits for the end of I/O, no other I/O begins, although the guest may
@@ -894,10 +989,19 @@ pub struct VirtioPci {
     has_state: bool,
     /// The number of the kind of device in the virtio standard.
     device_type: u16,
-    /// What has the file of the device, if it has one. It exists longer than the VM.
-    source: OnceLock<Source>,
-    /// The last one, because its end waits for the thread.
-    _thread: DeviceThread,
+    /// What has the file of the device, if it has one. It exists longer than the VM. `None` also after the
+    /// host has taken the file back.
+    source: Mutex<Option<Source>>,
+    detached_since: OnceLock<Instant>,
+    /// The last one, because its end waits for the threads.
+    threads: Mutex<Threads>,
+}
+
+/// See [`VirtioPci::threads`].
+struct Threads {
+    current: DeviceThread,
+    /// The one that will replace it, because that one uses the tap. It does nothing yet.
+    next: Option<DeviceThread>,
 }
 
 /// See [`VirtioPci::source`].
@@ -959,8 +1063,8 @@ impl VirtioPci {
 
     /// Called once, as soon as the device exists.
     pub(super) fn set_source(&self, source: Source) {
-        let result = self.source.set(source);
-        debug_assert!(result.is_ok(), "a device has only one file");
+        let old = lock(&self.source).replace(source);
+        debug_assert!(old.is_none(), "a device has only one file");
     }
 
     /// Changes the device configuration and tells the driver ([`Core::change_config`]).
@@ -1032,6 +1136,7 @@ impl VirtioPci {
                     state: State::Stopped,
                     bus_master: false,
                     pause: Pause::Off,
+                    detach: Detach::No,
                     resetting: false,
                     unusable: false,
                     new_config: None,
@@ -1057,7 +1162,8 @@ impl VirtioPci {
         Ok(Arc::new(Self {
             has_state,
             device_type: description.device_type,
-            source: OnceLock::new(),
+            source: Mutex::default(),
+            detached_since: OnceLock::new(),
             core,
             space: Mutex::new(space),
             window,
@@ -1065,7 +1171,10 @@ impl VirtioPci {
             queue_count,
             set_ioeventfd: host.set_ioeventfd,
             ioeventfds: Mutex::new(0),
-            _thread: thread,
+            threads: Mutex::new(Threads {
+                current: thread,
+                next: None,
+            }),
         }))
     }
 
@@ -1094,10 +1203,21 @@ impl VirtioPci {
         while thread::Work::run(&*self.core) {}
     }
 
+    /// Whether the host has another thread for the device ([`DeviceThread::without_tap`]).
+    #[cfg(test)]
+    pub(super) fn refuse_next_thread_for_test(&self, refuses: bool) {
+        lock(&self.threads).current.refuse_next_for_test(refuses);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_next_thread_for_test(&self) -> bool {
+        lock(&self.threads).next.is_some()
+    }
+
     /// While the result exists, the device thread does nothing.
     #[cfg(test)]
-    pub(super) fn block_thread_for_test(&self) -> MutexGuard<'_, ()> {
-        self._thread.block_for_test()
+    pub(super) fn block_thread_for_test(&self) -> impl Drop + use<> {
+        lock(&self.threads).current.block_for_test()
     }
 
     /// Calls `act` once, right after the backend has put back the requests that would end only
@@ -1362,10 +1482,64 @@ impl PciFunction for VirtioPci {
     }
 
     fn left_open(&self) -> Option<LeftOpen> {
-        Some(match self.source.get()? {
+        Some(match lock(&self.source).as_ref()? {
             Source::Disk(disk) => disk.left_open(),
             Source::Nic(nic) => nic.left_open(),
         })
+    }
+
+    fn begin_detach(&self, stopped: IoCompletion) -> Result<(), NotDetachable> {
+        let has_tap = match lock(&self.source).as_ref() {
+            None => return Err(NotDetachable::NoFile),
+            Some(Source::Disk(_)) => false,
+            Some(Source::Nic(_)) => true,
+        };
+        if has_tap {
+            // First, because after a failure nothing has changed.
+            let mut threads = lock(&self.threads);
+            let next = threads.current.without_tap();
+            threads.next = Some(next.map_err(NotDetachable::Host)?);
+        }
+        self.core.begin_detach(stopped);
+        Ok(())
+    }
+
+    fn detached_since(&self) -> Option<Instant> {
+        self.detached_since.get().copied()
+    }
+
+    fn cancel_detach(&self, operations: &mut SlowOperations) {
+        self.core.cancel_detach(operations);
+        // It has done nothing, so this does not wait for any work.
+        drop(lock(&self.threads).next.take());
+    }
+
+    fn detach(&self, operations: &mut SlowOperations) -> Option<LeftOpen> {
+        let mut source = lock(&self.source);
+        let (backend, mut left) = match source.as_ref()? {
+            Source::Disk(disk) => {
+                let backend = disk.leave_device(|| self.core.detach(Kind::Disk, operations))?;
+                (backend, disk.left_open())
+            }
+            Source::Nic(nic) => {
+                let backend = nic.leave_device(|| self.core.detach(Kind::Nic, operations))?;
+                (backend, nic.left_open())
+            }
+        };
+        let _ = self.detached_since.set(Instant::now());
+        // Only what is left has the file now.
+        *source = None;
+        let threads = &mut *lock(&self.threads);
+        if let Some(next) = threads.next.take() {
+            let start = next.starter();
+            let old = std::mem::replace(&mut threads.current, next);
+            old.ask_to_end();
+            // They are never at work at the same time.
+            left.do_first(move || drop(old));
+            left.do_first(move || start.send());
+        }
+        left.do_first(move || drop(backend));
+        Some(left)
     }
 
     fn oldest_io(&self) -> Option<Instant> {

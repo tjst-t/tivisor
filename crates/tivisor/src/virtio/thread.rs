@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 #[cfg(test)]
@@ -149,9 +149,14 @@ struct Shared {
     vm: Option<VmKeepAlive>,
     /// The thread has to end.
     closing: AtomicBool,
+    /// Until then, the thread leaves the device to another one ([`DeviceThread::without_tap`]).
+    has_started: AtomicBool,
     /// See [`DeviceThread::block_for_test`].
     #[cfg(test)]
-    turn: Mutex<()>,
+    turn: Mutex<bool>,
+    /// The host has no thread for [`DeviceThread::without_tap`].
+    #[cfg(test)]
+    is_last: AtomicBool,
 }
 
 impl Shared {
@@ -162,14 +167,25 @@ impl Shared {
                 // Signals during the work count for the next time.
                 self.events.wait();
             }
+            if !self.has_started.load(Ordering::Acquire) {
+                // Another signal comes with the start.
+                continue;
+            }
             #[cfg(test)]
-            let _turn = self.turn();
+            let _turn = loop {
+                let is_blocked = self.turn();
+                if !*is_blocked {
+                    break is_blocked;
+                }
+                drop(is_blocked);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
             has_more = self.device.run();
         }
     }
 
     #[cfg(test)]
-    fn turn(&self) -> MutexGuard<'_, ()> {
+    fn turn(&self) -> MutexGuard<'_, bool> {
         self.turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -204,6 +220,39 @@ impl DeviceThread {
         tap: Option<Arc<OwnedFd>>,
         vm: Option<VmKeepAlive>,
     ) -> io::Result<Self> {
+        Self::create(device, signal, tap, vm, true)
+    }
+
+    /// Another thread for the same device, which may not use the tap. It does nothing until
+    /// [`Starter::send`]. Call that only when this one has ended, because only one of them may work.
+    pub(super) fn without_tap(&self) -> io::Result<Self> {
+        #[cfg(test)]
+        if self.shared.is_last.load(Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        let Shared {
+            device, signal, vm, ..
+        } = &*self.shared;
+        Self::create(Arc::clone(device), signal.clone(), None, vm.clone(), false)
+    }
+
+    pub(super) fn starter(&self) -> Starter {
+        Starter(Arc::downgrade(&self.shared))
+    }
+
+    /// Lets the thread end, without waiting for that as the drop does.
+    pub(super) fn ask_to_end(&self) {
+        self.shared.closing.store(true, Ordering::Release);
+        self.shared.signal.send();
+    }
+
+    fn create(
+        device: Arc<dyn Work>,
+        signal: Signal,
+        tap: Option<Arc<OwnedFd>>,
+        vm: Option<VmKeepAlive>,
+        has_started: bool,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             events: Events::new(&signal, tap.as_ref().map(|tap| tap.as_fd()))?,
             tap,
@@ -211,8 +260,11 @@ impl DeviceThread {
             signal,
             vm,
             closing: AtomicBool::new(false),
+            has_started: AtomicBool::new(has_started),
             #[cfg(test)]
             turn: Mutex::default(),
+            #[cfg(test)]
+            is_last: AtomicBool::new(false),
         });
         let for_thread = Arc::clone(&shared);
         let run = move || for_thread.run();
@@ -231,17 +283,42 @@ impl DeviceThread {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn refuse_next_for_test(&self, refuses: bool) {
+        self.shared.is_last.store(refuses, Ordering::SeqCst);
+    }
+
     /// While the result exists, the thread does nothing for its device.
     #[cfg(test)]
-    pub(super) fn block_for_test(&self) -> MutexGuard<'_, ()> {
-        self.shared.turn()
+    pub(super) fn block_for_test(&self) -> impl Drop + use<> {
+        struct Blocked(Arc<Shared>);
+        impl Drop for Blocked {
+            fn drop(&mut self) {
+                *self.0.turn() = false;
+            }
+        }
+        *self.shared.turn() = true;
+        Blocked(Arc::clone(&self.shared))
+    }
+}
+
+/// Starts the thread that comes after another one ([`DeviceThread::without_tap`]). This does not keep the
+/// device, whose VM can end before that.
+pub(super) struct Starter(Weak<Shared>);
+
+impl Starter {
+    pub(super) fn send(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.has_started.store(true, Ordering::Release);
+            // The signals until now were lost.
+            shared.signal.send();
+        }
     }
 }
 
 impl Drop for DeviceThread {
     fn drop(&mut self) {
-        self.shared.closing.store(true, Ordering::Release);
-        self.shared.signal.send();
+        self.ask_to_end();
         if let Some(thread) = self.thread.take() {
             // The turn of a device has a limit, so this does not take long.
             // A panic was already reported by the panic hook.

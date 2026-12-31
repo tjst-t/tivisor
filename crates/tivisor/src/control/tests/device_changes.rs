@@ -75,6 +75,12 @@ impl DeviceChanges for Arc<Queue> {
         })
     }
 
+    fn canceled(&mut self) -> BTreeSet<u8> {
+        BTreeSet::new()
+    }
+
+    fn detached(&mut self, _: u8) {}
+
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
         self.order.lock().unwrap().push("passed on");
         let _ = reply.send(End::PassedOn(device));
@@ -435,7 +441,7 @@ fn a_change_is_refused_and_given_back() {
         let ports: Vec<_> = changes.iter().map(|(port, ..)| *port).collect();
         let sizes = |wanted: &Wanted| match wanted {
             Wanted::Add(functions) => Some(functions.len()),
-            Wanted::Remove => None,
+            Wanted::Remove | Wanted::Detach(_) => None,
         };
         let expected: Vec<_> = changes.iter().map(|(_, w, e)| (sizes(w), *e)).collect();
         let results = machine.begin(changes.into_iter().map(|(port, wanted, _)| (port, wanted)));

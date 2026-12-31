@@ -568,6 +568,16 @@ impl Disk {
         })
     }
 
+    /// Calls `leave`, and if that returns something, the device in the VM does not use the disk any more,
+    /// although the guest still sees it. No later change of the size reaches it.
+    pub(super) fn leave_device<T>(&self, leave: impl FnOnce() -> Option<T>) -> Option<T> {
+        // Until the end, so that no change comes between.
+        let mut device = self.device();
+        let left = leave()?;
+        *device = Device::default();
+        Some(left)
+    }
+
     fn device(&self) -> MutexGuard<'_, Device> {
         self.0.device.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -593,7 +603,7 @@ impl Disk {
 
     /// Tells whether anybody still has the file.
     #[cfg(test)]
-    pub(super) fn file_for_test(&self) -> Weak<OwnedFd> {
+    pub(crate) fn file_for_test(&self) -> Weak<OwnedFd> {
         Arc::downgrade(&self.0.file)
     }
 
@@ -1311,6 +1321,12 @@ fn range(bytes: &mut [u8]) -> libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: bytes.len(),
     }
+}
+
+/// Tells the guest that the host could not execute a request, which has a place for that. Returns the
+/// length for the guest.
+pub(super) fn reply_error(request: &Request) -> u32 {
+    reply(request, Status::IoError, 0)
 }
 
 /// Writes the status, which is the last byte. Returns the length for the guest: only what was

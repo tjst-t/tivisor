@@ -1,5 +1,6 @@
 //! The thread `hotplug-cleanup`: does the last work for one removed device (4.3 in `07-hotplug.md`).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
@@ -29,7 +30,11 @@ pub(super) fn allowed(file: Option<RawFd>) -> Allowed {
 }
 
 /// What the host still has of a device that was removed ([`PciFunction::left_open`]).
-pub struct LeftOpen(Box<dyn OpenFile>);
+pub struct LeftOpen {
+    file: Box<dyn OpenFile>,
+    /// What comes before that, in this order.
+    first: VecDeque<Box<dyn FnOnce() + Send>>,
+}
 
 impl fmt::Debug for LeftOpen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,12 +44,21 @@ impl fmt::Debug for LeftOpen {
 
 impl LeftOpen {
     pub(crate) fn new(file: impl OpenFile + 'static) -> Self {
-        Self(Box::new(file))
+        Self {
+            file: Box::new(file),
+            first: VecDeque::new(),
+        }
+    }
+
+    /// Does this before anything else with the file, but after what an earlier call has wanted. It can take
+    /// long. It is done once, also if it panics.
+    pub(crate) fn do_first(&mut self, act: impl FnOnce() + Send + 'static) {
+        self.first.push_back(Box::new(act));
     }
 
     /// Whether there is something to flush before the end.
     pub(crate) fn needs_flush(&self) -> bool {
-        self.0.to_flush().is_some()
+        self.file.to_flush().is_some()
     }
 }
 
@@ -106,6 +120,8 @@ pub(super) struct Cleaning {
     functions: Vec<Arc<dyn PciFunction>>,
     io: Vec<UnfinishedIo>,
     left: Option<LeftOpen>,
+    /// The guest still has the device.
+    is_detached: bool,
     /// `None` if the flush has not begun.
     flushed: Option<Flushed>,
     lost: LostWrites,
@@ -120,6 +136,7 @@ impl Cleaning {
     pub(super) fn new(device: RemovedDevice, reply: mpsc::Sender<End>) -> Self {
         let RemovedDevice {
             functions,
+            detached,
             io,
             report_at,
             in_use,
@@ -127,7 +144,8 @@ impl Cleaning {
         Self {
             functions,
             io,
-            left: None,
+            is_detached: detached.is_some(),
+            left: detached,
             flushed: None,
             lost: LostWrites::default(),
             report_at,
@@ -159,7 +177,7 @@ impl Cleaning {
     /// It stays open as long as this exists.
     pub(super) fn file_to_flush(&self) -> Option<RawFd> {
         let is_open = self.left.as_ref().filter(|_| self.flushed.is_none());
-        is_open.and_then(|left| left.0.to_flush().map(|file| file.as_raw_fd()))
+        is_open.and_then(|left| left.file.to_flush().map(|file| file.as_raw_fd()))
     }
 
     /// Goes on until the files are closed.
@@ -170,12 +188,15 @@ impl Cleaning {
         }
         // It can still be in flight if the VM has ended.
         wait_until(|| self.io.iter().all(UnfinishedIo::is_done));
+        while let Some(act) = self.left.as_mut().and_then(|left| left.first.pop_front()) {
+            act();
+        }
         if self.flushed.is_none() {
             self.flush();
         }
         if let Some(left) = &mut self.left {
-            wait_until(|| left.0.close());
-            self.lost = left.0.lost();
+            wait_until(|| left.file.close());
+            self.lost = left.file.lost();
         }
         // The list of the VM does not have what an earlier VM has lost. This is before the port is free.
         if self.lost != LostWrites::default()
@@ -192,7 +213,7 @@ impl Cleaning {
         };
         // After a panic, nobody knows more, and a second flush could wrongly succeed. This is a failure
         // like others, so that the operator learns it and the file gets closed.
-        let result = panic::catch_unwind(AssertUnwindSafe(|| left.0.flush()));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| left.file.flush()));
         let result = result.unwrap_or_else(|_| {
             Err(FlushFailure {
                 error: "the flush has panicked".into(),
@@ -222,7 +243,10 @@ impl Cleaning {
         // First, so that whoever gets the result can use the port. After a panic, the port stays in use,
         // because nobody knows more. But nothing of the device is left, so the result comes all the same.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(in_use)));
-        let _ = reply.send(End::Removed(removed));
+        let _ = reply.send(match self.is_detached {
+            true => End::Detached(removed),
+            false => End::Removed(removed),
+        });
     }
 }
 

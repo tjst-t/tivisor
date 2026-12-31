@@ -1,6 +1,7 @@
 //! Real disks and network interfaces behind a port for hotplug, from the removal until their files are
 //! closed (4.3 in `07-hotplug.md`). The devices are those of the product, only the host is not real.
 
+use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, Weak};
 
@@ -8,25 +9,50 @@ use super::super::net::unused_nic;
 use super::*;
 use crate::control::DeviceChanges;
 use crate::hotplug::{
-    Change, Cleaner, End, Flushed, LostWrites, PortInUse, Ports, Removed, RemovedDevice, Wanted,
+    Change, Cleaner, End, Flushed, LostWrites, NotChanged, PortInUse, Ports, Removed,
+    RemovedDevice, Wanted,
 };
 use crate::pci::PciFunction;
+
+mod detach;
 
 const HOTPLUG_SLOT: PciSlot = PciSlot::behind_port(SLOT, 0);
 const ENOSPC: &str = "No space left";
 
 /// Lets a test remove the device of a [`Machine`], and cleans it up as the product does.
 pub(in crate::virtio::tests) struct Removals {
-    wanted: Arc<Mutex<Vec<Change>>>,
+    requests: Arc<Requests>,
     cleaner: Cleaner,
+}
+
+/// What a test asks for, and what it learns.
+#[derive(Default)]
+struct Requests {
+    wanted: Mutex<Vec<Change>>,
+    canceled: Mutex<BTreeSet<u8>>,
+    detached: Mutex<Vec<u8>>,
+    /// For the next device that the guest gives back.
+    by_guest: Mutex<Option<Change>>,
+    /// The control thread calls this once, before it learns of a new change.
+    before_changes: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DeviceChanges for Removals {
     fn begin(&mut self) -> Vec<Change> {
-        std::mem::take(&mut *self.wanted.lock().unwrap())
+        std::mem::take(&mut *self.requests.wanted.lock().unwrap())
     }
     fn begin_removal_by_guest(&mut self, _: u8) -> Option<Change> {
-        None
+        self.requests.by_guest.lock().unwrap().take()
+    }
+    fn canceled(&mut self) -> BTreeSet<u8> {
+        let before = self.requests.before_changes.lock().unwrap().take();
+        if let Some(act) = before {
+            act();
+        }
+        std::mem::take(&mut *self.requests.canceled.lock().unwrap())
+    }
+    fn detached(&mut self, port: u8) {
+        self.requests.detached.lock().unwrap().push(port);
     }
     fn clean_up(&mut self, device: RemovedDevice, reply: Sender<End>) {
         self.cleaner.clean(device, reply);
@@ -56,17 +82,17 @@ impl Ports for Port {
     }
 }
 
-struct Test {
-    machine: Machine,
-    wanted: Arc<Mutex<Vec<Change>>>,
+pub(in crate::virtio::tests) struct Test {
+    pub(in crate::virtio::tests) machine: Machine,
+    requests: Arc<Requests>,
     port: Arc<Port>,
 }
 
 impl Test {
-    fn new(device: Build) -> Self {
-        let wanted = Arc::<Mutex<Vec<Change>>>::default();
+    pub(in crate::virtio::tests) fn new(device: Build) -> Self {
+        let requests = Arc::<Requests>::default();
         let removals = Removals {
-            wanted: Arc::clone(&wanted),
+            requests: Arc::clone(&requests),
             cleaner: Cleaner::new().unwrap(),
         };
         let behind_port = move |host| {
@@ -78,7 +104,7 @@ impl Test {
         };
         Self {
             machine: Machine::with_hotplug(Box::new(behind_port), removals),
-            wanted,
+            requests,
             port: Arc::default(),
         }
     }
@@ -90,31 +116,47 @@ impl Test {
         }))
     }
 
+    fn change(&self, wanted: Wanted) -> (Change, Receiver<End>) {
+        let (reply, result) = channel();
+        let ports = Arc::downgrade(&self.port) as Weak<dyn Ports>;
+        self.port.is_free.store(false, Ordering::SeqCst);
+        let in_use = PortInUse::new(SLOT, ports);
+        let change = Change {
+            port: SLOT,
+            wanted,
+            reply,
+            in_use,
+        };
+        (change, result)
+    }
+
+    pub(in crate::virtio::tests) fn begin(&self, wanted: Wanted) -> Receiver<End> {
+        let (change, result) = self.change(wanted);
+        self.requests.wanted.lock().unwrap().push(change);
+        self.machine.handle.look_at_device_changes();
+        result
+    }
+
+    /// Whether the guest finds the device.
+    fn is_there(&self) -> bool {
+        let mut data = [0xff; 4];
+        let address = 0xe000_0000 | 1 << 20;
+        let change = self.machine.bus().mmio_read(address, &mut data);
+        self.machine.finish(change);
+        data != [0xff; 4]
+    }
+
     /// Returns when the guest cannot find the device any more.
     fn remove(&mut self) -> Receiver<End> {
         // Those of the test. The machine has only the list.
         self.machine.functions.clear();
-        let (reply, result) = channel();
-        let ports = Arc::downgrade(&self.port) as Weak<dyn Ports>;
-        self.wanted.lock().unwrap().push(Change {
-            port: SLOT,
-            wanted: Wanted::Remove,
-            reply,
-            in_use: PortInUse::new(SLOT, ports),
-        });
-        self.machine.handle.look_at_device_changes();
-        let address = 0xe000_0000 | 1 << 20;
-        wait_until("the device is gone", || {
-            let mut data = [0xff; 4];
-            let change = self.machine.bus().mmio_read(address, &mut data);
-            self.machine.finish(change);
-            data == [0xff; 4]
-        });
+        let result = self.begin(Wanted::Remove);
+        wait_until("the device is gone", || !self.is_there());
         result
     }
 
     #[track_caller]
-    fn is_not_over(&self, result: &Receiver<End>) {
+    pub(in crate::virtio::tests) fn is_not_over(&self, result: &Receiver<End>) {
         std::thread::sleep(WATCH);
         assert!(result.try_recv().is_err());
         assert!(!self.port.is_free.load(Ordering::SeqCst));

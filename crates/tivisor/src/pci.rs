@@ -30,7 +30,7 @@ use crate::root_port::RootPort;
 pub use crate::host_work::{
     FailureReporter, FlushCompletion, IoCompletion, SlowOperations, StopCompletion,
 };
-pub use crate::hotplug::LeftOpen;
+pub use crate::hotplug::{LeftOpen, NotDetachable};
 pub use crate::pci_slot::PciSlot;
 pub use crate::pci_state::{
     BarPlacement, DeviceItem, DeviceNotRestored, DeviceNotSaved, DeviceState, PartlyRecorded,
@@ -217,6 +217,40 @@ pub trait PciFunction: Send + Sync {
     /// This is called when no vCPU uses the device any more, just before it is dropped. The result must
     /// keep nothing of the VM.
     fn left_open(&self) -> Option<LeftOpen> {
+        None
+    }
+
+    /// Stops the device, although the guest still uses it, so that the host can take back what it uses
+    /// ([`Self::detach`]). This is independent of [`Self::stop`]: the device works only if neither holds
+    /// it. The vCPUs can run, so the guest can write to the registers, but no I/O begins.
+    ///
+    /// Calls [`IoCompletion::complete`] when the I/O has ended and the guest has the results, also if the
+    /// device fails before that. After an error, nothing has changed.
+    fn begin_detach(&self, stopped: IoCompletion) -> Result<(), NotDetachable> {
+        let _ = stopped;
+        Err(NotDetachable::NoFile)
+    }
+
+    /// Continues as if there had been no [`Self::begin_detach`], but with what the guest has written to the
+    /// registers in the meantime. Notifications may have been lost, as for [`Self::resume`]. This has no
+    /// effect after [`Self::detach`].
+    fn cancel_detach(&self, operations: &mut SlowOperations) {
+        let _ = operations;
+    }
+
+    /// Lets the device continue without what it has used. The guest gets an error for everything that it asks
+    /// for, also after a reset of the device. Returns what has to be closed, or `None` if the device has
+    /// not stopped for this.
+    fn detach(&self, operations: &mut SlowOperations) -> Option<LeftOpen> {
+        let _ = operations;
+        None
+    }
+
+    /// When [`Self::detach`] was done, if it was. Such a VM cannot be saved ([`Code::DeviceDetached`]). This
+    /// can be called at any time.
+    ///
+    /// [`Code::DeviceDetached`]: crate::blockers::Code::DeviceDetached
+    fn detached_since(&self) -> Option<Instant> {
         None
     }
 

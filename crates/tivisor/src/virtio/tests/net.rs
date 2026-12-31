@@ -2,6 +2,7 @@
 //! network.
 
 mod control;
+mod detach;
 mod host_tap;
 mod io_stress;
 mod saved;

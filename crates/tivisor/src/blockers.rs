@@ -20,8 +20,8 @@ pub const IO_LIMIT: Duration = Duration::from_secs(30);
 
 /// A reason. More can follow. Whoever does not know one looks at its [`Kind`].
 ///
-/// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::FailedIoHeld`], [`Self::UefiVarsFault`],
-/// [`Self::VmFailed`], [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`] and
+/// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::FailedIoHeld`], [`Self::DeviceDetached`],
+/// [`Self::UefiVarsFault`], [`Self::VmFailed`], [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`] and
 /// [`Self::DeviceStateNotSaveable`] are looked for yet. The parts that cause the others do not exist
 /// or do not report them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,6 +41,9 @@ pub enum Code {
     HandoverUnknown,
     /// The disk keeps requests that have failed, until the operator lets it continue (S-J5).
     FailedIoHeld,
+    /// The host has taken the file of the device back, but the guest has not given the device back yet (4.2 in
+    /// `07-hotplug.md`).
+    DeviceDetached,
     /// The TPM has failed (S-P2, D-21).
     TpmFault,
     /// The UEFI variables have failed (S-F7, D-21). The VM ends, and cannot be reset.
@@ -119,6 +122,7 @@ impl Code {
             Self::OwnershipRecordUnavailable => "ownership_record_unavailable",
             Self::HandoverUnknown => "handover_unknown",
             Self::FailedIoHeld => "failed_io_held",
+            Self::DeviceDetached => "device_detached",
             Self::TpmFault => "tpm_fault",
             Self::UefiVarsFault => "uefi_vars_fault",
             Self::VmFailed => "vm_failed",
@@ -142,6 +146,9 @@ impl Code {
             Self::FailedIoHeld => {
                 "it keeps writes that have failed, until it tries them again (tivisor resume --retry-disks)"
             }
+            Self::DeviceDetached => {
+                "it was detached by force, until the guest gives it back or the VM is reset"
+            }
             Self::TpmFault => "the TPM has failed",
             Self::UefiVarsFault => "the UEFI variables have failed",
             Self::VmFailed => "the VM has failed",
@@ -163,6 +170,7 @@ impl Code {
             | Self::OwnershipRecordUnavailable => Kind::Temporary,
             Self::HandoverUnknown
             | Self::FailedIoHeld
+            | Self::DeviceDetached
             | Self::TpmFault
             | Self::UefiVarsFault
             | Self::VmFailed
@@ -185,6 +193,7 @@ impl Code {
             | Self::DevicePendingDestroy
             | Self::HandoverUnknown
             | Self::FailedIoHeld
+            | Self::DeviceDetached
             | Self::TpmFault
             | Self::UefiVarsFault
             | Self::VmFailed
@@ -207,6 +216,7 @@ impl Code {
             Self::OwnershipRecordUnavailable => &[Wait],
             Self::HandoverUnknown => &[ResolveOwnership],
             Self::FailedIoHeld => &[CheckStorage, Resume, Reset],
+            Self::DeviceDetached => &[Wait, Reset, Terminate],
             Self::TpmFault => &[Reset, RetryStart],
             // No reset, because the process cannot get another connection yet (#174).
             Self::UefiVarsFault => &[RetryStart],
@@ -300,6 +310,8 @@ pub(crate) struct DeviceFacts {
     pub(crate) oldest_io: Option<Instant>,
     /// Since when it keeps requests that have failed.
     pub(crate) failed_io: Option<Instant>,
+    /// Since when it does not have its file any more.
+    pub(crate) detached: Option<Instant>,
 }
 
 impl Facts {
@@ -336,6 +348,10 @@ impl Facts {
                 let code = Code::FailedIoHeld;
                 blockers.push(Blocker { code, slot, since });
             }
+            if let since @ Some(_) = device.detached {
+                let code = Code::DeviceDetached;
+                blockers.push(Blocker { code, slot, since });
+            }
             if !device.is_saveable {
                 let code = Code::DeviceStateNotSaveable;
                 let since = None;
@@ -370,6 +386,7 @@ mod tests {
             is_saveable: true,
             oldest_io,
             failed_io: None,
+            detached: None,
         }
     }
 
@@ -388,6 +405,7 @@ mod tests {
             ownership_record_unavailable | temporary | migrate | wait
             handover_unknown | needs_action | save migrate | resolve_ownership
             failed_io_held | needs_action | save migrate | check_storage resume reset
+            device_detached | needs_action | save migrate | wait reset terminate
             tpm_fault | needs_action | save migrate | reset retry_start
             uefi_vars_fault | needs_action | save migrate | retry_start
             vm_failed | needs_action | save migrate | reset terminate
@@ -405,6 +423,7 @@ mod tests {
             OwnershipRecordUnavailable,
             HandoverUnknown,
             FailedIoHeld,
+            DeviceDetached,
             TpmFault,
             UefiVarsFault,
             VmFailed,
