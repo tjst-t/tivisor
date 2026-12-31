@@ -566,13 +566,14 @@ impl Core {
     /// While the device is stopped, the change waits, because it would be missing in what was
     /// saved already.
     fn change_config(&self, change: impl FnOnce(&mut [u8])) {
-        let engine = &mut *self.engine.lock();
-        if matches!(engine.pause, Pause::Off) {
-            self.change_config_now(change);
-        } else {
-            let old = || self.registers().config().into();
-            change(engine.new_config.get_or_insert_with(old));
-        }
+        self.contained(&mut self.engine.lock(), |engine| {
+            if matches!(engine.pause, Pause::Off) {
+                self.change_config_now(change);
+            } else {
+                let old = || self.registers().config().into();
+                change(engine.new_config.get_or_insert_with(old));
+            }
+        });
     }
 
     /// Called with the lock of the engine.
@@ -609,25 +610,25 @@ impl Core {
             None => {}
             Some(Work::Start(start)) => {
                 engine.state = State::Starting(start);
-                self.start_if_allowed(engine, operations);
+                self.contained(engine, |engine| self.start_if_allowed(engine, operations));
             }
             Some(Work::Reset) if engine.unusable => self.registers().refuse_reset(),
             Some(Work::Reset) => {
                 engine.state = State::Stopped;
                 engine.queues = Queues::default();
                 engine.resetting = true;
-                self.io.wait(wait_for_io());
-                self.give_up_waiting(engine);
-                self.finish_io(engine);
+                self.wait_for_end(engine, |io| io.wait(wait_for_io()));
             }
         }
     }
 
     fn enable_bus_master(&self, operations: &mut SlowOperations) {
         let engine = &mut *self.engine.lock();
-        engine.set_bus_master(true);
-        self.allow_interrupts(engine);
-        self.start_if_allowed(engine, operations);
+        self.contained(engine, |engine| {
+            engine.set_bus_master(true);
+            self.allow_interrupts(engine);
+            self.start_if_allowed(engine, operations);
+        });
         // Notifications and the ends of I/O had no effect until now.
         self.signal.send();
     }
@@ -636,18 +637,26 @@ impl Core {
         let engine = &mut *self.engine.lock();
         engine.set_bus_master(false);
         self.allow_interrupts(engine);
-        self.io.wait(io);
-        self.give_up_waiting(engine);
-        self.finish_io(engine);
+        self.wait_for_end(engine, |tracker| tracker.wait(io));
     }
 
     fn vm_ended(&self, work: IoCompletion) {
         let engine = &mut *self.engine.lock();
         engine.set_bus_master(false);
         self.allow_interrupts(engine);
-        self.io.end(work);
-        self.give_up_waiting(engine);
-        self.finish_io(engine);
+        self.wait_for_end(engine, |tracker| tracker.end(work));
+    }
+
+    /// Lets somebody wait for the end of the I/O, and completes that if there is none.
+    ///
+    /// `begin` tells the tracker who waits. It is not contained, because a vCPU would wait forever
+    /// if a panic dropped its [`IoCompletion`] before that.
+    fn wait_for_end(&self, engine: &mut Engine, begin: impl FnOnce(&IoTracker)) {
+        begin(&self.io);
+        self.contained(engine, |engine| {
+            self.give_up_waiting(engine);
+            self.finish_io(engine);
+        });
     }
 
     /// Call this after somebody has begun to wait for the end of the I/O ([`IoTracker::wait`],
@@ -688,6 +697,11 @@ impl Core {
         let engine = &mut *self.engine.lock();
         engine.pause = Pause::Stopping(stopped);
         self.io.set_stopping(true);
+        self.contained(engine, |engine| self.begin_stop(engine));
+    }
+
+    /// Stops the backend and the queues. If I/O is in flight, the device thread does the rest.
+    fn begin_stop(&self, engine: &mut Engine) {
         if matches!(engine.state, State::Running) {
             // As in `run`, nothing begins while a vCPU waits for the end of I/O.
             let may_begin = engine.bus_master && !self.io.is_waited_for();
@@ -750,19 +764,27 @@ impl Core {
         engine.pause = Pause::Off;
         self.io.set_stopping(false);
         engine.queues.running().for_each(Queue::resume);
-        self.allow_interrupts(engine);
-        if std::mem::take(&mut engine.restored) {
-            // An interrupt can have been lost with the old VM. The driver looks at its queues
-            // again, also if it wants no interrupts (S-L2). The list is empty if the device
-            // does not run.
-            for (index, _) in (0..).zip(&engine.queues.list).filter(|(_, q)| q.is_some()) {
-                self.queue_interrupt(index);
+        // Also after a panic below, this belongs only to this start.
+        let restored = std::mem::take(&mut engine.restored);
+        // Each step is contained alone. The guest sees the new configuration also if the device
+        // fails before, and it does not stay here, where it could replace a later one.
+        self.contained(engine, |engine| {
+            self.allow_interrupts(engine);
+            if restored {
+                // An interrupt can have been lost with the old VM. The driver looks at its queues
+                // again, also if it wants no interrupts (S-L2). The list is empty if the device
+                // does not run.
+                for (index, _) in (0..).zip(&engine.queues.list).filter(|(_, q)| q.is_some()) {
+                    self.queue_interrupt(index);
+                }
             }
-        }
+        });
         if let Some(config) = engine.new_config.take() {
-            self.change_config_now(|old| old.copy_from_slice(&config));
+            self.contained(engine, |_| {
+                self.change_config_now(|old| old.copy_from_slice(&config));
+            });
         }
-        self.start_if_allowed(engine, operations);
+        self.contained(engine, |engine| self.start_if_allowed(engine, operations));
         // Notifications and the ends of I/O had no effect until now.
         self.signal.send();
     }
@@ -780,22 +802,34 @@ impl Core {
 
 impl thread::Work for Core {
     fn run(&self) -> bool {
-        let engine = &mut *self.engine.lock();
-        let was_resetting = engine.resetting;
-        match contain(|| self.turn(engine)) {
-            Ok(has_more) => has_more,
-            Err(fault) => {
-                self.fail_turn(engine, was_resetting, &fault);
-                false
-            }
-        }
+        let has_more = self.contained(&mut self.engine.lock(), |engine| self.turn(engine));
+        has_more.unwrap_or(false)
     }
 }
 
 impl Core {
-    /// Handles a panic of [`Self::turn`] outside of the backend, for example while an interrupt was
-    /// sent. The thread has to go on, because others wait for what it does at the end of I/O.
-    fn fail_turn(&self, engine: &mut Engine, was_resetting: bool, fault: &Fault) {
+    /// Does something with the device. A panic is a failure of this device only, also outside of the
+    /// backend, for example while an interrupt is sent. The caller has to go on: others wait for
+    /// what the device thread does at the end of I/O, and the control thread and whoever stops the
+    /// devices also work for the other devices.
+    ///
+    /// Everything that uses the engine of a running VM needs this, except [`Self::flush`] and
+    /// [`Self::state`]: they contain only the backend, and a panic makes the save fail. The interrupt
+    /// that a vCPU sends when the guest unmasks a vector does not use the engine, and is not contained.
+    /// `None` after a panic.
+    fn contained<T>(&self, engine: &mut Engine, f: impl FnOnce(&mut Engine) -> T) -> Option<T> {
+        let was_resetting = engine.resetting;
+        match contain(|| f(engine)) {
+            Ok(result) => Some(result),
+            Err(fault) => {
+                self.fail_after_panic(engine, was_resetting, &fault);
+                None
+            }
+        }
+    }
+
+    /// The device fails, and completes what others wait for as soon as there is no I/O.
+    fn fail_after_panic(&self, engine: &mut Engine, was_resetting: bool, fault: &Fault) {
         // The same can panic again. Each step does what it can without the others.
         if was_resetting && !engine.resetting {
             // Nobody knows how much of the reset was done.

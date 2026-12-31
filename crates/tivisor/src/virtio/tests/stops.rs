@@ -13,7 +13,7 @@ use crate::virtqueue::{Position, QueueState, Random};
 
 pub(super) const RUNNING: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
 /// A limit for stops that must fail. The result does not depend on it.
-const SHORT: Duration = Duration::from_millis(20);
+pub(super) const SHORT: Duration = Duration::from_millis(20);
 
 /// A disk, whose I/O the test controls, and an entropy device.
 pub(super) fn two_devices() -> (Machine, Arc<DiskState>, Devices) {
@@ -70,7 +70,7 @@ pub(super) fn assert_quiet_during(machine: &Machine, slots: &[u8], act: impl FnO
     }
 }
 
-fn unfinished(result: Result<StoppedDevices, NotStopped>) -> Vec<Unfinished> {
+pub(super) fn unfinished(result: Result<StoppedDevices, NotStopped>) -> Vec<Unfinished> {
     match result {
         Err(NotStopped::Unfinished(list)) => list,
         other => panic!("{other:?}"),

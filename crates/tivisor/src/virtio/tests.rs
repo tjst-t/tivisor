@@ -1,6 +1,7 @@
 //! Tests with the PCI bus, the control thread and the device thread, but without a VM. The
 //! test takes the place of the vCPUs and the driver.
 
+mod bugs;
 pub(crate) mod disk;
 mod faults;
 mod machine;
@@ -86,6 +87,8 @@ struct Log {
     ioeventfds_left: AtomicUsize,
     /// Whether sending a message panics.
     panic_in_send: AtomicBool,
+    /// How often it has.
+    panics_in_send: AtomicUsize,
     /// Whether the host refuses to remove one.
     keep_ioeventfds: AtomicBool,
 }
@@ -122,10 +125,10 @@ impl Log {
         Host {
             memory: Arc::clone(memory),
             send_message: Box::new(move |msi| {
-                assert!(
-                    !messages.panic_in_send.load(Ordering::SeqCst),
-                    "asked to panic"
-                );
+                if messages.panic_in_send.load(Ordering::SeqCst) {
+                    messages.panics_in_send.fetch_add(1, Ordering::SeqCst);
+                    panic!("asked to panic");
+                }
                 messages.messages.lock().unwrap().push(msi);
                 true
             }),

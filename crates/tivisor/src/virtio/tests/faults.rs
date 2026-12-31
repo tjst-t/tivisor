@@ -11,7 +11,7 @@ const READY: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK;
 const RUNNING: u8 = READY | DRIVER_OK;
 
 #[track_caller]
-fn failure(machine: &Machine) -> String {
+pub(super) fn failure(machine: &Machine) -> String {
     match machine.events.lock().unwrap().recv_timeout(TIMEOUT) {
         Ok(Event::DeviceFailed {
             slot: PCI_SLOT,
