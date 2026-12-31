@@ -253,6 +253,8 @@ impl DeviceJob {
 #[derive(Debug)]
 pub(super) struct RunningChange {
     pub(super) number: u64,
+    /// Somebody has canceled the job, or the VM ends. The job can have its result already then.
+    /// Whoever is in [`Phase::Destroying`] still has to give up everything.
     pub(super) cancel: Arc<AtomicBool>,
 }
 
@@ -379,12 +381,16 @@ impl DeviceJobs {
     }
 
     /// The job goes on with this phase. Returns false if it has to end instead, because somebody has
-    /// canceled it before.
+    /// canceled it before. It is also false, and changes nothing, if the device is gone already and
+    /// the phase is an earlier one: the job could be canceled again then.
     pub(super) fn advance(&mut self, number: u64, phase: Phase) -> bool {
         let Some(job) = self.running(number) else {
             return false;
         };
         if job.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !job.phase.is_cancelable() && phase.is_cancelable() {
             return false;
         }
         job.phase = phase;
@@ -408,6 +414,8 @@ impl DeviceJobs {
         let job = self.running(number)?;
         if let Some(error) = ended.error_mut() {
             error.shorten();
+            // There is no limit for them, and `code` tells enough.
+            error.blockers = Vec::new();
         }
         job.ended = Some((ended, unix_ms(), now));
         Some(job)
@@ -422,6 +430,8 @@ impl DeviceJobs {
                 false => Ended::of_ending(),
             };
             job.ended = Some((ended, unix_ms(), now));
+            // Its thread does not have to wait for the guest any more.
+            job.cancel.store(true, Ordering::Relaxed);
             job.number
         };
         running.map(end).collect()

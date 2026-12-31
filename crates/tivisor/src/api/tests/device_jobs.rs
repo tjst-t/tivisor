@@ -13,9 +13,10 @@ use crate::api::device_jobs::{
     Change, Ended, Flush, MAX_KEPT, MAX_LISTED, NewChange, NoChange, Phase, Written, canceled,
 };
 use crate::api::jobs::{Ended as SaveEnded, JobError, MAX_JOBS};
+use crate::api::operation::Failure;
 use crate::api::records::{Found, KEPT, Records};
 use crate::api::request::{
-    Answer, Asked, Question, Retry, SAVE_TIMEOUT, answer, answer_job, answer_jobs,
+    Answer, Asked, Question, Retry, SAVE_TIMEOUT, answer, answer_job, answer_jobs, write_failure,
 };
 use crate::api::{EndReason, Jobs};
 use crate::blockers::{Blocker, Code};
@@ -534,6 +535,17 @@ fn too_many_changes_with_an_id_are_refused_for_some_time() {
         error(&answering, &with_two(SAVE, "save"), two_files()),
         None
     );
+    // Never too early, and not a second later than necessary.
+    for (time, seconds) in [
+        (Duration::from_secs(2), 2),
+        (Duration::from_millis(2001), 3),
+        (Duration::from_nanos(1), 1),
+    ] {
+        let reply = write_failure(&Failure::TooManyChanges(time), &model.status().summary());
+        let message = plain(at(&read(&reply.unwrap()).1, "message").unwrap()).unwrap();
+        let expected = format!("in about {seconds} seconds");
+        assert!(message.contains(&expected), "{message}");
+    }
     // The jobs have the same limit, whoever begins them.
     let jobs = &model.jobs;
     let refused = jobs.begin_change(new(2, Some("x")), 0, start).unwrap_err();
@@ -576,7 +588,59 @@ fn a_change_can_be_canceled_until_the_device_is_gone() {
     let found = describe(&answering, &cancel(running.number));
     assert!(found.contains(" running false "), "{found}");
     assert!(!running.cancel.load(Ordering::Relaxed));
+    // There is no way back to a phase in which that would be possible.
+    for phase in [
+        Phase::Checking,
+        Phase::WaitingForOs,
+        Phase::WaitingForGuest,
+        Phase::WaitingForIo,
+        Phase::WaitingForResume,
+    ] {
+        assert!(!jobs.advance(running.number, phase));
+        assert_eq!(describe(&answering, &get(running.number)), found);
+    }
+    assert!(jobs.advance(running.number, Phase::Destroying));
     jobs.finish_change(running.number, Ended::Succeeded, 0, Instant::now());
+}
+
+/// The error of a change is about its own device, and has no list without a limit.
+#[test]
+fn the_error_of_a_change_names_its_device() {
+    let (model, answering) = running_vm();
+    let (slot, now) = (Some(PciSlot::from(2)), Instant::now());
+    let running = model.jobs.begin_change(new(1, None), 0, now).unwrap();
+    let blocker = Blocker {
+        code: Code::FailedIoHeld,
+        slot,
+        since: None,
+    };
+    let error = JobError {
+        slot,
+        blockers: vec![blocker; 97],
+        ..JobError::new("TimedOut", Retry::Now, "why")
+    };
+    (model.jobs).finish_change(running.number, Ended::Failed(error), 0, now);
+    let reply = read(&ask(&answering, &get(running.number))).1;
+    assert_eq!(at(&reply, "job.error.device"), Some(&text("nics/a")));
+    let none = Some(&Value::Array(Vec::new()));
+    assert_eq!(at(&reply, "job.error.blockers"), none);
+}
+
+/// The events of a change have the number of the VM.
+#[test]
+fn the_events_of_a_change_tell_its_vm() {
+    let (model, _) = running_vm();
+    let (jobs, now) = (&model.jobs, Instant::now());
+    for (port, boot) in [(1, 3), (2, 4)] {
+        jobs.begin_change(new(port, None), boot, now).unwrap();
+    }
+    jobs.finish_change(1, Ended::Succeeded, 5, now);
+    jobs.end(6);
+    let events = read(&model.events.after(0).write().unwrap().message).1;
+    for (index, boot) in [3, 4, 5, 6].into_iter().enumerate() {
+        let found = at(&events, &format!("events.{index}.boot"));
+        assert_eq!(found, Some(&Value::Integer(boot)));
+    }
 }
 
 /// Nobody waits for them, and the last event comes after theirs.
@@ -585,9 +649,7 @@ fn the_end_of_the_process_ends_all_changes() {
     let (model, answering) = running_vm();
     let jobs = &model.jobs;
     let start = Instant::now();
-    for port in 1..=4 {
-        jobs.begin_change(new(port, None), 0, start).unwrap();
-    }
+    let running = [1, 2, 3, 4].map(|port| jobs.begin_change(new(port, None), 0, start).unwrap());
     jobs.advance(2, Phase::Destroying);
     jobs.cancel(3).unwrap();
     jobs.finish_change(4, Ended::Succeeded, 0, start);
@@ -596,6 +658,9 @@ fn the_end_of_the_process_ends_all_changes() {
     for _ in 0..2 {
         jobs.end(0);
     }
+    // Those that still ran learn it without another question.
+    let is_told = running.map(|job| job.cancel.load(Ordering::Relaxed));
+    assert_eq!(is_told, [true, true, true, false]);
     model.events.add_end(0, EndReason::Terminated, None);
     let describe = |n| describe(&answering, &get(n));
     assert!(describe(1).ends_with("checking Ending never"));
@@ -768,7 +833,17 @@ fn largest(length: usize, fails: bool) -> Jobs {
             unknown: Some(u64::MAX),
         };
         jobs.set_written(job.number, written);
-        jobs.finish_change(job.number, failed(&message), u64::MAX, now);
+        let blocker = Blocker {
+            code: Code::DeviceStateNotSaveable,
+            slot: Some(1.into()),
+            since: Some(now),
+        };
+        let error = JobError {
+            slot: Some(1.into()),
+            blockers: vec![blocker; 97],
+            ..JobError::new("GuestDidNotRespond", Retry::AfterChange, &*message)
+        };
+        jobs.finish_change(job.number, Ended::Failed(error), u64::MAX, now);
     }
     jobs
 }
@@ -805,6 +880,19 @@ fn the_list_of_the_most_jobs_fits() {
             let expected = if is_short { 8 } else { all };
             for name in ["disks_not_flushed", "disks_partly_recorded"] {
                 assert_eq!(disks(value, &format!("{path}.{name}")), expected);
+            }
+            // Those with the lowest slots, in this order.
+            for index in 0..expected {
+                let name = format!(
+                    "disks/{:0>length$}",
+                    PciSlot::from(index as u8 + 1).to_string()
+                );
+                for list in [
+                    format!("{path}.disks_not_flushed.{index}"),
+                    format!("{path}.disks_partly_recorded.{index}.disk"),
+                ] {
+                    assert_eq!(at(value, &list), Some(&text(&name)));
+                }
             }
             let left_out = at(value, &format!("{path}.disks_left_out"));
             assert_eq!(left_out, is_short.then_some(&Value::Integer(44)));

@@ -227,7 +227,10 @@ impl<'a> Operation<'a> {
             stopped,
         } = &attempt.held;
         let vcpus = self.paused(vcpus).ok_or(SaveError::Canceled)?;
-        // Again, because this can be another VM since then.
+        // Again, because this can be another VM since then, with other devices. One of them can
+        // still be replaced between the two. Then the error has the name of the new one, but the
+        // reason and the result are the same.
+        progress.read_names();
         self.check_reasons()?;
         // A device that comes or goes now would not stop, or never answer.
         self.wait_for_changes(limit)?;

@@ -102,6 +102,7 @@ type Status (
 # After Canceled or Ending, TiVisor can still use the files of the device. Only the end of its process
 # is certain. With an ownership record, its rules decide who may use the disks after that.
 # device: the device that is the reason
+# blockers: always empty for the jobs that add or remove a device
 type JobError (
   code: string,
   retry: string,
@@ -296,7 +297,8 @@ method CancelJob(id: string, instance: ?string) -> (job: Job)
 error NotAllowed (summary: Summary, retry: string, message: string)
 
 # Another operation is not finished. Nothing was changed. operation: one of pause, resume, save,
-# add_device, remove_device
+# add_device, remove_device. job: the save, or the job that already changes the device in this port. Null for
+# the other operations
 error Busy (summary: Summary, retry: string, message: string, operation: string, job: ?string)
 
 # The VM ends, and no other one follows. Nothing was changed.

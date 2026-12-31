@@ -380,7 +380,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | エラー | `retry` | VM への影響 | 起きる条件 |
 |---|---|---|---|
 | `NotAllowed` | `after_change` | なし | いまの状態では許さない |
-| `Busy` | `after_change` | なし | 停止、再開、保存を進めている。`Terminate` では、`unchanged_since` を付けたときの保存だけ。どの操作かと、ジョブの ID を返す |
+| `Busy` | `after_change` | なし | 停止、再開、保存を進めている。`Terminate` では、`unchanged_since` を付けたときの保存だけ。装置の変更では、同じポートの装置を、別のジョブが変えている。どの操作か（`operation`）と、それが保存か装置の変更なら、そのジョブの ID（`job`）を返す |
 | `Ending` | `never` | なし | 次の VM を作らないと決まっている |
 | `OperationBlocked` | `after_change` か `never` | なし | `blockers` を返す。`retry` の決め方と、理由の一覧は、設計案の 6.4。例えば、異常になった VM の `Save` は、`vm_failed` で断る |
 | `TimedOut` | `now` | なし。元の状態に戻した | 期限を過ぎた。待っていたものを返す |
@@ -446,7 +446,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 **ほかの種類のジョブ：** 装置の追加と取り外し（`add_device`、`remove_device`）のために、種類と同時の実行を用意した。始めるメソッドはまだない。決まりは[ホットプラグの設計](../04-devices/07-hotplug.md)の 8.2 にある。
 
 - 装置のジョブは、保存とは別の一覧で数える。いくつあっても、保存、一時停止、再開、`Terminate` は断られず、保存のジョブは消えない。この章の決まり（1 つずつ、16 個まで、最後の成功を残す、`unchanged_since`、VM の終わりに待つ）は、保存だけのものである。番号だけは共通である。
-- `GetStatus` と `Busy` の `job` は、保存だけを指す。
+- `GetStatus` の `job` は、保存だけを指す。`Busy` の `job` は、`operation` が `save` なら保存のジョブを、`add_device` か `remove_device` なら、そのポートの装置を変えているジョブを指す。
 - **プロセスが終わるとき、装置のジョブは待たずに `canceled`（`Ending`）にする。** ディスクを使い終わったという意味ではない。プロセスが終わるまで、ファイルのロックは残り得る。
 - v0.1.0 の `tivisor` は `ListJobs` を使わない。装置のジョブがあるときに、その `status`、`save`、`terminate` が動くことを、v0.1.0 の実行ファイルで確かめた（2026-12-31。`an_older_client_works_while_there_are_changes`）。**`ListJobs` を読むほかのクライアントは、知らない `kind` のジョブと、知らない項目を無視する。** 必須の項目は変えていないが、応答に知らない項目があると断る作りなら、装置のジョブがあるときに読めない。
 

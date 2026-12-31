@@ -824,7 +824,7 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
                  results are kept for 10 minutes. The next one is possible in about {} seconds. All \
                  other requests, such as those to pause, resume or save the VM, are still possible",
                 // Rounded up, so that it is not too early.
-                time.as_secs() + 1
+                time.as_secs() + u64::from(time.subsec_nanos() > 0)
             ),
         ),
         Failure::TooManyRunningChanges => write(

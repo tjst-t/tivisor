@@ -73,6 +73,8 @@ pub(super) fn saved() -> Saved {
 pub(super) struct Model {
     pub(super) status: Arc<Mutex<Status>>,
     pub(super) events: Events,
+    /// At first those of the status.
+    pub(super) names: DeviceNames,
     console: Console,
     operate: Act<(), OperationError>,
     button: Act<(), PowerButtonError>,
@@ -96,7 +98,12 @@ impl Model {
     /// Everything that is asked for succeeds, but changes nothing.
     pub(super) fn new(status: Status) -> Self {
         let events = Events::default();
+        let names = DeviceNames::default();
+        for (slot, device) in &status.names {
+            names.add(*slot, &*device.id);
+        }
         Self {
+            names,
             status: Arc::new(Mutex::new(status)),
             events: events.clone(),
             console: Console::new(SerialInput::new()),
@@ -151,11 +158,7 @@ impl Operator for Model {
         &self.events
     }
     fn names(&self) -> DeviceNames {
-        let names = DeviceNames::default();
-        for (slot, device) in self.status().names {
-            names.add(slot, device.id);
-        }
-        names
+        self.names.clone()
     }
     fn console(&self) -> &Console {
         &self.console

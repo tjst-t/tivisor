@@ -301,7 +301,11 @@ impl Job {
                 job.member("vm_unchanged").boolean(is_unchanged(moment));
             }
             let (not_flushed, partly_recorded) = save.map_or((&[][..], &[][..]), SaveJob::disks);
-            let name_of = |slot| save.map_or_else(String::new, |save| save.name_of(slot));
+            let name_of = |slot| match self {
+                Self::Save(save) => save.name_of(slot),
+                // It is only about this one.
+                Self::Device(device) => device.device().id.clone(),
+            };
             let most = match detail {
                 Detail::ShortList => SHORT,
                 Detail::All | Detail::List => usize::MAX,
@@ -420,8 +424,9 @@ struct Shared {
 
 /// The jobs of this process, also of earlier VMs before a reset. All copies are the same.
 ///
-/// Nobody waits for anything while they have the lock of this, except for the one of the events.
-/// Those of the VM can be held before it.
+/// Nobody waits for anything while they have the lock of this, except for the locks of the events, of
+/// the [`DeviceNames`] and of the names in the [`Progress`], which are only held for a moment. Those
+/// of the VM can be held before it.
 #[derive(Debug, Clone, Default)]
 pub struct Jobs(Arc<Shared>);
 

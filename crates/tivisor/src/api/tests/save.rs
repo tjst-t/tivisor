@@ -753,13 +753,18 @@ fn a_defect_after_the_vm_was_saved_does_not_hide_the_success() {
 #[test]
 fn a_job_keeps_the_names_of_its_devices() {
     let (model, answering) = running_vm();
+    model.names.add(2.into(), "nics/before");
     let slots = [2, 9].map(PciSlot::from);
     let content = RecordedContent {
         recorded: 1,
         chosen: 2,
     };
-    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+    let names = model.names.clone();
+    *model.save.lock().unwrap() = Box::new(move |_, _, progress| {
         let slot = slots[0];
+        // The slot gets another device before the VM has stopped.
+        names.add(slot, "disks/disk0");
+        progress.read_names();
         Ok(Saved {
             disks_not_flushed: slots.into(),
             disks_partly_recorded: vec![PartlyRecorded { slot, content }],
@@ -774,13 +779,23 @@ fn a_job_keeps_the_names_of_its_devices() {
         })
     });
     assert_eq!(error(&answering, &with_two(SAVE, "b"), two_files()), None);
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        Err(SaveError::Blocked(vec![Blocker {
+            code: Code::FailedIoHeld,
+            slot: Some(slots[0]),
+            since: None,
+        }]))
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "c"), two_files()), None);
     let first = "job-1 a succeeded 0 67108864 0 disks/disk0 disks/disk0 1 2";
     let second = "job-2 b failed 0 67108864 DiskNotFlushed after_change disks/disk0";
-    let names = |status: &Status| status.names.clone();
-    let before = names(&model.status());
-    let replaced = vec![(slots[0], "nics/nic7".into())];
-    for now in [before, replaced, Vec::new()] {
-        model.status.lock().unwrap().names = now;
+    for change in 0..3 {
+        match change {
+            0 => {}
+            1 => drop(model.names.add(slots[0], "nics/nic7")),
+            _ => model.names.remove(slots[0]),
+        }
+        model.status.lock().unwrap().names = model.names.all();
         assert_eq!(job(&answering, 1), first);
         assert_eq!(job(&answering, 2), second);
         let list = read(&ask(&answering, &asked(Question::ListJobs))).1;
@@ -790,6 +805,9 @@ fn a_job_keeps_the_names_of_its_devices() {
             assert_eq!(found, Some(&text(name)));
         }
         let found = at(&list, "jobs.1.error.device");
+        assert_eq!(found, Some(&text("disks/disk0")));
+        let blocked = read(&ask(&answering, &asked(Question::GetJob { number: 3 }))).1;
+        let found = at(&blocked, "job.error.blockers.0.device");
         assert_eq!(found, Some(&text("disks/disk0")));
     }
 }

@@ -1162,6 +1162,27 @@ fn a_save_reads_the_names_when_no_device_can_change_any_more() {
     }
 }
 
+/// The reason is about the device that is there after the pause.
+#[test]
+fn a_reason_that_begins_during_a_save_has_the_name_of_its_device() {
+    let guest = Guest::new();
+    let slot = PciSlot::from(5);
+    let names = DeviceNames::default();
+    names.add(slot, "disks/disk0");
+    let progress = Progress::new(names.clone());
+    let wishes = Arc::clone(&guest.wishes);
+    hook::set(Point::Paused, move || {
+        names.add(slot, "nics/nic0");
+        wishes.has_no_state.store(true, SeqCst);
+    });
+    let files = Files::new();
+    let files = files.borrow();
+    let result = (guest.handle).save_with_progress(&files, TIMEOUT, &never, &progress);
+    assert_eq!(codes(result), [(Code::DeviceStateNotSaveable, Some(slot))]);
+    assert_eq!(progress.names()[0].1.id, "nics/nic0");
+    guest.end();
+}
+
 /// The next VM is only paused because of the save.
 #[test]
 fn a_cancellation_after_a_reset_during_a_save_knows_that_the_guest_runs() {
