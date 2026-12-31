@@ -170,18 +170,44 @@ fn a_restored_vm_always_has_the_variables_of_the_save() {
     let mut phases = Vec::new();
     let mut processes = vm.start("continues", false);
     let mut output = String::new();
-    for round in 0..rounds {
+    // The first requests of the firmware are over soon, so the random moments can all miss them. More saves
+    // follow then, each of a VM that has just started, and each a bit closer to them than the last one.
+    let mut wanted = vec![(Phase::Start, true), (Phase::Runtime, true)];
+    let mut closer = 300;
+    for round in 0.. {
+        let is_more = round >= rounds;
+        if is_more && (rounds < 25 || wanted.is_empty()) {
+            break;
+        }
+        assert!(round < rounds + 60, "no save hit {wanted:?}: {phases:?}");
         processes.wait_until_running();
         // The firmware asks for the first variables within the first second.
         let limit = if round % 2 == 0 { 1500 } else { 10_000 };
-        let time = Duration::from_millis(random.next() % limit);
+        let time = if is_more {
+            closer
+        } else {
+            random.next() % limit
+        };
+        let time = Duration::from_millis(time);
         thread::sleep(time);
         let name = format!("saved {round}");
         output += &vm.save(processes, &name);
         let state = vm.state(&name);
         let variables = state.contents.variables.unwrap();
         assert_eq!(variables.generation, vm.generation());
-        phases.push((variables.device.phase, variables.device.was_used));
+        let phase = (variables.device.phase, variables.device.was_used);
+        phases.push(phase);
+        wanted.retain(|wanted| *wanted != phase);
+        if is_more {
+            let is_too_early = match wanted.first() {
+                Some((Phase::Start, _)) => phase == (Phase::Start, false),
+                _ => phase.0 != Phase::Runtime,
+            };
+            closer = match is_too_early {
+                true => closer + closer / 10 + 1,
+                false => closer - closer / 10,
+            };
+        }
 
         // These are the last disks, so both are right.
         let claim = ["continues", "rolled-back"][random.below(2)];
@@ -207,7 +233,7 @@ fn a_restored_vm_always_has_the_variables_of_the_save() {
         // It does not need the saved data any more.
         restored.wait_until_running();
         fs::remove_dir_all(vm.path(&name)).unwrap();
-        if random.below(2) == 0 {
+        if random.below(2) == 0 && round + 1 < rounds {
             // The next save is that of a restored VM.
             processes = restored;
             continue;
@@ -233,9 +259,6 @@ fn a_restored_vm_always_has_the_variables_of_the_save() {
     let output = output + &processes.terminate();
     order.add(&output);
     println!("{phases:?}");
-    let has = |expected| phases.contains(&expected);
-    assert!(has((Phase::Start, true)) || rounds < 25);
-    assert!(has((Phase::Runtime, true)) || rounds < 25);
 }
 
 /// Something ends in each step of a restore. Until the VM continues, the variables from before are there
