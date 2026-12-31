@@ -1856,6 +1856,10 @@ impl<'a> Operation<'a> {
             }
             // If it was reset before it continued, nothing has said so yet.
             state.has_continued = true;
+            // Today, this changes no result, but do not rely on that. Either a guest of this process has
+            // run already, or this VM comes from a reset and its guest has never run. Its devices have no
+            // requests then, and cannot change a disk before the vCPUs continue, which sets it too. That
+            // would be different if, for example, a device could be added to a VM that waits.
             state.has_run = true;
             drop(state);
             drop(stopped);

@@ -301,7 +301,18 @@ impl Saved {
     }
 
     fn start_with(&self, claim: &str, script: Script, arguments: &[&str]) -> Process {
+        self.start_that_leaves(claim, script, arguments).0
+    }
+
+    /// The other process can go away at any time.
+    fn start_that_leaves(
+        &self,
+        claim: &str,
+        script: Script,
+        arguments: &[&str],
+    ) -> (Process, Leaves) {
         let (own, other) = pair();
+        let leaves = Leaves(Arc::new(Mutex::new(Some(own.try_clone().unwrap()))));
         let mut command = self.command(claim);
         command.args(arguments);
         command.arg(format!("--variables-with=fd={CONNECTION}"));
@@ -309,7 +320,7 @@ impl Saved {
         let service = Service::start(own, true, script);
         let mut process = Process::start(&mut command, self.vm.path("api"));
         process.service = Some(service);
-        process
+        (process, leaves)
     }
 }
 
@@ -842,33 +853,58 @@ fn a_failure_before_the_start_does_not_lose_the_saved_data() {
 fn a_save_after_a_reset_that_nothing_ran_before_is_the_last_one() {
     // The save has to be there before the answer, but nothing tells that. The process with the variables
     // has to answer within 15 seconds.
-    let has_worked = [1, 3, 9].into_iter().any(is_saved_before_it_runs);
-    assert!(has_worked, "the guest was always faster than the save");
+    for fails in [false, true] {
+        let has_worked = [1, 3, 9]
+            .into_iter()
+            .any(|seconds| is_saved_before_it_runs(seconds, fails));
+        assert!(has_worked, "the guest was always faster than the save");
+    }
 }
 
-/// Returns whether the save was there before the guest could run.
-fn is_saved_before_it_runs(seconds: u64) -> bool {
+/// Returns whether the save was there before the guest could run. If it `fails`, the VM is not ended after
+/// the save, but loses its variables. The exit code is that of a failure then, and the record stays in use,
+/// but the new data are still the last ones, and the messages have to say that.
+fn is_saved_before_it_runs(seconds: u64, fails: bool) -> bool {
     let first = Saved::new();
     let (script, go_on, moments) = script("Activate", Waits);
-    let process = first.start_with("continues", script, &[]);
+    let (process, leaves) = first.start_that_leaves("continues", script, &[]);
     while moments.recv_timeout(TIMEOUT).unwrap() != "Activate" {}
     assert_eq!(process.ask("reset"), (0, String::new()));
     fs::rename(first.vm.path("saved"), first.vm.path("first")).unwrap();
     let mut save = tivisor(&[&"save", &"--api", &process.socket, &first.vm.path("saved")]);
-    save.arg("--terminate");
+    if !fails {
+        save.arg("--terminate");
+    }
     // It waits for the next VM, which never runs then.
     let save = thread::spawn(move || run_to_end(&mut save));
     thread::sleep(Duration::from_secs(seconds));
     go_on.send(()).unwrap();
     let (code, _, errors) = save.join().unwrap();
     assert_eq!(code, 0, "{errors}");
+    if fails {
+        leaves.now();
+    }
     let (code, output, errors, _) = process.wait();
-    assert_eq!(code, 0, "{errors}");
+    assert_eq!(code, if fails { 3 } else { 0 }, "{errors}");
     if !output.is_empty() {
         return false;
     }
     let id = first.vm.saved_id();
     assert_ne!(id, first.id);
+    if fails {
+        assert_eq!(first.vm.record().contents().usage, Usage::InUse);
+        let advice = format!("The disks still fit to the saved data with the ID {id}");
+        assert_eq!(
+            errors.matches("The disks still fit to").count(),
+            1,
+            "{errors}"
+        );
+        assert!(errors.contains(&advice), "{errors}");
+        assert!(!errors.contains(STILL_USABLE), "{errors}");
+        let new = Saved { vm: first.vm, id };
+        new.start("rolled-back").wait_for_output("+");
+        return true;
+    }
     let saved = first.vm.record().contents().saved_state;
     let saved = saved.expect("the record has the saved data").to_string();
     assert_eq!(saved, id, "{errors}");
