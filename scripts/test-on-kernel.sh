@@ -254,8 +254,9 @@ for program in sh cp mktemp sleep stty true timeout mke2fs setpriv \
     bash cut dirname env head nproc tail truncate wc \
     cat chmod chown cmp date flock grep id install ln ls mkdir mv readlink rm rmdir sed \
     basename setsid sha256sum stat sync tee touch tr; do
-    # Not `command -v`, because some of them are also part of the shell.
-    path=$(busybox which "$program") || fail "there is no $program"
+    # Not `command -v`, because some of them are also part of the shell. Those of the system come first,
+    # because a script with the same name elsewhere could need what the VM does not have.
+    path=$(PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH busybox which "$program") || fail "there is no $program"
     add "$path"
     # Tests use these in /bin.
     [ -e "$image/bin/$program" ] || cp "$image$path" "$image/bin/$program"
