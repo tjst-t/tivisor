@@ -737,7 +737,7 @@ fn the_user_must_not_have_another_process() {
         .arg(format!("--vmm-user={VMM}:{VMM}"))
         .args(NO_LIMITS);
     let show = "read children < /proc/$$/task/$$/children; echo \"children: $children\"";
-    command.args(["--", "/bin/sh", "-c", show]);
+    command.arg("--").arg(system("/bin/sh")).args(["-c", show]);
     let ended = run(before(&mut command, || {
         // SAFETY: the call has no memory operand.
         check(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) });
@@ -1173,6 +1173,7 @@ fn linux_runs_with_a_disk_and_a_network() {
     std::os::unix::fs::chown("/dev/kvm", Some(0), Some(KVM)).unwrap();
     fs::set_permissions("/dev/kvm", fs::Permissions::from_mode(0o660)).unwrap();
 
+    let tivisor = install("tivisor", &files.0);
     let firmware = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tmp/firmware/OVMF.fd");
     fs::copy(firmware, path("firmware")).expect("use scripts/build-firmware.sh");
     fs::set_permissions(path("firmware"), fs::Permissions::from_mode(0o644)).unwrap();
@@ -1203,7 +1204,7 @@ fn linux_runs_with_a_disk_and_a_network() {
         command
             .arg(format!("--tap=lan={tap}"))
             .arg("--block=data=/dev/disk/by-id/linux");
-        command.args(arguments).arg("--").arg(tivisor());
+        command.args(arguments).arg("--").arg(&tivisor);
         command.args(program).arg("--disk-with=fd=@data");
         command.args(["--nic-with", "mac=52:54:00:12:34:56,mtu=@lan,fd=@lan"]);
         command
@@ -1239,7 +1240,7 @@ fn linux_runs_with_a_disk_and_a_network() {
     }
 
     let as_user = |user: u32, group: u32, arguments: &[&str]| {
-        let mut command = Command::new(tivisor());
+        let mut command = Command::new(&tivisor);
         command
             .arg(arguments[0])
             .arg("--api")

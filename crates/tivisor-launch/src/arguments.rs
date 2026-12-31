@@ -3,9 +3,10 @@
 use std::ffi::{OsStr, OsString};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::limits::{Exception, Exceptions, Resource};
+use crate::paths;
 
 const USAGE: &str = "\
 Starts tivisor as a user of its own, with the devices and the socket that this user cannot open itself.
@@ -309,12 +310,8 @@ pub(crate) fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Command
         _ => {}
     }
     let variables = check_variables(store, for_restore, new_store, program.get(1))?;
-    if !program
-        .first()
-        .is_some_and(|path| path.as_bytes().starts_with(b"/"))
-    {
-        return Err("after --, the program of the VMM has to have an absolute path".into());
-    }
+    let path = program.first().map_or(Path::new(""), Path::new);
+    paths::parts(path).map_err(|e| format!("after --, for the program of the VMM: {e}"))?;
     let arguments = Arguments {
         users,
         api,

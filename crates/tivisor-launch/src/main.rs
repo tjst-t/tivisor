@@ -140,8 +140,16 @@ fn start(arguments: &Arguments, users: &Users) -> Result<Infallible, Failure> {
     privileges::prepare_process()?;
     limits::check(&arguments.limits)?;
     let old_handler = child::handle_ends(libc::SIG_DFL)?;
+    // Whoever could replace it would get everything that the VMM gets.
+    let program = &arguments.program[0];
+    paths::check_program(program.as_ref()).map_err(|e| {
+        format!(
+            "cannot use {program:?} as the program of the VMM: {e}. See \"Install the programs\" in \
+             docs/launcher.md"
+        )
+    })?;
     // This also finds mistakes while everything can still be undone.
-    processes::check(Program::Vmm, &users.vmm, &arguments.program[0])?;
+    processes::check(Program::Vmm, &users.vmm, program)?;
     // The arguments were checked, so there is a user for them.
     let service = arguments.variables.as_ref().zip(users.variables.as_ref());
     let service = service

@@ -295,20 +295,6 @@ impl Node {
         Err("this is a directory".into())
     }
 
-    /// Whether this is a program that only root can change, or the user of this process without root.
-    /// `find` has the same conditions for its directories. The error continues a sentence.
-    pub(crate) fn check_program(&self) -> Result<(), String> {
-        // SAFETY: the call has no operands.
-        let user = unsafe { libc::getuid() };
-        if self.status.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return Err("is not a regular file".into());
-        }
-        if ![0, user].contains(&self.status.st_uid) || self.status.st_mode & 0o022 != 0 {
-            return Err("can be changed by other users".into());
-        }
-        Ok(())
-    }
-
     pub(crate) fn path(&self) -> &Path {
         self.names.last().map_or(Path::new(""), PathBuf::as_path)
     }
@@ -322,6 +308,23 @@ impl Node {
         // SAFETY: it was just created and has no other owner.
         Ok(unsafe { OwnedFd::from_raw_fd(file as libc::c_int) })
     }
+}
+
+/// Whether only root can change this program, or also the user of this process without root: the file, and
+/// every directory of its path. The program itself can be a link, and then this is also true for the place
+/// to which it leads.
+pub(crate) fn check_program(path: &Path) -> Result<(), String> {
+    let node = Node::find(path)?;
+    let (path, status) = (node.path(), node.status);
+    // SAFETY: the call has no operands.
+    let user = unsafe { libc::getuid() };
+    if status.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(format!("{path:?} is not a regular file"));
+    }
+    if ![0, user].contains(&status.st_uid) || status.st_mode & 0o022 != 0 {
+        return Err(format!("{path:?} can be changed by other users"));
+    }
+    Ok(())
 }
 
 fn read_link(link: &OwnedFd) -> io::Result<PathBuf> {

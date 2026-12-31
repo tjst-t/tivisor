@@ -26,13 +26,8 @@ impl Files {
     /// Copies of root, as after an installation.
     fn with_real_programs() -> Self {
         let files = Self::new();
-        let programs = Path::new(env!("CARGO_BIN_EXE_tivisor-launch"));
         for name in ["tivisor", "tivisor-variables"] {
-            let from = programs.with_file_name(name);
-            let program = files.path("bin").join(name);
-            fs::copy(&from, &program).unwrap_or_else(|e| panic!("{from:?}: {e}; use cargo build"));
-            // The umask of the build can let the group write to it, which is refused.
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            install(name, &files.path("bin"));
         }
         files
     }
@@ -132,8 +127,8 @@ fn only_its_own_user_can_change_the_process_and_the_store() {
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o711)).unwrap();
     State::of(&start());
 
-    for name in ["bin", "bin/tivisor-variables"] {
-        for owner in [VMM, VARIABLES, OPERATOR] {
+    for name in ["bin", "bin/tivisor-variables", "bin/tivisor"] {
+        for owner in [VMM, VARIABLES, OPERATOR, STRANGER] {
             give(&files.path(name), owner);
             let expected = match name {
                 "bin" => "who could replace what is in it",

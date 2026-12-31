@@ -141,6 +141,8 @@ fn wrong_arguments_are_refused() {
         (SEPARATE, "the program of the VMM are missing"),
         ("--same-user --", "absolute path"),
         ("--same-user -- tivisor run", "absolute path"),
+        ("--same-user -- /x/../tivisor run", "absolute path"),
+        ("--same-user -- //x run", "absolute path"),
         ("-- /x", "--vmm-user is missing"),
         ("--share-network -- /x", "--vmm-user is missing"),
         ("--vmm-user", "needs a value"),

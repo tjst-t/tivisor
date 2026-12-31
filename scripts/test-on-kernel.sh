@@ -182,6 +182,7 @@ mkdir -p "$image"/bin "$image"/sbin "$image"/usr/bin "$image"/dev "$image"/proc 
     "$image$root/crates/tivisor-variables" \
     "$image$root/target/tmp" "$image$root/.tmp"
 chmod 1777 "$image/tmp"
+chmod 755 "$image/bin"
 
 # Copies a program or library to the same path in the image, with the libraries it needs.
 add() {
@@ -291,8 +292,8 @@ $b stty -F /dev/ttyS1 raw 115200
 export TIVISOR_TEST_VM=1
 # For the tests that need a full disk. A failure is a failure of those tests.
 export TIVISOR_SMALL_DIRECTORY=/small
-# The files belong to whoever has built the image. Programs that start as root look at these two.
-[ "$user" != 0 ] || $b chown 0:0 / /tmp
+# The files belong to whoever has built the image. Programs that start as root look at these.
+[ "$user" != 0 ] || $b chown 0:0 / /tmp /bin /bin/*
 $b mount -t tmpfs -o "size=8m,mode=700,uid=$user,gid=$group" small /small ||
     export TIVISOR_SMALL_DIRECTORY=/small/is/missing
 {

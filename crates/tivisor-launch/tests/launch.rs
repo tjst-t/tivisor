@@ -125,9 +125,15 @@ fn launch_as_same_user() -> Command {
     command
 }
 
+/// A program of the system by its path without links, because `/bin` is often one, which is refused.
+fn system(program: &str) -> PathBuf {
+    fs::canonicalize(program).unwrap()
+}
+
 /// The shell gets `arguments` after those of its own.
 fn add_shell(command: &mut Command, arguments: &[&str]) {
-    command.args(["--", "/bin/sh", "-c", SHOW, "show"]);
+    command.arg("--").arg(system("/bin/sh"));
+    command.args(["-c", SHOW, "show"]);
     command.args(arguments);
 }
 
@@ -348,7 +354,8 @@ fn the_signals_stay_as_they_were() {
     }
     let mut command = launch_as_same_user();
     // The shell would change them itself.
-    command.args(["--", "/bin/cat", "/proc/self/status"]);
+    command.arg("--").arg(system("/bin/cat"));
+    command.arg("/proc/self/status");
     // SAFETY: the closure only makes system calls, and the set is initialized by the first one.
     unsafe {
         command.pre_exec(|| {
@@ -601,13 +608,102 @@ fn a_program_that_cannot_run_leaves_nothing() {
         command.arg("--api").arg(&api).arg("--").arg(program);
         run(&mut command)
     };
-    start(&program).is_refused(1, "the user of the VMM cannot run");
+    start(&program).is_refused(1, "No such file");
     fs::write(&program, "no program").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
     start(&program).is_refused(1, "the user of the VMM cannot run");
     // Only `execve` itself notices this.
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     start(&program).is_refused(1, "cannot start \"/tmp/");
     assert!(!api.exists());
+}
+
+/// Whoever could replace the program would get all that the VMM gets. This is refused before anything else
+/// happens. `root::variables::only_its_own_user_can_change_the_process_and_the_store` has other owners.
+#[test]
+fn a_program_that_others_can_change_is_refused() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Directory::for_sockets();
+    let path = |name: &str| files.0.join(name);
+    let set_mode = |name: &str, mode| {
+        fs::set_permissions(path(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for name in ["parent", "parent/bin", "open"] {
+        fs::create_dir(path(name)).unwrap();
+        set_mode(name, 0o755);
+    }
+    for name in ["parent/bin/tivisor", "open/tivisor"] {
+        write_program(&path(name), "#!/bin/sh\necho runs\n");
+    }
+    set_mode("open", 0o775);
+    let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+    link(path("parent/bin"), path("link")).unwrap();
+    link("tivisor".into(), path("parent/bin/good")).unwrap();
+    link(path("open/tivisor"), path("parent/bin/bad")).unwrap();
+
+    let start = |program: &str, api: &str| {
+        let mut command = launch_as_same_user();
+        command.arg("--api").arg(path(api));
+        run(command.arg("--").arg(path(program)))
+    };
+    // Nothing would be created here. So a later check would have another message.
+    fs::write(path("used"), "").unwrap();
+    let is_refused = |program: &str, expected: &str| {
+        let ended = start(program, "used");
+        ended.is_refused(1, expected);
+        for part in [
+            "as the program of the VMM: ",
+            "See \"Install the programs\" in docs/launcher.md",
+        ] {
+            ended.is_refused(1, part);
+        }
+        // Whether that is right depends on what the user wants, and root could follow a link with it.
+        assert!(!ended.errors.contains("chmod") && !ended.errors.contains("chown"));
+    };
+    let is_accepted = |program: &str| {
+        let ended = start(program, "api");
+        assert_eq!(
+            (ended.code, &*ended.output),
+            (Some(0), "runs\n"),
+            "{}",
+            ended.errors
+        );
+        fs::remove_file(path("api")).unwrap();
+    };
+
+    let program = "parent/bin/tivisor";
+    is_accepted(program);
+    is_accepted("parent/bin/good");
+    // Also if the VMM could not run it.
+    for mode in [0o775, 0o757, 0o664] {
+        set_mode(program, mode);
+        is_refused(program, "can be changed by other users");
+        is_refused("parent/bin/good", "can be changed by other users");
+    }
+    set_mode(program, 0o755);
+    for name in ["parent", "parent/bin"] {
+        for mode in [0o775, 0o757] {
+            set_mode(name, mode);
+            is_refused(program, "other users can write to the directory");
+        }
+        set_mode(name, 0o755);
+    }
+    // As in /tmp: others can create files, but not replace those of this user.
+    set_mode("parent", 0o1777);
+    is_accepted(program);
+    set_mode("parent", 0o755);
+    set_mode("parent/bin", 0o1777);
+    is_refused(program, "other users can create files in the directory");
+    set_mode("parent/bin", 0o755);
+
+    is_refused("link/tivisor", "Write the path without links");
+    is_refused("parent/bin/bad", "other users can write to the directory");
+    is_refused("parent/bin", "is not a regular file");
+    is_refused("parent/bin/missing", "No such file");
+    is_accepted(program);
 }
 
 /// The same with every failure of every system call, and with a kill at each of them (9.3 and 9.4).
@@ -621,15 +717,14 @@ fn a_failure_at_any_time_leaves_nothing_unknown() {
     trace::every_failure(&files.api(), &files.state(), &|| files.launch());
 }
 
-/// `tivisor-launch` with the real `tivisor`.
-fn tivisor() -> PathBuf {
-    let launch = Path::new(env!("CARGO_BIN_EXE_tivisor-launch"));
-    let path = launch.with_file_name("tivisor");
-    assert!(
-        path.exists(),
-        "{path:?} is missing; use cargo build -p tivisor"
-    );
-    path
+/// Copies a real program into this directory, as after an installation.
+fn install(name: &str, directory: &Path) -> PathBuf {
+    let from = Path::new(env!("CARGO_BIN_EXE_tivisor-launch")).with_file_name(name);
+    let program = directory.join(name);
+    fs::copy(&from, &program).unwrap_or_else(|e| panic!("{from:?}: {e}; use cargo build"));
+    // The umask of the build can let the group write to it, which is refused.
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    program
 }
 
 fn give(path: &Path, user: u32) {

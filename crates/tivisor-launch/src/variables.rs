@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::arguments::{Arguments, Variables};
 use crate::child::{handle_ends, is_left, wait};
-use crate::paths::{Directory, Node};
+use crate::paths::{Directory, check_program};
 use crate::privileges::{self, VARIABLES_MEMORY};
 use crate::processes;
 use crate::users::{Identity, Program, with_effective};
@@ -47,12 +47,7 @@ impl<'a> Service<'a> {
         // As the path is written, also if `tivisor` is a link.
         let file = PathBuf::from(&arguments.program[0]).with_file_name("tivisor-variables");
         // A VMM that could replace it could become the other user at the next start.
-        let node = Node::find(&file);
-        let checked = node.and_then(|node| {
-            node.check_program()
-                .map_err(|e| format!("{:?} {e}", node.path()))
-        });
-        checked.map_err(|e| {
+        check_program(&file).map_err(|e| {
             format!(
                 "cannot use {file:?}, which has to be next to the program of the VMM: {e}. See \"UEFI \
                  variables\" in docs/launcher.md"

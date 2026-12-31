@@ -5,20 +5,36 @@
 - It is not in the archive of a release, and the examples for systemd do not use it. Build it from the source: `cargo build --release`.
 - If `tivisor-variables` ends while the VM runs, the VM ends too. It cannot be started again for the same VM.
 
-**Build it as an ordinary user, but do not run it as root from `target/`.** Whoever can write there could replace it. Install a copy that only root can change, and use that:
+For most VMs, [the services for systemd](systemd.md) are easier, and need no program that runs as root.
+
+## Install the programs
+
+**Build them as an ordinary user, but do not use them from `target/`.** Whoever can write there could replace them. Install copies that only root can change, and use those:
 
 ```sh
 sudo install -o root -g root -m 0755 target/release/tivisor target/release/tivisor-launch \
     target/release/tivisor-variables /usr/local/bin/
 ```
 
-For most VMs, [the services for systemd](systemd.md) are easier, and need no program that runs as root.
+`tivisor-launch` refuses the program after `--` if another user could replace it, because that program gets the disks and the network of the VM. The same is true for `tivisor-variables`. The message says which part of the path is the problem:
+
+- Every directory of the path belongs to root, and only root can write to it. A directory such as `/tmp`, where everybody can create files, can be on the way, but the program cannot be directly in it.
+- The program is a regular file that belongs to root, and only root can write to it. A group that may write counts too.
+- The program itself can be a link. Then all of this is also true for the place to which it leads. A link to a directory is refused, such as `/bin` on many systems. Write the path without it, for example `/usr/bin/…`. If `/usr/local` is a link on your host, the same is true for the paths in the examples here.
+
+**If a program is refused because of its owner or its permissions, install it again with the command above,** and do not correct the old file. `install` creates a new file. Whoever has opened the old one for writing before could still change it.
+
+If a group can write to `/usr/local/bin` on your host, use another directory. A program in a home directory is refused too, if root starts it. [Without root](#without-root), files and directories can also belong to you. A program that you have built may be refused then too: where the umask is 0002, as on Ubuntu, your group can write to `target/` and to the programs in it. The copies from the command above work in this case as well.
+
+Distributions that put programs into other places, such as NixOS, have not been tested.
+
+**`tivisor-launch` cannot check itself,** so whoever starts it as root has to use a path that only root can change. It also does not check the libraries that `tivisor` loads, or, if you write a script instead of `tivisor`, the interpreter of the script and what the script starts.
 
 ## What it does
 
 It starts as root, prepares what follows, and then becomes `tivisor`. While the VM runs, no process of TiVisor is root.
 
-1. It checks that the memory, the number of tasks and the CPU time of the VM are limited, and that no process of the user of the VMM is left, nor of the user of `tivisor-variables`.
+1. It checks that the memory, the number of tasks and the CPU time of the VM are limited, that nobody else can replace the programs, and that no process of the user of the VMM is left, nor of the user of `tivisor-variables`.
 2. It creates the socket for the API.
 3. If the VM keeps its [UEFI variables](#uefi-variables), it starts `tivisor-variables` as another user.
 4. It opens the taps and the block devices, and before them the files of a saved VM.
@@ -160,7 +176,7 @@ Then start the VM as above, with these arguments in addition. The memory is 64 M
 
 - **Do not write `--variables-with` yourself.** `tivisor-launch` adds it.
 - **For `tivisor restore`, add `--for-restore` before `--`,** and only for that. [Saving and restoring](uefi-variables.md#save-and-restore-such-a-vm) explains what it allows. `--new-store` in addition means that the store is a new, empty directory.
-- **`tivisor-launch` starts the `tivisor-variables` that is next to `tivisor`,** in the directory of the path after `--`. If that path is a link, the directory of the link counts, and not the one to which it leads. Only root may be able to change the program and the directories of its path. Install both programs from the same version.
+- **`tivisor-launch` starts the `tivisor-variables` that is next to `tivisor`,** in the directory of the path after `--`. If that path is a link, the directory of the link counts, and not the one to which it leads. [The same conditions](#install-the-programs) as for `tivisor` are true for it. Install both programs from the same version.
 - The store belongs to the user of `tivisor-variables`, and has the permissions `0700`. If they are wrong, [these steps](uefi-variables.md#if-the-owner-or-the-permissions-of-the-store-are-wrong) correct them. The directories of its path belong to root or that user, and only their owner may write to them. **Do not put the store into a directory that belongs to the user of the VMM.** Links are refused.
 - All three users are different, and each VM has its own ones. The operator also needs a primary group of its own.
 - `tivisor-variables` gets no other group, no network, no variables of the environment, and at most 64 MiB of address space.
@@ -227,7 +243,9 @@ Both arguments exist for `memory`, `tasks` and `cpu`, one at a time.
 
 ## Without root
 
-`tivisor-launch --same-user --share-network -- /usr/local/bin/tivisor run …` also works for an ordinary user, for example in a container. **It separates nothing:** the VMM has the same user and the same network as you. It only checks the limits, passes the devices and removes the environment. `--variables STORE` works without `--variables-user` then, and `tivisor-variables` has your user too: whoever takes over the VMM can change the store.
+`tivisor-launch --same-user --share-network -- /usr/local/bin/tivisor run …` also works for an ordinary user, for example in a container. **It separates nothing:** the VMM has the same user and the same network as you. It only checks the limits and [the place of the programs](#install-the-programs), passes the devices and removes the environment. `--variables STORE` works without `--variables-user` then, and `tivisor-variables` has your user too: whoever takes over the VMM can change the store.
+
+It cannot be used in a user namespace that has no number for root of the host, for example a container without root that knows only your own user. There, the directory `/` seems to belong to the user 65534, so [every program is refused](#install-the-programs), also one that was installed correctly.
 
 ## If the session keyring stays
 
