@@ -17,6 +17,15 @@ fn serve(connection: Connection, start: Start) -> Result<Command, String> {
     })
 }
 
+fn keep(start: Start) -> Result<Command, String> {
+    Ok(Command::Keep {
+        store: "STORE".into(),
+        connection: 3,
+        control: 4,
+        start,
+    })
+}
+
 #[test]
 fn correct_arguments_are_understood() {
     let user = 1000;
@@ -49,6 +58,13 @@ fn correct_arguments_are_understood() {
             "serve STORE --listen-fd 4 --peer-user 1000",
             serve(Connection::Listening { socket: 4, user }, usual),
         ),
+        ("keep STORE --fd 3 --control-fd 4", keep(usual)),
+        ("keep --control-fd 4 STORE --fd 3 --for-restore", keep(old)),
+        (
+            "keep STORE --fd 3 --control-fd 4 --for-restore --new-store",
+            keep(new),
+        ),
+        ("keep --help", Ok(Command::Help)),
         (
             "create STORE --template none",
             Ok(Command::Create {
@@ -66,6 +82,7 @@ fn correct_arguments_are_understood() {
     // Every option is explained.
     for option in [
         "--fd",
+        "--control-fd",
         "--socket",
         "--listen-fd",
         "--peer-user",
@@ -124,6 +141,25 @@ fn wrong_arguments_are_refused() {
             "serve STORE --listen-fd 3 --peer-user 1 --for-restore",
             "cannot be used with --listen-fd",
         ),
+        ("keep STORE --fd 3", "--control-fd is missing"),
+        ("keep STORE --control-fd 3", "--fd is missing"),
+        ("keep STORE --fd 3 --control-fd 3", "different descriptors"),
+        ("keep STORE --fd 3 --control-fd 2", "from 3"),
+        ("keep --fd 3 --control-fd 4", "directory"),
+        (
+            "keep STORE --fd 3 --control-fd 4 --new-store",
+            "needs --for-restore",
+        ),
+        // It never waits for somebody to connect, so nobody else can.
+        (
+            "keep STORE --fd 3 --control-fd 4 --socket PATH",
+            "cannot be used",
+        ),
+        (
+            "keep STORE --fd 3 --control-fd 4 --peer-user 1",
+            "cannot be used",
+        ),
+        ("serve STORE --fd 3 --control-fd 4", "cannot be used"),
         ("create STORE", "--template is missing"),
         ("create STORE --template microsoft", "no template"),
         ("create STORE --template none --fd 3", "cannot be used"),

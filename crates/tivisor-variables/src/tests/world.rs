@@ -202,3 +202,103 @@ fn the_store_and_the_model_do_the_same_long() {
     let check = variable_world::there_is_always_a_way_to_go_on_with_the_right_variables::<Both>;
     assert!(check(5, &directory.0) > 100_000);
 }
+
+/// The store after a hostile VMM has used it, and all generations that this VMM has ever seen.
+#[derive(Debug, Clone)]
+struct Attacked {
+    files: Both,
+    seen: Vec<Generation>,
+    /// What the guest has stored last. Its keys would be there too.
+    content: u8,
+    last_name: u8,
+}
+
+impl Attacked {
+    /// Whatever can happen to one process: a VMM that somebody has taken over tells it any record, and
+    /// asks for the next one at any time (05-isolation/03-launcher.md, 6.3).
+    fn next(&self) -> Vec<Self> {
+        let mut all = Vec::new();
+        // One that the store could reach later, too.
+        let last = self.seen.iter().max_by_key(|seen| seen.number).unwrap();
+        let GenerationNumber { owner, sequence } = last.number;
+        let future = variable_world::generation(last.store, owner, sequence + 3, 0xee);
+        let told = self.seen.iter().chain([&future]).map(Some).chain([None]);
+        for (recorded, owner) in told.flat_map(|told| [(told, 1), (told, 2)]) {
+            let host = ownership::HostId::new(b"here").unwrap();
+            let mut record = Contents::of_new_vm(host, [1; 16], recorded.cloned());
+            record.owner.number = owner;
+            if recorded.is_some_and(|recorded| recorded.number.owner > owner) {
+                // No record is like that, so the model does not know it.
+                let opened = Locked::of(self.files.memory()).open(of_record(&record));
+                assert!(matches!(opened, Err(OpenError::OwnerTooSmall(_))));
+                continue;
+            }
+            let Ok((Some(candidate), _)) = self.files.open(&record) else {
+                continue;
+            };
+            assert_eq!(candidate.hash[1], self.content, "{recorded:?} {self:?}");
+            for creates in [false, true] {
+                // `serve` copies the content of the candidate.
+                let content = creates.then_some(self.content);
+                if !creates && (recorded != Some(&candidate) || candidate.number.owner != owner) {
+                    continue;
+                }
+                let mut prepared = self.clone();
+                let Some(used) = prepared.files.prepare(&record, content) else {
+                    continue;
+                };
+                prepared.see(&used);
+                let mut active = prepared.clone();
+                active.files.activate(&used);
+                let mut changed = active.clone();
+                changed.last_name += 1;
+                changed.content = changed.last_name;
+                let new = changed.files.change(&used, changed.content);
+                changed.see(&new);
+                all.extend([prepared, active, changed]);
+            }
+        }
+        all
+    }
+
+    fn see(&mut self, new: &Generation) {
+        if !self.seen.contains(new) {
+            self.seen.push(new.clone());
+        }
+    }
+}
+
+/// With each new process, a hostile VMM can tell another record. It never gets variables from before the
+/// last change, for example keys that were removed since then.
+fn no_record_brings_older_variables_back(steps: usize) -> usize {
+    let mut files = Both::new(STORE);
+    let host = ownership::HostId::new(b"here").unwrap();
+    let empty = Contents::of_new_vm(host, [1; 16], None);
+    let first = files.prepare(&empty, Some(1)).unwrap();
+    let mut worlds = vec![Attacked {
+        files,
+        seen: vec![first],
+        content: 1,
+        last_name: 1,
+    }];
+    let mut count = 0;
+    for _ in 0..steps {
+        count += worlds.len();
+        worlds = worlds.iter().flat_map(Attacked::next).collect();
+        let mut known = std::collections::HashSet::new();
+        worlds.retain(|world| known.insert(format!("{world:?}")));
+    }
+    println!("{count} stores");
+    count
+}
+
+#[test]
+fn a_hostile_vmm_never_gets_older_variables() {
+    assert!(no_record_brings_older_variables_back(4) > 100);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn a_hostile_vmm_never_gets_older_variables_long() {
+    assert!(no_record_brings_older_variables_back(6) > 25_000);
+}

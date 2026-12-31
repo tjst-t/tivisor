@@ -9,6 +9,7 @@
 //! - `guest`: its requests and answers as bytes
 //! - `state`: what the saved data of a VM have
 //! - `serve`: one VMM, from its first request to its last
+//! - `keep`: a parent that starts `serve` again after a failure
 //! - `process`, `program`, `arguments`: the start, the connection and the restrictions
 //!
 //! This is only for TiVisor. It is not an interface for other programs and can change at any time.
@@ -24,6 +25,7 @@ mod arguments;
 pub mod content;
 mod directory;
 mod guest;
+mod keep;
 mod log;
 mod names;
 mod policy;

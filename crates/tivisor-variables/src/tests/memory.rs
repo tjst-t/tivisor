@@ -61,6 +61,7 @@ pub(crate) struct Memory {
     kept: Cell<Option<&'static str>>,
     /// All operations that were tried.
     log: RefCell<Vec<Operation>>,
+    is_released: Cell<bool>,
 }
 
 impl Clone for Memory {
@@ -95,6 +96,11 @@ impl Memory {
     pub(crate) fn set_plan(&self, plan: Plan) {
         self.plan.set(Some(plan));
         self.log.borrow_mut().clear();
+    }
+
+    /// Whether another process can use the store.
+    pub(crate) fn is_released(&self) -> bool {
+        self.is_released.get()
     }
 
     /// Files with this end stay.
@@ -289,11 +295,18 @@ impl Files for Memory {
         }
         Ok(())
     }
+    fn release(&self) {
+        self.is_released.set(true);
+    }
 }
 
 /// So that a test can look at the files that a store uses.
 impl<F: Files> Files for Rc<F> {
     type File = F::File;
+
+    fn release(&self) {
+        F::release(self);
+    }
 
     fn names(&self, max: usize) -> io::Result<Vec<Vec<u8>>> {
         F::names(self, max)

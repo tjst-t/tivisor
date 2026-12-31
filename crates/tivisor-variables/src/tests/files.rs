@@ -1,6 +1,7 @@
 //! Real files: who has access, strange files, the lock, and the system calls.
 
 use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor_common::seccomp::Allowed;
+use tivisor_common::variables::restart::RestartServer;
 
 use super::vm::{Host, Record, Truth, Use, run};
 use super::*;
@@ -38,6 +40,10 @@ impl TestDirectory {
     pub(crate) fn locked(&self) -> Locked {
         let deadline = Instant::now() + Duration::from_secs(60);
         Locked::lock(self.directory(), deadline).unwrap()
+    }
+
+    fn lock_now(&self) -> Result<Locked, LockError> {
+        Locked::lock(self.directory(), Instant::now())
     }
 
     fn add(&self, name: &str, value: u32) -> Generation {
@@ -541,6 +547,50 @@ fn the_calls_of_the_process_are_known() {
     );
 }
 
+/// `keep` may do more than `serve`, because each child starts with its list. What is here must never get into
+/// that of `serve`.
+#[test]
+fn the_calls_of_the_parent_are_known() {
+    let test = TestDirectory::new();
+    let directory = test.directory();
+    let (one, other) = super::variable_peer::pair();
+    let children = OwnedFd::from(fs::File::open("/dev/null").unwrap());
+    let control = RestartServer::new(one).unwrap();
+    let list = crate::keep::allowed_to_keep(&directory, &control, &children);
+    let of_a_child = crate::process::allowed_to_serve(&directory);
+    // Otherwise a child could not do what it may do.
+    assert!(list.missing(&of_a_child).is_empty());
+    let mut added = of_a_child.missing(&list);
+    added.sort();
+    let (control, children) = (control.descriptor().unwrap(), children.as_raw_fd());
+    let mut expected = vec![
+        format!("{} [LongIs(1, 2)]", libc::SYS_poll),
+        format!("{} [Is(0, {children:x})]", libc::SYS_read),
+        // Without waiting and without a signal, and only to the VMM.
+        format!("{} [Is(0, {control:x}), Is(2, 4040)]", libc::SYS_sendmsg),
+        // CLONE_VM, CLONE_THREAD and all namespaces are among these.
+        format!("{} [LongWithout(0, 7e83ef00)]", libc::SYS_clone),
+        format!("{} [Is(0, 1)]", libc::SYS_waitid),
+        format!("{} [Is(1, 9)]", libc::SYS_kill),
+        format!("{} [Is(2, 6)]", libc::SYS_tgkill),
+        format!("{} [Is(0, 1)]", libc::SYS_socketpair),
+        // From here on, only for the children.
+        format!("{} []", libc::SYS_close_range),
+        format!("{} []", libc::SYS_getsockopt),
+        format!("{} []", libc::SYS_setsockopt),
+        format!("{} []", libc::SYS_getpeername),
+        format!("{} []", libc::SYS_capset),
+        format!("{} []", libc::SYS_landlock_create_ruleset),
+        format!("{} []", libc::SYS_landlock_add_rule),
+        format!("{} []", libc::SYS_landlock_restrict_self),
+        format!("{} []", libc::SYS_seccomp),
+        format!("{} [Is(0, 26)]", libc::SYS_prctl),
+    ];
+    expected.sort();
+    assert_eq!(added, expected);
+    drop(other);
+}
+
 /// The deadlines of the VMM depend on this (06-variable-service.md, 4.1). Whoever receives a descriptor
 /// also has to close it, and with some descriptors that takes longer than any deadline.
 #[test]
@@ -627,6 +677,68 @@ fn failures_to_write_to_the_disk_are_errors() {
     let pipe = fs::File::from(std::os::fd::OwnedFd::from(writer));
     assert!(directory.sync(&pipe).is_err());
     assert!(directory.write(&pipe, b"x").is_err());
+}
+
+/// A copy of the directory is what a child of `keep` has, or somebody else by mistake.
+#[test]
+fn only_a_finished_store_is_released_if_others_share_it() {
+    #[derive(Debug, Clone, Copy)]
+    enum Until {
+        Locked,
+        Opened,
+        Prepared,
+        Active,
+    }
+    for until in [Until::Locked, Until::Opened, Until::Prepared, Until::Active] {
+        for finishes in [false, true] {
+            for is_shared in [false, true] {
+                let test = TestDirectory::new();
+                let recorded = Recorded {
+                    owner: 1,
+                    generation: Some(test.add(ONE, 1)),
+                };
+                let mut directory = test.directory();
+                if is_shared {
+                    directory.share_lock();
+                }
+                // SAFETY: the call has no memory operand, and the descriptor is new.
+                let copy = unsafe { OwnedFd::from_raw_fd(libc::dup(directory.descriptor())) };
+                let locked = Locked::lock(directory, Instant::now()).unwrap();
+                let is_locked = || test.lock_now().is_err();
+                assert!(is_locked());
+                match until {
+                    Until::Locked => drop(locked),
+                    Until::Opened => {
+                        let opened = locked.open(recorded).unwrap();
+                        match finishes {
+                            true => drop(opened.finish()),
+                            false => drop(opened),
+                        }
+                    }
+                    Until::Prepared => {
+                        let prepared = locked.open(recorded).unwrap().prepare(None).unwrap();
+                        match finishes {
+                            true => drop(prepared.finish()),
+                            false => drop(prepared),
+                        }
+                    }
+                    Until::Active => {
+                        let prepared = locked.open(recorded).unwrap().prepare(None).unwrap();
+                        let active = prepared.activate().unwrap();
+                        match finishes {
+                            true => drop(active.finish().unwrap()),
+                            false => drop(active),
+                        }
+                    }
+                }
+                let is_released = !is_shared || finishes && !matches!(until, Until::Locked);
+                let what = format!("{until:?}, {finishes}, {is_shared}");
+                assert_eq!(is_locked(), !is_released, "{what}");
+                drop(copy);
+                drop(test.locked());
+            }
+        }
+    }
 }
 
 /// The same VM as in the memory, once.

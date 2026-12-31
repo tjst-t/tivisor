@@ -146,6 +146,7 @@ An ordinary user has no capabilities, so only root can show that `tivisor-variab
 
 ```sh
 TEST_AS_ROOT=1 TEST_NAME=the_process_has_restrictions scripts/test-on-kernel.sh 6.12
+TEST_AS_ROOT=1 TEST_NAME=keep::both_processes_have_restrictions scripts/test-on-kernel.sh 6.12
 ```
 
 <a id="tivisor-launch"></a>`tivisor-launch` starts as root, and its tests create taps, block devices and control groups. They run only in that VM, one at a time. They need both images of the firmware, `scripts/build-firmware.sh` and `scripts/build-firmware.sh variables`. Run all of them after a change of `tivisor-launch`, because `cargo test` cannot replace them. For example, only `root::variables::only_its_own_user_can_change_the_process_and_the_store` notices if a program or a directory of another user is accepted:

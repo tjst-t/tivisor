@@ -13,6 +13,7 @@ Usage:
   tivisor-variables serve STORE --fd N [--for-restore [--new-store]]
   tivisor-variables serve STORE --socket PATH --peer-user UID [--for-restore [--new-store]]
   tivisor-variables serve STORE --listen-fd N --peer-user UID
+  tivisor-variables keep STORE --fd N --control-fd M [--for-restore [--new-store]]
 
 STORE is a directory that only the user of this process can access. It is never created here. Use a
 user of its own for each VM, and another one for the VMM. Otherwise a VMM that the guest has taken
@@ -40,6 +41,15 @@ serve        Answers one VMM, and ends with it. Signals to stop count only until
                       starts.
   --new-store         STORE is empty, and gets the saved variables.
 
+keep         Runs serve in a child process, and starts it again when the VMM asks for that after a
+             failure. It is made for tivisor-launch, and nothing uses it yet. It ignores the usual
+             signals to stop, and ends when the VMM ends or has finished.
+  --fd N              As for serve.
+  --control-fd M      This descriptor is a second socket that is connected to the VMM, for its
+                      requests to start serve again. While the VMM runs, it must not close it.
+  --for-restore, --new-store
+                      As for serve, but only for the first one.
+
 Exit codes of serve:
   0  The VMM has finished.
   1  It ended before the VM could run. Prepared variables may have changed or been removed, but not
@@ -47,6 +57,9 @@ Exit codes of serve:
   2  The arguments are wrong.
   3  The VM may have run, and the VMM has not finished. The last change of the variables may be
      stored or not.
+
+Those of keep are the same. After 0 and 1, no process that it has started is left. After 3, a
+message says if there could be one.
 ";
 
 /// Where the VMM is.
@@ -76,6 +89,12 @@ pub(crate) enum Command {
         connection: Connection,
         start: Start,
     },
+    Keep {
+        store: PathBuf,
+        connection: RawFd,
+        control: RawFd,
+        start: Start,
+    },
 }
 
 /// Reads the arguments without the name of the program. Every option can be there once.
@@ -83,7 +102,9 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
     let mut arguments = arguments.into_iter();
     let command = arguments.next().ok_or("a command is missing")?;
     let rest: Vec<_> = arguments.collect();
-    let is_command = command == "create" || command == "serve";
+    let is_command = ["create", "serve", "keep"]
+        .iter()
+        .any(|name| command == *name);
     // Later, it can be the value of an option.
     if is_command
         && rest
@@ -98,6 +119,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
         Some("version" | "--version") => Ok(Command::Version),
         Some("create") => create(rest?),
         Some("serve") => serve(rest?),
+        Some("keep") => keep(rest?),
         _ => Err(format!("there is no command {command:?}")),
     }
 }
@@ -111,9 +133,10 @@ struct Options {
 
 impl Options {
     fn new(mut arguments: impl Iterator<Item = OsString>) -> Result<Self, String> {
-        const WITH_VALUE: [&str; 5] = [
+        const WITH_VALUE: [&str; 6] = [
             "--template",
             "--fd",
+            "--control-fd",
             "--socket",
             "--listen-fd",
             "--peer-user",
@@ -198,21 +221,44 @@ fn serve(mut options: Options) -> Result<Command, String> {
             }
         }
     };
-    let is_new = options.take("--new-store").is_some();
-    let start = match options.take("--for-restore") {
-        // systemd would start another process for the next connection, with which a VMM that somebody
-        // has taken over could replace the keys (8.5).
-        Some(_) if name == "--listen-fd" => {
-            return Err("--for-restore cannot be used with --listen-fd".into());
-        }
-        Some(_) => Start::Restore { is_new },
-        None if is_new => return Err("--new-store needs --for-restore".into()),
-        None => Start::Usual,
-    };
+    let start = start(&mut options)?;
+    // systemd would start another process for the next connection, with which a VMM that somebody has
+    // taken over could replace the keys (8.5).
+    if name == "--listen-fd" && start != Start::Usual {
+        return Err("--for-restore cannot be used with --listen-fd".into());
+    }
     let store = options.finish("serve")?;
     Ok(Command::Serve {
         store,
         connection,
+        start,
+    })
+}
+
+fn start(options: &mut Options) -> Result<Start, String> {
+    let is_new = options.take("--new-store").is_some();
+    match options.take("--for-restore") {
+        Some(_) => Ok(Start::Restore { is_new }),
+        None if is_new => Err("--new-store needs --for-restore".into()),
+        None => Ok(Start::Usual),
+    }
+}
+
+fn keep(mut options: Options) -> Result<Command, String> {
+    let mut number = |name: &str| {
+        let value = options.value(name);
+        descriptor(name, &value.ok_or(format!("{name} is missing"))?)
+    };
+    let (connection, control) = (number("--fd")?, number("--control-fd")?);
+    if connection == control {
+        return Err("--fd and --control-fd need different descriptors".into());
+    }
+    let start = start(&mut options)?;
+    let store = options.finish("keep")?;
+    Ok(Command::Keep {
+        store,
+        connection,
+        control,
         start,
     })
 }

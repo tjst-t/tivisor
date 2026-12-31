@@ -72,7 +72,7 @@ impl Setup {
                 memory.set_plan(self.plan);
                 opened.map_err(|e| e.to_string().into())
             };
-            let end = serve_with(&mut server, open, &mut Log::default());
+            let end = serve_with(&mut server, open, Rate::default(), &mut Log::default());
             memory.set_plan(Plan::Works);
             (end, memory.contents())
         });
@@ -688,7 +688,7 @@ fn nothing_that_comes_too_late_or_too_early_is_accepted() {
                     let locked = Locked::of(Rc::new(Memory::of(files)));
                     locked.open(recorded).map_err(|e| e.to_string().into())
                 };
-                serve_with(&mut server, open, &mut Log::default())
+                serve_with(&mut server, open, Rate::default(), &mut Log::default())
             });
             let raw = Raw::new(own);
             let hello = [
@@ -740,7 +740,7 @@ fn a_hostile_vmm_only_ends_the_connection() {
                 let locked = Locked::of(Rc::new(Memory::of(files)));
                 locked.open(recorded).map_err(|e| e.to_string().into())
             };
-            serve_with(&mut server, open, &mut Log::default())
+            serve_with(&mut server, open, Rate::default(), &mut Log::default())
         });
         let correct = random.below(5);
         let raw = Raw::new(own.try_clone().unwrap());

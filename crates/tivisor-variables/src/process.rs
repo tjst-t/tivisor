@@ -18,6 +18,7 @@ use tivisor_common::variables::{self, Server};
 use crate::arguments::{Connection, Start};
 use crate::content::{About, Content, Limits, Settings};
 use crate::log::{Log, Repeated};
+use crate::rate::Rate;
 use crate::serve::{End, LOCK_TIMEOUT, Store, serve};
 use crate::store::{Directory, Locked, NewGeneration, Recorded};
 use tivisor_common::generation::{Generation, Reason};
@@ -29,7 +30,7 @@ const PAUSE: Duration = Duration::from_millis(10);
 /// The signals that ask a process to end.
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
-fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+pub(crate) fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     match result {
         -1 => Err(io::Error::last_os_error()),
         result => Ok(result),
@@ -37,7 +38,7 @@ fn check(result: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 /// Takes the descriptor from whoever has started this process.
-fn take(number: RawFd) -> Result<OwnedFd, String> {
+pub(crate) fn take(number: RawFd) -> Result<OwnedFd, String> {
     // SAFETY: the call has no memory operand.
     check(unsafe { libc::fcntl(number, libc::F_GETFD) })
         .map_err(|e| format!("the descriptor {number} cannot be used: {e}"))?;
@@ -46,7 +47,7 @@ fn take(number: RawFd) -> Result<OwnedFd, String> {
 }
 
 /// Before anything else, for all commands.
-fn prepare(kept: &[OwnedFd]) -> Result<(), String> {
+pub(crate) fn prepare(kept: &[OwnedFd]) -> Result<(), String> {
     close_other_descriptors(kept).map_err(|e| format!("cannot close other files: {e}"))?;
     protect_memory().map_err(|e| e.to_string())
 }
@@ -167,9 +168,50 @@ pub(crate) fn create(path: &Path) -> Result<Generation, String> {
 /// Answers one VMM.
 pub(crate) fn run(path: &Path, connection: Connection, start: Start, log: &mut Log) -> End {
     match connect(path, connection, start, log) {
-        Ok((mut server, store)) => serve(&mut server, store, log),
+        Ok((mut server, store)) => serve(&mut server, store, Rate::default(), log),
         Err(text) => End::NotActivated(text),
     }
+}
+
+/// Only before the process restricts itself.
+pub(crate) fn open_directory(path: &Path, start: Start) -> Result<Directory, String> {
+    let directory = match start {
+        Start::Restore { is_new: true } => Directory::open_new(path),
+        Start::Usual | Start::Restore { is_new: false } => Directory::open(path),
+    };
+    directory.map_err(|e| e.to_string())
+}
+
+fn store_for(directory: Directory, start: Start) -> Result<Store, String> {
+    match start {
+        Start::Usual => Ok(Store::Directory(directory)),
+        // No VM can use the store while this waits for the VMM.
+        Start::Restore { is_new } => {
+            let deadline = Instant::now() + LOCK_TIMEOUT;
+            let locked = Locked::lock(directory, deadline).map_err(|e| e.to_string())?;
+            Ok(Store::Locked { locked, is_new })
+        }
+    }
+}
+
+/// The rest of the start for a child of `keep`, which has everything open already. The list of its parent
+/// has to allow all of this.
+pub(crate) fn begin(
+    directory: Directory,
+    socket: OwnedFd,
+    start: Start,
+) -> Result<(Server, Store), String> {
+    let calls = allowed_to_serve(&directory);
+    let restrictions = Restrictions::new(&directory, calls)?;
+    let store = store_for(directory, start)?;
+    let server = server(socket, start)?;
+    restrictions.apply()?;
+    Ok((server, store))
+}
+
+fn server(socket: OwnedFd, start: Start) -> Result<Server, String> {
+    Server::new(socket, start != Start::Usual)
+        .map_err(|e| format!("cannot use the connection to the VMM: {e}"))
 }
 
 fn connect(
@@ -188,23 +230,10 @@ fn connect(
     // They stay blocked, so after this only `wait_for_vmm` looks at them.
     let signals = Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
 
-    let is_new = start == Start::Restore { is_new: true };
-    let directory = match is_new {
-        true => Directory::open_new(path),
-        false => Directory::open(path),
-    };
-    let directory = directory.map_err(|e| e.to_string())?;
+    let directory = open_directory(path, start)?;
     let calls = allowed_to_serve(&directory);
     let restrictions = Restrictions::new(&directory, calls)?;
-    let store = match start {
-        Start::Usual => Store::Directory(directory),
-        // No VM can use the store while this waits for the VMM.
-        Start::Restore { is_new } => {
-            let deadline = Instant::now() + LOCK_TIMEOUT;
-            let locked = Locked::lock(directory, deadline).map_err(|e| e.to_string())?;
-            Store::Locked { locked, is_new }
-        }
-    };
+    let store = store_for(directory, start)?;
 
     let deadline = (start != Start::Usual).then(|| Instant::now() + CONNECT_TIMEOUT);
     let mut wait = |listener: &OwnedFd, user| {
@@ -222,18 +251,48 @@ fn connect(
             wait(&listener, user)?
         }
         (_, Some(socket)) => {
-            if let Some(text) = warning_about(user_of(&socket).ok(), own_user()) {
-                log.write(text);
-            }
+            warn_about(&socket, log);
             socket
         }
         (_, None) => return Err("there is no connection".into()),
     };
     drop(signals);
-    let server = Server::new(socket, start != Start::Usual)
-        .map_err(|e| format!("cannot use the connection to the VMM: {e}"))?;
+    let server = server(socket, start)?;
     restrictions.apply()?;
     Ok((server, store))
+}
+
+fn set_of(signals: &[libc::c_int]) -> libc::sigset_t {
+    let mut set = mem::MaybeUninit::uninit();
+    // SAFETY: the first call fills the set, and all numbers are signals.
+    unsafe {
+        libc::sigemptyset(set.as_mut_ptr());
+        for signal in signals {
+            libc::sigaddset(set.as_mut_ptr(), *signal);
+        }
+        set.assume_init()
+    }
+}
+
+/// For this thread, and for all processes that it creates.
+fn block(signals: &[libc::c_int]) {
+    let set = set_of(signals);
+    // SAFETY: the set is valid, and nobody needs the old one.
+    unsafe { libc::sigprocmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut()) };
+}
+
+/// For `keep`: ignores what would end the process, and shows when a child has ended.
+///
+/// Whoever has started this process may ignore the ends of children. Then the kernel would forget them at
+/// once, and nobody could find out whether they have ended.
+pub(crate) fn watch_children() -> io::Result<OwnedFd> {
+    // SAFETY: there is no handler, only the usual behavior.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    block(&SIGNALS);
+    block(&[libc::SIGCHLD]);
+    Signals::of(&[libc::SIGCHLD]).map(|signals| signals.0)
 }
 
 /// Shows signals that would otherwise end the process.
@@ -241,17 +300,13 @@ struct Signals(OwnedFd);
 
 impl Signals {
     fn block() -> io::Result<Self> {
-        let mut set = mem::MaybeUninit::uninit();
-        // SAFETY: the first call fills the set, and all numbers are signals.
-        let set = unsafe {
-            libc::sigemptyset(set.as_mut_ptr());
-            for signal in SIGNALS {
-                libc::sigaddset(set.as_mut_ptr(), signal);
-            }
-            set.assume_init()
-        };
-        // SAFETY: the set is valid, and nobody needs the old one.
-        unsafe { libc::sigprocmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut()) };
+        block(&SIGNALS);
+        Self::of(&SIGNALS)
+    }
+
+    /// Of these signals, which are blocked already.
+    fn of(signals: &[libc::c_int]) -> io::Result<Self> {
+        let set = set_of(signals);
         let flags = libc::SFD_CLOEXEC | libc::SFD_NONBLOCK;
         // SAFETY: the set is valid for the call.
         let file = check(unsafe { libc::signalfd(-1, &raw const set, flags) })?;
@@ -389,6 +444,12 @@ pub(crate) fn warning_about(maker: Option<u32>, own: u32) -> Option<&'static str
         "the connection was made by the user of this process. If the VMM has this user too, whoever \
          takes it over can change the UEFI variables",
     )
+}
+
+pub(crate) fn warn_about(socket: &OwnedFd, log: &mut Log) {
+    if let Some(text) = warning_about(user_of(socket).ok(), own_user()) {
+        log.write(text);
+    }
 }
 
 fn own_user() -> u32 {

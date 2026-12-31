@@ -10,6 +10,7 @@ pub(crate) mod files;
 mod format;
 mod guest;
 mod hostile;
+mod keep;
 mod killed;
 mod memory;
 mod open;

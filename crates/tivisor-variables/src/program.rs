@@ -7,12 +7,24 @@ use std::process::ExitCode;
 use tivisor_common::generation::Generation;
 
 use crate::arguments::{Command, USAGE, parse};
+use crate::keep::keep;
 use crate::log::Log;
 use crate::process;
 use crate::serve::End;
 
 /// The arguments are wrong.
 const WRONG_ARGUMENTS: u8 = 2;
+
+/// The message after a panic, which has written its place already.
+pub(crate) const DEFECT: &str = "this is a defect of TiVisor";
+
+pub(crate) fn exit_code(end: &End) -> u8 {
+    match end {
+        End::Finished => 0,
+        End::NotActivated(_) => 1,
+        End::Lost(_) => 3,
+    }
+}
 
 /// Runs `tivisor-variables` with the arguments of this process, which must have only one thread.
 pub fn main() -> ExitCode {
@@ -52,28 +64,38 @@ pub fn main() -> ExitCode {
             connection,
             start,
         }) => {
-            let run = AssertUnwindSafe(|| process::run(&store, connection, start, &mut log));
-            // After a panic nobody knows how far it has come.
-            let end = catch_unwind(run).unwrap_or(End::Lost("this is a defect of TiVisor".into()));
-            let code = match &end {
-                End::Finished => 0,
-                End::NotActivated(_) => 1,
-                End::Lost(_) => 3,
-            };
-            match end {
-                End::Finished => {}
-                // The most frequent reason is a wrong path, or a file system that is not mounted.
-                End::NotActivated(text) | End::Lost(text) => {
-                    log.write(format_args!("the store {store:?}: {text}"));
-                }
-            }
-            ExitCode::from(code)
+            let run = |log: &mut Log| process::run(&store, connection, start, log);
+            end_of(&store, run, &mut log)
+        }
+        Ok(Command::Keep {
+            store,
+            connection,
+            control,
+            start,
+        }) => {
+            let run = |log: &mut Log| keep(&store, connection, control, start, log);
+            end_of(&store, run, &mut log)
         }
         Err(text) => {
             log.write(format_args!("{text}. See tivisor-variables --help"));
             ExitCode::from(WRONG_ARGUMENTS)
         }
     }
+}
+
+fn end_of(store: &Path, run: impl FnOnce(&mut Log) -> End, log: &mut Log) -> ExitCode {
+    let end = catch_unwind(AssertUnwindSafe(|| run(log)));
+    // After a panic nobody knows how far it has come.
+    let end = end.unwrap_or(End::Lost(DEFECT.into()));
+    match &end {
+        // Without a text, a child has written it.
+        End::NotActivated(text) | End::Lost(text) if !text.is_empty() => {
+            // The most frequent reason is a wrong path, or a file system that is not mounted.
+            log.write(format_args!("the store {store:?}: {text}"));
+        }
+        _ => {}
+    }
+    ExitCode::from(exit_code(&end))
 }
 
 fn create(store: &Path) -> Result<Generation, String> {

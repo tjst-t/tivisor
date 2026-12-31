@@ -141,6 +141,9 @@ pub trait Files {
     fn remove(&self, name: Name) -> io::Result<()>;
     /// Returns when the names in the directory are on the disk.
     fn sync_names(&self) -> io::Result<()>;
+    /// Nobody needs the files any more, and everything that was stored is on the disk. So the next start
+    /// can use them.
+    fn release(&self) {}
 }
 
 /// An open directory. All names are relative to it, so that everything stays together if the path
@@ -150,6 +153,8 @@ pub struct Directory {
     file: File,
     /// The user of this process.
     user: libc::uid_t,
+    /// Another process has the same open directory, and with it the lock.
+    is_shared: bool,
 }
 
 /// What a message says about a wrong owner or wrong permissions. It names no commands: as root, `chmod`
@@ -282,7 +287,11 @@ impl Directory {
             Err(e) => return Err(e.into()),
         };
         check(&file.metadata()?)?;
-        Ok(Self { file, user })
+        Ok(Self {
+            file,
+            user,
+            is_shared: false,
+        })
     }
 
     /// Also allows what a store needs. Everything is relative to the directory that is open. The kernel
@@ -313,6 +322,13 @@ impl Directory {
         files.allow_replace(&self.file)
     }
 
+    /// The lock is not removed any more when this is dropped, only by [`Files::release`], or when all
+    /// processes with this open directory have ended or closed it. For a parent whose children use the
+    /// store one after the other, so that nobody else gets it between two of them.
+    pub(crate) fn share_lock(&mut self) {
+        self.is_shared = true;
+    }
+
     /// The descriptor, for the restrictions of the process.
     pub fn descriptor(&self) -> RawFd {
         self.file.as_raw_fd()
@@ -321,7 +337,9 @@ impl Directory {
     /// Locks the directory itself. An earlier process can still be about to end, so this tries again
     /// until `deadline`. Returns whether nobody else has it.
     ///
-    /// The kernel removes the lock at the end of the process, however it ends.
+    /// The kernel removes the lock at the end of the process, however it ends. If the directory is
+    /// shared, that is the end of the last process that has it. Each of them gets the lock at once if
+    /// another one of them has it, because it belongs to the open directory.
     pub(crate) fn lock(&self, deadline: Instant) -> io::Result<bool> {
         loop {
             // SAFETY: the call has no memory operand.
@@ -351,12 +369,20 @@ impl Directory {
     }
 }
 
-impl Drop for Directory {
-    fn drop(&mut self) {
-        // Closing is not enough if a child has a copy of the descriptor. Without a lock, this does
-        // nothing.
+impl Directory {
+    /// Without a lock, this does nothing.
+    fn unlock(&self) {
         // SAFETY: the call has no memory operand.
         unsafe { libc::flock(self.descriptor(), libc::LOCK_UN) };
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        // Closing is not enough if a child has a copy of the descriptor.
+        if !self.is_shared {
+            self.unlock();
+        }
     }
 }
 
@@ -473,6 +499,10 @@ impl Files for Directory {
 
     fn sync_names(&self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn release(&self) {
+        self.unlock();
     }
 }
 

@@ -8,7 +8,7 @@ use super::Fault;
 use super::packet::MAX_PACKET;
 use crate::seccomp::{Allowed, Argument};
 
-const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+pub(super) const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
 const RECEIVE_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
 /// Since Linux 6.16. The crate `libc` does not have it yet.
 pub(super) const SO_PASSRIGHTS: libc::c_int = 83;
@@ -23,35 +23,7 @@ pub(super) struct Socket {
 impl Socket {
     /// Fails if it is another file, or if it is not connected.
     pub(super) fn new(file: OwnedFd) -> io::Result<Self> {
-        let option = |option| {
-            let mut value: libc::c_int = 0;
-            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: the value and its length are valid for the call.
-            let result = unsafe {
-                libc::getsockopt(
-                    file.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    option,
-                    (&raw mut value).cast(),
-                    &raw mut len,
-                )
-            };
-            crate::check(result.into()).map(|()| value)
-        };
-        let wrong = |text| Err(io::Error::new(io::ErrorKind::InvalidInput, text));
-        if option(libc::SO_DOMAIN)? != libc::AF_UNIX
-            || option(libc::SO_TYPE)? != libc::SOCK_SEQPACKET
-        {
-            return wrong("this is no UNIX socket of the type SOCK_SEQPACKET");
-        }
-        // This also fails for a socket that waits for connections.
-        let mut address = mem::MaybeUninit::<libc::sockaddr_un>::uninit();
-        let mut len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
-        // SAFETY: the kernel writes at most `len` bytes to the address, which nobody reads.
-        let result = unsafe {
-            libc::getpeername(file.as_raw_fd(), address.as_mut_ptr().cast(), &raw mut len)
-        };
-        crate::check(result.into())?;
+        check_connected(&file)?;
         refuse_descriptors(&file)?;
         Ok(Self {
             file,
@@ -61,19 +33,7 @@ impl Socket {
 
     /// Sends a packet. Returns false if there is no room for it now.
     pub(super) fn send(&self, packet: &[u8]) -> Result<bool, Fault> {
-        // SAFETY: the packet is valid for the call, and there is no address.
-        let sent = unsafe {
-            libc::sendto(
-                self.file.as_raw_fd(),
-                packet.as_ptr().cast(),
-                packet.len(),
-                SEND_FLAGS,
-                std::ptr::null(),
-                0,
-            )
-        };
-        // A packet is always sent as a whole.
-        is_ready(sent).map(|sent| sent.is_some())
+        send(&self.file, packet)
     }
 
     /// The next packet, if there is one.
@@ -124,6 +84,54 @@ impl Socket {
     }
 }
 
+/// Fails if it is another file than a UNIX socket of the right type, or if it is not connected.
+pub(super) fn check_connected(file: &OwnedFd) -> io::Result<()> {
+    let option = |option| {
+        let mut value: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the value and its length are valid for the call.
+        let result = unsafe {
+            libc::getsockopt(
+                file.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        crate::check(result.into()).map(|()| value)
+    };
+    let wrong = |text| Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+    if option(libc::SO_DOMAIN)? != libc::AF_UNIX || option(libc::SO_TYPE)? != libc::SOCK_SEQPACKET {
+        return wrong("this is no UNIX socket of the type SOCK_SEQPACKET");
+    }
+    // This also fails for a socket that waits for connections.
+    let mut address = mem::MaybeUninit::<libc::sockaddr_un>::uninit();
+    let mut len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes to the address, which nobody reads.
+    let result =
+        unsafe { libc::getpeername(file.as_raw_fd(), address.as_mut_ptr().cast(), &raw mut len) };
+    crate::check(result.into())?;
+    Ok(())
+}
+
+/// Sends a packet. Returns false if there is no room for it now.
+pub(super) fn send(file: &OwnedFd, packet: &[u8]) -> Result<bool, Fault> {
+    // SAFETY: the packet is valid for the call, and there is no address.
+    let sent = unsafe {
+        libc::sendto(
+            file.as_raw_fd(),
+            packet.as_ptr().cast(),
+            packet.len(),
+            SEND_FLAGS,
+            std::ptr::null(),
+            0,
+        )
+    };
+    // A packet is always sent as a whole.
+    is_ready(sent).map(|sent| sent.is_some())
+}
+
 /// From now on, the other process gets an error if it sends descriptors.
 ///
 /// Otherwise, the kernel closes them in the thread that receives the packet, also without a buffer for
@@ -131,7 +139,7 @@ impl Socket {
 /// longer than any time limit. **Without this option of the kernel, the limits only hold because the
 /// other process cannot send descriptors**: [`add_calls`] does not allow `sendmsg`. They also hold only
 /// for what is sent after this.
-fn refuse_descriptors(file: &OwnedFd) -> io::Result<()> {
+pub(super) fn refuse_descriptors(file: &OwnedFd) -> io::Result<()> {
     let value: libc::c_int = 0;
     // SAFETY: the value is valid for the call.
     let result = unsafe {

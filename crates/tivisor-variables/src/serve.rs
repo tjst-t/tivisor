@@ -68,18 +68,20 @@ impl From<Fault> for Stop {
 }
 
 /// Uses the store for one VM, until the connection ends.
-pub(crate) fn serve(server: &mut Server, store: Store, log: &mut Log) -> End {
-    serve_with(server, |recorded| open(store, recorded), log)
+/// `rate` limits how often the guest can store something.
+pub(crate) fn serve(server: &mut Server, store: Store, rate: Rate, log: &mut Log) -> End {
+    serve_with(server, |recorded| open(store, recorded), rate, log)
 }
 
 /// `open` finds the generations in the store.
 pub(crate) fn serve_with<F: Files>(
     server: &mut Server,
     open: impl FnOnce(Recorded) -> Result<Opened<F>, Why>,
+    rate: Rate,
     log: &mut Log,
 ) -> End {
     let mut has_begun = false;
-    let stop = match run(server, open, log, &mut has_begun) {
+    let stop = match run(server, open, rate, log, &mut has_begun) {
         Ok(never) => match never {},
         Err(stop) => stop,
     };
@@ -98,6 +100,7 @@ fn unexpected() -> Stop {
 fn run<F: Files>(
     server: &mut Server,
     open: impl FnOnce(Recorded) -> Result<Opened<F>, Why>,
+    rate: Rate,
     log: &mut Log,
     has_begun: &mut bool,
 ) -> Result<Infallible, Stop> {
@@ -140,7 +143,7 @@ fn run<F: Files>(
         Request::Finish => return finish(server, opened.finish()),
         _ => return Err(unexpected()),
     };
-    let (prepared, mut running) = match prepare(opened, loaded, creates) {
+    let (prepared, mut running) = match prepare(opened, loaded, creates, rate) {
         Ok(prepared) => prepared,
         Err(why) => return Err(refuse(server, Outcome::Unchanged, why)),
     };
@@ -399,6 +402,7 @@ fn prepare<F: Files>(
     opened: Opened<F>,
     loaded: Option<Loaded>,
     creates: bool,
+    rate: Rate,
 ) -> Result<(Prepared<F>, Running), Why> {
     let candidate = opened.candidate().cloned();
     let is_candidate = |loaded: &Loaded| {
@@ -444,7 +448,7 @@ fn prepare<F: Files>(
     let running = Running {
         about,
         variables,
-        rate: Rate::default(),
+        rate,
         failures: Repeated::default(),
     };
     Ok((prepared, running))

@@ -12,6 +12,7 @@ mod client;
 mod messages;
 mod order;
 mod packet;
+pub mod restart;
 mod server;
 mod socket;
 #[cfg(test)]

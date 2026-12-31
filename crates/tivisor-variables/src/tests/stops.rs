@@ -280,6 +280,7 @@ fn a_change_that_failed_is_not_there_or_nobody_claims_to_know() {
                     Err(CommitError::Unknown(_))
                 ));
                 assert_eq!(active.finish(), Err(Lost));
+                assert!(!files.is_released(), "{step:?}");
                 continue;
             }
             let Err(CommitError::NotChanged(e)) = result else {
@@ -292,7 +293,9 @@ fn a_change_that_failed_is_not_there_or_nobody_claims_to_know() {
             assert_eq!(*active.current(), generation);
             let next = commit(&mut active, 3).unwrap();
             assert_eq!(next.number, number(1, 2));
+            assert!(!files.is_released());
             assert_eq!(active.finish(), Ok(next));
+            assert!(files.is_released());
         }
     }
     // Removing the old file is not a part of the change, but it is tried again.

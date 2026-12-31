@@ -813,6 +813,7 @@ impl<F: Files> Opened<F> {
 
     /// Ends the use of the store without a change, and tells which generation a start would use.
     pub fn finish(self) -> Option<Generation> {
+        self.files.release();
         self.candidate.map(|candidate| candidate.generation)
     }
 }
@@ -956,6 +957,7 @@ impl<F: Files> Prepared<F> {
     /// Ends the use of the store without using the generation. If the record names it, the next start
     /// does.
     pub fn finish(self) -> Generation {
+        self.files.release();
         self.used
     }
 }
@@ -1102,9 +1104,10 @@ impl<F: Files> Active<F> {
     /// Ends the use of the store. Nothing is written after this, so the record can say that the VM was
     /// stopped with this generation.
     pub fn finish(self) -> Result<Generation, Lost> {
-        match self.is_lost {
-            true => Err(Lost),
-            false => Ok(self.current),
+        if self.is_lost {
+            return Err(Lost);
         }
+        self.files.release();
+        Ok(self.current)
     }
 }

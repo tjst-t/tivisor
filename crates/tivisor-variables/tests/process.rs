@@ -16,6 +16,8 @@ use tivisor_common::variables::{
     Saved, Timeouts,
 };
 
+#[path = "process/keep.rs"]
+mod keep;
 #[path = "common/requests.rs"]
 #[allow(dead_code, reason = "the tests in src/ use the rest")]
 mod requests;

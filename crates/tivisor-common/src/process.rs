@@ -1,7 +1,7 @@
 //! What a process gives up for good, besides system calls and files.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use crate::check;
 
@@ -38,7 +38,15 @@ pub fn protect_memory() -> io::Result<()> {
 ///
 /// This must be called before the process opens anything else or starts a thread.
 pub fn close_other_descriptors(kept: &[OwnedFd]) -> io::Result<()> {
-    let mut kept: Vec<_> = kept.iter().map(|file| file.as_raw_fd() as u32).collect();
+    let kept: Vec<_> = kept.iter().map(AsRawFd::as_raw_fd).collect();
+    close_descriptors_except(&kept)
+}
+
+/// As [`close_other_descriptors`], for a child that was created without `exec`. It has copies of all
+/// descriptors of its parent, and of the values that own them. So it must never drop one of those, and
+/// ends with `_exit`.
+pub fn close_descriptors_except(kept: &[RawFd]) -> io::Result<()> {
+    let mut kept: Vec<_> = kept.iter().map(|file| *file as u32).collect();
     kept.sort_unstable();
     let mut first = libc::STDERR_FILENO as u32 + 1;
     for number in kept {
