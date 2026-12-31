@@ -18,6 +18,7 @@ use crate::bars::BarId;
 use crate::clock::{ClockStatus, LONG_STOP};
 use crate::config_space::{Bar, BarKind};
 use crate::control::{Event, ResetReason, WaitCause};
+use crate::device_names::DeviceId;
 use crate::machine::PauseReasons;
 use crate::pci::PciSlot;
 use crate::vm::RamStatus;
@@ -90,7 +91,7 @@ fn after(events: &Events, position: u64) -> Value {
     take_apart(&events.after(position).write().unwrap().message).1
 }
 
-fn names() -> Vec<(PciSlot, String)> {
+fn names() -> Vec<(PciSlot, DeviceId)> {
     vec![
         (1.into(), "rng/rng0".into()),
         (2.into(), "disks/disk0".into()),

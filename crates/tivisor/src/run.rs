@@ -1391,14 +1391,14 @@ fn create(
         Ok(())
     });
     let events = lock(interruption).events.clone();
-    let names = device_names(arguments);
+    let names = lock(interruption).names.clone();
     let mut report = report_events(messages.clone(), failure_timeout);
     let waiting = arguments.paused && arguments.saved().is_none();
     let mut waiting = waiting.then(|| (Arc::clone(interruption), messages.clone()));
     config.on_event = Box::new(move |boot, event| {
         #[cfg(test)]
         defects::on_event(&event);
-        events.add(boot, &event, &names);
+        events.add(boot, &event, &names.all());
         // Not earlier: the commands of the operator are refused until then. A restored VM has
         // `Machine::when_waiting` for this.
         if let Event::Started { .. } = event
@@ -1641,6 +1641,7 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>, inherited: Vec
             let mut shared = lock(&interruption);
             shared.isolation = isolation.status();
             shared.is_restored = is_restored;
+            shared.names = device_names(arguments);
             if let VmSource::New(vm) = &arguments.source {
                 shared.ram = vm.memory;
             }

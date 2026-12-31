@@ -8,6 +8,7 @@ use tivisor_common::random;
 
 use crate::blockers::{Blocker, Code, Remedy};
 use crate::control::ResetReason;
+use crate::device_names::{DeviceId, DeviceNames};
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::{ObjectWriter, ValueWriter};
@@ -49,6 +50,9 @@ pub trait Operator {
 
     /// The events that [`Status::sequence`] counts.
     fn events(&self) -> &Events;
+
+    /// The names of the devices that the VM has now, as in [`Status::names`].
+    fn names(&self) -> DeviceNames;
 
     /// The serial port of the VM, and of those that follow after a reset.
     fn console(&self) -> &Console;
@@ -127,7 +131,7 @@ pub struct Status {
     pub ram: u64,
     /// The names of the devices by their PCI slot, for example `disks/disk0`. Others are not
     /// reported.
-    pub names: Vec<(PciSlot, String)>,
+    pub names: Vec<(PciSlot, DeviceId)>,
     /// What prevents a save or a migration
     /// ([`MachineHandle::blockers`](crate::machine::MachineHandle::blockers)).
     pub blockers: Vec<Blocker>,
@@ -156,7 +160,7 @@ pub(super) struct Summary {
     pub(super) boot: u64,
     sequence: u64,
     /// Not written, because only some replies need these. They are as in [`Status`].
-    pub(super) names: Vec<(PciSlot, String)>,
+    pub(super) names: Vec<(PciSlot, DeviceId)>,
     pub(super) job: Option<u64>,
 }
 
@@ -243,7 +247,7 @@ impl Status {
                     };
                     devices
                         .element()
-                        .object(|device| write_device(name, *slot, health, device));
+                        .object(|to| write_device(&name.id, *slot, health, to));
                 }
             });
             if let Some(health) = vm.and_then(|vm| vm.variables.as_ref()) {
@@ -286,7 +290,7 @@ impl Summary {
 /// Writes the type `[]Blocker` of the definition. `job` is the one that runs.
 pub(super) fn write_blockers(
     blockers: &[Blocker],
-    names: &[(PciSlot, String)],
+    names: &[(PciSlot, DeviceId)],
     job: Option<u64>,
     to: ValueWriter<'_>,
 ) {
@@ -307,7 +311,7 @@ pub(super) fn write_blockers(
                     }
                 });
                 if let Some((_, name)) = names.iter().find(|(s, _)| Some(*s) == slot) {
-                    blocker.member("device").string(name);
+                    blocker.member("device").string(&name.id);
                 }
                 let job = job.filter(|_| code == Code::Busy);
                 if let Some(job) = job {

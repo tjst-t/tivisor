@@ -10,6 +10,7 @@ use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refu
 use crate::api::{Console, Events, Jobs, Operator, Status, Vm};
 use crate::blockers::{Blocker, Code};
 use crate::control::{ResetReason, VcpuThread};
+use crate::device_names::DeviceNames;
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::Object;
@@ -69,6 +70,10 @@ impl Operator for Fake {
 
     fn events(&self) -> &Events {
         &self.events
+    }
+
+    fn names(&self) -> DeviceNames {
+        unreachable!("the tests of the operations have another VM");
     }
 
     fn console(&self) -> &Console {
@@ -225,7 +230,7 @@ fn largest() -> Status {
             .collect(),
         ram: u64::MAX,
         names: (1..32)
-            .map(|slot: u8| (slot.into(), format!("disks/disk{slot}")))
+            .map(|slot: u8| (slot.into(), format!("disks/disk{slot}").into()))
             .collect(),
         isolation: IsolationStatus {
             system_calls: SystemCalls::Restricted,

@@ -16,6 +16,7 @@ use crate::api::records::KEPT;
 use crate::api::request::{Asked, Question, SAVE_TIMEOUT};
 use crate::api::stream::{Closing, Received, Stream};
 use crate::blockers::{Blocker, Code};
+use crate::device_names::DeviceNames;
 use crate::devices::{NotStopped, Unfinished};
 use crate::json::Value;
 use crate::machine::{Activity, LateAnswer, OperationError, PauseReasons, VmState};
@@ -744,6 +745,51 @@ fn a_defect_after_the_vm_was_saved_does_not_hide_the_success() {
     assert_eq!(model.jobs.loss(0), None);
 }
 
+/// Whatever happens to the slot later, the warning is about the disk that was saved.
+#[test]
+fn a_job_keeps_the_names_of_its_devices() {
+    let (model, answering) = running_vm();
+    let slots = [2, 9].map(PciSlot::from);
+    let content = RecordedContent {
+        recorded: 1,
+        chosen: 2,
+    };
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        let slot = slots[0];
+        Ok(Saved {
+            disks_not_flushed: slots.into(),
+            disks_partly_recorded: vec![PartlyRecorded { slot, content }],
+            ..saved()
+        })
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        Err(SaveError::Flush {
+            slot: slots[0],
+            error: "why".into(),
+        })
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "b"), two_files()), None);
+    let first = "job-1 a succeeded 0 67108864 0 disks/disk0 disks/disk0 1 2";
+    let second = "job-2 b failed 0 67108864 DiskNotFlushed after_change disks/disk0";
+    let names = |status: &Status| status.names.clone();
+    let before = names(&model.status());
+    let replaced = vec![(slots[0], "nics/nic7".into())];
+    for now in [before, replaced, Vec::new()] {
+        model.status.lock().unwrap().names = now;
+        assert_eq!(job(&answering, 1), first);
+        assert_eq!(job(&answering, 2), second);
+        let list = read(&ask(&answering, &asked(Question::ListJobs))).1;
+        // Nobody knows the name of this one. It must not be left out.
+        for (path, name) in [("0", "disks/disk0"), ("1", "PCI slot 9")] {
+            let found = at(&list, &format!("jobs.0.disks_not_flushed.{path}"));
+            assert_eq!(found, Some(&text(name)));
+        }
+        let found = at(&list, "jobs.1.error.device");
+        assert_eq!(found, Some(&text("disks/disk0")));
+    }
+}
+
 /// A success does not hide that the disks can lack data.
 #[test]
 fn a_success_tells_which_disks_were_not_flushed() {
@@ -962,13 +1008,15 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
         id: SavedId([7; 16]),
     };
     for number in 1..=MAX_JOBS as u64 {
-        let job = jobs.begin("a", 1, 0, start).unwrap();
+        let job = jobs
+            .begin("a", 1, 0, DeviceNames::default(), start)
+            .unwrap();
         assert_eq!(job.number, number);
         let end = if number == 2 { start + KEPT } else { start };
         jobs.finish(number, ended(), 0, end);
     }
     let last = start + KEPT - Duration::from_nanos(1);
-    assert!(!jobs.has_room(last) && jobs.begin("a", 1, 0, last).is_err());
+    assert!(!jobs.has_room(last) && jobs.begin("a", 1, 0, DeviceNames::default(), last).is_err());
     assert!(jobs.get(1).is_some());
     assert!(jobs.has_room(start + KEPT));
     assert!(jobs.get(1).is_none() && jobs.get(2).is_some());
@@ -978,7 +1026,9 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
         (1..=20).filter(|n| jobs.get(*n).is_some()).collect()
     };
     assert_eq!(numbers(&jobs), [MAX_JOBS as u64]);
-    let job = jobs.begin("a", 1, 0, start + KEPT).unwrap();
+    let job = jobs
+        .begin("a", 1, 0, DeviceNames::default(), start + KEPT)
+        .unwrap();
     assert_eq!(job.number, MAX_JOBS as u64 + 1);
     // However long it runs. Until it has succeeded, the last success is the one before it.
     assert!(jobs.has_room(start + 100 * KEPT));
@@ -1011,9 +1061,10 @@ fn the_list_of_the_largest_jobs_fits() {
         slot: Some(31.into()),
         since: Some(Instant::now()),
     };
-    let names = [(31.into(), "disks/disk31".to_owned())];
+    let names = DeviceNames::default();
+    names.add(31.into(), "disks/disk31");
     for _ in 0..MAX_JOBS {
-        let job = jobs.begin(&"a".repeat(64), u64::MAX, 0, Instant::now());
+        let job = jobs.begin(&"a".repeat(64), u64::MAX, 0, names.clone(), Instant::now());
         let job = job.unwrap();
         job.progress.set(u64::MAX);
         let error = crate::api::jobs::JobError {
@@ -1028,8 +1079,8 @@ fn the_list_of_the_largest_jobs_fits() {
         let ended = crate::api::jobs::Ended::Failed(error);
         jobs.finish(job.number, ended, 0, Instant::now());
     }
-    let list = crate::api::request::answer_jobs(&jobs.all(), &names, &|_| true).unwrap();
-    let one = crate::api::request::answer_job(&jobs.all()[0], &names, &|_| true).unwrap();
+    let list = crate::api::request::answer_jobs(&jobs.all(), &|_| true).unwrap();
+    let one = crate::api::request::answer_job(&jobs.all()[0], &|_| true).unwrap();
     println!("{} and {} bytes", list.len(), one.len());
     assert!(at(&read(&list).1, "jobs.15.error.message").is_some());
     assert_eq!(at(&read(&list).1, "jobs.0.error.blockers.0"), None);
@@ -1041,13 +1092,14 @@ fn the_list_of_the_largest_jobs_fits() {
 fn the_list_of_the_largest_successes_fits() {
     let jobs = crate::api::Jobs::default();
     let slots = || (1..=30).map(PciSlot::from);
-    let names: Vec<_> = slots().map(|n| (n, format!("disks/disk{n}"))).collect();
+    let names = DeviceNames::default();
+    slots().for_each(|n| drop(names.add(n, format!("disks/disk{n}"))));
     let content = RecordedContent {
         recorded: 362,
         chosen: 363,
     };
     for _ in 0..MAX_JOBS {
-        let job = jobs.begin(&"a".repeat(64), u64::MAX, 0, Instant::now());
+        let job = jobs.begin(&"a".repeat(64), u64::MAX, 0, names.clone(), Instant::now());
         let partly = slots().map(|slot| PartlyRecorded { slot, content });
         let ended = crate::api::jobs::Ended::Succeeded {
             disks_not_flushed: slots().collect(),
@@ -1057,7 +1109,7 @@ fn the_list_of_the_largest_successes_fits() {
         };
         jobs.finish(job.unwrap().number, ended, 0, Instant::now());
     }
-    let list = crate::api::request::answer_jobs(&jobs.all(), &names, &|_| true).unwrap();
+    let list = crate::api::request::answer_jobs(&jobs.all(), &|_| true).unwrap();
     let list = read(&list).1;
     let last = at(&list, "jobs.15.disks_partly_recorded.29.chosen");
     assert_eq!(last, Some(&Value::Integer(363)));

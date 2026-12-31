@@ -71,7 +71,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,7 @@ use tivisor_common::open_file;
 use crate::blockers::Blocker;
 use crate::clock::{ClockError, ClockMoment, ClockState};
 use crate::control::WeakControlHandle;
+use crate::device_names::{DeviceId, DeviceNames};
 use crate::devices::{Devices, NotFlushed, NotStopped, StoppedDevices};
 use crate::firmware::{AttachedFirmware, VariablesNotSaved};
 use crate::interrupts::StoppedInterrupts;
@@ -148,6 +149,8 @@ pub struct Progress {
     done: AtomicU64,
     /// `None` in it: the save must not succeed any more.
     decision: OnceLock<Option<Success>>,
+    devices: DeviceNames,
+    names: Mutex<Vec<(PciSlot, DeviceId)>>,
 }
 
 /// What is certain as soon as a save has succeeded, also if the VM ends before the result arrives.
@@ -160,6 +163,31 @@ pub(crate) struct Success {
 }
 
 impl Progress {
+    /// `devices` are the names of the devices of the VM. Without them, the list of
+    /// [`Self::names`] stays empty.
+    pub fn new(devices: DeviceNames) -> Self {
+        let progress = Self {
+            devices,
+            ..Self::default()
+        };
+        progress.read_names();
+        progress
+    }
+
+    /// Looks which devices the VM has now. What was read last counts, so the save has to do it when no
+    /// device can come or go any more.
+    pub(crate) fn read_names(&self) {
+        let names = self.devices.all();
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) = names;
+    }
+
+    /// The names of the devices that the result of the save is about. They stay the same when the VM
+    /// gets others later.
+    pub fn names(&self) -> Vec<(PciSlot, DeviceId)> {
+        let names = self.names.lock();
+        names.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Bytes of the RAM, also those that need no copy because the guest has never used them. This
     /// only grows, and is all of the RAM after a success.
     pub fn done(&self) -> u64 {

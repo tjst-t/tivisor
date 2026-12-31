@@ -23,6 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
+use tivisor::device_names::DeviceNames;
 use tivisor::isolation::IsolationStatus;
 use tivisor::machine::{ChangedSinceSave, End, FailedWrites, MachineHandle, VmState};
 use tivisor::pci::PciSlot;
@@ -151,6 +152,8 @@ pub(super) struct Interruption {
     pub(super) events: Events,
     /// Those of the API. Their lock can be taken with the one of this too.
     pub(super) jobs: Jobs,
+    /// The names of the devices, for both of these.
+    pub(super) names: DeviceNames,
     /// The guest can write to a disk, so it gets time to do that before the end.
     pub(super) asks_guest: bool,
     /// How long it gets (`--shutdown-timeout`).
@@ -189,6 +192,7 @@ impl Default for Interruption {
     fn default() -> Self {
         let events = Events::default();
         Self {
+            names: DeviceNames::default(),
             machine: None,
             is_restored: false,
             given: None,

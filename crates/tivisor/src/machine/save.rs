@@ -74,6 +74,8 @@ impl MachineHandle {
     ) -> Result<Saved, SaveError> {
         let limit = Limit::new(timeout);
         let operation = Operation::begin(&self.0, Action::Save).map_err(|e| self.0.explain(e))?;
+        // Also for a save that fails before it knows more.
+        progress.read_names();
         operation.check_reasons()?;
         files.check()?;
         let is_canceled = || canceled() || operation.is_interrupted();
@@ -229,6 +231,8 @@ impl<'a> Operation<'a> {
         self.check_reasons()?;
         // A device that comes or goes now would not stop, or never answer.
         self.wait_for_changes(limit)?;
+        // The devices can be other ones since the first look, and these are the ones that are saved.
+        progress.read_names();
         let vm = PausedVm::new(source, vcpus, *limit, stopped.clone());
         #[cfg(test)]
         reach(Point::VcpusPaused);

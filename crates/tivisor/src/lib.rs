@@ -59,6 +59,7 @@ pub mod clock;
 pub mod config_space;
 pub mod control;
 mod cpuid;
+pub mod device_names;
 pub mod device_state;
 pub mod devices;
 mod dirty;

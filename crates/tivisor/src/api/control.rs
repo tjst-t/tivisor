@@ -354,9 +354,8 @@ impl Answering {
             Question::GetJob { number } => return self.show(jobs.get(number)),
             Question::CancelJob { number } => return self.show(jobs.cancel(number)),
             Question::ListJobs => {
-                let (_, summary) = self.status();
                 let is_unchanged = |moment| self.operator.is_unchanged_since(moment);
-                let reply = request::answer_jobs(&jobs.all(), &summary.names, &is_unchanged)?;
+                let reply = request::answer_jobs(&jobs.all(), &is_unchanged)?;
                 return Ok(Decision::Done(reply, false));
             }
             _ => {}
@@ -420,13 +419,12 @@ impl Answering {
 
     /// The state of a job.
     fn show(&self, job: Option<Job>) -> Result<Decision, TooLong> {
-        let (_, summary) = self.status();
         let reply = match job {
             Some(job) => {
                 let is_unchanged = |moment| self.operator.is_unchanged_since(moment);
-                request::answer_job(&job, &summary.names, &is_unchanged)?
+                request::answer_job(&job, &is_unchanged)?
             }
-            None => request::write_failure(&Failure::JobNotFound, &summary)?,
+            None => request::write_failure(&Failure::JobNotFound, &self.status().1)?,
         };
         Ok(Decision::Done(reply, false))
     }
@@ -568,7 +566,8 @@ impl Answering {
         }
         let jobs = self.operator.jobs();
         let total = self.operator.status().ram;
-        let job = match jobs.begin(id, total, before.boot, Instant::now()) {
+        let names = self.operator.names();
+        let job = match jobs.begin(id, total, before.boot, names, Instant::now()) {
             Ok(job) => job,
             Err(NoJob::Full) => return refused(Failure::TooManyRequests),
             Err(NoJob::Over) => return refused(Failure::Ending),
@@ -578,7 +577,7 @@ impl Answering {
         self.shared().records.begins_job(id, job.number);
         let reply = jobs.get(job.number);
         // It still runs, so nobody asks for the change of the VM.
-        let reply = reply.and_then(|job| request::answer_job(&job, &before.names, &|_| false).ok());
+        let reply = reply.and_then(|job| request::answer_job(&job, &|_| false).ok());
         Ok(Ok(Begun {
             files,
             timeout,

@@ -13,6 +13,7 @@ use super::status::{one_line, reason_names, reset_reason};
 use crate::bars::BarId;
 use crate::config_space::{Bar, BarKind};
 use crate::control::Event;
+use crate::device_names::DeviceId;
 use crate::json::{TooLong, ValueWriter, write_message};
 use crate::machine::PauseReasons;
 use crate::pci::PciSlot;
@@ -343,7 +344,7 @@ impl Events {
     /// their PCI slot.
     ///
     /// Not every event is for clients. After [`Self::add_end`], none is.
-    pub fn add(&self, boot: u64, event: &Event, names: &[(PciSlot, String)]) {
+    pub fn add(&self, boot: u64, event: &Event, names: &[(PciSlot, DeviceId)]) {
         if let Some(content) = Content::of(event) {
             self.push(boot, content, names, false);
         }
@@ -394,7 +395,7 @@ impl Events {
         self.push(boot, content, &[], true);
     }
 
-    fn push(&self, boot: u64, content: Content, names: &[(PciSlot, String)], is_end: bool) {
+    fn push(&self, boot: u64, content: Content, names: &[(PciSlot, DeviceId)], is_end: bool) {
         let limit = match (content.kind, content.code) {
             ("failed", _) | ("ended", Some("error")) => FAILURE,
             _ => MESSAGE,
@@ -408,7 +409,7 @@ impl Events {
         });
         let device = content.slot.and_then(|slot| {
             let (_, name) = names.iter().find(|(s, _)| *s == slot)?;
-            Some(name.clone())
+            Some(name.id.clone())
         });
         let subscribers = {
             let mut buffer = self.lock();

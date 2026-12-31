@@ -5,38 +5,44 @@ use std::time::Duration;
 
 use tivisor::api::{Console, Events, Jobs, Operator, Status, Vm};
 use tivisor::blockers::IO_LIMIT;
+use tivisor::device_names::DeviceNames;
 use tivisor::machine::{
     ChangedSinceSave, MachineHandle, OperationError, PauseReasons, PowerButtonError, VmState,
 };
-use tivisor::pci::PciSlot;
 use tivisor::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 
 use super::end::{Interruption, lock};
 use super::{Arguments, RNG_SLOT, without_advice};
 use crate::output::Output;
 
-/// The names of the devices by their PCI slot.
-pub(super) fn device_names(arguments: &Arguments) -> Vec<(PciSlot, String)> {
+/// The names of the devices that the VM has at the start.
+pub(super) fn device_names(arguments: &Arguments) -> DeviceNames {
     let (disks, nics) = (arguments.disks.len(), arguments.nics.len());
     let (disks, nics) = arguments.boot.assign_slots(disks, nics);
-    let mut names = vec![(RNG_SLOT.into(), "rng/rng0".into())];
+    let names = DeviceNames::default();
+    names.add(RNG_SLOT.into(), "rng/rng0");
     for (kind, slots) in [("disks/disk", disks), ("nics/nic", nics)] {
-        let slots = slots.into_iter().enumerate();
-        names.extend(slots.map(|(i, slot)| (slot.into(), format!("{kind}{i}"))));
+        for (i, slot) in slots.into_iter().enumerate() {
+            names.add(slot.into(), format!("{kind}{i}"));
+        }
     }
     names
 }
 
-fn shared(interruption: &Mutex<Interruption>) -> (Events, Jobs) {
+fn shared(interruption: &Mutex<Interruption>) -> (Events, Jobs, DeviceNames) {
     let interruption = lock(interruption);
-    (interruption.events.clone(), interruption.jobs.clone())
+    (
+        interruption.events.clone(),
+        interruption.jobs.clone(),
+        interruption.names.clone(),
+    )
 }
 
 /// The parts of the status that do not change, and where the others are.
 pub(super) struct Source {
     instance: String,
     requires_instance: bool,
-    names: Vec<(PciSlot, String)>,
+    names: DeviceNames,
     events: Events,
     jobs: Jobs,
     console: Console,
@@ -55,11 +61,11 @@ impl Source {
         interruption: Arc<Mutex<Interruption>>,
         messages: Output,
     ) -> Self {
-        let (events, jobs) = shared(&interruption);
+        let (events, jobs, names) = shared(&interruption);
         Self {
             instance,
             requires_instance: arguments.api.as_ref().is_some_and(|api| api.is_reused()),
-            names: device_names(arguments),
+            names,
             events,
             jobs,
             console,
@@ -83,11 +89,11 @@ impl Source {
 #[cfg(test)]
 impl Source {
     pub(super) fn for_test(interruption: Arc<Mutex<Interruption>>, messages: Output) -> Self {
-        let (events, jobs) = shared(&interruption);
+        let (events, jobs, names) = shared(&interruption);
         Self {
             instance: String::new(),
             requires_instance: false,
-            names: Vec::new(),
+            names,
             events,
             jobs,
             console: Console::new(tivisor::serial::SerialInput::new()),
@@ -111,6 +117,10 @@ impl Operator for Source {
         &self.events
     }
 
+    fn names(&self) -> DeviceNames {
+        self.names.clone()
+    }
+
     fn console(&self) -> &Console {
         &self.console
     }
@@ -131,7 +141,7 @@ impl Operator for Source {
                 is_over: shared.is_over(),
                 error: shared.error(),
                 ram: shared.ram,
-                names: self.names.clone(),
+                names: self.names.all(),
                 blockers: Vec::new(),
                 job: self.jobs.running(),
                 isolation: shared.isolation.clone(),

@@ -19,6 +19,7 @@ use crate::blockers::{Code, IO_LIMIT};
 use crate::bus::ConfigChange;
 use crate::clock::{ClockError, fail_readings};
 use crate::config_space::{ConfigSpace, Decoding};
+use crate::device_names::DeviceNames;
 use crate::devices::NotStopped;
 use crate::host_files::HostFiles;
 use crate::memory::{CheckedAllocation, GuestMemory};
@@ -1119,6 +1120,44 @@ fn a_save_that_is_closed_has_either_succeeded_or_changes_nothing() {
                 guest.assert_works();
             }
         }
+        guest.end();
+    }
+}
+
+/// The devices can change until the save has stopped everything. Then the last names count.
+#[test]
+fn a_save_reads_the_names_when_no_device_can_change_any_more() {
+    let slot = PciSlot::from(2);
+    // At which point the slot gets another device, and whether the save fails then.
+    for (point, fails, expected) in [
+        (Point::PauseWanted, false, 3),
+        (Point::WaitsForChanges, false, 3),
+        (Point::VcpusPaused, false, 2),
+        (Point::Written, false, 2),
+        // It has not come to the second look.
+        (Point::PauseWanted, true, 2),
+    ] {
+        let guest = Guest::new();
+        let names = DeviceNames::default();
+        names.add(slot, "disks/early");
+        let progress = Progress::new(names.clone());
+        assert_eq!(progress.names()[0].1.number, 1);
+        // Before the operation has begun.
+        names.add(slot, "disks/disk0");
+        let handle = guest.handle.clone();
+        hook::set(point, move || {
+            names.add(slot, "disks/disk0");
+            if fails {
+                handle.cancel_operations();
+            }
+        });
+        let files = Files::new();
+        let files = files.borrow();
+        let result = (guest.handle).save_with_progress(&files, TIMEOUT, &never, &progress);
+        assert_eq!(result.is_err(), fails, "{point:?}");
+        let found = progress.names();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.number, expected, "{point:?}, {fails}");
         guest.end();
     }
 }

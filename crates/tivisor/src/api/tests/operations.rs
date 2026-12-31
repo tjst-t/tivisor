@@ -11,6 +11,7 @@ use crate::api::control::{Answering, Next, Reply};
 use crate::api::request::{Asked, Question, TIMEOUT as DEFAULT_TIMEOUT};
 use crate::api::status::Summary;
 use crate::api::{Console, Jobs, Status, Vm};
+use crate::device_names::DeviceNames;
 use crate::machine::{
     Activity, ChangedSinceSave, LateAnswer, MachineStatus, OperationError, PauseReasons,
     PowerButtonError, VmState,
@@ -147,6 +148,13 @@ impl Operator for Model {
     }
     fn events(&self) -> &Events {
         &self.events
+    }
+    fn names(&self) -> DeviceNames {
+        let names = DeviceNames::default();
+        for (slot, device) in self.status().names {
+            names.add(slot, device.id);
+        }
+        names
     }
     fn console(&self) -> &Console {
         &self.console

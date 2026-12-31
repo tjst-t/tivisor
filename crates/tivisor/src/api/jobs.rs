@@ -13,6 +13,7 @@ use super::records::KEPT;
 use super::request::Retry;
 use super::status::write_blockers;
 use crate::blockers::Blocker;
+use crate::device_names::{DeviceId, DeviceNames};
 use crate::json::ValueWriter;
 use crate::pci::PartlyRecorded;
 use crate::pci::PciSlot;
@@ -132,6 +133,9 @@ pub(super) struct Job {
     ended: Option<(Ended, u64, Instant)>,
     /// The number of the VM at the end. After a success, that is the one that was saved.
     boot: u64,
+    /// Those of the devices at the end. Later, a slot can have another one, and what the job tells
+    /// is not about that.
+    names: Vec<(PciSlot, DeviceId)>,
 }
 
 impl Job {
@@ -143,19 +147,23 @@ impl Job {
         }
     }
 
-    /// Writes the type `Job` of the definition. `names` are those of the devices.
-    /// `is_unchanged` tells whether the VM has not continued since then.
+    /// The device that was in this slot when the job ended.
+    fn name_of(&self, slot: PciSlot) -> String {
+        match self.names.iter().find(|(s, _)| *s == slot) {
+            Some((_, device)) => device.id.clone(),
+            // A defect, but nobody may miss that data can be lost.
+            None => format!("PCI slot {slot}"),
+        }
+    }
+
+    /// Writes the type `Job` of the definition. `is_unchanged` tells whether the VM has not continued
+    /// since then.
     pub(super) fn write(
         &self,
-        names: &[(PciSlot, String)],
         is_unchanged: &dyn Fn(SavedMoment) -> bool,
         with_blockers: bool,
         to: ValueWriter<'_>,
     ) {
-        let name_of = |slot: PciSlot| {
-            let name = names.iter().find(|(s, _)| *s == slot);
-            name.map(|(_, name)| &**name)
-        };
         let ended = self.ended.as_ref();
         to.object(|job| {
             job.member("id").string(&name(self.number));
@@ -186,17 +194,14 @@ impl Job {
                 _ => (&[][..], &[][..]),
             };
             job.member("disks_not_flushed").array(|disks| {
-                for name in not_flushed.iter().filter_map(|s| name_of(*s)) {
-                    disks.element().string(name);
+                for slot in not_flushed {
+                    disks.element().string(&self.name_of(*slot));
                 }
             });
             job.member("disks_partly_recorded").array(|disks| {
                 for PartlyRecorded { slot, content } in partly_recorded {
-                    let Some(name) = name_of(*slot) else {
-                        continue;
-                    };
                     disks.element().object(|to| {
-                        to.member("disk").string(name);
+                        to.member("disk").string(&self.name_of(*slot));
                         to.member("recorded").integer(content.recorded as u64);
                         to.member("chosen").integer(content.chosen as u64);
                     });
@@ -207,14 +212,14 @@ impl Job {
                     to.member("code").string(error.code);
                     to.member("retry").string(error.retry.name());
                     to.member("message").shortened(&error.message, MESSAGE);
-                    if let Some(name) = error.slot.and_then(name_of) {
-                        to.member("device").string(name);
+                    if let Some(slot) = error.slot {
+                        to.member("device").string(&self.name_of(slot));
                     }
                     let blockers = match with_blockers {
                         true => &error.blockers[..],
                         false => &[],
                     };
-                    write_blockers(blockers, names, None, to.member("blockers"));
+                    write_blockers(blockers, &self.names, None, to.member("blockers"));
                 });
             }
         });
@@ -308,12 +313,14 @@ impl Jobs {
         state.jobs.len() < MAX_JOBS
     }
 
-    /// There must not be another one that runs. `boot` is the number of the VM.
+    /// There must not be another one that runs. `boot` is the number of the VM, and `names` are those
+    /// of its devices.
     pub(super) fn begin(
         &self,
         request_id: &str,
         total: u64,
         boot: u64,
+        names: DeviceNames,
         now: Instant,
     ) -> Result<Running, NoJob> {
         let mut state = self.lock();
@@ -329,11 +336,12 @@ impl Jobs {
             number: state.count,
             request_id: request_id.into(),
             total,
-            progress: Arc::default(),
+            progress: Arc::new(Progress::new(names)),
             cancel: Arc::default(),
             started: unix_ms(),
             ended: None,
             boot,
+            names: Vec::new(),
         };
         let running = Running {
             number: job.number,
@@ -380,6 +388,7 @@ impl Jobs {
         };
         job.ended = Some((ended, unix_ms(), now));
         job.boot = boot;
+        job.names = job.progress.names();
         if let Some(loss) = loss {
             state.loss = loss.map(|text| Loss { boot, text });
         }
