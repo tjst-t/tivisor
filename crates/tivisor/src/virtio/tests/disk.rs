@@ -16,7 +16,7 @@ use super::super::blk::{Alignment, Disk, Storage};
 use super::super::{DiskError, DiskOptions, WriteErrors};
 use super::*;
 use crate::devices::Health;
-use crate::host_work::{HostWork, WaitCause};
+use crate::host_work::{HostWork, StopCompletion, StopResult, UnfinishedIo, WaitCause};
 use crate::machine::FailedWrites;
 use crate::pci::PciFunction as _;
 use crate::virtio::thread::DeviceThread;
@@ -1421,6 +1421,43 @@ fn a_vm_that_has_ended_begins_no_more_requests() {
         device.run_for_test();
         wait_until("the other requests", || !device.io_for_test().has_io());
         assert_eq!(host.calls().len(), threads);
+        assert_eq!(driver.queue.used_index(), 0);
+    }
+}
+
+/// A save stops the devices and lets them continue on another thread than the one that ends the VM. So
+/// a device can be told either after its end, and must not begin anything then.
+#[test]
+fn a_vm_that_has_ended_does_not_continue() {
+    for is_stopped_first in [false, true] {
+        let host = FakeHost::new(DIRECT);
+        let (machine, _devices) = machine(&[&host.disk(options_with(THREAD_COUNTS[0]))]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        let device = &machine.functions[0];
+        let mut work = HostWork::without_control();
+        let (sender, stopped) = mpsc::channel();
+        let stop = || {
+            device.stop(StopCompletion::new(SLOT.into(), sender.clone()));
+            let result = stopped.recv_timeout(TIMEOUT).unwrap().1;
+            assert_eq!(result, StopResult::Stopped);
+        };
+        if is_stopped_first {
+            stop();
+            driver.send(0, WRITE, 0, &[1; 512]);
+        }
+        let io = work.wait_for_io(SLOT.into());
+        device.vm_ended(&mut work.operations, io);
+        if !is_stopped_first {
+            stop();
+            driver.send(0, WRITE, 0, &[1; 512]);
+        }
+        device.resume(&mut work.operations);
+        driver.send(1, WRITE, 1, &[1; 512]);
+        // If a request could begin, it would do so here at the latest.
+        device.run_for_test();
+        assert!(!device.io_for_test().has_io());
+        assert!(work.io.iter().all(UnfinishedIo::is_done));
+        assert_eq!(host.calls(), []);
         assert_eq!(driver.queue.used_index(), 0);
     }
 }

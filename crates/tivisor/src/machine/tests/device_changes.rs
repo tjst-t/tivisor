@@ -54,12 +54,26 @@ struct Wishes {
     /// Nothing may stop the devices while a change is in progress.
     must_not_stop: AtomicBool,
     mistakes: Mutex<Vec<&'static str>>,
+    /// Devices that were stopped or told to continue although they had ended. That is right at the end
+    /// of the VM, when they are still in the list, and a mistake if the device was removed. The reporter
+    /// knows which of the two it was, at the latest when the change is over.
+    after_end: Mutex<Vec<(FailureReporter, &'static str)>>,
+    /// What happens just before a removed device is registered as removed.
+    during_removal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Wishes {
     fn check(&self, is_right: bool, mistake: &'static str) {
         if !is_right {
             self.mistakes.lock().unwrap().push(mistake);
+        }
+    }
+
+    fn check_end(&self, has_ended: bool, device: &Walker, mistake: &'static str) {
+        if has_ended {
+            let reporter = device.failures.get().expect("only connected devices end");
+            let mut after_end = self.after_end.lock().unwrap();
+            after_end.push((reporter.clone(), mistake));
         }
     }
 }
@@ -80,10 +94,9 @@ fn place(port: u8) -> u64 {
 
 impl Walker {
     fn new(memory: &Arc<GuestMemory>, port: u8, wishes: &Arc<Wishes>) -> Arc<Self> {
-        Arc::new(Self {
-            _memory: Some(Arc::clone(memory)),
-            ..Self::without_ram(memory, port, wishes)
-        })
+        let mut walker = Self::without_ram(memory, port, wishes);
+        walker._memory = Some(Arc::clone(memory));
+        Arc::new(walker)
     }
 
     /// Does not keep the RAM.
@@ -121,6 +134,15 @@ impl Walker {
     }
 }
 
+impl Drop for Walker {
+    /// The thread can be just before a write, and nobody waits for it.
+    fn drop(&mut self) {
+        // Also after a failed test, which would end the whole process otherwise.
+        let work = self.work.lock();
+        work.unwrap_or_else(PoisonError::into_inner).has_ended = true;
+    }
+}
+
 impl PciFunction for Walker {
     fn config_read(&self, offset: usize, data: &mut [u8]) {
         self.space.lock().unwrap().read(offset, data);
@@ -140,6 +162,10 @@ impl PciFunction for Walker {
     fn vm_ended(&self, _: &mut SlowOperations, work: IoCompletion) {
         let was_ended = std::mem::replace(&mut self.work.lock().unwrap().has_ended, true);
         self.wishes.check(!was_ended, "a device has ended twice");
+        let act = self.wishes.during_removal.lock().unwrap().take();
+        if let Some(act) = act {
+            act();
+        }
         if let Some(random) = &mut *self.wishes.delays_io.lock().unwrap() {
             let time = Duration::from_micros(random.within(0..2000));
             thread::spawn(move || {
@@ -156,7 +182,7 @@ impl PciFunction for Walker {
         let mut work = self.work.lock().unwrap();
         let wishes = &self.wishes;
         wishes.check(!work.is_stopped, "a device was stopped twice");
-        wishes.check(!work.has_ended, "a removed device was stopped");
+        wishes.check_end(work.has_ended, self, "a removed device was stopped");
         let may_stop = !wishes.must_not_stop.load(SeqCst);
         wishes.check(may_stop, "a device was stopped during a change");
         work.is_stopped = true;
@@ -170,7 +196,11 @@ impl PciFunction for Walker {
         let mut work = self.work.lock().unwrap();
         let wishes = &self.wishes;
         wishes.check(work.is_stopped, "a new device was told to continue");
-        wishes.check(!work.has_ended, "a removed device was told to continue");
+        wishes.check_end(
+            work.has_ended,
+            self,
+            "a removed device was told to continue",
+        );
         work.is_stopped = false;
     }
     fn oldest_io(&self) -> Option<Instant> {
@@ -340,6 +370,12 @@ impl View {
         functions.collect()
     }
 
+    /// Waits until the control thread has done everything that it was asked for until now.
+    fn wait_for_control(&self) {
+        let vcpus = self.handle().0.lock().announced_vcpus().cloned();
+        vcpus.unwrap().wait_for_control(None).unwrap();
+    }
+
     fn count(&self, port: u8) -> u32 {
         let mut data = [0; 4];
         self.memory().read(place(port), &mut data).unwrap();
@@ -367,7 +403,13 @@ impl View {
 
     #[track_caller]
     fn check_mistakes(&self) {
-        assert_eq!(*self.wishes.mistakes.lock().unwrap(), [""; 0]);
+        let mistakes = self.wishes.mistakes.lock().unwrap().clone();
+        assert_eq!(mistakes, [""; 0]);
+        // Without the lock, because the devices need it when this fails.
+        let after_end = self.wishes.after_end.lock().unwrap().clone();
+        let removed = after_end.iter().filter(|(device, _)| device.was_removed());
+        let mistakes: Vec<_> = removed.map(|(_, mistake)| *mistake).collect();
+        assert_eq!(mistakes, [""; 0]);
     }
 }
 
@@ -563,13 +605,15 @@ fn a_change_begins_after_the_resume_although_a_disk_pauses_the_vm() {
 }
 
 /// Begins to remove the device behind this port. Its I/O does not end before the result of this is
-/// completed.
+/// completed. When this returns, everything knows that the device was removed.
 fn begin_removal(machine: &TestMachine, port: u8) -> (Results, IoCompletion) {
     machine.wishes.keeps_io.store(true, SeqCst);
     let result = machine.request(port, false);
     let io = &machine.wishes.io;
     wait_until("the device has ended", || !io.lock().unwrap().is_empty());
     machine.wishes.keeps_io.store(false, SeqCst);
+    // The device ends before the change is complete.
+    machine.wait_for_control();
     let io = io.lock().unwrap().pop().unwrap();
     assert!(!machine.devices().contains(&port));
     assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
@@ -790,25 +834,28 @@ fn a_change_needs_a_vm() {
 }
 
 /// The write is lost, so the operator learns that. But no disk waits for anything, so the VM goes on,
-/// and a new disk pauses it as usual.
+/// and a new disk pauses it as usual. It does not matter whether the write fails while the disk is being
+/// removed or later.
 #[test]
 fn a_write_that_fails_after_the_removal_does_not_pause_the_vm() {
     let machine = TestMachine::new();
     let handle = machine.handle();
     let slot = PciSlot::behind_port(6, 0);
     let mut dropped = Vec::new();
-    for _ in 0..3 {
+    for is_early in [false, true, false, true] {
         machine.change(6, false);
         let walker = Walker::new(&machine.memory(), 6, &machine.wishes);
         let failures = Arc::downgrade(&walker);
         let result = handle.change_device(6, Wanted::Add(vec![walker]), machine.boot());
         check_made(result.unwrap(), true);
         let failures = failures.upgrade().unwrap().failures.get().cloned().unwrap();
-        let fail = || {
+        let reporter = failures.clone();
+        let fail = move || {
             failures.report_waiting_disk("no space".into(), WaitCause::NoSpace);
             failures.pause_for_disk();
         };
         fail();
+        let failures = &reporter;
         wait_until("the disk pauses the VM", || {
             handle.status().pause_reasons == PauseReasons::DISK_ERROR
         });
@@ -823,8 +870,13 @@ fn a_write_that_fails_after_the_removal_does_not_pause_the_vm() {
         };
         assert_eq!(handle.failed_writes(), expected(&[], &dropped));
 
+        if is_early {
+            *machine.wishes.during_removal.lock().unwrap() = Some(Box::new(fail.clone()));
+        }
         let (result, io) = begin_removal(&machine, 6);
-        fail();
+        if !is_early {
+            fail();
+        }
         dropped = vec![slot];
         assert_eq!(handle.failed_writes(), expected(&[], &dropped));
         thread::sleep(WATCH);
@@ -870,6 +922,187 @@ fn a_failure_of_the_vm_gives_the_changes_back() {
         random.clear_poison();
         *random.lock().unwrap() = Box::new(crate::device_state::random_numbers(7));
         handle.reset().unwrap();
+        machine.check(&PORTS);
+        machine.end();
+    }
+}
+
+/// How a VM goes on after it is known that it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    OperatorEnds,
+    OperatorResets,
+    /// The operator can reset the VM later.
+    Fails,
+    FailsForGood,
+    PowerOff,
+    /// Something else resets it, such as a triple fault of another vCPU.
+    GuestResets,
+}
+
+/// A failure of a vCPU, and that the guest has turned the power off, are known a little before the vCPUs
+/// have to end. A change that has waited must not begin in between, as a new one would be refused. Whatever
+/// comes next, whoever wants the change gets it back.
+#[test]
+fn no_change_begins_when_the_end_is_known() {
+    use Next::{Fails, FailsForGood, GuestResets, OperatorEnds, OperatorResets, PowerOff};
+    let after_failure = [
+        (OperatorEnds, NotMade::Ended),
+        (OperatorResets, NotMade::Reset),
+        (Fails, NotMade::VmFailed),
+        (FailsForGood, NotMade::Ended),
+        (PowerOff, NotMade::Ended),
+        (GuestResets, NotMade::Reset),
+    ];
+    let cases = after_failure.map(|(finish, expected)| (true, finish, expected));
+    let cases = cases.into_iter().chain([(false, PowerOff, NotMade::Ended)]);
+    for (has_failed, finish, expected) in cases {
+        for is_add in [false, true] {
+            let name = format!("add {is_add}, failure {has_failed}, {finish:?}");
+            println!("{name}");
+            let machine = TestMachine::with_failure_timeout(match finish {
+                FailsForGood => Duration::ZERO,
+                _ => Duration::MAX,
+            });
+            if is_add {
+                machine.change(6, false);
+            }
+            let before = machine.devices();
+            let wanted = match is_add {
+                // The next VM does not wait for one without the RAM.
+                true => {
+                    let walker = Walker::without_ram(&machine.memory(), 6, &machine.wishes);
+                    Wanted::Add(vec![Arc::new(walker)])
+                }
+                false => Wanted::Remove,
+            };
+            let (handle, boot) = (machine.handle().clone(), machine.boot());
+            let result = Rc::new(RefCell::new(None));
+            let for_hook = Rc::clone(&result);
+            hook::set(Point::PauseWanted, move || {
+                *for_hook.borrow_mut() = Some(handle.change_device(6, wanted, boot).unwrap());
+                // Only the record. The vCPUs go on, as in the time before they learn it.
+                // They record it without the lock.
+                let (failures, ending) = {
+                    let state = handle.0.lock();
+                    let progress = state.progress.as_ref().unwrap();
+                    (Arc::clone(&progress.failures), Arc::clone(&progress.ending))
+                };
+                if has_failed {
+                    failures.add("a part of the test".into());
+                } else {
+                    // This would end the vCPUs, a little later than the record.
+                    ending.on_power_off(|| {});
+                    ending.begin_for_guest(ControlEnd::PoweredOff);
+                }
+            });
+            let handle = machine.handle();
+            // The changes that have waited for the pause could begin after this.
+            let paused = handle.pause(TIMEOUT);
+            assert_eq!(paused, Err(OperationError::Ended), "{name}");
+            // After a power-off, the control thread can drop the question instead of the answer. As the vCPUs do
+            // not have to end yet, it has done what it was asked for before that then, too.
+            let vcpus = handle.0.lock().announced_vcpus().cloned().unwrap();
+            let answer = vcpus.wait_for_control(None);
+            assert!(answer.is_ok() || !has_failed, "{name}");
+            assert!(!vcpus.is_ending(), "{name}");
+            // The next VM waits until nobody has the devices.
+            drop(vcpus);
+            let result = result.take().expect("the pause has begun");
+            assert!(
+                matches!(result.try_recv(), Err(TryRecvError::Empty)),
+                "{name}"
+            );
+            assert_eq!(machine.devices(), before, "{name}");
+
+            let choice = &machine.guest.choice;
+            match finish {
+                OperatorEnds => assert!(handle.end()),
+                OperatorResets => _ = handle.reset().unwrap(),
+                Fails | FailsForGood => {
+                    *choice.random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+                }
+                PowerOff => choice.power_off.store(true, SeqCst),
+                GuestResets => {
+                    *choice.next_reset.lock().unwrap() = Some(Instant::now());
+                }
+            }
+            check_given_back(&result, is_add, expected);
+            if finish == Fails {
+                assert_eq!(handle.state(), VmState::Failed);
+                choice.random.clear_poison();
+                *choice.random.lock().unwrap() = Box::new(crate::device_state::random_numbers(7));
+                handle.reset().unwrap();
+            }
+            if expected == NotMade::Ended {
+                wait_until("the machine has ended", || handle.state() == VmState::Ended);
+                machine.check_mistakes();
+            } else {
+                machine.check(&PORTS);
+                machine.end();
+            }
+        }
+    }
+}
+
+/// A reset by the guest is no failure and not the end of the machine. From when the vCPUs have to end, no
+/// change begins any more, also if the control thread was asked for it just before.
+#[test]
+fn no_change_begins_when_the_guest_resets_the_vm() {
+    for is_add in [false, true] {
+        let machine = TestMachine::new();
+        if is_add {
+            machine.change(6, false);
+        }
+        let wanted = match is_add {
+            // The next VM does not wait for one without the RAM.
+            true => {
+                let walker = Walker::without_ram(&machine.memory(), 6, &machine.wishes);
+                Wanted::Add(vec![Arc::new(walker)])
+            }
+            false => Wanted::Remove,
+        };
+        let (handle, boot) = (machine.handle().clone(), machine.boot());
+        let (sender, results) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        let choice = Arc::clone(&machine.guest.choice);
+        // The control thread does this during another change, so it looks for the next one after this.
+        *machine.wishes.during_removal.lock().unwrap() = Some(Box::new(move || {
+            // A vCPU that waits here keeps the VM where it is. Not earlier, because the removal waits for
+            // the vCPUs that use a device. All of them can wait for the control thread now, and end soon
+            // then, so this does not wait for long.
+            let is_blocked = Arc::new(AtomicBool::new(false));
+            let blocks = Arc::clone(&is_blocked);
+            *choice.random.lock().unwrap() = Box::new(move || {
+                blocks.store(true, SeqCst);
+                let _ = gate.recv();
+                0
+            });
+            let start = Instant::now();
+            while !is_blocked.load(SeqCst) && start.elapsed() < Duration::from_secs(1) {
+                thread::yield_now();
+            }
+            let result = handle.change_device(6, wanted, boot).unwrap();
+            // As another vCPU does it.
+            let (ending, vcpus) = {
+                let state = handle.0.lock();
+                let ending = Arc::clone(&state.progress.as_ref().unwrap().ending);
+                (ending, state.announced_vcpus().cloned().unwrap())
+            };
+            ending.begin_for_guest(ControlEnd::ResetRequested);
+            vcpus.end();
+            sender.send(result).unwrap();
+        }));
+        let other = machine.request(7, false);
+        let result = results.recv_timeout(TIMEOUT).unwrap();
+        // Time for the control thread to begin the change, if it did that.
+        thread::sleep(WATCH * 4);
+        drop(go);
+        check_given_back(&result, is_add, NotMade::Reset);
+        let random = crate::device_state::random_numbers(7);
+        *machine.guest.choice.random.lock().unwrap() = Box::new(random);
+        // It keeps the RAM.
+        drop(other.recv_timeout(TIMEOUT).unwrap());
         machine.check(&PORTS);
         machine.end();
     }

@@ -414,6 +414,12 @@ impl FailureReporter {
         }
     }
 
+    /// See [`Self::is_removed`].
+    #[cfg(test)]
+    pub(crate) fn was_removed(&self) -> bool {
+        self.is_removed(&lock(&self.pausing.0))
+    }
+
     /// Whether the device was removed. What it still has in flight can fail later.
     fn is_removed(&self, pausing: &Pausing) -> bool {
         pausing.count_removed(self.slot) != self.removed_before

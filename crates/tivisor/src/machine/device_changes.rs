@@ -55,10 +55,11 @@ impl State {
         holds_changes(self.hold, action == Some(Action::Save))
     }
 
-    /// Whether the VM is the one that the operator means, and stays for now.
+    /// Whether the VM is the one that the operator means, and stays for now. A failure of a vCPU is known
+    /// before the vCPUs have to end, so both count.
     fn has_changeable_devices(&self) -> bool {
         let vcpus = self.announced_vcpus();
-        !self.must_not_start() && !self.reset && vcpus.is_some_and(|vcpus| !vcpus.is_ending())
+        !self.is_last() && !self.reset && vcpus.is_some_and(|vcpus| !vcpus.is_ending())
     }
 
     /// Call this when nothing holds the changes any more. The control thread then begins those that wait.
