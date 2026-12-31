@@ -60,7 +60,7 @@ const EVENT_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const CLOCK_CHECK_DELAY: Duration = Duration::from_secs(1);
 
 /// How long the I/O of a device may take until that is reported (D-37).
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -988,11 +988,16 @@ impl Limits {
     }
 
     /// Reports the failures of these devices. If `limited`, that is done at most once a minute
-    /// for each device, except for those that were removed, and the others stay for a later call. `boot` is the number of their VM.
+    /// for each device, except for those that were removed, and the others stay for a later call.
+    /// `boot` is the number of their VM.
     fn report_failures(&mut self, failures: &ReportedFailures, limited: bool, boot: u64) {
         let now = Instant::now();
         let may_report = |key| !limited || self.device_event_time(key).is_none_or(|t| now >= t);
-        for failure in failures.take(may_report) {
+        self.report_taken(failures.take(may_report), now, boot);
+    }
+
+    fn report_taken(&mut self, failures: Vec<TakenFailure>, now: Instant, boot: u64) {
+        for failure in failures {
             let TakenFailure {
                 key,
                 error,
@@ -1025,6 +1030,16 @@ impl Limits {
     /// guest can cause a reset too. Each failure is reported once, however often this is called.
     pub(crate) fn report_late_failures(&mut self) {
         self.report_failures_of_last_vm(true);
+    }
+
+    /// Reports what was found out about removed devices since the end of the last VM, and nothing about
+    /// the others: whoever waits for the files is the last one who can do it.
+    pub(crate) fn report_removed_devices(&mut self) {
+        self.report_late_events(self.last_boot);
+        if let Some(failures) = &self.last_failures {
+            let removed = failures.take_of_removed();
+            self.report_taken(removed, Instant::now(), self.last_boot);
+        }
     }
 
     fn report_failures_of_last_vm(&mut self, limited: bool) {
@@ -1143,6 +1158,9 @@ pub(crate) trait DeviceChanges: Send {
 
     /// Cleans up what is left of a removed device on another thread, and then sends the result.
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<hotplug::End>);
+
+    /// Drops a device for this port on another thread. It did not get there, and nobody wants it back.
+    fn discard(&mut self, port: u8, functions: Vec<Arc<dyn PciFunction>>);
 }
 
 /// A device that is not in the list any more, but that somebody can still use.
@@ -1152,14 +1170,6 @@ struct Removal {
     /// The lists that had it, or could have had it.
     users: Vec<OldList>,
     reply: mpsc::Sender<hotplug::End>,
-}
-
-/// Gives a change back that was not made.
-fn refuse(change: Change, reason: NotMade) {
-    drop(change.in_use);
-    let _ = change
-        .reply
-        .send(hotplug::End::NotMade(reason, change.wanted));
 }
 
 type ClockCheck = Box<dyn FnOnce() -> ClockStatus + Send>;
@@ -1396,6 +1406,8 @@ impl Control {
 
     fn handle_requests(&mut self) -> ControlEnd {
         self.report_pci();
+        // Nobody could wake this thread for those that came before the VM was announced.
+        self.limits.report_late_events(self.limits.boot);
         loop {
             let request = match self.next_deadline() {
                 None => self.requests.recv().map_err(RecvTimeoutError::from),
@@ -1476,7 +1488,7 @@ impl Control {
             self.answer_requests(now);
             self.report_hidden(now);
             self.report_io(now);
-            // Before the next, so that what the last device has done is known when its port is free.
+            // Before the next, so that nobody gets the result of a removal before the events of the device.
             self.report_devices();
             self.finish_removals();
             let pci = self.editor.pci.as_ref();
@@ -1514,7 +1526,7 @@ impl Control {
             if result.is_ok() {
                 result = self.change_device(change);
             } else {
-                refuse(change, NotMade::VmFailed);
+                self.refuse(change, NotMade::VmFailed);
             }
         }
         result
@@ -1542,7 +1554,7 @@ impl Control {
 
     fn change_device(&mut self, change: Change) -> Result<(), UpdateError> {
         if self.editor.pci.is_none() {
-            refuse(change, NotMade::Refused(NotChanged::NoPort));
+            self.refuse(change, NotMade::Refused(NotChanged::NoPort));
             return Ok(());
         }
         let Change {
@@ -1554,6 +1566,24 @@ impl Control {
         match wanted {
             Wanted::Add(functions) => self.add_device(port, functions, &reply, in_use),
             Wanted::Remove => self.remove_device(port, reply, in_use),
+        }
+    }
+
+    /// Gives a change back that was not made.
+    fn refuse(&mut self, change: Change, reason: NotMade) {
+        drop(change.in_use);
+        let end = hotplug::End::NotMade(reason, change.wanted);
+        self.answer(change.port, &change.reply, end);
+    }
+
+    /// Sends the result. If nobody waits for it any more, a device that it contains goes to another
+    /// thread, because its drop can take long.
+    fn answer(&mut self, port: u8, reply: &mpsc::Sender<hotplug::End>, end: hotplug::End) {
+        if let Err(mpsc::SendError(hotplug::End::NotMade(_, Wanted::Add(functions)))) =
+            reply.send(end)
+            && let Some(changes) = &mut self.device_changes
+        {
+            changes.discard(port, functions);
         }
     }
 
@@ -1582,7 +1612,7 @@ impl Control {
         }
         // First, so that whoever gets the result can ask for the next change.
         drop(in_use);
-        let _ = reply.send(end);
+        self.answer(port, reply, end);
         result.map(drop)
     }
 
@@ -1613,7 +1643,7 @@ impl Control {
             Ok(None) => (NotMade::Refused(NotChanged::NoPort), Ok(())),
             Err(e) => (NotMade::VmFailed, Err(e)),
         };
-        refuse(
+        self.refuse(
             Change {
                 port,
                 wanted: Wanted::Remove,
@@ -1741,9 +1771,12 @@ impl Control {
             .clone()
             .flat_map(|pci| pci.device_failures().unreported_changes());
         let failures = pci.flat_map(|pci| pci.device_failures().delayed());
+        let removals = self.removals.iter().filter(|r| !self.has_io_behind(r.port));
+        let removals = removals.filter_map(|removal| removal.device.report_at);
         delays
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
             .chain(io.map(|io| self.io_event_time(io.unfinished.slot, io.since)))
+            .chain(removals)
             .chain(changes.map(|change| self.io_event_time(change.slot, change.since)))
             .chain(failures.filter_map(|key| self.limits.device_event_time(key)))
             .chain(self.ending.next_time())
@@ -1827,6 +1860,23 @@ impl Control {
                 self.limits.send(Event::IoNotFinished { slot });
             }
         }
+        // The I/O of these has ended, but somebody still uses an old list with the device.
+        for i in 0..self.removals.len() {
+            let port = self.removals[i].port;
+            let is_waiting = !self.has_io_behind(port);
+            let report_at = &mut self.removals[i].device.report_at;
+            if is_waiting && report_at.take_if(|time| *time <= now).is_some() {
+                let slot = PciSlot::behind_port(port, 0);
+                self.limits.io_event.insert(slot, now);
+                self.limits.send(Event::IoNotFinished { slot });
+            }
+        }
+    }
+
+    /// Whether somebody waits for I/O of a device behind this port. Its delay is reported with the I/O.
+    fn has_io_behind(&self, port: u8) -> bool {
+        let mut io = self.io.iter();
+        io.any(|io| io.unfinished.slot.device() == port)
     }
 
     fn report_devices(&mut self) {
@@ -2356,6 +2406,23 @@ mod tests {
         assert_eq!(events, [failed(1.into()), failed(2.into())]);
     }
 
+    /// Something can go wrong with a removed device before this thread can be woken.
+    #[test]
+    fn an_earlier_event_does_not_wait_for_a_request() {
+        let (_bus, handle, mut control) = control([]);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let event = Event::DiskError {
+            slot: PciSlot::behind_port(6, 0),
+            error: "from the last VM".into(),
+        };
+        control.limits.late_events().add(event.clone());
+        let end = spawn(move || control.run());
+        assert_eq!(events.recv_timeout(TIMEOUT), Ok(event));
+        drop(handle);
+        assert_eq!(end.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+    }
+
     /// The control thread handles the reset before it knows about the failure.
     #[test]
     fn a_failure_before_a_reset_is_reported_before_the_reset() {
@@ -2661,6 +2728,8 @@ mod tests {
         struct NoPorts;
         impl hotplug::Ports for NoPorts {
             fn change_ended(&self, _: u8) {}
+            fn discard_ended(&self, _: u8) {}
+            fn has_lost_writes(&self, _: PciSlot) {}
             fn report(&self, _: Event) {}
         }
         let (_bus, _handle, mut control) = control([]);
@@ -2694,6 +2763,37 @@ mod tests {
             .map(|r| r.device.report_at)
             .collect();
         assert_eq!(times, [None, Some(since + IO_TIMEOUT * 2)]);
+
+        // The I/O of the second one ends, but not the use of an old list.
+        let end = since + IO_TIMEOUT * 2;
+        assert_eq!(control.next_deadline(), Some(end));
+        control.io.clear();
+        assert_eq!(control.next_deadline(), Some(end));
+        control.report_io(end - Duration::from_millis(1));
+        assert!(events.try_recv().is_err());
+        for _ in 0..2 {
+            control.report_io(end);
+        }
+        let slot = slots[1];
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [Event::IoNotFinished { slot }]
+        );
+        assert_eq!(control.next_deadline(), None);
+
+        // As long as there is I/O, its own time counts, which the limit for the events can delay.
+        let port = slot.device();
+        control.removals[1].device.report_at = Some(end);
+        control.io.push(Io {
+            number: 0,
+            unfinished: UnfinishedIo::begin(slot).1,
+            since,
+            reported: false,
+        });
+        assert_eq!(control.next_deadline(), Some(end + EVENT_INTERVAL));
+        control.report_io(end);
+        assert!(events.try_recv().is_err());
+        assert!(control.has_io_behind(port) && !control.has_io_behind(port + 1));
     }
 
     /// The control thread can learn about the last error of a device after the next one has come.

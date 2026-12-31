@@ -45,16 +45,19 @@ enum Step {
     Flush,
     Close,
     Lost,
+    /// The machine learns about the lost writes.
+    Tell,
     /// The port can be used again.
     Free,
 }
 
-const STEPS: [Step; 6] = [
+const STEPS: [Step; 7] = [
     Step::Find,
     Step::Drop,
     Step::Flush,
     Step::Close,
     Step::Lost,
+    Step::Tell,
     Step::Free,
 ];
 
@@ -65,6 +68,8 @@ struct Log {
     hangs: Vec<(u8, Step)>,
     /// Each one panics once.
     panics: Vec<(u8, Step)>,
+    /// The next event causes a panic.
+    refuses_event: bool,
 }
 
 /// All devices of a test.
@@ -125,8 +130,19 @@ impl Ports for World {
     fn change_ended(&self, port: u8) {
         self.reach(port, Step::Free);
     }
+    fn discard_ended(&self, _: u8) {
+        unreachable!("the machine knows all of these");
+    }
+    fn has_lost_writes(&self, slot: PciSlot) {
+        self.reach(slot.device(), Step::Tell);
+    }
     fn report(&self, event: Event) {
-        self.lock().events.push(event);
+        let mut log = self.lock();
+        log.events.push(event);
+        if std::mem::take(&mut log.refuses_event) {
+            drop(log);
+            panic!("a part of the test");
+        }
     }
 }
 
@@ -409,7 +425,14 @@ fn a_known_delay_is_not_reported() {
 /// could wrongly succeed then.
 #[test]
 fn a_panic_in_any_step_loses_no_job() {
-    let steps = [Step::Find, Step::Drop, Step::Flush, Step::Close, Step::Lost];
+    let steps = [
+        Step::Find,
+        Step::Drop,
+        Step::Flush,
+        Step::Close,
+        Step::Lost,
+        Step::Tell,
+    ];
     let test = Test::new();
     let mut results = Vec::new();
     for (port, step) in (6..).zip(steps) {
@@ -509,4 +532,35 @@ fn nobody_needs_to_know_the_result() {
     drop(test.clean(device));
     test.world.wait_for(6, Step::Lost);
     drop(world);
+}
+
+/// Nobody can say then whether the port is free. But the device is gone, and whoever waits learns that.
+#[test]
+fn a_panic_when_the_port_is_freed_does_not_keep_the_result() {
+    let test = Test::new();
+    test.world.lock().panics.push((6, Step::Free));
+    let result = test.remove(6, Options::default());
+    test.check(6, &result, &Flushed::Done);
+    assert_eq!(test.world.steps(6), STEPS);
+    let result = test.remove(7, Options::default());
+    test.check(7, &result, &Flushed::Done);
+}
+
+/// The next thread knows the result of the flush.
+#[test]
+fn a_panic_with_the_event_does_not_repeat_the_flush() {
+    let test = Test::new();
+    test.world.lock().refuses_event = true;
+    let error = String::from("new");
+    let options = Options {
+        flush: Err(FlushFailure {
+            error,
+            is_new: true,
+        }),
+        ..Options::default()
+    };
+    let result = test.remove(6, options);
+    test.check(6, &result, &Flushed::Failed("new".into()));
+    assert_eq!(test.world.count(6, Step::Flush), 1);
+    assert_eq!(test.world.events().len(), 1);
 }

@@ -19,7 +19,8 @@ use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Iden
 use crate::devices::NotStopped;
 use crate::host_work::WaitCause;
 use crate::hotplug::{
-    End as ChangeEnd, FlushFailure, LeftOpen, LostWrites, NotChanged, NotMade, OpenFile, Wanted,
+    End as ChangeEnd, FlushFailure, LeftOpen, LostWrites, NotChanged, NotMade, OpenFile, Ports,
+    Wanted,
 };
 use crate::memory::GuestMemory;
 use crate::pci::{
@@ -68,6 +69,8 @@ struct Wishes {
     holds_file_of: AtomicU8,
     /// The last flush of a removed device fails.
     flush_fails: AtomicBool,
+    /// Each removed device has lost this many writes.
+    lost: AtomicU8,
     /// What happens just before a removed device is registered as removed.
     during_removal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -260,7 +263,10 @@ impl OpenFile for WalkerFile {
         self.wishes.holds_file_of.load(SeqCst) != self.port && self.closes_at <= Instant::now()
     }
     fn lost(&self) -> LostWrites {
-        LostWrites::default()
+        LostWrites {
+            failed: self.wishes.lost.load(SeqCst).into(),
+            unknown: 0,
+        }
     }
 }
 
@@ -410,6 +416,33 @@ impl TestMachine {
     fn end(self) {
         self.guest.end();
         self.view.check_mistakes();
+    }
+
+    /// The machine comes back when it has ended.
+    fn with_machine() -> (Self, Receiver<Machine>) {
+        let (sender, machines) = std::sync::mpsc::channel();
+        let test = Self::with(
+            |_| {},
+            move |mut machine| {
+                let (result, receiver) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    let _ = result.send(machine.run());
+                    let _ = sender.send(machine);
+                });
+                receiver
+            },
+        );
+        (test, machines)
+    }
+
+    /// The errors of the disks since the last call.
+    fn disk_errors(&self) -> Vec<(u8, String)> {
+        let events = self.guest.events.try_iter();
+        let errors = events.filter_map(|event| match event {
+            Event::DiskError { slot, error } => Some((slot.device(), error)),
+            _ => None,
+        });
+        errors.collect()
     }
 }
 
@@ -1137,7 +1170,19 @@ impl TestMachine {
     #[track_caller]
     fn cannot_be_saved(&self) {
         let files = self.files.borrow();
-        let error = self.handle().save(&files, WATCH, &never).unwrap_err();
+        // Other steps come before the one that waits, and take longer if the host is busy.
+        let mut limit = WATCH;
+        let error = loop {
+            let is_reached = Rc::new(Cell::new(false));
+            let for_hook = Rc::clone(&is_reached);
+            hook::set(Point::WaitsForChanges, move || for_hook.set(true));
+            let error = self.handle().save(&files, limit, &never).unwrap_err();
+            if is_reached.get() {
+                break error;
+            }
+            limit *= 2;
+            assert!(limit < TIMEOUT, "{error:?}");
+        };
         let slot = PciSlot::behind_port(6, 0);
         let is_expected = matches!(&error, SaveError::Devices(NotStopped::Unfinished(list))
             if list.len() == 1 && list[0].slot == slot);
@@ -1196,18 +1241,7 @@ fn a_device_that_does_not_end_delays_nothing_but_a_save() {
 #[test]
 fn the_end_of_the_vm_does_not_wait_for_a_device_but_its_files_do() {
     for hangs in [Hangs::Drop, Hangs::Close] {
-        let (sender, machines) = std::sync::mpsc::channel();
-        let test = TestMachine::with(
-            |_| {},
-            move |mut machine| {
-                let (result, receiver) = std::sync::mpsc::channel();
-                thread::spawn(move || {
-                    let _ = result.send(machine.run());
-                    let _ = sender.send(machine);
-                });
-                receiver
-            },
-        );
+        let (test, machines) = TestMachine::with_machine();
         let gate = test.remove_but_hang(hangs, true);
         assert!(test.handle().end());
         test.guest.wait_for_end();
@@ -1399,7 +1433,10 @@ fn no_change_begins_when_the_end_is_known() {
             assert!(!vcpus.is_ending(), "{name}");
             // The guest cannot give a device back any more either. No change waits for this one.
             let other = PORTS.into_iter().find(|port| *port != 6).unwrap();
-            assert!(handle.0.begin_removal_by_guest(other).is_none(), "{name}");
+            assert!(
+                handle.0.begin_removal_by_guest(other, None).is_none(),
+                "{name}"
+            );
             // The next VM waits until nobody has the devices.
             drop(vcpus);
             let result = result.take().expect("the pause has begun");
@@ -1753,7 +1790,7 @@ fn a_guest_that_gives_a_device_back_is_faster_than_a_change_that_waits() {
 fn a_guest_cannot_give_a_device_back_that_is_not_its_own_any_more() {
     let machine = TestMachine::new();
     let handle = machine.handle();
-    let give_back = || handle.0.begin_removal_by_guest(6).map(drop);
+    let give_back = || handle.0.begin_removal_by_guest(6, None).map(drop);
     let (result, io) = begin_removal(&machine, 6);
     assert_eq!(give_back(), None);
     io.complete();
@@ -1767,7 +1804,7 @@ fn a_guest_cannot_give_a_device_back_that_is_not_its_own_any_more() {
     machine.check(&PORTS);
 
     // The first one has it, until it has ended.
-    let change = handle.0.begin_removal_by_guest(6).unwrap();
+    let change = handle.0.begin_removal_by_guest(6, None).unwrap();
     assert_eq!(give_back(), None);
     drop(change);
     assert_eq!(give_back(), Some(()));
@@ -1775,4 +1812,233 @@ fn a_guest_cannot_give_a_device_back_that_is_not_its_own_any_more() {
     assert!(handle.end());
     assert_eq!(give_back(), None);
     machine.guest.wait_for_end();
+}
+
+/// The process never forgets what a removed disk has lost, also if only an earlier VM knew it.
+#[test]
+fn writes_that_were_lost_before_are_known_when_the_device_is_gone() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    let gate = machine.remove_but_hang(Hangs::Close, true);
+    // The others are gone.
+    machine.wishes.lost.store(2, SeqCst);
+    let slots = |ports: &[u8]| -> Vec<_> {
+        let slots = ports.iter().map(|port| PciSlot::behind_port(*port, 0));
+        slots.collect()
+    };
+    assert_eq!(handle.failed_writes().removed, slots(&[]));
+    handle.reset().unwrap();
+    machine.guest.assert_works();
+    gate.store(false, SeqCst);
+    machine.wishes.holds_file_of.store(0, SeqCst);
+    wait_until("the port is free", || machine.running().is_empty());
+    assert_eq!(handle.failed_writes().removed, slots(&[6]));
+    let handle = handle.clone();
+    machine.end();
+    assert_eq!(handle.failed_writes().removed, slots(&[6]));
+}
+
+/// The rest of a removed device can end after the VM. Whoever waits for its file is then the last one who
+/// can tell what was lost. This is only about removed devices.
+#[test]
+fn what_goes_wrong_after_the_end_is_told_before_the_files_are_free() {
+    let (test, machines) = TestMachine::with_machine();
+    let handle = test.handle().clone();
+    let reporter_of = |port| {
+        let functions = test.functions();
+        assert!(functions.iter().any(|(slot, _)| slot.device() == port));
+        test.add_disk(port).0
+    };
+    let (removed, other) = (reporter_of(6), reporter_of(7));
+    test.wishes.flush_fails.store(true, SeqCst);
+    test.wishes.lost.store(1, SeqCst);
+    let (_result, io) = begin_removal(&test, 6);
+    assert!(handle.end());
+    test.guest.wait_for_end();
+    let mut machine = machines.recv().unwrap();
+    test.disk_errors();
+    assert_eq!(handle.failed_writes(), FailedWrites::default());
+
+    removed.report_disk_error("too late".into());
+    other.report_disk_error("not removed".into());
+    let result = machine.wait_until_unused(Duration::ZERO);
+    assert!(matches!(result, Err(MachineError::IoNotFinished { .. })));
+    // It is the same as the last look, so it does not wait for the next one.
+    assert_eq!(test.disk_errors(), [(6, "too late".into())]);
+    io.complete();
+    machine.wait_until_unused(TIMEOUT).unwrap();
+    let errors = test.disk_errors();
+    let [(6, error)] = &errors[..] else {
+        panic!("{errors:?}");
+    };
+    assert!(error.contains("after its removal"), "{error}");
+    let slot = PciSlot::behind_port(6, 0);
+    assert_eq!(handle.failed_writes().removed, [slot]);
+    // Nothing is told twice.
+    machine.wait_until_unused(TIMEOUT).unwrap();
+    assert_eq!(test.disk_errors(), []);
+}
+
+/// Something can go wrong with a device of the last VM just before the next one is announced. If that one
+/// is paused, nothing else wakes its control thread.
+#[test]
+fn an_event_before_the_vm_is_announced_does_not_wait_for_another_request() {
+    let choice = super::pause::Choice::new(false);
+    let (machine, _ram, events) =
+        busy_machine_with(&choice, |_| Arc::new(super::pause::Function::new()));
+    let handle = machine.handle();
+    machine.pause_at_start();
+    let event = Event::DiskError {
+        slot: PciSlot::behind_port(6, 0),
+        error: "from the last VM".into(),
+    };
+    let expected = event.clone();
+    let result = super::restore::run_with(machine, Point::Announced, move |handle| {
+        handle.0.report(event);
+    });
+    wait_until("the event", || events.try_iter().any(|e| e == expected));
+    assert_eq!(handle.status().pause_reasons, PauseReasons::OPERATOR);
+    assert!(handle.end());
+    super::restore::ended(&result);
+}
+
+/// Who has asked for a new device can have stopped waiting for the result. The control thread then must
+/// not drop a device that was refused, because that can take long.
+#[test]
+fn a_refused_device_that_nobody_wants_delays_nothing() {
+    #[derive(Debug, Clone, Copy)]
+    enum Why {
+        InUse,
+        NoPort,
+        /// The guest has given the device back that was there.
+        Guest,
+    }
+    for why in [Why::InUse, Why::NoPort, Why::Guest] {
+        println!("{why:?}");
+        let (machine, machines) = TestMachine::with_machine();
+        let handle = machine.handle();
+        let port = if let Why::NoPort = why { 9 } else { 6 };
+        let gate = Arc::new(AtomicBool::new(true));
+        let wanted = || {
+            let mut walker = Walker::without_ram(&machine.memory(), port, &machine.wishes);
+            walker.hangs = Some(Arc::clone(&gate));
+            Wanted::Add(vec![Arc::new(walker)])
+        };
+        let (wanted, boot) = (wanted(), machine.boot());
+        if let Why::Guest = why {
+            let (handle, choice) = (handle.clone(), Arc::clone(&machine.guest.choice));
+            let view = machine.view.clone();
+            hook::set(Point::PauseWanted, move || {
+                drop(handle.change_device(port, wanted, boot).unwrap());
+                choice.uses_hotplug.store(true, SeqCst);
+                wait_until("the guest gives both back", || view.devices().is_empty());
+                choice.uses_hotplug.store(false, SeqCst);
+            });
+            machine.handle().pause(TIMEOUT).unwrap();
+        } else {
+            drop(handle.change_device(port, wanted, boot).unwrap());
+        }
+        let with_files = || {
+            let state = machine.handle().0.lock();
+            Vec::from_iter(state.changes.with_files())
+        };
+        wait_until("only this one is left", || with_files() == [port]);
+        machine.wait_for_control();
+        assert_eq!(machine.running(), []);
+        // Neither the port nor a save has to do with it.
+        if let Why::Guest = why {
+            handle.resume(TIMEOUT).unwrap();
+            machine.change(6, true);
+            machine.change(7, true);
+        }
+        machine.check(&PORTS);
+        machine.save().unwrap();
+        handle.resume(TIMEOUT).unwrap();
+        machine.check(&PORTS);
+
+        assert!(handle.end());
+        machine.guest.wait_for_end();
+        let mut ended = machines.recv().unwrap();
+        let slot = PciSlot::behind_port(port, 0);
+        wait_until("the VM is gone", || {
+            matches!(ended.wait_until_unused(WATCH),
+                Err(MachineError::IoNotFinished { slots }) if slots == [slot])
+        });
+        gate.store(false, SeqCst);
+        ended.wait_until_unused(TIMEOUT).unwrap();
+        assert_eq!(with_files(), []);
+    }
+}
+
+/// There is no thread that could drop the device, so the control thread must not get it.
+#[test]
+fn a_vm_without_ports_for_hotplug_refuses_a_device_at_once() {
+    let choice = super::pause::Choice::new(false);
+    let (machine, ram, _events) =
+        busy_machine_with(&choice, |_| Arc::new(super::pause::Function::new()));
+    let handle = machine.handle();
+    let result = super::pause::run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    let memory = ram.lock().unwrap().upgrade().expect("there is a VM");
+    let walker = Walker::new(&memory, 6, &Arc::default());
+    drop(memory);
+    let answer = handle
+        .change_device(6, Wanted::Add(vec![walker]), 0)
+        .unwrap();
+    let is_expected = matches!(
+        answer.try_recv(),
+        Ok(ChangeEnd::NotMade(
+            NotMade::Refused(NotChanged::NoPort),
+            Wanted::Add(_)
+        ))
+    );
+    assert!(is_expected);
+    assert!(handle.end());
+    super::pause::assert_requested(&result);
+}
+
+/// Everybody learns that the VM has failed before the changes are given back: if nobody waits for one, its
+/// device is dropped here, and that can take long.
+#[test]
+fn the_failure_is_known_before_a_device_is_dropped() {
+    let machine = TestMachine::with_failure_timeout(Duration::MAX);
+    machine.change(6, false);
+    let mut walker = Walker::without_ram(&machine.memory(), 6, &machine.wishes);
+    let gate = Arc::new(AtomicBool::new(true));
+    walker.hangs = Some(Arc::clone(&gate));
+    let wanted = Wanted::Add(vec![Arc::new(walker)]);
+    let (handle, boot) = (machine.handle().clone(), machine.boot());
+    let choice = Arc::clone(&machine.guest.choice);
+    hook::set(Point::PauseWanted, move || {
+        drop(handle.change_device(6, wanted, boot).unwrap());
+        let (sender, steps) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let mut state = handle.0.lock();
+            sender.send(()).unwrap();
+            while !matches!(state.phase, Phase::Failed { .. }) {
+                // Without a repetition: this is about the one who tells it.
+                let limit = Duration::from_secs(20);
+                let (next, wait) = handle.0.changed.wait_timeout(state, limit).unwrap();
+                if wait.timed_out() {
+                    return false;
+                }
+                state = next;
+            }
+            true
+        });
+        // It has the lock until it waits.
+        steps.recv().unwrap();
+        *choice.random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+        let was_told = waiter.join().unwrap();
+        gate.store(false, SeqCst);
+        assert!(was_told);
+    });
+    let handle = machine.handle();
+    assert!(handle.pause(TIMEOUT).is_err());
+    let random = &machine.guest.choice.random;
+    random.clear_poison();
+    *random.lock().unwrap() = Box::new(crate::device_state::random_numbers(7));
+    handle.reset().unwrap();
+    machine.check(&PORTS);
+    machine.end();
 }

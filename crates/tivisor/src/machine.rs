@@ -987,6 +987,8 @@ struct State {
     /// Of the devices behind root ports. This belongs to the machine, because a device that is removed
     /// can outlast its VM.
     changes: hotplug::Changes<device_changes::Waiting>,
+    /// Whether the VM has ports for hotplug, and so a [`Cleaner`].
+    has_hotplug: bool,
     /// See [`MachineHandle::cancel_operations`].
     cancels_operations: bool,
     /// How often a save has stopped the devices, or something else has changed the VM.
@@ -1270,6 +1272,7 @@ impl Shared {
                 late_events: LateEvents::default(),
                 operating: None,
                 changes: hotplug::Changes::default(),
+                has_hotplug: false,
                 cancels_operations: false,
                 stops: 0,
                 unchanged_at_end: None,
@@ -2174,10 +2177,15 @@ impl MachineHandle {
     /// happens to a disk after that does not count. If the guest has turned its power off or the VM has
     /// failed, those of the moment when nothing of it runs any more, so what fails or has a result
     /// until then still counts.
+    ///
+    /// The writes of removed disks always count, because their cleanup can find them after that moment.
     pub fn failed_writes(&self) -> FailedWrites {
         let state = self.0.lock();
-        let decided = state.disks_at_end.clone();
-        decided.unwrap_or_else(|| state.failed_writes())
+        let Some(mut decided) = state.disks_at_end.clone() else {
+            return state.failed_writes();
+        };
+        decided.removed = state.lost_with_removed.slots();
+        decided
     }
 
     /// Cancels a pause, a resume or a save that is not finished, and refuses new ones, until
@@ -3124,13 +3132,23 @@ impl Machine {
 
     /// After [`Self::run`] has returned, waits until nothing of the VM is left: no I/O is in
     /// flight, and nobody uses its RAM or its disks. If that takes longer than `timeout`,
-    /// this fails like [`Self::run`], but without an event, and can be called again.
+    /// this fails like [`Self::run`], but without an event for that, and can be called again. What
+    /// this finds out about removed devices is reported before it returns.
     /// [`Duration::MAX`] stands for no limit. [`MachineHandle::end`] does not shorten this.
     ///
     /// A VM that was built already, but has not run, is freed first. [`Self::run`] can still be
     /// called afterwards and builds another one. After [`Self::restore`], that is impossible, and
     /// [`Self::run`] then returns [`MachineError::SavedVmIsGone`].
     pub fn wait_until_unused(&mut self, timeout: Duration) -> Result<(), MachineError> {
+        let result = self.wait_until_all_is_gone(timeout);
+        // Nobody else sends them after the end of the VM.
+        if let Some(kept) = self.stage.kept() {
+            kept.limits.report_removed_devices();
+        }
+        result
+    }
+
+    fn wait_until_all_is_gone(&mut self, timeout: Duration) -> Result<(), MachineError> {
         self.saved_vm_is_gone |= matches!(self.stage, Stage::Prepared(_));
         self.stage.drop_built();
         let start = Instant::now();
@@ -3151,12 +3169,12 @@ impl Machine {
         }
         // The files of removed devices can be open for longer.
         let left = timeout.saturating_sub(start.elapsed());
-        let is_closed = || self.shared.lock().changes.running().next().is_none();
+        let is_closed = || self.shared.lock().changes.with_files().is_empty();
         match self.shared.wait_until_gone(is_closed, left, false) {
             Wait::Gone => Ok(()),
             Wait::Ended | Wait::TimedOut => {
                 let state = self.shared.lock();
-                let ports = state.changes.running().map(|(port, _)| port);
+                let ports = state.changes.with_files().into_iter();
                 let slots = ports.map(|port| PciSlot::behind_port(port, 0)).collect();
                 Err(MachineError::IoNotFinished { slots })
             }
@@ -3317,6 +3335,7 @@ impl Machine {
         });
         disk_pause::connect(Arc::downgrade(&self.shared), &mut control);
         let cleaner = self.plan.cleaner.clone();
+        let has_hotplug = cleaner.is_some();
         device_changes::connect(Arc::downgrade(&self.shared), cleaner, &mut control);
         let disks = control.pausing_disks();
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.
@@ -3345,6 +3364,7 @@ impl Machine {
                 failures: threads.failures(),
                 disks,
             });
+            state.has_hotplug = has_hotplug;
             let is_new = std::mem::take(&mut state.id.is_unannounced);
             // Only a save that fails can still change this. The VM then runs below.
             (

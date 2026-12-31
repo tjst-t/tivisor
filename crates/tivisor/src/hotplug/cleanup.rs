@@ -177,6 +177,12 @@ impl Cleaning {
             wait_until(|| left.0.close());
             self.lost = left.0.lost();
         }
+        // The list of the VM does not have what an earlier VM has lost. This is before the port is free.
+        if self.lost != LostWrites::default()
+            && let Some(ports) = self.in_use.ports.upgrade()
+        {
+            ports.has_lost_writes(self.slot());
+        }
     }
 
     fn flush(&mut self) {
@@ -193,17 +199,17 @@ impl Cleaning {
                 is_new: true,
             })
         });
-        self.flushed = Some(match result {
-            Ok(()) => Flushed::Done,
-            Err(FlushFailure { error, is_new }) => {
-                if is_new && let Some(ports) = self.in_use.ports.upgrade() {
-                    let error = format!("cannot flush the disk after its removal: {error}");
-                    let slot = PciSlot::behind_port(self.in_use.port, 0);
-                    ports.report(Event::DiskError { slot, error });
-                }
-                Flushed::Failed(error)
-            }
-        });
+        let Err(FlushFailure { error, is_new }) = result else {
+            self.flushed = Some(Flushed::Done);
+            return;
+        };
+        let text = format!("cannot flush the disk after its removal: {error}");
+        // Before the event, so that nothing can cause a second flush.
+        self.flushed = Some(Flushed::Failed(error));
+        if is_new && let Some(ports) = self.in_use.ports.upgrade() {
+            let slot = self.slot();
+            ports.report(Event::DiskError { slot, error: text });
+        }
     }
 
     /// Everything is done. This tells it.
@@ -212,9 +218,11 @@ impl Cleaning {
             flushed: self.flushed.unwrap_or(Flushed::NotNeeded),
             lost: self.lost,
         };
-        // First, so that whoever gets the result can use the port.
-        drop(self.in_use);
-        let _ = self.reply.send(End::Removed(removed));
+        let (in_use, reply) = (self.in_use, self.reply);
+        // First, so that whoever gets the result can use the port. After a panic, the port stays in use,
+        // because nobody knows more. But nothing of the device is left, so the result comes all the same.
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(in_use)));
+        let _ = reply.send(End::Removed(removed));
     }
 }
 

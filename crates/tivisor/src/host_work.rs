@@ -269,7 +269,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct LostWithRemoved(Arc<Mutex<BTreeSet<PciSlot>>>);
 
 impl LostWithRemoved {
-    fn add(&self, slot: PciSlot) {
+    pub(crate) fn add(&self, slot: PciSlot) {
         lock(&self.0).insert(slot);
     }
 
@@ -575,6 +575,17 @@ pub(crate) struct TakenFailure {
     pub(crate) is_of_removed: bool,
 }
 
+impl From<((PciSlot, FailureKind), Failure)> for TakenFailure {
+    fn from((key, failure): ((PciSlot, FailureKind), Failure)) -> Self {
+        Self {
+            key,
+            error: failure.error,
+            cause: failure.cause,
+            is_of_removed: failure.is_of_removed,
+        }
+    }
+}
+
 /// The other side of all [`FailureReporter`]s of a VM. The clones share the failures.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ReportedFailures {
@@ -628,18 +639,19 @@ impl ReportedFailures {
     ) -> Vec<TakenFailure> {
         let mut failures = lock(&self.failures);
         let now = failures.extract_if(.., |&key, f| f.is_of_removed || may_report(key));
-        let now = now.map(|(key, f)| TakenFailure {
-            key,
-            error: f.error,
-            cause: f.cause,
-            is_of_removed: f.is_of_removed,
-        });
-        let now = now.collect();
+        let now = now.map(TakenFailure::from).collect();
         failures.retain(|_, failure| {
             failure.delayed = true;
             !failure.recovered
         });
         now
+    }
+
+    /// Only the failures of devices that were removed.
+    pub(crate) fn take_of_removed(&self) -> Vec<TakenFailure> {
+        let mut failures = lock(&self.failures);
+        let removed = failures.extract_if(.., |_, f| f.is_of_removed);
+        removed.map(TakenFailure::from).collect()
     }
 
     /// There is no device in this slot any more. Its failed requests that had no result are lost, and so

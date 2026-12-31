@@ -14,13 +14,13 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
 use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared, State};
-use crate::control::{Control, DeviceChanges, Event};
+use crate::control::{Control, DeviceChanges, Event, IO_TIMEOUT};
 use crate::devices::{NotStopped, Unfinished};
 use crate::hotplug::{
     Change, Cleaner, End, NotChanged, NotMade, PortInUse, Ports, RemovedDevice, Wanted,
 };
 use crate::limit::Limit;
-use crate::pci::PciSlot;
+use crate::pci::{PciFunction, PciSlot};
 use crate::save::SaveError;
 use crate::stop::REPEAT;
 
@@ -38,8 +38,17 @@ pub(super) struct Withdrawn(Vec<(u8, Waiting)>);
 
 impl Withdrawn {
     pub(super) fn tell(self, reason: NotMade) {
-        for (_, Waiting { wanted, reply }) in self.0 {
-            let _ = reply.send(End::NotMade(reason, wanted));
+        self.tell_or(reason, |_, _| {});
+    }
+
+    /// The same. `discard` gets what nobody waits for.
+    fn tell_or(self, reason: NotMade, mut discard: impl FnMut(u8, Wanted)) {
+        for (port, Waiting { wanted, reply }) in self.0 {
+            if let Err(mpsc::SendError(End::NotMade(_, wanted))) =
+                reply.send(End::NotMade(reason, wanted))
+            {
+                discard(port, wanted);
+            }
         }
     }
 }
@@ -107,12 +116,19 @@ impl DeviceChanges for OfMachine {
     }
 
     fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change> {
-        self.shared.upgrade()?.begin_removal_by_guest(port)
+        let shared = self.shared.upgrade()?;
+        shared.begin_removal_by_guest(port, self.cleaner.as_deref())
     }
 
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
         if let Some(cleaner) = &self.cleaner {
             cleaner.clean(device, reply);
+        }
+    }
+
+    fn discard(&mut self, port: u8, functions: Vec<Arc<dyn PciFunction>>) {
+        if let (Some(shared), Some(cleaner)) = (self.shared.upgrade(), &self.cleaner) {
+            shared.discard(port, functions, cleaner);
         }
     }
 }
@@ -134,7 +150,13 @@ impl Shared {
 
     /// The guest gives the device behind this port back. This does not wait for the end of a pause or a
     /// save, which itself waits for the vCPU that has done this, and then for the end of the change.
-    pub(super) fn begin_removal_by_guest(self: &Arc<Self>, port: u8) -> Option<Change> {
+    ///
+    /// This is on the control thread. If nobody wants a device back, `cleaner` drops it.
+    pub(super) fn begin_removal_by_guest(
+        self: &Arc<Self>,
+        port: u8,
+        cleaner: Option<&Cleaner>,
+    ) -> Option<Change> {
         let mut state = self.lock();
         // A VM that is about to end keeps its devices, so that the next one gets them.
         if !state.may_lose_devices() {
@@ -154,11 +176,28 @@ impl Shared {
             // It was wrong when it was asked for.
             Some(waiting @ Waiting { .. }) => {
                 let reason = NotMade::Refused(NotChanged::InUse);
-                Withdrawn(vec![(port, waiting)]).tell(reason);
+                Withdrawn(vec![(port, waiting)]).tell_or(reason, |port, wanted| {
+                    if let (Wanted::Add(functions), Some(cleaner)) = (wanted, cleaner) {
+                        self.discard(port, functions, cleaner);
+                    }
+                });
             }
             None => {}
         }
         Some(change)
+    }
+
+    /// The device was never in the VM. As for a removed one, whoever wants all files waits for its end.
+    fn discard(
+        self: &Arc<Self>,
+        port: u8,
+        functions: Vec<Arc<dyn PciFunction>>,
+        cleaner: &Cleaner,
+    ) {
+        self.lock().changes.begin_discard(port);
+        let in_use = PortInUse::discarded(port, Arc::downgrade(self) as _);
+        let device = RemovedDevice::new(functions, Instant::now() + IO_TIMEOUT, in_use);
+        cleaner.clean(device, mpsc::channel().0);
     }
 }
 
@@ -167,6 +206,15 @@ impl Ports for Shared {
         self.lock().changes.end(port);
         // A save can wait for this, and whoever wants the files of the devices.
         self.changed.notify_all();
+    }
+
+    fn discard_ended(&self, port: u8) {
+        self.lock().changes.end_discard(port);
+        self.changed.notify_all();
+    }
+
+    fn has_lost_writes(&self, slot: PciSlot) {
+        self.lock().lost_with_removed.add(slot);
     }
 
     fn report(&self, event: Event) {
@@ -217,6 +265,13 @@ impl MachineHandle {
         let (reply, result) = mpsc::channel();
         if state.statistics.count != boot {
             let _ = reply.send(End::NotMade(NotMade::Reset, wanted));
+            return Ok(result);
+        }
+        if !state.has_hotplug {
+            // The control thread would give the same answer. But if nobody waits for it then, there is no
+            // `Cleaner` that could drop the device.
+            let reason = NotMade::Refused(NotChanged::NoPort);
+            let _ = reply.send(End::NotMade(reason, wanted));
             return Ok(result);
         }
         if let Err(Waiting { wanted, .. }) = state.changes.request(port, Waiting { wanted, reply })

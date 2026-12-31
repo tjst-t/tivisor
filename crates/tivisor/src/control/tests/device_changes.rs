@@ -28,6 +28,10 @@ struct Queue {
     /// The guest cannot give anything back now.
     keeps_devices: AtomicBool,
     events: Mutex<Vec<Event>>,
+    /// The errors of the disks and the devices that were passed on, in their order.
+    order: Mutex<Vec<&'static str>>,
+    /// Every event waits for this.
+    gate: Mutex<()>,
 }
 
 impl Ports for Queue {
@@ -41,6 +45,10 @@ impl Ports for Queue {
         });
         self.had_device.lock().unwrap().push(has_device);
     }
+
+    fn discard_ended(&self, _: u8) {}
+
+    fn has_lost_writes(&self, _: PciSlot) {}
 
     fn report(&self, event: Event) {
         self.events.lock().unwrap().push(event);
@@ -68,8 +76,11 @@ impl DeviceChanges for Arc<Queue> {
     }
 
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
+        self.order.lock().unwrap().push("passed on");
         let _ = reply.send(End::PassedOn(device));
     }
+
+    fn discard(&mut self, _: u8, _: Vec<Arc<dyn PciFunction>>) {}
 }
 
 type Endpoint = Arc<Function<Constant>>;
@@ -116,10 +127,15 @@ impl Machine {
         root.attach(&mut editor).unwrap();
         let (handle, mut control) = Control::new(editor);
         let (sender, events) = mpsc::channel();
+        let queue = Arc::<Queue>::default();
+        let for_events = Arc::clone(&queue);
         control.on_event(move |event| {
+            drop(for_events.gate.lock());
+            if let Event::DiskError { .. } = event {
+                for_events.order.lock().unwrap().push("error");
+            }
             let _ = sender.send(event);
         });
-        let queue = Arc::<Queue>::default();
         let begun = Arc::clone(&queue);
         control.change_devices_for(begun);
         let root = Arc::clone(control.editor.pci.as_ref().unwrap().root());
@@ -838,4 +854,23 @@ fn a_new_device_is_announced() {
     assert_eq!(check(), 0b010);
     drop(removed(&machine.remove(1)));
     assert_eq!(check(), 0);
+}
+
+/// The control thread can learn about the last error of a disk and the end of its I/O at the same time.
+/// Whoever gets the result of the removal has then got the error.
+#[test]
+fn a_device_is_passed_on_after_its_events() {
+    let machine = Machine::new();
+    let device = &machine.functions[0];
+    device.busy.store(true, Ordering::SeqCst);
+    let result = machine.remove(1);
+    has_no_result(&result);
+    let gate = machine.queue.gate.lock().unwrap();
+    machine.handle.send_event(Event::SaveNotFinished);
+    let reporter = device.failures.get().expect("it is connected");
+    reporter.report_disk_error("lost".into());
+    device.finish_io();
+    drop(gate);
+    drop(removed(&result));
+    assert_eq!(*machine.queue.order.lock().unwrap(), ["error", "passed on"]);
 }

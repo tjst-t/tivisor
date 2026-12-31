@@ -12,14 +12,14 @@
 mod cleaner;
 mod cleanup;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
 use crate::control::Event;
 use crate::host_work::UnfinishedIo;
-use crate::pci::{NotBehindPort, PciFunction};
+use crate::pci::{NotBehindPort, PciFunction, PciSlot};
 
 pub(crate) use self::cleaner::Cleaner;
 use self::cleanup::Cleaning;
@@ -63,6 +63,9 @@ pub(crate) struct Changes<W> {
     running: BTreeMap<u8, Instant>,
     /// In the order in which they came.
     waiting: Vec<(u8, W)>,
+    /// The ports of the devices that came back and that nobody wanted. They were never in the list of the
+    /// devices, so they keep neither their port nor a save, only whoever wants all files.
+    discarded: Vec<u8>,
 }
 
 impl<W> Default for Changes<W> {
@@ -70,6 +73,7 @@ impl<W> Default for Changes<W> {
         Self {
             running: BTreeMap::new(),
             waiting: Vec::new(),
+            discarded: Vec::new(),
         }
     }
 }
@@ -137,15 +141,42 @@ impl<W> Changes<W> {
     pub(crate) fn running(&self) -> impl Iterator<Item = (u8, Instant)> {
         self.running.iter().map(|(&port, &since)| (port, since))
     }
+
+    /// A device for this port has to be dropped, although it was never there.
+    pub(crate) fn begin_discard(&mut self, port: u8) {
+        self.discarded.push(port);
+    }
+
+    /// Nothing of it is left.
+    pub(crate) fn end_discard(&mut self, port: u8) {
+        if let Some(index) = self.discarded.iter().position(|other| *other == port) {
+            self.discarded.swap_remove(index);
+        }
+    }
+
+    /// The ports of all devices that can still have open files although they are not in the list.
+    pub(crate) fn with_files(&self) -> BTreeSet<u8> {
+        self.running
+            .keys()
+            .chain(&self.discarded)
+            .copied()
+            .collect()
+    }
 }
 
 /// Another change of the same port has begun.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HasBegun;
 
-/// Learns when a change is complete. Both methods can lock the state of the machine.
+/// Learns when a change is complete. All methods can lock the state of the machine.
 pub(crate) trait Ports: Send + Sync {
     fn change_ended(&self, port: u8);
+
+    /// Nothing is left of a device that nobody wanted back ([`Changes::begin_discard`]).
+    fn discard_ended(&self, port: u8);
+
+    /// Failed writes of the removed device are lost. It can have been in an earlier VM when they failed.
+    fn has_lost_writes(&self, slot: PciSlot);
 
     /// Sends the event, which is about a removed device, as soon as somebody can do that.
     fn report(&self, event: Event);
@@ -157,6 +188,10 @@ struct Nobody;
 impl Ports for Nobody {
     fn change_ended(&self, _: u8) {}
 
+    fn discard_ended(&self, _: u8) {}
+
+    fn has_lost_writes(&self, _: PciSlot) {}
+
     fn report(&self, _: Event) {}
 }
 
@@ -164,18 +199,36 @@ impl Ports for Nobody {
 pub(crate) struct PortInUse {
     port: u8,
     ports: Weak<dyn Ports>,
+    /// The device was never behind the port, so this keeps only its files.
+    is_discarded: bool,
 }
 
 impl PortInUse {
     pub(crate) fn new(port: u8, ports: Weak<dyn Ports>) -> Self {
-        Self { port, ports }
+        Self {
+            port,
+            ports,
+            is_discarded: false,
+        }
+    }
+
+    /// After [`Changes::begin_discard`].
+    pub(crate) fn discarded(port: u8, ports: Weak<dyn Ports>) -> Self {
+        Self {
+            port,
+            ports,
+            is_discarded: true,
+        }
     }
 }
 
 impl Drop for PortInUse {
     fn drop(&mut self) {
         if let Some(ports) = self.ports.upgrade() {
-            ports.change_ended(self.port);
+            match self.is_discarded {
+                false => ports.change_ended(self.port),
+                true => ports.discard_ended(self.port),
+            }
         }
     }
 }
@@ -303,7 +356,61 @@ impl fmt::Debug for RemovedDevice {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// Another change of the same port can go on while a device that nobody wanted is dropped. The end of
+    /// one must not count as the end of the other.
+    #[test]
+    fn a_dropped_device_does_not_end_the_change_of_its_port() {
+        #[derive(Default)]
+        struct Shared(Mutex<Changes<u32>>);
+
+        impl Ports for Shared {
+            fn change_ended(&self, port: u8) {
+                self.0.lock().unwrap().end(port);
+            }
+
+            fn discard_ended(&self, port: u8) {
+                self.0.lock().unwrap().end_discard(port);
+            }
+
+            fn has_lost_writes(&self, _: PciSlot) {}
+
+            fn report(&self, _: Event) {}
+        }
+
+        let shared = Arc::new(Shared::default());
+        let ports = || Arc::downgrade(&shared) as Weak<dyn Ports>;
+        let ports_with = || {
+            let changes = shared.0.lock().unwrap();
+            (
+                Vec::from_iter(changes.running().map(|(port, _)| port)),
+                Vec::from_iter(changes.with_files()),
+            )
+        };
+        for change_ends_first in [false, true] {
+            {
+                let mut changes = shared.0.lock().unwrap();
+                changes.request(6, 1).unwrap();
+                assert_eq!(changes.begin(false), [(6, 1)]);
+                changes.begin_discard(6);
+            }
+            let change = PortInUse::new(6, ports());
+            let discarded = PortInUse::discarded(6, ports());
+            if change_ends_first {
+                drop(change);
+                assert_eq!(ports_with(), (vec![], vec![6]));
+                drop(discarded);
+            } else {
+                drop(discarded);
+                assert_eq!(ports_with(), (vec![6], vec![6]));
+                drop(change);
+            }
+            assert_eq!(ports_with(), (vec![], vec![]));
+        }
+    }
 
     /// What 6.1 of `07-hotplug.md` calls the state of the devices, for one other port and for the port
     /// of the change.

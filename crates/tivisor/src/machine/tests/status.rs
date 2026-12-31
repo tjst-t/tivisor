@@ -236,7 +236,7 @@ fn a_decision_about_the_vm_keeps_its_devices() {
         let for_thread = handle.clone();
         thread::spawn(move || {
             hook::set(Point::Starting, move || {
-                let goes = || for_thread.0.begin_removal_by_guest(6).is_some();
+                let goes = || for_thread.0.begin_removal_by_guest(6, None).is_some();
                 let before = goes();
                 decide(&for_thread);
                 let _ = sender.send([before, goes()]);

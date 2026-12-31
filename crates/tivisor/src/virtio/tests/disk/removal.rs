@@ -10,6 +10,7 @@ use crate::control::DeviceChanges;
 use crate::hotplug::{
     Change, Cleaner, End, Flushed, LostWrites, PortInUse, Ports, Removed, RemovedDevice, Wanted,
 };
+use crate::pci::PciFunction;
 
 const HOTPLUG_SLOT: PciSlot = PciSlot::behind_port(SLOT, 0);
 const ENOSPC: &str = "No space left";
@@ -30,6 +31,7 @@ impl DeviceChanges for Removals {
     fn clean_up(&mut self, device: RemovedDevice, reply: Sender<End>) {
         self.cleaner.clean(device, reply);
     }
+    fn discard(&mut self, _: u8, _: Vec<Arc<dyn PciFunction>>) {}
 }
 
 /// What the port learns.
@@ -37,11 +39,17 @@ impl DeviceChanges for Removals {
 struct Port {
     is_free: std::sync::atomic::AtomicBool,
     events: Mutex<Vec<Event>>,
+    lost: Mutex<Vec<PciSlot>>,
 }
 
 impl Ports for Port {
     fn change_ended(&self, _: u8) {
         self.is_free.store(true, Ordering::SeqCst);
+    }
+    fn discard_ended(&self, _: u8) {}
+    fn has_lost_writes(&self, slot: PciSlot) {
+        assert!(!self.is_free.load(Ordering::SeqCst));
+        self.lost.lock().unwrap().push(slot);
     }
     fn report(&self, event: Event) {
         self.events.lock().unwrap().push(event);
@@ -124,6 +132,9 @@ impl Test {
             "{end:?}"
         );
         assert!(self.port.is_free.load(Ordering::SeqCst));
+        let lost = self.port.lost.lock().unwrap();
+        let expected = (failed + unknown > 0).then_some(HOTPLUG_SLOT);
+        assert_eq!(*lost, Vec::from_iter(expected));
     }
 
     /// The disk of the slot, whose writes are lost with it.
@@ -371,4 +382,38 @@ fn a_removed_interface_closes_its_tap() {
     drop(nic);
     test.check(&result, &Flushed::NotNeeded, 0, 0);
     assert_eq!(file.strong_count(), 0);
+}
+
+/// The disk outlasts a reset of the VM, and the next VM does not know what the disk has lost with it. But
+/// the machine learns it at the end, once, also if the guest had lost the write before with a reset of the
+/// device.
+#[test]
+fn writes_that_an_earlier_vm_has_lost_are_known_after_the_removal() {
+    for guest_resets in [false, true] {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(pausing());
+        let mut first = Test::with_disk(&disk);
+        host.lock().full = true;
+        let device = first.machine.first();
+        Driver::new(device, FLUSH_FEATURE).send(0, WRITE, 0, &[1; 512]);
+        wait_until("the failure", || disk.is_waiting());
+        if guest_resets {
+            device.reset();
+        }
+        let writes = first.machine.pausing.failed_writes();
+        let (waiting, dropped) = match guest_resets {
+            false => (vec![HOTPLUG_SLOT], vec![]),
+            true => (vec![], vec![HOTPLUG_SLOT]),
+        };
+        assert_eq!((writes.waiting, writes.dropped), (waiting, dropped));
+        first.machine.functions.clear();
+        first.machine.end();
+
+        host.lock().full = false;
+        let mut second = Test::with_disk(&disk);
+        drop(disk);
+        let result = second.remove();
+        second.check(&result, &Flushed::Done, 1, 0);
+        second.check_lost(false);
+    }
 }
