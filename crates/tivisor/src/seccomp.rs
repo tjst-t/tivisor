@@ -84,6 +84,43 @@ impl Allowed {
         self.add_operation(SET_ROUTES);
     }
 
+    /// Also allows what creates threads, which then restrict themselves further.
+    pub(crate) fn add_threads(&mut self) {
+        /// What the C library gives to `clone` for a thread. The first ones are necessary, the others
+        /// depend on the version. Without these, there are no namespaces and no processes.
+        const THREAD: u32 = (libc::CLONE_VM
+            | libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_THREAD
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SETTLS
+            | libc::CLONE_PARENT_SETTID
+            | libc::CLONE_CHILD_CLEARTID
+            | libc::CLONE_CHILD_SETTID
+            | libc::CLONE_DETACHED) as u32;
+
+        // The kernel refuses `CLONE_THREAD` without the other flags that a thread needs.
+        self.add(
+            libc::SYS_clone,
+            [
+                Argument::HasOneOf(0, libc::CLONE_THREAD as u32),
+                Argument::LongWithout(0, !THREAD),
+            ],
+        );
+        // Its flags are in the memory, where nothing can check them. The C library then uses `clone`.
+        self.refuse(libc::SYS_clone3, libc::ENOSYS);
+        let name = Argument::Is(0, libc::PR_SET_NAME as u32);
+        self.add(libc::SYS_prctl, [name]);
+        let no_new_privileges = Argument::Is(0, libc::PR_SET_NO_NEW_PRIVS as u32);
+        self.add(libc::SYS_prctl, [no_new_privileges]);
+        let filter = [
+            Argument::Is(0, libc::SECCOMP_SET_MODE_FILTER),
+            Argument::Is(1, 0),
+        ];
+        self.add(libc::SYS_seccomp, filter);
+    }
+
     /// Also allows what stops a vCPU ([`crate::stop`]).
     pub(crate) fn add_stops(&mut self) {
         self.add_signal(libc::SIGUSR1);

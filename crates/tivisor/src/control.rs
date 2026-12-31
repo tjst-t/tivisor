@@ -30,7 +30,10 @@ use crate::config_space::Bar;
 use crate::devices::{Devices, RestoredDevices, kinds};
 use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
-use crate::host_work::{FailureKind, HostWork, PausingDisks, ReportedFailures, UnfinishedIo, Wake};
+use crate::host_work::{
+    FailureKind, HostWork, LostWithRemoved, PausingDisks, ReportedFailures, TakenFailure,
+    UnfinishedIo, Wake,
+};
 use crate::hotplug::{self, Change, NotChanged, NotMade, PortInUse, RemovedDevice, Wanted};
 use crate::hotplug_registers;
 use crate::machine::PauseReasons;
@@ -118,6 +121,25 @@ pub(crate) struct NoteSlot(Arc<Mutex<Option<Note>>>);
 impl NoteSlot {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Option<Note>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The events about removed devices, until a control thread sends them, or whoever comes after it. So
+/// none is lost with a VM that ends. There are at most two for each removal.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LateEvents(Arc<Mutex<Vec<Event>>>);
+
+impl LateEvents {
+    fn lock(&self) -> MutexGuard<'_, Vec<Event>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn add(&self, event: Event) {
+        self.lock().push(event);
+    }
+
+    fn take(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.lock())
     }
 }
 
@@ -688,6 +710,8 @@ pub(crate) struct Limits {
     signal_event: bool,
     /// Whether [`Event::PauseNotAnnounced`] was sent.
     pause_event: bool,
+    lost_with_removed: LostWithRemoved,
+    late_events: LateEvents,
     /// The failures of the devices of the last VM that ran.
     last_failures: Option<ReportedFailures>,
     /// Whether [`Event::VariablesFailed`] was sent.
@@ -727,6 +751,8 @@ impl Limits {
             sleep_event: false,
             signal_event: false,
             pause_event: false,
+            lost_with_removed: LostWithRemoved::default(),
+            late_events: LateEvents::default(),
             last_failures: None,
             variables_event: false,
             variables_note: NoteSlot::default(),
@@ -962,12 +988,20 @@ impl Limits {
     }
 
     /// Reports the failures of these devices. If `limited`, that is done at most once a minute
-    /// for each device, and the others stay for a later call. `boot` is the number of their VM.
+    /// for each device, except for those that were removed, and the others stay for a later call. `boot` is the number of their VM.
     fn report_failures(&mut self, failures: &ReportedFailures, limited: bool, boot: u64) {
         let now = Instant::now();
         let may_report = |key| !limited || self.device_event_time(key).is_none_or(|t| now >= t);
-        for (key, error, cause) in failures.take(may_report) {
-            self.device_event.insert(key, now);
+        for failure in failures.take(may_report) {
+            let TakenFailure {
+                key,
+                error,
+                cause,
+                is_of_removed,
+            } = failure;
+            if !is_of_removed {
+                self.device_event.insert(key, now);
+            }
             let (slot, kind) = key;
             let event = match (kind, cause) {
                 (FailureKind::DiskWaits, Some(cause)) => Event::DiskWaits { slot, cause, error },
@@ -994,6 +1028,7 @@ impl Limits {
     }
 
     fn report_failures_of_last_vm(&mut self, limited: bool) {
+        self.report_late_events(self.last_boot);
         // I/O that is still in flight can fail later, so this is not removed here.
         if let Some(failures) = self.last_failures.clone() {
             self.report_failures(&failures, limited, self.last_boot);
@@ -1016,6 +1051,23 @@ impl Limits {
     /// The statistics, which stay the same object over all resets.
     pub(crate) fn delays(&self) -> Arc<Mutex<DelayStatistics>> {
         Arc::clone(&self.delays)
+    }
+
+    /// See [`LostWithRemoved`].
+    pub(crate) fn lost_with_removed(&self) -> LostWithRemoved {
+        self.lost_with_removed.clone()
+    }
+
+    /// Where events have to be for [`Self::report_late_events`]. It stays the same object, too.
+    pub(crate) fn late_events(&self) -> LateEvents {
+        self.late_events.clone()
+    }
+
+    /// Reports what was found out about removed devices. `boot` is the number of the VM.
+    fn report_late_events(&mut self, boot: u64) {
+        for event in self.late_events.take() {
+            (self.on_event)(boot, event);
+        }
     }
 
     /// Where a note has to be for [`Self::report_variables_note`]. It stays the same object, too.
@@ -1076,6 +1128,8 @@ pub struct Control {
     /// `None` if nobody changes the devices.
     device_changes: Option<Box<dyn DeviceChanges>>,
     removals: Vec<Removal>,
+    /// Whether a device was removed since [`DiskPauseStep::DiskRemoved`].
+    has_removed: bool,
 }
 
 /// Decides which changes of the devices begin. The control thread calls this.
@@ -1086,6 +1140,9 @@ pub(crate) trait DeviceChanges: Send {
     /// The guest gives the device behind this port back. Returns `None` if the device has to stay,
     /// because something else happens to it or to the VM.
     fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change>;
+
+    /// Cleans up what is left of a removed device on another thread, and then sends the result.
+    fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<hotplug::End>);
 }
 
 /// A device that is not in the list any more, but that somebody can still use.
@@ -1115,6 +1172,8 @@ pub(crate) enum DiskPauseStep {
     Begin,
     /// All vCPUs are paused.
     VcpusPaused,
+    /// A device was removed. It can have been the last disk that waits.
+    DiskRemoved,
 }
 
 type OnDiskPause = Box<dyn FnMut(DiskPauseStep) + Send>;
@@ -1158,6 +1217,8 @@ impl Control {
         let sender = Arc::new(sender);
         let wake = Arc::downgrade(&sender);
         if let Some(pci) = &editor.pci {
+            let disks = pci.device_failures().pausing_disks();
+            disks.share_lost(&limits.lost_with_removed);
             pci.connect(&(Weak::clone(&wake) as _));
         }
         let handle = ControlHandle {
@@ -1182,6 +1243,7 @@ impl Control {
             on_disk_pause: None,
             device_changes: None,
             removals: Vec::new(),
+            has_removed: false,
         };
         (handle, control)
     }
@@ -1308,9 +1370,10 @@ impl Control {
         io.retain(|io| !io.is_done());
         // A device can have failed after the last request was handled.
         self.report_devices();
-        for mut removal in self.removals.drain(..) {
-            removal.device.vm_has_ended = true;
-            let _ = removal.reply.send(hotplug::End::Removed(removal.device));
+        for mut removal in std::mem::take(&mut self.removals) {
+            let own = io.iter().filter(|io| io.slot.device() == removal.port);
+            removal.device.io = own.cloned().collect();
+            self.clean_up(removal);
         }
         self.limits.last_boot = self.limits.boot;
         self.limits.last_failures = self
@@ -1411,14 +1474,19 @@ impl Control {
             }
             let now = Instant::now();
             self.answer_requests(now);
-            self.finish_removals();
             self.report_hidden(now);
             self.report_io(now);
+            // Before the next, so that what the last device has done is known when its port is free.
             self.report_devices();
+            self.finish_removals();
             let pci = self.editor.pci.as_ref();
             // After the event about the disk, which tells the reason (S-J5).
             if pci.is_some_and(|pci| pci.device_failures().pausing_disks().take_new()) {
                 self.pause_for_disk(DiskPauseStep::Begin);
+            }
+            // After the event about its error, too.
+            if std::mem::take(&mut self.has_removed) {
+                self.pause_for_disk(DiskPauseStep::DiskRemoved);
             }
             if let Some((_, check)) = self
                 .clock_check
@@ -1532,8 +1600,9 @@ impl Control {
         });
         let (reason, result) = match result {
             Ok(Some((Ok(functions), _))) => {
+                self.has_removed = true;
                 self.removals.push(Removal {
-                    device: RemovedDevice::new(functions, in_use),
+                    device: RemovedDevice::new(functions, Instant::now() + self.io_timeout, in_use),
                     port,
                     users,
                     reply,
@@ -1564,12 +1633,20 @@ impl Control {
         let is_unused = |removal: &mut Removal| {
             !has_io(removal.port) && removal.users.iter().all(OldList::is_gone)
         };
-        for removal in self.removals.extract_if(.., is_unused) {
+        let unused: Vec<_> = self.removals.extract_if(.., is_unused).collect();
+        for removal in unused {
             debug_assert!(self.editor.pci.as_ref().is_none_or(|pci| {
                 !pci.device_failures().has_failed_writes_behind(removal.port)
             }));
-            let _ = removal.reply.send(hotplug::End::Removed(removal.device));
+            self.clean_up(removal);
         }
+    }
+
+    fn clean_up(&mut self, removal: Removal) {
+        if let Some(changes) = &mut self.device_changes {
+            changes.clean_up(removal.device, removal.reply);
+        }
+        // Otherwise only the guest removes devices, and nobody but this thread is there to drop them.
     }
 
     /// Changes the bus, and notes what that needed. Without a bus, this does nothing. Returns when the
@@ -1734,6 +1811,12 @@ impl Control {
             let slot = io.unfinished.slot;
             if !io.reported && now >= self.io_event_time(slot, io.since) {
                 self.io[i].reported = true;
+                // The rest of a removed device does not need a second event.
+                for removal in &mut self.removals {
+                    if removal.port == slot.device() {
+                        removal.device.report_at = None;
+                    }
+                }
                 // The operator knows it already. If the change ends just before the wait for it,
                 // there can be a second event. That is better than none if the wait goes on for
                 // another reason.
@@ -1747,6 +1830,7 @@ impl Control {
     }
 
     fn report_devices(&mut self) {
+        self.limits.report_late_events(self.limits.boot);
         if let Some(pci) = &self.editor.pci {
             let boot = self.limits.boot;
             self.limits
@@ -2569,6 +2653,73 @@ mod tests {
         control.report_io(next);
         assert_eq!(events.try_recv(), Ok(event));
         drop(handle);
+    }
+
+    /// Whoever cleans the device up later also watches the time, but one event is enough.
+    #[test]
+    fn io_of_a_removed_device_that_takes_too_long_is_reported_once() {
+        struct NoPorts;
+        impl hotplug::Ports for NoPorts {
+            fn change_ended(&self, _: u8) {}
+            fn report(&self, _: Event) {}
+        }
+        let (_bus, _handle, mut control) = control([]);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let since = Instant::now();
+        let slots = [1, 2].map(|port| PciSlot::behind_port(port, 0));
+        for (slot, since) in slots.into_iter().zip([since, since + IO_TIMEOUT]) {
+            let ports = std::sync::Weak::<NoPorts>::new();
+            let in_use = hotplug::PortInUse::new(slot.device(), ports);
+            control.removals.push(Removal {
+                device: RemovedDevice::new(vec![], since + IO_TIMEOUT, in_use),
+                port: slot.device(),
+                users: vec![],
+                reply: mpsc::channel().0,
+            });
+            control.io.push(Io {
+                number: 0,
+                unfinished: UnfinishedIo::begin(slot).1,
+                since,
+                reported: false,
+            });
+        }
+        control.report_io(since + IO_TIMEOUT);
+        let slot = slots[0];
+        assert_eq!(events.try_recv(), Ok(Event::IoNotFinished { slot }));
+        assert!(events.try_recv().is_err());
+        let times: Vec<_> = control
+            .removals
+            .iter()
+            .map(|r| r.device.report_at)
+            .collect();
+        assert_eq!(times, [None, Some(since + IO_TIMEOUT * 2)]);
+    }
+
+    /// The control thread can learn about the last error of a device after the next one has come.
+    #[test]
+    fn the_last_error_of_a_removed_disk_does_not_delay_those_of_the_next_one() {
+        struct Nobody;
+        impl Wake for Nobody {
+            fn wake(&self) {}
+        }
+        let (_bus, _handle, mut control) = control([]);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let slot = PciSlot::behind_port(1, 0);
+        let failures = ReportedFailures::default();
+        let reporter = || failures.reporter(slot, std::sync::Weak::<Nobody>::new());
+        let old = reporter();
+        failures.remove_device(slot);
+        let new = reporter();
+        control.limits.forget_device(1);
+        for (disk, error, is_told) in [(&old, "1", true), (&new, "2", true), (&new, "3", false)] {
+            disk.report_disk_error(error.into());
+            control.limits.report_failures(&failures, true, 0);
+            let error = error.to_string();
+            let expected = is_told.then_some(Event::DiskError { slot, error });
+            assert_eq!(events.try_recv().ok(), expected);
+        }
     }
 
     /// As with I/O, but no vCPU waits, and the device tells when it begins and ends.

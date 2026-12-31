@@ -30,6 +30,7 @@ use crate::root_port::RootPort;
 pub use crate::host_work::{
     FailureReporter, FlushCompletion, IoCompletion, SlowOperations, StopCompletion,
 };
+pub use crate::hotplug::LeftOpen;
 pub use crate::pci_slot::PciSlot;
 pub use crate::pci_state::{
     BarPlacement, DeviceItem, DeviceNotRestored, DeviceNotSaved, DeviceState, PartlyRecorded,
@@ -211,6 +212,13 @@ pub trait PciFunction: Send + Sync {
     /// Continues after [`Self::stop`], which may not be complete yet. Notifications may have
     /// been lost, so a device with queues must look at all of them once.
     fn resume(&self, operations: &mut SlowOperations);
+
+    /// What has to be closed after the device was removed from a VM that runs, on a thread that may wait.
+    /// This is called when no vCPU uses the device any more, just before it is dropped. The result must
+    /// keep nothing of the VM.
+    fn left_open(&self) -> Option<LeftOpen> {
+        None
+    }
 
     /// When the oldest I/O began that is still in flight, or when it could last have gone back to
     /// its queue. This tells the operator which device does not stop, and which one would not

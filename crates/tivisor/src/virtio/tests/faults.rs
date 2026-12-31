@@ -398,7 +398,7 @@ fn no_failure_is_lost_while_the_device_is_connected() {
     let reporter = all.reporter(SLOT.into(), Weak::<Nobody>::new());
     let reported = || -> Vec<_> {
         let list = all.take(|_| true).into_iter();
-        list.map(|(_, error, _)| error).collect()
+        list.map(|failure| failure.error).collect()
     };
     let failures = pci::Failures::default();
     let error = Error(&failures, reporter.clone());
@@ -452,7 +452,7 @@ fn a_reset_ends_a_failure() {
             disk.write(pci::NOTIFY, &[0, 0]);
         }
         wait_until("the failure", || {
-            assert_eq!(failures.take(|_| false), []);
+            assert_eq!(failures.take(|_| false).len(), 0);
             !failures.delayed().is_empty()
         });
         let Health::Failed(text) = disk.device.health() else {

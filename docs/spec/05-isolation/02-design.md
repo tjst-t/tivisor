@@ -209,6 +209,8 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `nic` | | `ioctl`（`TUNSETOFFLOAD`）。復元した VM では、ヘッダーの大きさを設定する `TUNSETVNETHDRSZ` も使う |
 | `variables`（UEFI の変数を保存する VM だけ） | `sendto`、`recvmsg`（通信の相手である `tivisor-variables` との接続）、`poll`、`read`（長さ 8） | |
 | `interrupt-timer` | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） | |
+| `hotplug`（ホットプラグ用のポートがある VM だけ） | スレッドを作る `clone3` と `clone`、`prctl`、`seccomp` | `fdatasync` は自分では使わず、`hotplug-cleanup` に引き継ぐ |
+| `hotplug-cleanup`（外した装置ごとに 1 つ。片付けの間だけ） | `fdatasync`（外したディスクのファイルだけ）、`close` | |
 | `signals` | `rt_sigtimedwait`、`getpid`、`tgkill`（SIGUSR1）、`exit_group`、`ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。`--api` のときは `lstat` と `unlink`（2.2） | |
 | `output`（2 つ） | `write` と `poll`（標準出力か標準エラー） | |
 | `backtraces` | 共通だけ。一覧を付ける前に、関数名を調べる（3.1） | |
@@ -274,6 +276,8 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `vcpu-N` | VM の作成、スレッドの作成、`memfd_create`、記述子を渡す `mmap` は使えない。`KVM_RUN` を最初に調べる |
 | `interrupt-timer`、`signals`、`output`、`backtraces` | どれも短い。`output` の `write` と `poll` は、受け取り側の記述子と、1 つの記述子を期限なしで待つ形に限る |
 | `virtio`、`virtio-nic`、`disk`、`nic` | 前からの一覧を使う。装置ごとにスレッドを分けたとき（#331）に、`virtio` の一覧の記述子を、その装置のものに限った（D-35）。`nic` には、復元した VM に限り `TUNSETVNETHDRSZ` を足す（#85、#243） |
+| `hotplug` | 共通の一覧に、スレッドを作る呼び出しと `fdatasync` を足す（[ホットプラグの設計](../04-devices/07-hotplug.md)の 8.4）。作ったスレッドは、これより多くを使えない。ディスクを使えないプロセスでは、`fdatasync` を入れない |
+| `hotplug-cleanup` | 共通の一覧に、書き出すファイルへの `fdatasync` だけを足す |
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり。`setsockopt`（`SO_OOBINLINE` だけ）、`recvmsg` の `MSG_PEEK`、`shutdown`（両方向だけ）は、クライアントのファイルをこのスレッドで閉じないために使う（#179） |
 | `api-close`、`ram` | 共通の一覧だけ |
@@ -508,10 +512,12 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 | `virtio-nic` と `nic` | NIC に 1 つずつ | 52（NIC 26 個） |
 | `virtio`（乱数の装置） | 1 つ | 1 |
 | `variables` | UEFI の変数を保存する VM に 1 つ | 1 |
-| **合計** | | **581** |
+| `hotplug` | ホットプラグ用のポートがある VM に 1 つ。いまは、このポートを作る引数がない | 1 |
+| `hotplug-cleanup` | 外して片付けている装置に 1 つ | 30（ディスク 4 台と NIC 26 個） |
+| **合計** | | **612** |
 
 - **測った値（`pids.peak`、Linux 7.0、2026-12-29）：** 255 vCPU、ディスク 4 台に 64 本ずつ、API あり、`prepared` で 528 だった。表の計算（12＋255＋256＋4＋1）と一致する。リセットの繰り返し、保存、復元でも増えなかった。NIC と変数の分は、計算で足した。
-- **リセットで、前と次の VM のスレッドは重ならない。** 次の VM は、前の VM の I/O がすべて終わり、装置のスレッドが手放してから作るためである。書き込みを 1 回 3 秒に遅らせ、書き続けながらリセットしても増えなかった。終わりを待たずに手放すのは、`disk`（最大 256）と `nic`（最大 26）である。これがすべて終わりかけて残っていても、581＋256＋26＝863 である。
+- **リセットで、前と次の VM のスレッドは重ならない。** 次の VM は、前の VM の I/O がすべて終わり、装置のスレッドが手放してから作るためである。書き込みを 1 回 3 秒に遅らせ、書き続けながらリセットしても増えなかった。終わりを待たずに手放すのは、`disk`（最大 256）と `nic`（最大 26）である。これがすべて終わりかけて残っていても、612＋256＋26＝894 である。
 - RAM を先に確保するときの手伝いのスレッド（最大 7 つ）は、vCPU と装置のスレッドがないときだけあるので、最大値は増えない。
 - 1024 は、この最大に余裕を足した値である。足りないと、VM を作れず、リセットでは VM が終わる（終了コード 3）。`tivisor-variables` も同じサービスで動かす設定例（`tivisor-launch@`、#347）では、そのプロセスの数本が加わるだけなので、1024 のままとする。
 

@@ -143,8 +143,24 @@ pub(crate) fn for_new_thread(name: &str, allowed: &Allowed) -> NewThread {
     new
 }
 
+/// Whether a thread that this one creates could make all of these calls. If not, its list must not have
+/// them.
+pub(crate) fn new_thread_may(allowed: &Allowed) -> bool {
+    NEW_THREADS.with_borrow(|new| match new {
+        NewThread::Everything(all) | NewThread::Inherits(all) => {
+            all.calls.missing(allowed).is_empty()
+        }
+        NewThread::OnlyOwnList | NewThread::OnlyNecessaryList => true,
+    })
+}
+
 impl NewThread {
     pub(crate) fn apply(&self, own: &Allowed) -> io::Result<()> {
+        NEW_THREADS.set(match self {
+            // The threads that this one creates get its restrictions.
+            Self::Everything(all) => Self::Inherits(Arc::clone(all)),
+            other => other.clone(),
+        });
         match self {
             Self::OnlyNecessaryList if own.is_optional() => return Ok(()),
             Self::Everything(all) => all.apply()?,
@@ -401,41 +417,8 @@ const RESTORE_OPERATIONS: [u32; 7] = [
 /// Descriptors are not compared. Whoever controls the process has all of them, and most change
 /// with each reset.
 fn calls_of_the_process(parts: Parts) -> Allowed {
-    /// What the C library gives to `clone` for a thread. The first ones are necessary, the others
-    /// depend on the version. Without these, there are no namespaces and no processes.
-    const THREAD: u32 = (libc::CLONE_VM
-        | libc::CLONE_FS
-        | libc::CLONE_FILES
-        | libc::CLONE_SIGHAND
-        | libc::CLONE_THREAD
-        | libc::CLONE_SYSVSEM
-        | libc::CLONE_SETTLS
-        | libc::CLONE_PARENT_SETTID
-        | libc::CLONE_CHILD_CLEARTID
-        | libc::CLONE_CHILD_SETTID
-        | libc::CLONE_DETACHED) as u32;
-
     let mut allowed = Allowed::common();
-    // New threads, which then restrict themselves further. The kernel refuses `CLONE_THREAD`
-    // without the other flags that a thread needs.
-    allowed.add(
-        libc::SYS_clone,
-        [
-            Argument::HasOneOf(0, libc::CLONE_THREAD as u32),
-            Argument::LongWithout(0, !THREAD),
-        ],
-    );
-    // Its flags are in the memory, where nothing can check them. The C library then uses `clone`.
-    allowed.refuse(libc::SYS_clone3, libc::ENOSYS);
-    let name = Argument::Is(0, libc::PR_SET_NAME as u32);
-    allowed.add(libc::SYS_prctl, [name]);
-    let no_new_privileges = Argument::Is(0, libc::PR_SET_NO_NEW_PRIVS as u32);
-    allowed.add(libc::SYS_prctl, [no_new_privileges]);
-    let filter = [
-        Argument::Is(0, libc::SECCOMP_SET_MODE_FILTER),
-        Argument::Is(1, 0),
-    ];
-    allowed.add(libc::SYS_seccomp, filter);
+    allowed.add_threads();
     allowed.add_stops();
 
     // The RAM, and the memory that KVM shares for each vCPU.

@@ -20,6 +20,7 @@ use std::sync::{Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use self::disk::removal::Removals;
 use super::in_flight::IoInFlight;
 use super::pci::{Host, SetIoeventfd};
 use super::registers::{
@@ -140,6 +141,16 @@ impl Log {
     }
 }
 
+/// Where the devices of a [`Machine`] are.
+enum Place {
+    /// In the slots from [`SLOT`].
+    Bus0,
+    /// Behind a root port in [`SLOT`].
+    BehindPort,
+    /// The same, but the device can be removed.
+    BehindHotplugPort(Removals),
+}
+
 /// A machine without vCPUs. The devices are in the slots from [`SLOT`].
 struct Machine {
     bus: Option<DeviceBus>,
@@ -215,7 +226,7 @@ impl Machine {
         devices: impl IntoIterator<Item = Build>,
         saved: Option<&Saved>,
     ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
-        Self::build_at(devices, saved, false)
+        Self::build_at(devices, saved, Place::Bus0)
     }
 
     /// The devices are functions behind a root port, whose memory and bus master are on.
@@ -230,7 +241,15 @@ impl Machine {
                 VirtioPci::new(host, &description, create)
             })
         });
-        let (machine, ..) = Self::build_at(devices, None, true).unwrap();
+        let (machine, ..) = Self::build_at(devices, None, Place::BehindPort).unwrap();
+        machine.set_port(MEMORY | BUS_MASTER);
+        machine
+    }
+
+    /// The device behind a port for hotplug can be removed.
+    fn with_hotplug(device: Build, removals: Removals) -> Self {
+        let place = Place::BehindHotplugPort(removals);
+        let (machine, ..) = Self::build_at([device], None, place).unwrap();
         machine.set_port(MEMORY | BUS_MASTER);
         machine
     }
@@ -244,7 +263,7 @@ impl Machine {
     fn build_at(
         devices: impl IntoIterator<Item = Build>,
         saved: Option<&Saved>,
-        behind_port: bool,
+        place: Place,
     ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
         // Only what a test uses needs memory of the host.
         let map = AddressMap::direct_boot(64 << 20, 46).unwrap();
@@ -260,15 +279,22 @@ impl Machine {
             });
             log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
             let device = build(log.host(&memory)).unwrap();
-            if !behind_port {
+            if matches!(place, Place::Bus0) {
                 root.add(slot, Arc::<VirtioPci>::clone(&device)).unwrap();
             }
             functions.push(device);
             logs.push(log);
         }
-        if behind_port {
-            let functions = functions.iter().map(|f| Arc::clone(f) as _);
-            root.add_behind_port(SLOT, functions.collect()).unwrap();
+        let behind_port = !matches!(place, Place::Bus0);
+        let all = functions.iter().map(|f| Arc::clone(f) as _).collect();
+        let mut changes = None;
+        match place {
+            Place::Bus0 => {}
+            Place::BehindPort => root.add_behind_port(SLOT, all).unwrap(),
+            Place::BehindHotplugPort(own) => {
+                root.add_hotplug_port(SLOT, all).unwrap();
+                changes = Some(own);
+            }
         }
         let mut partly_compared = Vec::new();
         let (bus, mut editor) = DeviceBus::new(map.clone());
@@ -289,6 +315,9 @@ impl Machine {
         control.on_event(move |event| {
             let _ = sender.send(event);
         });
+        if let Some(changes) = changes {
+            control.change_devices_for(changes);
+        }
         let pausing = control.pausing_disks();
         let devices = control.devices();
         let others = Mutex::new(control.devices());

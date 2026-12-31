@@ -4,6 +4,7 @@ mod content;
 mod flushes;
 mod long;
 mod long_in_vm;
+pub(super) mod removal;
 mod saved;
 
 use std::collections::VecDeque;
@@ -1580,8 +1581,9 @@ fn a_reset_never_shows_a_write_as_waiting_and_lost() {
                 waiting,
                 unknown,
                 dropped,
+                removed,
             } = pausing.failed_writes();
-            assert_eq!(unknown, []);
+            assert_eq!((unknown, removed), (vec![], vec![]));
             // In neither, nobody would learn that it is lost.
             assert_ne!(waiting.is_empty(), dropped.is_empty(), "{waiting:?}");
         }

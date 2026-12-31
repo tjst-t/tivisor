@@ -222,6 +222,7 @@ impl Machine {
             serial: super::Output::new(config.serial),
             serial_input: config.serial_input,
             add_devices: config.add_devices,
+            cleaner: None,
             origin: Some(origin),
         };
         // A mistake that would only be found by the next reset.

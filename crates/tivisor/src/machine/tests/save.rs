@@ -265,7 +265,7 @@ pub(super) struct Guest {
     pub(super) choice: Arc<Choice>,
     wishes: Arc<Wishes>,
     pub(super) ram: Ram,
-    events: Receiver<Event>,
+    pub(super) events: Receiver<Event>,
     result: Receiver<Result<End, MachineError>>,
 }
 
@@ -295,7 +295,10 @@ impl Guest {
     }
 
     /// Its VMs have more devices.
-    pub(super) fn with_config(change: impl FnOnce(&mut Config)) -> Self {
+    pub(super) fn with_config(
+        change: impl FnOnce(&mut Config),
+        run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
+    ) -> Self {
         let guest = Self::start_with(change, |_| {}, run);
         guest.assert_works();
         guest

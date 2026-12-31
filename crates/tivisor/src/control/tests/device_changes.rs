@@ -27,6 +27,7 @@ struct Queue {
     removed_by_guest: Mutex<Vec<(u8, mpsc::Receiver<End>)>>,
     /// The guest cannot give anything back now.
     keeps_devices: AtomicBool,
+    events: Mutex<Vec<Event>>,
 }
 
 impl Ports for Queue {
@@ -39,6 +40,10 @@ impl Ports for Queue {
             list.functions().any(|(slot, _)| is_there(slot))
         });
         self.had_device.lock().unwrap().push(has_device);
+    }
+
+    fn report(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
     }
 }
 
@@ -60,6 +65,10 @@ impl DeviceChanges for Arc<Queue> {
             reply,
             in_use: PortInUse::new(port, ports),
         })
+    }
+
+    fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
+        let _ = reply.send(End::PassedOn(device));
     }
 }
 
@@ -210,7 +219,7 @@ impl Machine {
 #[track_caller]
 fn removed(result: &mpsc::Receiver<End>) -> RemovedDevice {
     match result.recv_timeout(TIMEOUT).unwrap() {
-        End::Removed(device) => device,
+        End::PassedOn(device) => device,
         end => panic!("{end:?}"),
     }
 }
@@ -237,7 +246,7 @@ fn a_device_goes_and_another_one_comes() {
             panic!("there was one function");
         };
         assert!(std::ptr::addr_eq(Arc::as_ptr(function), Arc::as_ptr(&last)));
-        assert!(!device.vm_has_ended);
+        assert!(device.io.is_empty());
         // Whoever has it has the only reference besides the test, which has two of the first one.
         let of_test = if value == 3 { 2 } else { 1 };
         assert_eq!(Arc::strong_count(&last), of_test + 1);
@@ -557,9 +566,10 @@ fn the_end_of_the_vm_ends_a_removal() {
     has_no_result(&with_io);
     has_no_result(&with_user);
     machine.handle.request(ConfigChange::Reset);
-    for result in [with_io, with_user] {
-        assert!(removed(&result).vm_has_ended);
-    }
+    let io = removed(&with_io).io;
+    let ports: Vec<_> = io.iter().map(|io| io.slot.device()).collect();
+    assert_eq!(ports, [1]);
+    assert!(removed(&with_user).io.is_empty());
     assert_eq!(machine.ended(), [1, 2]);
     drop(list);
     machine.functions[0].finish_io();
@@ -625,13 +635,13 @@ fn a_new_device_reports_failures_and_a_removed_one_only_losses() {
             return event;
         }
     };
-    let writes = |waiting: &[PciSlot], dropped: &[PciSlot]| FailedWrites {
+    let writes = |waiting: &[PciSlot], removed: &[PciSlot]| FailedWrites {
         waiting: waiting.into(),
-        unknown: Vec::new(),
-        dropped: dropped.into(),
+        removed: removed.into(),
+        ..FailedWrites::default()
     };
     let mut device = Arc::clone(&machine.functions[0]);
-    let mut dropped: &[PciSlot] = &[];
+    let mut lost: &[PciSlot] = &[];
     for value in 3..6 {
         let reporter = device.failures.get().expect("it is connected");
         reporter.report("broken".into());
@@ -647,7 +657,7 @@ fn a_new_device_reports_failures_and_a_removed_one_only_losses() {
             matches!(event, Event::DiskWaits { slot: s, .. } if s == slot),
             "{event:?}"
         );
-        assert_eq!(machine.disks.failed_writes(), writes(&[slot], dropped));
+        assert_eq!(machine.disks.failed_writes(), writes(&[slot], lost));
         if value == 4 {
             // Then only the later failure is a loss.
             reporter.disk_tries_again();
@@ -655,15 +665,15 @@ fn a_new_device_reports_failures_and_a_removed_one_only_losses() {
         }
         let result = machine.remove(1);
         let removed = removed(&result);
-        dropped = std::slice::from_ref(&slot);
-        assert_eq!(machine.disks.failed_writes(), writes(&[], dropped));
+        lost = std::slice::from_ref(&slot);
+        assert_eq!(machine.disks.failed_writes(), writes(&[], lost));
         fail(&device);
         let event = next_event();
         assert!(
             matches!(event, Event::DiskError { slot: s, .. } if s == slot),
             "{event:?}"
         );
-        assert_eq!(machine.disks.failed_writes(), writes(&[], dropped));
+        assert_eq!(machine.disks.failed_writes(), writes(&[], lost));
         drop(removed);
         device = endpoint(value);
         assert!(matches!(machine.add(1, &device), End::Added));

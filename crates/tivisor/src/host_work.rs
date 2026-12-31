@@ -67,7 +67,7 @@ impl IoCompletion {
 }
 
 /// The other side of an [`IoCompletion`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct UnfinishedIo {
     /// The device whose I/O this is.
     pub(crate) slot: PciSlot,
@@ -75,6 +75,14 @@ pub(crate) struct UnfinishedIo {
 }
 
 impl UnfinishedIo {
+    /// I/O that nobody waits for on a control thread.
+    #[cfg(test)]
+    pub(crate) fn begin(slot: PciSlot) -> (IoCompletion, Self) {
+        let mut work = HostWork::without_control();
+        let completion = work.wait_for_io(slot);
+        (completion, work.io.remove(0))
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
@@ -207,6 +215,9 @@ struct Failure {
     recovered: bool,
     /// The control thread has seen this, but may not report it yet.
     delayed: bool,
+    /// The device was removed. Its last errors never wait for the limit: there are only a few, because
+    /// the operator has to put each device there, and later nobody would know which one was meant.
+    is_of_removed: bool,
 }
 
 /// Why a disk waits for the operator (S-J5).
@@ -251,6 +262,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The slots of the disks that had failed writes without a result when they were removed, or have had
+/// some since then. Nobody can write these any more, so whoever ends the process has to know it. This
+/// stays the same object over all VMs, and nothing is ever forgotten.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LostWithRemoved(Arc<Mutex<BTreeSet<PciSlot>>>);
+
+impl LostWithRemoved {
+    fn add(&self, slot: PciSlot) {
+        lock(&self.0).insert(slot);
+    }
+
+    pub(crate) fn slots(&self) -> Vec<PciSlot> {
+        lock(&self.0).iter().copied().collect()
+    }
+}
+
 /// The disks whose failed writes have to pause the VM (S-J5). Unlike the failures, this has no limit
 /// for the events and nothing for a human. It keeps nothing of the VM.
 #[derive(Debug, Clone, Default)]
@@ -262,8 +289,9 @@ struct Pausing {
     /// Those that try their failed requests again, and do not have the results of all of them yet.
     trying: BTreeSet<PciSlot>,
     /// Those that the guest has reset before failed requests had a result. The VM never forgets
-    /// them. Also those that were removed with such requests.
+    /// them, but a removal moves them to the next list.
     dropped: BTreeSet<PciSlot>,
+    lost_with_removed: LostWithRemoved,
     /// How many devices were removed from each slot. A reporter of an earlier one must neither pause the
     /// VM nor speak for the next device. This lock decides what comes first, the removal or the report.
     removed: BTreeMap<PciSlot, u64>,
@@ -291,7 +319,14 @@ impl PausingDisks {
             waiting: list(&pausing.slots),
             unknown: list(&pausing.trying),
             dropped: list(&pausing.dropped),
+            removed: pausing.lost_with_removed.slots(),
         }
+    }
+
+    /// Uses the list of the whole process instead of its own. This is for the start of a VM, before any
+    /// device can fail.
+    pub(crate) fn share_lost(&self, lost: &LostWithRemoved) {
+        lock(&self.0).lost_with_removed = lost.clone();
     }
 
     /// Whether a disk tries failed requests again, and does not know yet whether all of that works.
@@ -401,7 +436,7 @@ impl FailureReporter {
     pub(crate) fn pause_for_disk(&self) {
         let mut pausing = lock(&self.pausing.0);
         if self.is_removed(&pausing) {
-            pausing.dropped.insert(self.slot);
+            pausing.lost_with_removed.add(self.slot);
             return;
         }
         pausing.trying.remove(&self.slot);
@@ -428,8 +463,9 @@ impl FailureReporter {
     fn report_kind(&self, kind: FailureKind, error: String, cause: Option<WaitCause>) {
         // Until the failure is stored, so that the removal finds it.
         let pausing = lock(&self.pausing.0);
+        let is_of_removed = self.is_removed(&pausing);
         let (kind, cause) = match kind {
-            _ if !self.is_removed(&pausing) => (kind, cause),
+            _ if !is_of_removed => (kind, cause),
             // Nobody needs the device any more.
             FailureKind::Device => return,
             // The guest does not get the error, so only the operator can learn that data are lost.
@@ -438,12 +474,16 @@ impl FailureReporter {
         let key = (self.slot, kind);
         let mut failures = lock(&self.failures);
         let old = failures.get(&key);
-        let (is_new, delayed) = (old.is_none(), old.is_some_and(|f| f.delayed));
+        let (is_new, delayed) = (
+            old.is_none(),
+            old.is_some_and(|f| f.delayed && !is_of_removed),
+        );
         let failure = Failure {
             error,
             cause,
             recovered: false,
             delayed,
+            is_of_removed,
         };
         failures.insert(key, failure);
         drop(failures);
@@ -474,8 +514,10 @@ impl FailureReporter {
     /// and whoever ends the VM has to know that.
     pub(crate) fn disk_lost_requests(&self) {
         let mut pausing = lock(&self.pausing.0);
-        pausing.dropped.insert(self.slot);
-        if !self.is_removed(&pausing) {
+        if self.is_removed(&pausing) {
+            pausing.lost_with_removed.add(self.slot);
+        } else {
+            pausing.dropped.insert(self.slot);
             pausing.slots.remove(&self.slot);
             pausing.trying.remove(&self.slot);
         }
@@ -523,6 +565,16 @@ impl fmt::Debug for FailureReporter {
     }
 }
 
+/// See [`ReportedFailures::take`].
+pub(crate) struct TakenFailure {
+    pub(crate) key: (PciSlot, FailureKind),
+    pub(crate) error: String,
+    /// Only for [`FailureKind::DiskWaits`].
+    pub(crate) cause: Option<WaitCause>,
+    /// The next device in the slot has nothing to do with it.
+    pub(crate) is_of_removed: bool,
+}
+
 /// The other side of all [`FailureReporter`]s of a VM. The clones share the failures.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ReportedFailures {
@@ -568,15 +620,21 @@ impl ReportedFailures {
         change.map(|change| change.reported = true).is_some()
     }
 
-    /// The failures that may be reported now. The others stay as long as the device does not
-    /// work.
+    /// The failures that may be reported now, and all of removed devices. The others stay as long as
+    /// the device does not work.
     pub(crate) fn take(
         &self,
         may_report: impl Fn((PciSlot, FailureKind)) -> bool,
-    ) -> Vec<((PciSlot, FailureKind), String, Option<WaitCause>)> {
+    ) -> Vec<TakenFailure> {
         let mut failures = lock(&self.failures);
-        let now = failures.extract_if(.., |&key, _| may_report(key));
-        let now = now.map(|(key, f)| (key, f.error, f.cause)).collect();
+        let now = failures.extract_if(.., |&key, f| f.is_of_removed || may_report(key));
+        let now = now.map(|(key, f)| TakenFailure {
+            key,
+            error: f.error,
+            cause: f.cause,
+            is_of_removed: f.is_of_removed,
+        });
+        let now = now.collect();
         failures.retain(|_, failure| {
             failure.delayed = true;
             !failure.recovered
@@ -585,12 +643,14 @@ impl ReportedFailures {
     }
 
     /// There is no device in this slot any more. Its failed requests that had no result are lost, and so
-    /// are those that fail later. Its reporter can only tell that from now on.
+    /// are those that fail later. Its reporter can only tell that from now on. The process never forgets
+    /// it, also not what the guest had lost with a reset of the disk before.
     pub(crate) fn remove_device(&self, slot: PciSlot) {
         let mut pausing = lock(&self.pausing.0);
         *pausing.removed.entry(slot).or_default() += 1;
-        if pausing.slots.remove(&slot) | pausing.trying.remove(&slot) {
-            pausing.dropped.insert(slot);
+        let lists = &mut *pausing;
+        if lists.slots.remove(&slot) | lists.trying.remove(&slot) | lists.dropped.remove(&slot) {
+            lists.lost_with_removed.add(slot);
         }
         let mut failures = lock(&self.failures);
         failures.remove(&(slot, FailureKind::Device));
@@ -599,6 +659,9 @@ impl ReportedFailures {
             failure.cause = None;
             let error = failures.entry((slot, FailureKind::DiskError));
             error.or_insert(failure);
+        }
+        if let Some(error) = failures.get_mut(&(slot, FailureKind::DiskError)) {
+            error.is_of_removed = true;
         }
     }
 
@@ -682,6 +745,16 @@ mod tests {
     use super::FailureKind::{Device, DiskError, DiskWaits};
     use super::*;
 
+    type Taken = Vec<((PciSlot, FailureKind), String, Option<WaitCause>)>;
+
+    fn take(
+        failures: &ReportedFailures,
+        may_report: impl Fn((PciSlot, FailureKind)) -> bool,
+    ) -> Taken {
+        let taken = failures.take(may_report).into_iter();
+        taken.map(|f| (f.key, f.error, f.cause)).collect()
+    }
+
     #[test]
     fn too_many_operations_do_not_overflow() {
         let mut operations = SlowOperations::default();
@@ -759,14 +832,15 @@ mod tests {
             assert!(!failures.has_failed_writes_behind(3));
             let next = failures.reporter(slot, Weak::clone(&nobody));
             after.iter().for_each(|step| step(&disk));
-            let dropped = Vec::from_iter(is_lost.then_some(slot));
+            let removed = Vec::from_iter(is_lost.then_some(slot));
             let mut expected = FailedWrites {
-                dropped,
+                removed,
                 ..FailedWrites::default()
             };
             assert_eq!(pausing.failed_writes(), expected, "{index}");
             assert!(!pausing.take_new(), "{index}");
-            let told = failures.take(|_| true);
+            // The limit does not matter any more.
+            let told = take(&failures, |_| false);
             let told: Vec<_> = told
                 .iter()
                 .map(|(key, e, cause)| (*key, &**e, *cause))
@@ -779,13 +853,13 @@ mod tests {
             assert!(pausing.take_new());
             assert!(failures.has_failed_writes_behind(3));
             // The limit delays the event. Only the next disk itself could say that nobody needs it.
-            assert_eq!(failures.take(|_| false), []);
+            assert_eq!(take(&failures, |_| false), []);
             [retry, work, resume, broken]
                 .iter()
                 .for_each(|step| step(&disk));
             expected.waiting = vec![slot];
             assert_eq!(pausing.failed_writes(), expected, "{index}");
-            assert_eq!(failures.take(|_| true).len(), 1);
+            assert_eq!(take(&failures, |_| true).len(), 1);
             retry(&next);
             work(&disk);
             expected.unknown = std::mem::take(&mut expected.waiting);
@@ -815,11 +889,11 @@ mod tests {
                 failures.remove_device(slot);
             });
             let expected = FailedWrites {
-                dropped: vec![slot],
+                removed: vec![slot],
                 ..FailedWrites::default()
             };
             assert_eq!(failures.pausing_disks().failed_writes(), expected);
-            let told = failures.take(|_| true);
+            let told = take(&failures, |_| false);
             assert_eq!(told, [((slot, DiskError), "no space".into(), None)]);
         }
     }
@@ -841,13 +915,13 @@ mod tests {
         first.report("a".into());
         first.recovered();
         assert_eq!(
-            failures.take(|_| true),
+            take(&failures, |_| true),
             [((1.into(), Device), "a".into(), None)]
         );
         first.report("b".into());
         first.recovered();
-        assert_eq!(failures.take(|_| false), []);
-        assert_eq!(failures.take(|_| true), []);
+        assert_eq!(take(&failures, |_| false), []);
+        assert_eq!(take(&failures, |_| true), []);
 
         // The last error of each device is kept.
         assert_eq!(control.0.load(Ordering::SeqCst), 2);
@@ -857,37 +931,37 @@ mod tests {
         assert_eq!(control.0.load(Ordering::SeqCst), 4);
         assert_eq!(failures.delayed(), []);
         assert_eq!(
-            failures.take(|(slot, _)| slot == 2.into()),
+            take(&failures, |(slot, _)| slot == 2.into()),
             [((2.into(), Device), "e".into(), None)]
         );
         assert_eq!(failures.delayed(), [(1.into(), Device)]);
         first.report("f".into());
         assert_eq!(failures.delayed(), [(1.into(), Device)]);
         assert_eq!(
-            failures.take(|_| true),
+            take(&failures, |_| true),
             [((1.into(), Device), "f".into(), None)]
         );
         assert_eq!(failures.delayed(), []);
 
         first.report("g".into());
-        assert_eq!(failures.take(|_| false), []);
+        assert_eq!(take(&failures, |_| false), []);
         first.recovered();
-        assert_eq!(failures.take(|_| true), []);
+        assert_eq!(take(&failures, |_| true), []);
         // The other kinds are independent.
         assert_eq!(control.0.load(Ordering::SeqCst), 5);
         first.report_disk_error("read".into());
         first.report_waiting_disk("write".into(), WaitCause::IoError);
-        assert_eq!(failures.take(|(_, kind)| kind == DiskError).len(), 1);
+        assert_eq!(take(&failures, |(_, kind)| kind == DiskError).len(), 1);
         assert_eq!(failures.delayed(), [(1.into(), DiskWaits)]);
         first.recovered();
         assert_eq!(failures.delayed(), [(1.into(), DiskWaits)]);
         first.disk_continues();
-        assert_eq!(failures.take(|_| true), []);
+        assert_eq!(take(&failures, |_| true), []);
         // The cause belongs to the last error.
         first.report_waiting_disk("full".into(), WaitCause::NoSpace);
         first.report_waiting_disk("limit".into(), WaitCause::QuotaExceeded);
         assert_eq!(
-            failures.take(|_| true),
+            take(&failures, |_| true),
             [(
                 (1.into(), DiskWaits),
                 "limit".into(),
@@ -898,7 +972,7 @@ mod tests {
         first.report("h".into());
         assert_eq!(control.0.load(Ordering::SeqCst), 9);
         assert_eq!(
-            failures.take(|_| true),
+            take(&failures, |_| true),
             [((1.into(), Device), "h".into(), None)]
         );
     }

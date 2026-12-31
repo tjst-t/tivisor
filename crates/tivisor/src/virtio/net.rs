@@ -17,14 +17,16 @@ mod transmit;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use super::pci::Source;
 use super::{
     BATCH, Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues,
     RegistersState, Signal, Turn, VirtioPci, blk,
 };
+use crate::hotplug::{FlushFailure, LeftOpen, LostWrites, OpenFile};
 use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::received;
 use crate::virtqueue::{Batch, DataBudget};
@@ -277,6 +279,8 @@ impl Interfaces {
     /// interfaces would allow more changes of the offloads (D-28).
     pub(super) fn add(&self, nic: &Nic) -> io::Result<()> {
         let mut interfaces = lock(&self.0);
+        // Those that were removed and are closed. Such a weak reference would keep a little memory.
+        interfaces.retain(|(known, _)| known.strong_count() > 0);
         let (file, limit) = (Arc::downgrade(&nic.0.file), &nic.0.limit);
         if interfaces.iter().any(|(known, _)| known.ptr_eq(&file)) {
             return Err(io::Error::new(
@@ -294,10 +298,50 @@ impl Interfaces {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        lock(&self.0).len()
+    }
+
     /// Forgets an interface that [`Self::add`] has added, because it has no device.
     pub(super) fn remove(&self, nic: &Nic) {
         let file = Arc::downgrade(&nic.0.file);
         lock(&self.0).retain(|(known, _)| !known.ptr_eq(&file));
+    }
+}
+
+/// A network interface whose device was removed. When nobody else has it any more, only the tap is
+/// left.
+struct OpenNic {
+    nic: Option<Nic>,
+    file: Option<Arc<OwnedFd>>,
+}
+
+impl OpenFile for OpenNic {
+    fn to_flush(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
+    fn flush(&mut self) -> Result<(), FlushFailure> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> bool {
+        if let Some(nic) = self.nic.take() {
+            match Arc::try_unwrap(nic.0) {
+                // The rest of it has a reference to the tap too, and is gone after this.
+                Ok(inner) => self.file = Some(inner.file),
+                Err(inner) => {
+                    self.nic = Some(Nic(inner));
+                    return false;
+                }
+            }
+        }
+        blk::close(&mut self.file)
+    }
+
+    fn lost(&self) -> LostWrites {
+        LostWrites::default()
     }
 }
 
@@ -483,11 +527,20 @@ impl Nic {
                 Ok(Box::new(Net::new(nic, signal, tracker)?))
             }),
         )?;
+        function.set_source(Source::Nic(self.clone()));
         *device = Device {
             function: Arc::downgrade(&function),
             signal: own_signal,
         };
         Ok(function)
+    }
+
+    /// What is left of the interface after its removal from a VM.
+    pub(super) fn left_open(&self) -> LeftOpen {
+        LeftOpen::new(OpenNic {
+            nic: Some(self.clone()),
+            file: None,
+        })
     }
 
     /// Calls `act` once in [`Self::set_link`], after it has found that the link has to change and

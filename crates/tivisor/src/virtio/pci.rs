@@ -5,7 +5,7 @@ use std::io;
 use std::os::fd::BorrowedFd;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use super::in_flight::KeepVm;
@@ -18,6 +18,7 @@ use crate::bus::ConfigChange;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use crate::device_state::InvalidState;
 use crate::devices::Health;
+use crate::hotplug::LeftOpen;
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
@@ -893,8 +894,16 @@ pub struct VirtioPci {
     has_state: bool,
     /// The number of the kind of device in the virtio standard.
     device_type: u16,
+    /// What has the file of the device, if it has one. It exists longer than the VM.
+    source: OnceLock<Source>,
     /// The last one, because its end waits for the thread.
     _thread: DeviceThread,
+}
+
+/// See [`VirtioPci::source`].
+pub(super) enum Source {
+    Disk(Disk),
+    Nic(Nic),
 }
 
 impl fmt::Debug for VirtioPci {
@@ -946,6 +955,12 @@ impl VirtioPci {
             vm.nics().remove(nic);
         }
         device
+    }
+
+    /// Called once, as soon as the device exists.
+    pub(super) fn set_source(&self, source: Source) {
+        let result = self.source.set(source);
+        debug_assert!(result.is_ok(), "a device has only one file");
     }
 
     /// Changes the device configuration and tells the driver ([`Core::change_config`]).
@@ -1042,6 +1057,7 @@ impl VirtioPci {
         Ok(Arc::new(Self {
             has_state,
             device_type: description.device_type,
+            source: OnceLock::new(),
             core,
             space: Mutex::new(space),
             window,
@@ -1343,6 +1359,13 @@ impl PciFunction for VirtioPci {
 
     fn resume(&self, operations: &mut SlowOperations) {
         self.core.resume(operations);
+    }
+
+    fn left_open(&self) -> Option<LeftOpen> {
+        Some(match self.source.get()? {
+            Source::Disk(disk) => disk.left_open(),
+            Source::Nic(nic) => nic.left_open(),
+        })
     }
 
     fn oldest_io(&self) -> Option<Instant> {

@@ -336,3 +336,21 @@ pread64()
 fstat()
 write(Is(0, 0x1))
 exit_group()
+
+[hotplug]
+clone(HasOneOf(0, 0x10000), LongWithout(0, 0xfe82f0ff))
+prctl(Is(0, 0xf))
+prctl(Is(0, 0x26))
+seccomp(Is(0, 0x1), Is(1, 0x0))
+fdatasync()
+clone3() -> 0x50026
+
+[hotplug without disks]
+clone(HasOneOf(0, 0x10000), LongWithout(0, 0xfe82f0ff))
+prctl(Is(0, 0xf))
+prctl(Is(0, 0x26))
+seccomp(Is(0, 0x1), Is(1, 0x0))
+clone3() -> 0x50026
+
+[hotplug-cleanup]
+fdatasync(Is(0, DISK))

@@ -1,0 +1,230 @@
+//! The thread `hotplug-cleanup`: does the last work for one removed device (4.3 in `07-hotplug.md`).
+
+use std::fmt;
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, Weak, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::{End, PortInUse, Ports, RemovedDevice};
+use crate::control::Event;
+use crate::host_work::UnfinishedIo;
+use crate::pci::{PciFunction, PciSlot};
+use crate::seccomp::{self, Allowed};
+
+/// Creates the thread. If it needs a flush, it can only flush `file`.
+pub(super) fn spawn(file: Option<RawFd>, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    seccomp::spawn("hotplug-cleanup", allowed(file), run).map(drop)
+}
+
+/// The system calls of the thread, for a device whose last flush is for this file.
+pub(super) fn allowed(file: Option<RawFd>) -> Allowed {
+    let mut allowed = Allowed::common();
+    if let Some(file) = file {
+        allowed.add_for_file(libc::SYS_fdatasync, file);
+    }
+    allowed
+}
+
+/// What the host still has of a device that was removed ([`PciFunction::left_open`]).
+pub struct LeftOpen(Box<dyn OpenFile>);
+
+impl fmt::Debug for LeftOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LeftOpen").finish_non_exhaustive()
+    }
+}
+
+impl LeftOpen {
+    pub(crate) fn new(file: impl OpenFile + 'static) -> Self {
+        Self(Box::new(file))
+    }
+
+    /// Whether there is something to flush before the end.
+    pub(crate) fn needs_flush(&self) -> bool {
+        self.0.to_flush().is_some()
+    }
+}
+
+/// A file that a removed device has used. All methods are called on one thread at a time. If one
+/// panics, another thread calls it again later, but [`Self::flush`] is only called once.
+pub(crate) trait OpenFile: Send {
+    /// The file whose data have to survive a power failure of the host. `None` if there are none.
+    fn to_flush(&self) -> Option<BorrowedFd<'_>>;
+
+    /// Makes that sure. This can take forever.
+    fn flush(&mut self) -> Result<(), FlushFailure>;
+
+    /// Closes the file if nobody else has a reference to it. Returns false if somebody has. When it
+    /// returns true, the file is closed, and its locks are gone unless another process has it too. This
+    /// can take forever.
+    fn close(&mut self) -> bool;
+
+    /// The writes that are lost. This is complete when [`Self::close`] has returned true.
+    fn lost(&self) -> LostWrites;
+}
+
+/// Why the data of a disk may not survive a power failure of the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlushFailure {
+    pub(crate) error: String,
+    /// The operator does not know about it yet.
+    pub(crate) is_new: bool,
+}
+
+/// The writes of a disk that had failed and that the guest got no result for, from when the disk was
+/// attached until it was removed, also over resets of the VM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LostWrites {
+    /// Those that had not begun again after the last failure.
+    pub(crate) failed: u64,
+    /// Those that were tried again, without a result. Nobody knows what the host has written.
+    pub(crate) unknown: u64,
+}
+
+/// The result of the last flush.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Flushed {
+    Done,
+    /// The text tells why.
+    Failed(String),
+    /// The disk is read-only, or the device is no disk.
+    NotNeeded,
+}
+
+/// What a device has left. The device is gone, and its files are closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Removed {
+    pub(crate) flushed: Flushed,
+    pub(crate) lost: LostWrites,
+}
+
+/// The rest of the work for a device. It knows what is done already, so that another thread can go on.
+pub(super) struct Cleaning {
+    functions: Vec<Arc<dyn PciFunction>>,
+    io: Vec<UnfinishedIo>,
+    left: Option<LeftOpen>,
+    /// `None` if the flush has not begun.
+    flushed: Option<Flushed>,
+    lost: LostWrites,
+    /// When to tell the operator that this takes long, unless that is done.
+    pub(super) report_at: Option<Instant>,
+    reply: mpsc::Sender<End>,
+    /// The last field, so that everything else is gone first.
+    in_use: PortInUse,
+}
+
+impl Cleaning {
+    pub(super) fn new(device: RemovedDevice, reply: mpsc::Sender<End>) -> Self {
+        let RemovedDevice {
+            functions,
+            io,
+            report_at,
+            in_use,
+        } = device;
+        Self {
+            functions,
+            io,
+            left: None,
+            flushed: None,
+            lost: LostWrites::default(),
+            report_at,
+            reply,
+            in_use,
+        }
+    }
+
+    pub(super) fn slot(&self) -> PciSlot {
+        PciSlot::behind_port(self.in_use.port, 0)
+    }
+
+    pub(super) fn ports(&self) -> Weak<dyn Ports> {
+        Weak::clone(&self.in_use.ports)
+    }
+
+    /// Before the device is dropped.
+    pub(super) fn find_files(&mut self) {
+        let mut files = self.functions.iter().filter_map(|f| f.left_open());
+        if let Some(left) = files.next() {
+            self.left = Some(left);
+        }
+        debug_assert!(
+            files.next().is_none(),
+            "only devices with one function can be removed"
+        );
+    }
+
+    /// It stays open as long as this exists.
+    pub(super) fn file_to_flush(&self) -> Option<RawFd> {
+        let is_open = self.left.as_ref().filter(|_| self.flushed.is_none());
+        is_open.and_then(|left| left.0.to_flush().map(|file| file.as_raw_fd()))
+    }
+
+    /// Goes on until the files are closed.
+    pub(super) fn run(&mut self) {
+        // First, because it keeps the RAM of its VM, and the next VM waits for that.
+        while let Some(function) = self.functions.pop() {
+            drop(function);
+        }
+        // It can still be in flight if the VM has ended.
+        wait_until(|| self.io.iter().all(UnfinishedIo::is_done));
+        if self.flushed.is_none() {
+            self.flush();
+        }
+        if let Some(left) = &mut self.left {
+            wait_until(|| left.0.close());
+            self.lost = left.0.lost();
+        }
+    }
+
+    fn flush(&mut self) {
+        let Some(left) = self.left.as_mut().filter(|left| left.needs_flush()) else {
+            self.flushed = Some(Flushed::NotNeeded);
+            return;
+        };
+        // After a panic, nobody knows more, and a second flush could wrongly succeed. This is a failure
+        // like others, so that the operator learns it and the file gets closed.
+        let result = panic::catch_unwind(AssertUnwindSafe(|| left.0.flush()));
+        let result = result.unwrap_or_else(|_| {
+            Err(FlushFailure {
+                error: "the flush has panicked".into(),
+                is_new: true,
+            })
+        });
+        self.flushed = Some(match result {
+            Ok(()) => Flushed::Done,
+            Err(FlushFailure { error, is_new }) => {
+                if is_new && let Some(ports) = self.in_use.ports.upgrade() {
+                    let error = format!("cannot flush the disk after its removal: {error}");
+                    let slot = PciSlot::behind_port(self.in_use.port, 0);
+                    ports.report(Event::DiskError { slot, error });
+                }
+                Flushed::Failed(error)
+            }
+        });
+    }
+
+    /// Everything is done. This tells it.
+    pub(super) fn finish(self) {
+        let removed = Removed {
+            flushed: self.flushed.unwrap_or(Flushed::NotNeeded),
+            lost: self.lost,
+        };
+        // First, so that whoever gets the result can use the port.
+        drop(self.in_use);
+        let _ = self.reply.send(End::Removed(removed));
+    }
+}
+
+/// Asks again and again, because nobody tells it. The first times are close together, as the threads of
+/// a device usually end within a moment.
+fn wait_until(mut is_true: impl FnMut() -> bool) {
+    const LONGEST: Duration = Duration::from_millis(500);
+    let mut interval = Duration::from_millis(1);
+    while !is_true() {
+        thread::sleep(interval);
+        interval = (interval * 2).min(LONGEST);
+    }
+}

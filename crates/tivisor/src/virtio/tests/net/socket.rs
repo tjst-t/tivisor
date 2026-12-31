@@ -219,6 +219,18 @@ fn all_interfaces_of_a_vm_have_the_same_limit() {
     assert!(error.contains("must have the same limit"), "{error}");
 }
 
+/// The operator can remove interfaces and add others as often as he wants.
+#[test]
+fn a_closed_interface_leaves_nothing() {
+    let interfaces = Interfaces::default();
+    for _ in 0..3 {
+        // Each one has its own limit.
+        let nic = nic_with(OffloadLimit::new()).0;
+        interfaces.add(&nic).unwrap();
+        assert_eq!(interfaces.len(), 1);
+    }
+}
+
 /// What the thread does for a device that leaves the frames in its tap.
 struct Counting(AtomicUsize);
 

@@ -4,7 +4,7 @@
 //! The reason is separate from the pause of the operator ([`State::hold`]). While one of the two is
 //! there, no vCPU runs. The reason stays until [`MachineHandle::resume_from`](super::MachineHandle)
 //! removes it or the VM is reset, but it is withdrawn if the guest resets the disk before all vCPUs
-//! are paused: there is nothing left to try again then.
+//! are paused, or if the last disk that waits is removed: there is nothing left to try again then.
 
 use std::sync::Weak;
 
@@ -22,6 +22,7 @@ pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
         match step {
             DiskPauseStep::Begin => shared.begin_disk_pause(),
             DiskPauseStep::VcpusPaused => shared.complete_disk_pause(),
+            DiskPauseStep::DiskRemoved => shared.end_disk_pause(),
         }
     });
 }
@@ -37,8 +38,12 @@ pub struct FailedWrites {
     pub unknown: Vec<PciSlot>,
     /// The writes are lost, because the guest has reset the disk before they were repeated
     /// successfully. It can have written the same again after that, but only the guest knows this. A
-    /// reset of the VM begins a new list. Also the writes that a disk had when it was removed.
+    /// reset of the VM begins a new list.
     pub dropped: Vec<PciSlot>,
+    /// The disk was removed, and nobody knows that all of these writes were repeated successfully
+    /// before. It can have been in an earlier VM of the machine, and there can be another device in the
+    /// slot now.
+    pub removed: Vec<PciSlot>,
 }
 
 impl State {
@@ -55,10 +60,13 @@ impl State {
 
     /// See [`super::MachineHandle::failed_writes`], but always those of now.
     pub(super) fn failed_writes(&self) -> FailedWrites {
-        let progress = self.progress.as_ref();
-        progress.map_or_else(FailedWrites::default, |progress| {
-            progress.disks.failed_writes()
-        })
+        match &self.progress {
+            Some(progress) => progress.disks.failed_writes(),
+            None => FailedWrites {
+                removed: self.lost_with_removed.slots(),
+                ..FailedWrites::default()
+            },
+        }
     }
 
     /// Whether nobody wants the vCPUs to be paused.
@@ -129,5 +137,23 @@ impl Shared {
         drop(state);
         // Whoever resumes the VM can wait for this.
         self.changed.notify_all();
+    }
+
+    /// A device was removed. If it was the last disk that waits, nobody can remove the reason any more.
+    /// A pause that is not complete yet ends itself.
+    fn end_disk_pause(&self) {
+        let mut state = self.lock();
+        let Some(vcpus) = state.announced_vcpus().cloned() else {
+            return;
+        };
+        if state.disk_hold != Hold::Complete || state.disk_waits() {
+            return;
+        }
+        state.disk_hold = Hold::No;
+        state.continue_if_allowed(&vcpus);
+        drop(state);
+        self.changed.notify_all();
+        // This is not the last reference, because the control thread of the VM is here.
+        drop(vcpus);
     }
 }

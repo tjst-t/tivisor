@@ -1,19 +1,32 @@
 //! Changes of the devices behind root ports while the VM runs (6.1 in `07-hotplug.md`).
 //!
 //! A guest can give a device back at any time ([`Changes::begin_removal_by_guest`]). Nothing in the product
-//! asks for a change from the side of the host yet. The parts that do so come later.
+//! asks for a change from the side of the host yet. The parts that do so come later. What is left of a
+//! removed device goes to the [`Cleaner`].
 //!
 //! The devices are stopped and continue on the thread of an operation, and the control thread changes
 //! the list of the devices. [`Changes`] keeps the two apart. It belongs to the state of the machine, so
 //! one lock protects it. The control thread takes the changes from there when it may begin them, and
 //! nobody ever waits with that lock.
 
+mod cleaner;
+mod cleanup;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
+use crate::control::Event;
+use crate::host_work::UnfinishedIo;
 use crate::pci::{NotBehindPort, PciFunction};
+
+pub(crate) use self::cleaner::Cleaner;
+use self::cleanup::Cleaning;
+#[cfg(test)]
+pub(crate) use self::cleanup::Flushed;
+pub use self::cleanup::LeftOpen;
+pub(crate) use self::cleanup::{FlushFailure, LostWrites, OpenFile, Removed};
 
 /// What somebody wants to change behind a port.
 pub(crate) enum Wanted {
@@ -130,10 +143,12 @@ impl<W> Changes<W> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HasBegun;
 
-/// Learns when a change is complete.
+/// Learns when a change is complete. Both methods can lock the state of the machine.
 pub(crate) trait Ports: Send + Sync {
-    /// This can lock the state of the machine.
     fn change_ended(&self, port: u8);
+
+    /// Sends the event, which is about a removed device, as soon as somebody can do that.
+    fn report(&self, event: Event);
 }
 
 /// Nobody waits for the end of a change.
@@ -141,6 +156,8 @@ struct Nobody;
 
 impl Ports for Nobody {
     fn change_ended(&self, _: u8) {}
+
+    fn report(&self, _: Event) {}
 }
 
 /// The change of a port lasts until this is dropped. **Never drop it with the lock of the machine.**
@@ -167,16 +184,15 @@ impl Drop for PortInUse {
 pub(crate) struct Change {
     pub(crate) port: u8,
     pub(crate) wanted: Wanted,
-    /// If nobody waits for the result any more, the control thread drops the device, which can take long.
     pub(crate) reply: mpsc::Sender<End>,
     /// The last field, so that everything else is gone first.
     pub(crate) in_use: PortInUse,
 }
 
 impl Change {
-    /// The removal of a device that the guest gives back. Nobody else changes the devices of this VM.
-    ///
-    /// Without a receiver, the control thread drops the device when nobody uses it any more.
+    /// The removal of a device that the guest gives back, if nobody else changes the devices of this
+    /// VM. That is never so in a [`Machine`](crate::machine::Machine). The control thread drops the
+    /// device when nobody uses it any more.
     pub(crate) fn removal_by_guest(port: u8) -> Self {
         Self {
             port,
@@ -192,11 +208,15 @@ impl Change {
 pub(crate) enum End {
     /// The guest can find the device.
     Added,
+    /// Nothing of the device is left, and its files are closed.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the jobs that read this come later")
     )]
-    Removed(RemovedDevice),
+    Removed(Removed),
+    /// The device as the control thread passes it on, for the tests of that.
+    #[cfg(test)]
+    PassedOn(RemovedDevice),
     /// Nothing was changed. This is what was wanted.
     #[cfg_attr(
         not(test),
@@ -240,37 +260,31 @@ pub(crate) enum NotChanged {
 /// and of the operations do not use it.
 ///
 /// The change of the port lasts until this is dropped: until then, the VM cannot be saved, and no other
-/// device can come there. Whoever has it drops the last reference to the device, on a thread that may
-/// wait. The files of the device are closed then, unless somebody else has them too.
-///
-/// **It keeps the RAM of its VM, and the next VM waits for that**, as for [`Wanted::Add`]. So call
-/// [`Self::release`] at once, before anything that can take long, such as the last flush of a disk.
+/// device can come there. **It also keeps the RAM of its VM, and the next VM waits for that**, as for
+/// [`Wanted::Add`]. So it goes to the [`Cleaner`] at once. Never drop it on the control thread, which
+/// must not wait for the threads and files of a device.
 pub(crate) struct RemovedDevice {
     functions: Vec<Arc<dyn PciFunction>>,
-    /// The VM has ended before the I/O of the device and the last access to it. The next VM waits for the
-    /// I/O.
-    pub(crate) vm_has_ended: bool,
+    /// The I/O that was not finished when the VM ended. The next VM waits for it. Empty if the VM went on:
+    /// then the device was removed after its I/O.
+    pub(crate) io: Vec<UnfinishedIo>,
+    /// When to tell the operator that something of the device is still there. `None` if that is done.
+    pub(crate) report_at: Option<Instant>,
     pub(crate) in_use: PortInUse,
 }
 
 impl RemovedDevice {
-    pub(crate) fn new(functions: Vec<Arc<dyn PciFunction>>, in_use: PortInUse) -> Self {
+    pub(crate) fn new(
+        functions: Vec<Arc<dyn PciFunction>>,
+        report_at: Instant,
+        in_use: PortInUse,
+    ) -> Self {
         Self {
             functions,
-            vm_has_ended: false,
+            io: Vec::new(),
+            report_at: Some(report_at),
             in_use,
         }
-    }
-
-    /// Drops the device, and with it all that it has of the VM. This waits for its threads. The port
-    /// stays in use until the result is dropped.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the jobs that clean up come later")
-    )]
-    pub(crate) fn release(self) -> PortInUse {
-        drop(self.functions);
-        self.in_use
     }
 
     #[cfg(test)]
@@ -283,7 +297,6 @@ impl fmt::Debug for RemovedDevice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemovedDevice")
             .field("port", &self.in_use.port)
-            .field("vm_has_ended", &self.vm_has_ended)
             .finish_non_exhaustive()
     }
 }

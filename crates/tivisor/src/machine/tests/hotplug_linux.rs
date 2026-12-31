@@ -151,10 +151,13 @@ fn host(has_37_bits: bool, restore: bool) -> Host {
 
 /// What the devices behind the ports are at the start of each VM.
 type AtStart = Vec<(u8, Disk)>;
+/// As long as a removed disk is there, its file is open and its port in use.
+type SharedAtStart = Arc<Mutex<AtStart>>;
 
 struct Linux {
     running: Running,
     input: SerialInput,
+    at_start: SharedAtStart,
     commands: AtomicU32,
     is_uefi: bool,
     has_37_bits: bool,
@@ -197,13 +200,15 @@ impl Linux {
                 command_line: COMMAND_LINE.into(),
             })
         };
-        let (config, input) = Self::config(source, is_uefi, &files, at_start);
+        let at_start = Arc::new(Mutex::new(at_start));
+        let (config, input) = Self::config(source, is_uefi, &files, &at_start);
         let running = Running::new(config, move |config| {
             Machine::new(host(has_37_bits, false), config).unwrap_or_else(|e| panic!("{e}"))
         });
         Some(Self {
             running,
             input,
+            at_start,
             commands: AtomicU32::new(0),
             is_uefi,
             has_37_bits,
@@ -216,17 +221,19 @@ impl Linux {
         boot: BootSource,
         is_uefi: bool,
         files: &Directory,
-        at_start: AtStart,
+        at_start: &SharedAtStart,
     ) -> (Config, SerialInput) {
         let mut config = Config::new(Topology::one_package(2), 256 << 20, boot, Duration::ZERO);
         config.ram_allocation = RamAllocation::OnDemand;
         let input = SerialInput::new();
         config.serial_input = input.clone();
         let boot = is_uefi.then(|| open(&files.0.join("boot")));
+        let at_start = Arc::clone(at_start);
         config.add_devices = Box::new(move |vm, root, _| {
             if let Some(disk) = &boot {
                 root.add(BOOT_DISK, VirtioPci::disk(vm, disk)?)?;
             }
+            let at_start = at_start.lock().unwrap();
             for (port, _) in PORTS {
                 let disks = at_start.iter().filter(|(p, _)| *p == port);
                 let devices = disks.map(|(_, disk)| {
@@ -250,7 +257,8 @@ impl Linux {
                 command_line: b"console=ttyS0 panic=-1".to_vec(),
             }),
         };
-        let (config, input) = Self::config(source, self.is_uefi, &self.files, at_start);
+        let at_start = Arc::new(Mutex::new(at_start));
+        let (config, input) = Self::config(source, self.is_uefi, &self.files, &at_start);
         let has_37_bits = self.has_37_bits;
         let running = Running::new(config, move |config| {
             let saved = SavedVm {
@@ -266,6 +274,7 @@ impl Linux {
         Self {
             running,
             input,
+            at_start,
             commands: self.commands,
             is_uefi: self.is_uefi,
             has_37_bits: self.has_37_bits,
@@ -392,11 +401,22 @@ impl Linux {
         assert!(self.with_vm(|_, root| root.hotplug().ask_for_device(port)));
     }
 
+    /// The next VM does not get what was behind the port, and its file is closed.
+    #[track_caller]
+    fn wait_until_closed(&self, port: u8) {
+        self.at_start.lock().unwrap().retain(|(p, _)| *p != port);
+        wait_until("the file of the device is closed", || {
+            let state = self.running.handle.0.lock();
+            state.changes.running().all(|(p, _)| p != port)
+        });
+    }
+
     #[track_caller]
     fn wait_until_gone(&self, port: u8, device: &Weak<VirtioPci>) {
         wait_until("the guest has given the device back", || {
             device.strong_count() == 0
         });
+        self.wait_until_closed(port);
         self.run(&format!("wait_until_gone {}", bus(port)));
         let expected = HotplugPortState {
             guest_was_ready: true,
@@ -498,6 +518,7 @@ fn devices_come_and_go(is_uefi: bool, has_37_bits: bool) {
     let mac = MAC.map(|byte| format!("{byte:02x}")).join(":");
     assert_eq!(found.trim(), mac);
     linux.run("ip link set ${found##*/} up");
+    drop(nic);
     linux.ask_for_device(port);
     linux.wait_until_gone(port, &device);
     linux.end();
@@ -570,6 +591,7 @@ fn a_request_survives_a_move(is_uefi: bool) {
     wait_until("the guest has given the device back", || {
         linux.with_vm(|_, root| root.hotplug().port_state(first) == linux.state(second))
     });
+    linux.wait_until_closed(first);
 
     // The device is still away after another move, and both are back after a reset.
     let saved = linux.save();

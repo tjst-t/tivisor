@@ -490,6 +490,41 @@ fn a_thread_that_needs_more_than_the_process_is_a_defect() {
     assert!(message.contains("of the thread second: "), "{message}");
 }
 
+/// A thread that creates threads passes on what it knows. Otherwise the check above would not see their
+/// lists, and without the isolation they would restrict themselves nevertheless.
+#[test]
+fn a_thread_passes_its_restrictions_on() {
+    let calls = calls_of_the_process(NOTHING);
+    let all = Arc::new(Restrictions {
+        calls: calls.clone(),
+        files: Err(io::ErrorKind::Unsupported.into()),
+    });
+    let mut too_much = Allowed::common();
+    too_much.add(libc::SYS_uname, []);
+    // How the thread of the first one sees it, and whether the others could make this call.
+    let next = |first: NewThread| {
+        let (own, too_much) = (calls.clone(), too_much.clone());
+        let thread = thread::spawn(move || {
+            first.apply(&own).unwrap();
+            assert!(new_thread_may(&Allowed::common()));
+            let next = for_new_thread("next", &Allowed::common());
+            (next, new_thread_may(&too_much))
+        });
+        thread.join().unwrap()
+    };
+    for first in [
+        NewThread::Everything(Arc::clone(&all)),
+        NewThread::Inherits(all),
+    ] {
+        assert!(matches!(next(first), (NewThread::Inherits(_), false)));
+    }
+    // Here the thread itself is restricted, but nobody knows which threads come next.
+    let own = next(NewThread::OnlyOwnList);
+    assert!(matches!(own, (NewThread::OnlyOwnList, true)));
+    let off = next(NewThread::OnlyNecessaryList);
+    assert!(matches!(off, (NewThread::OnlyNecessaryList, true)));
+}
+
 /// Most threads have a list that also refuses to open files. So nothing would tell if Landlock was
 /// missing. This list does not refuse it.
 #[test]

@@ -23,15 +23,16 @@ use crate::blockers::{Blocker, Facts};
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::{ClockError, ClockStatus};
 use crate::control::{
-    Control, ControlEnd, DelayStatistics, Event, Limits, NoteSlot, ResetReason, VcpuThread,
+    Control, ControlEnd, DelayStatistics, Event, LateEvents, Limits, NoteSlot, ResetReason,
+    VcpuThread,
 };
 use crate::devices::{Devices, Health};
 use crate::ending::{END_TIMEOUT, Ending};
 use crate::firmware::info::{Info, Kind, Problem};
 use crate::firmware::{AttachedFirmware, Firmware, OtherFirmware};
 use crate::host::Host;
-use crate::host_work::{PausingDisks, UnfinishedIo};
-use crate::hotplug::{self, NotMade};
+use crate::host_work::{LostWithRemoved, PausingDisks, UnfinishedIo};
+use crate::hotplug::{self, Cleaner, NotMade};
 use crate::limit::Limit;
 use crate::linux::{self, BootError, Kernel};
 use crate::pci::PciRoot;
@@ -87,6 +88,10 @@ pub type DeviceError = Box<dyn Error + Send + Sync>;
 /// file, stays with the function. Nothing outside the VM may keep a device for long: the
 /// next VM waits for up to 30 seconds until all of them are dropped, or longer if a save that was
 /// canceled still has them.
+///
+/// The guest can give back what is behind a port for hotplug
+/// ([`PciRoot::add_hotplug_port`]). As long as this function has the file of such a device, the file stays
+/// open and the port in use, and the VM cannot be saved.
 pub type AddDevices =
     Box<dyn FnMut(&Vm, &mut PciRoot, &mut BusEditor) -> Result<(), DeviceError> + Send>;
 
@@ -472,7 +477,8 @@ pub enum MachineError {
     NotEnded(NotEnded),
     /// I/O of the last VM did not finish in time. It could still write to the RAM or to a
     /// disk, so there must not be another VM, and nobody else may use the disks (S-R1, D-37). This
-    /// can also be a flush for a save or the change of a tap.
+    /// can also be a flush for a save, the change of a tap, or what is left of a device that the guest
+    /// has given back.
     IoNotFinished {
         /// The PCI slots of the devices.
         slots: Vec<PciSlot>,
@@ -972,6 +978,10 @@ struct State {
     /// [`Self::failed_writes`] when it was decided that the VM ends, or when it had ended by itself.
     /// `None` before that.
     disks_at_end: Option<FailedWrites>,
+    /// It is the one of [`Limits::lost_with_removed`].
+    lost_with_removed: LostWithRemoved,
+    /// It is the one of [`Limits::late_events`].
+    late_events: LateEvents,
     /// The [`Operation`], if there is one.
     operating: Option<Operating>,
     /// Of the devices behind root ports. This belongs to the machine, because a device that is removed
@@ -1255,6 +1265,9 @@ impl Shared {
                 hold: Hold::No,
                 disk_hold: Hold::No,
                 disks_at_end: None,
+                // `Machine::with_stage` sets it.
+                lost_with_removed: LostWithRemoved::default(),
+                late_events: LateEvents::default(),
                 operating: None,
                 changes: hotplug::Changes::default(),
                 cancels_operations: false,
@@ -2502,6 +2515,9 @@ struct Plan {
     serial: Output,
     serial_input: SerialInput,
     add_devices: AddDevices,
+    /// Cleans up what devices leave that were removed. It exists from the first VM with a port for
+    /// hotplug, and stays, because this can take longer than a VM.
+    cleaner: Option<Arc<Cleaner>>,
     /// What the saved data of a restored VM add to this.
     origin: Option<restore::Origin>,
 }
@@ -2579,6 +2595,10 @@ impl Plan {
         self.boot.add_devices(&mut root);
         (self.add_devices)(vm, &mut root, &mut editor)?;
         let ports = root.hotplug_ports();
+        if !ports.is_empty() && self.cleaner.is_none() {
+            let cleaner = Cleaner::new().map_err(DeviceError::from)?;
+            self.cleaner = Some(Arc::new(cleaner));
+        }
         let firmware = self
             .boot
             .attach(&self.identity, vm, &vcpus, &root, &mut editor)?;
@@ -2692,6 +2712,7 @@ impl Machine {
             serial: Output::new(config.serial),
             serial_input: config.serial_input,
             add_devices: config.add_devices,
+            cleaner: None,
             origin: None,
         };
         let id = MachineId {
@@ -2738,6 +2759,8 @@ impl Machine {
         {
             let mut state = shared.lock();
             state.id = id;
+            state.lost_with_removed = kept.limits.lost_with_removed();
+            state.late_events = kept.limits.late_events();
             let vcpus = 0..plan.topology.vcpus();
             state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
             if plan.boot.variables().is_some() {
@@ -2950,8 +2973,9 @@ impl Machine {
         // Nobody knows when the operator decides.
         let withdrawn = state.withdraw_changes();
         drop(state);
-        withdrawn.tell(NotMade::VmFailed);
+        // First, because the answers can take long: if nobody waits for one, its device ends here.
         shared.changed.notify_all();
+        withdrawn.tell(NotMade::VmFailed);
         // Without a deadline if it is too far away for the clock.
         let deadline = Instant::now().checked_add(self.failure_timeout);
         if let Some(kept) = self.stage.kept() {
@@ -3109,17 +3133,32 @@ impl Machine {
     pub fn wait_until_unused(&mut self, timeout: Duration) -> Result<(), MachineError> {
         self.saved_vm_is_gone |= matches!(self.stage, Stage::Prepared(_));
         self.stage.drop_built();
+        let start = Instant::now();
         match &mut self.stage {
-            Stage::Empty(_) => Ok(()),
-            Stage::Built(_) | Stage::Prepared(_) | Stage::InUse => Err(MachineError::StillInUse),
+            Stage::Empty(_) => {}
+            Stage::Built(_) | Stage::Prepared(_) | Stage::InUse => {
+                return Err(MachineError::StillInUse);
+            }
             Stage::Leaving(last) => {
                 let wait = self
                     .shared
                     .wait_until_gone(|| last.is_gone(), timeout, false);
                 match wait {
-                    Wait::Gone => Ok(()),
-                    Wait::Ended | Wait::TimedOut => Err(last.error()),
+                    Wait::Gone => {}
+                    Wait::Ended | Wait::TimedOut => return Err(last.error()),
                 }
+            }
+        }
+        // The files of removed devices can be open for longer.
+        let left = timeout.saturating_sub(start.elapsed());
+        let is_closed = || self.shared.lock().changes.running().next().is_none();
+        match self.shared.wait_until_gone(is_closed, left, false) {
+            Wait::Gone => Ok(()),
+            Wait::Ended | Wait::TimedOut => {
+                let state = self.shared.lock();
+                let ports = state.changes.running().map(|(port, _)| port);
+                let slots = ports.map(|port| PciSlot::behind_port(port, 0)).collect();
+                Err(MachineError::IoNotFinished { slots })
             }
         }
     }
@@ -3277,7 +3316,8 @@ impl Machine {
             }
         });
         disk_pause::connect(Arc::downgrade(&self.shared), &mut control);
-        device_changes::connect(Arc::downgrade(&self.shared), &mut control);
+        let cleaner = self.plan.cleaner.clone();
+        device_changes::connect(Arc::downgrade(&self.shared), cleaner, &mut control);
         let disks = control.pausing_disks();
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.
         let paused = threads.pause(END_TIMEOUT).ok();
@@ -3490,6 +3530,7 @@ mod tests {
                 serial: Output::new(Box::new(io::sink())),
                 serial_input: SerialInput::new(),
                 add_devices: Box::new(|_, _, _| Ok(())),
+                cleaner: None,
                 origin: None,
             },
             saved_vm_is_gone: false,

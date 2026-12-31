@@ -14,9 +14,11 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
 use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared, State};
-use crate::control::{Control, DeviceChanges};
+use crate::control::{Control, DeviceChanges, Event};
 use crate::devices::{NotStopped, Unfinished};
-use crate::hotplug::{Change, End, NotChanged, NotMade, PortInUse, Ports, Wanted};
+use crate::hotplug::{
+    Change, Cleaner, End, NotChanged, NotMade, PortInUse, Ports, RemovedDevice, Wanted,
+};
 use crate::limit::Limit;
 use crate::pci::PciSlot;
 use crate::save::SaveError;
@@ -88,20 +90,30 @@ impl State {
 }
 
 /// Lets the control thread get the changes that it may begin.
-pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
-    control.change_devices_for(OfMachine(shared));
+pub(super) fn connect(shared: Weak<Shared>, cleaner: Option<Arc<Cleaner>>, control: &mut Control) {
+    control.change_devices_for(OfMachine { shared, cleaner });
 }
 
-struct OfMachine(Weak<Shared>);
+struct OfMachine {
+    shared: Weak<Shared>,
+    /// `None` if there are no ports for hotplug, and so no device that can go.
+    cleaner: Option<Arc<Cleaner>>,
+}
 
 impl DeviceChanges for OfMachine {
     fn begin(&mut self) -> Vec<Change> {
-        let shared = self.0.upgrade();
+        let shared = self.shared.upgrade();
         shared.map_or_else(Vec::new, |shared| shared.begin_changes())
     }
 
     fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change> {
-        self.0.upgrade()?.begin_removal_by_guest(port)
+        self.shared.upgrade()?.begin_removal_by_guest(port)
+    }
+
+    fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
+        if let Some(cleaner) = &self.cleaner {
+            cleaner.clean(device, reply);
+        }
     }
 }
 
@@ -153,18 +165,26 @@ impl Shared {
 impl Ports for Shared {
     fn change_ended(&self, port: u8) {
         self.lock().changes.end(port);
-        // A save can wait for this.
+        // A save can wait for this, and whoever wants the files of the devices.
         self.changed.notify_all();
+    }
+
+    fn report(&self, event: Event) {
+        let state = self.lock();
+        state.late_events.add(event);
+        if let Some(vcpus) = state.announced_vcpus() {
+            vcpus.look_at_device_changes();
+        }
     }
 }
 
 impl MachineHandle {
     /// Puts a device behind a root port or takes it away. This does not wait. The receiver gets the
-    /// result, and whoever has it must keep it until then ([`Change::reply`]).
+    /// result.
     ///
     /// While the operator pauses the VM or saves it, the change waits. If the VM is reset or ends before
-    /// it begins, it is given back ([`NotMade`]). A removal takes until nobody uses the device and its
-    /// I/O has ended, and its result then keeps the port in use.
+    /// it begins, it is given back ([`NotMade`]). A removal takes until its files are
+    /// closed.
     ///
     /// `boot` is the number of the VM that the device was made for
     /// ([`ResetStatistics::count`](super::ResetStatistics::count)). A device

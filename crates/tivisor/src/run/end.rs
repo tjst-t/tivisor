@@ -166,7 +166,7 @@ pub(super) struct Interruption {
     /// The last event, which waits for the ownership record.
     end_event: Option<EndEvent>,
     /// What [`Self::failed_writes`] has found. The messages and the last event have to tell the same.
-    failed_writes: Option<[Option<String>; 3]>,
+    failed_writes: Option<[Option<String>; 4]>,
     /// One thread does what [`finish`] does.
     is_finishing: bool,
     /// The API wants the thread for signals to do that.
@@ -370,19 +370,19 @@ impl Interruption {
 
     /// Why the end can lose writes, if it does
     /// ([`WriteErrors::Pause`](tivisor::virtio::WriteErrors::Pause)): first those that the guest still
-    /// waits for, then those that the disk was trying again, and then those that the guest has lost with
-    /// a reset of the disk, after they had failed.
+    /// waits for, then those that the disk was trying again, then those that the guest has lost with
+    /// a reset of the disk, after they had failed, and then those of removed disks.
     ///
     /// If saved data have the last state of the VM, those that the disk was trying again are in it, so
     /// the restored VM tries them. The others are not: a VM cannot be saved while the guest waits, and
-    /// nobody has the requests from before a reset.
+    /// nobody has the requests from before a reset or a removal.
     ///
     /// Only for whoever decides how the process ends: the first call counts, because the disks can
     /// still work at that moment.
-    fn failed_writes(&mut self) -> [Option<String>; 3] {
+    fn failed_writes(&mut self) -> [Option<String>; 4] {
         if self.failed_writes.is_none() {
             let machine = self.machine.as_ref();
-            let mut losses = machine.map_or([None, None, None], find_failed_writes);
+            let mut losses = machine.map_or([None, None, None, None], find_failed_writes);
             if losses[1].is_some() && machine.is_some_and(|m| self.last_state(m).is_some()) {
                 losses[1] = None;
             }
@@ -861,7 +861,7 @@ impl Interruption {
 }
 
 /// See [`Interruption::failed_writes`].
-fn find_failed_writes(machine: &MachineHandle) -> [Option<String>; 3] {
+fn find_failed_writes(machine: &MachineHandle) -> [Option<String>; 4] {
     // Together, because a write moves from one to another.
     let writes = machine.failed_writes();
     #[cfg(test)]
@@ -869,7 +869,7 @@ fn find_failed_writes(machine: &MachineHandle) -> [Option<String>; 3] {
     describe_losses(&writes)
 }
 
-fn describe_losses(writes: &FailedWrites) -> [Option<String>; 3] {
+fn describe_losses(writes: &FailedWrites) -> [Option<String>; 4] {
     let text = |slots: &[PciSlot], reason| Some(format!("{}, {reason}", could_not_write(slots)?));
     [
         text(&writes.waiting, "and the guest still waited for that"),
@@ -880,6 +880,10 @@ fn describe_losses(writes: &FailedWrites) -> [Option<String>; 3] {
         text(
             &writes.dropped,
             "and the guest has reset the disk before the write was repeated successfully",
+        ),
+        text(
+            &writes.removed,
+            "and the disk was removed before it was known that the write was repeated successfully",
         ),
     ]
 }
@@ -1154,7 +1158,8 @@ mod tests {
         let losses = describe_losses(&FailedWrites {
             waiting: slots.clone(),
             unknown: slots.clone(),
-            dropped: slots,
+            dropped: slots.clone(),
+            removed: slots,
         });
         let reason = "x".repeat(5000);
         let interruption = Mutex::<Interruption>::default();
@@ -1177,8 +1182,8 @@ mod tests {
     #[test]
     fn the_messages_and_the_event_tell_the_same_losses() {
         let mut shared = Interruption::default();
-        assert_eq!(shared.failed_writes(), [None, None, None]);
-        shared.failed_writes = Some([None, Some("a loss".into()), None]);
+        assert_eq!(shared.failed_writes(), [None, None, None, None]);
+        shared.failed_writes = Some([None, Some("a loss".into()), None, None]);
         let (outcome, text) = shared.terminated();
         assert!(
             text.ends_with("\nwarning: data can be lost: a loss"),

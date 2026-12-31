@@ -21,11 +21,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use super::in_flight::{FailedIo, IoInFlight, Steps};
+use super::pci::Source;
 use super::{
     Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues, RegistersState,
     Signal, Turn, VirtioPci,
 };
 use crate::host_work::WaitCause;
+use crate::hotplug::{FlushFailure, LeftOpen, LostWrites, OpenFile};
 use crate::pci::{
     DeviceNotRestored, FailureReporter, FlushCompletion, RecordedContent, SlowOperations,
 };
@@ -337,6 +339,8 @@ struct Inner {
     flush_error: OnceLock<FlushError>,
     /// For the next save.
     writes: Mutex<Writes>,
+    /// What the devices of all VMs until now have lost.
+    lost: Mutex<LostWrites>,
     /// The device of the newest VM.
     device: Mutex<Device>,
 }
@@ -344,6 +348,10 @@ struct Inner {
 impl Inner {
     fn writes(&self) -> MutexGuard<'_, Writes> {
         self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lost(&self) -> MutexGuard<'_, LostWrites> {
+        self.lost.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Remembers a write, which `write` does.
@@ -372,6 +380,60 @@ impl Inner {
     fn read_content(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
         self.storage
             .read_content(self.file.as_fd(), buffer, position)
+    }
+}
+
+/// A disk whose device was removed. When nobody else has it any more, only the file is left.
+struct OpenDisk {
+    disk: Option<Disk>,
+    file: Option<Arc<OwnedFd>>,
+    lost: LostWrites,
+}
+
+impl OpenFile for OpenDisk {
+    fn to_flush(&self) -> Option<BorrowedFd<'_>> {
+        let disk = self.disk.as_ref()?;
+        (!disk.0.options.read_only).then(|| disk.0.file.as_fd())
+    }
+
+    fn flush(&mut self) -> Result<(), FlushFailure> {
+        self.disk.as_ref().map_or(Ok(()), Disk::flush)
+    }
+
+    fn close(&mut self) -> bool {
+        if let Some(disk) = self.disk.take() {
+            match Arc::try_unwrap(disk.0) {
+                Ok(inner) => {
+                    // Whoever could change that is gone.
+                    self.lost = *inner.lost();
+                    self.file = Some(inner.file);
+                }
+                Err(inner) => {
+                    self.disk = Some(Disk(inner));
+                    return false;
+                }
+            }
+        }
+        close(&mut self.file)
+    }
+
+    fn lost(&self) -> LostWrites {
+        self.lost
+    }
+}
+
+/// Closes the file if this is the last reference to it, and returns whether that is done.
+pub(super) fn close(file: &mut Option<Arc<OwnedFd>>) -> bool {
+    match file.take().map(Arc::try_unwrap) {
+        None => true,
+        Some(Ok(last)) => {
+            drop(last);
+            true
+        }
+        Some(Err(shared)) => {
+            *file = Some(shared);
+            false
+        }
     }
 }
 
@@ -474,8 +536,36 @@ impl Disk {
             capacity: AtomicU64::new(capacity),
             flush_error: OnceLock::new(),
             writes: Mutex::default(),
+            lost: Mutex::default(),
             device: Mutex::default(),
         })))
+    }
+
+    /// Makes everything durable that was written before. After a failure, this does nothing any more. It
+    /// must never run twice at the same time.
+    fn flush(&self) -> Result<(), FlushFailure> {
+        let disk = &*self.0;
+        if let Some(error) = self.flush_error() {
+            let (error, is_new) = (error.to_owned(), false);
+            return Err(FlushFailure { error, is_new });
+        }
+        disk.writes().flushes();
+        // The caller keeps the file.
+        disk.storage.flush(disk.file.as_fd()).map_err(|error| {
+            // Nobody else can have set it, because the flushes come one after another.
+            let _ = disk.flush_error.set(FlushError::new(&error));
+            let (error, is_new) = (error.to_string(), true);
+            FlushFailure { error, is_new }
+        })
+    }
+
+    /// What is left of the disk after its removal from a VM.
+    pub(super) fn left_open(&self) -> LeftOpen {
+        LeftOpen::new(OpenDisk {
+            disk: Some(self.clone()),
+            file: None,
+            lost: LostWrites::default(),
+        })
     }
 
     fn device(&self) -> MutexGuard<'_, Device> {
@@ -563,6 +653,7 @@ impl Disk {
                 Ok(Box::new(backend))
             }),
         )?;
+        function.set_source(Source::Disk(self.clone()));
         *device = Device {
             function: Arc::downgrade(&function),
             io,
@@ -644,7 +735,22 @@ struct DiskIo {
     /// The writes that have failed and have no result yet, also if they are being tried again. A
     /// reset loses them. There is at most one for each thread, because nothing else begins after a
     /// failure.
-    failed_writes: Mutex<Vec<RequestId>>,
+    failed_writes: Mutex<Vec<FailedWrite>>,
+}
+
+/// A write that has failed and has no result yet.
+#[derive(Debug, Clone, Copy)]
+struct FailedWrite {
+    id: RequestId,
+    /// It has begun again since the last failure, so nobody knows what the host has written.
+    is_tried: bool,
+}
+
+impl Drop for DiskIo {
+    /// The device is gone, and with it the requests.
+    fn drop(&mut self) {
+        self.count_lost();
+    }
 }
 
 /// The status at the end of a request.
@@ -766,16 +872,26 @@ impl DiskIo {
         failed.take().is_some()
     }
 
-    fn failed_writes(&self) -> MutexGuard<'_, Vec<RequestId>> {
+    fn failed_writes(&self) -> MutexGuard<'_, Vec<FailedWrite>> {
         let failed = self.failed_writes.lock();
         failed.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Nobody can try the failed writes again. Returns whether there were some.
+    fn count_lost(&self) -> bool {
+        let failed = std::mem::take(&mut *self.failed_writes());
+        let unknown = failed.iter().filter(|write| write.is_tried).count();
+        let mut lost = self.disk.0.lost();
+        lost.failed += (failed.len() - unknown) as u64;
+        lost.unknown += unknown as u64;
+        !failed.is_empty()
     }
 
     /// The guest has reset the disk, and nothing is in flight.
     fn forget_requests(&self) {
         // Until the end, or the operator could begin another attempt that never has a result.
         let mut waits = self.tracker.failed_io();
-        let has_lost = !std::mem::take(&mut *self.failed_writes()).is_empty();
+        let has_lost = self.count_lost();
         if let Some(failures) = self.failures.get() {
             if has_lost && self.disk.0.options.write_errors == WriteErrors::Pause {
                 // Before the VM can continue: whoever ends it then has to find this.
@@ -806,6 +922,11 @@ impl DiskIo {
         let steps = io.steps();
         let (request, file) = io.parts();
         let id = request.id();
+        let mut failed = self.failed_writes();
+        if let Some(write) = failed.iter_mut().find(|write| write.id == id) {
+            write.is_tried = true;
+        }
+        drop(failed);
         let task = Task {
             file: file.as_fd(),
             durable,
@@ -843,9 +964,9 @@ impl DiskIo {
                     // It can have failed before. It stays in the list meanwhile, or another request
                     // could find that nothing has failed.
                     let mut failed = self.failed_writes();
-                    if !failed.contains(&id) {
-                        failed.push(id);
-                    }
+                    failed.retain(|write| write.id != id);
+                    let is_tried = false;
+                    failed.push(FailedWrite { id, is_tried });
                     drop(failed);
                     if let Some(failures) = self.failures.get() {
                         failures.report_waiting_disk(text, cause);
@@ -867,7 +988,7 @@ impl DiskIo {
     /// disk works. Another request, for example to read, says nothing about them.
     fn has_result(&self, id: RequestId) {
         let mut failed = self.failed_writes();
-        failed.retain(|&failed| failed != id);
+        failed.retain(|write| write.id != id);
         if failed.is_empty()
             && self.disk.0.options.write_errors == WriteErrors::Pause
             && let Some(failures) = self.failures.get()
@@ -1141,18 +1262,12 @@ impl Work for DiskIo {
     }
 
     fn flush(&self) -> Result<(), String> {
-        let disk = &*self.disk.0;
-        if let Some(error) = self.disk.flush_error() {
-            self.report_lost_data();
-            return Err(error.to_owned());
-        }
-        disk.writes().flushes();
-        // The thread keeps the file.
-        disk.storage.flush(disk.file.as_fd()).map_err(|error| {
-            self.report(format!("cannot {} the disk: {error}", Operation::Flush));
-            // Nobody else can have set it, because the flushes come one after another.
-            let _ = disk.flush_error.set(FlushError::new(&error));
-            error.to_string()
+        self.disk.flush().map_err(|FlushFailure { error, is_new }| {
+            match is_new {
+                true => self.report(format!("cannot {} the disk: {error}", Operation::Flush)),
+                false => self.report_lost_data(),
+            }
+            error
         })
     }
 
