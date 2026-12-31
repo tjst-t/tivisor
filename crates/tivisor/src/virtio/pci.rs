@@ -770,6 +770,8 @@ impl Core {
         }
         let old = std::mem::replace(&mut engine.backend, Box::new(Detached::new(kind)));
         engine.detach = Detach::Done;
+        // Without the file, nobody can try the failed requests again. They are lost with the old backend.
+        *self.io.failed_io() = None;
         if kind == Kind::Nic {
             let config = || self.registers().config().into();
             Nic::disconnect(engine.new_config.get_or_insert_with(config));

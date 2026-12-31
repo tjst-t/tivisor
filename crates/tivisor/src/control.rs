@@ -1698,6 +1698,8 @@ impl Control {
             pci.root().hotplug().ask_for_device(port);
         }
         self.has_removed = true;
+        // Before the result. The limit has delayed an error that has just become that of a removed device.
+        self.report_devices();
         let device = RemovedDevice::detached(left, Instant::now() + self.io_timeout, in_use);
         if let Some(changes) = &mut self.device_changes {
             changes.detached(port);
@@ -1741,6 +1743,7 @@ impl Control {
                 continue;
             };
             if let Some(pci) = &self.editor.pci {
+                // The caller reports the errors, and only those of removed devices have no limit.
                 pci.device_failures().remove_device(slot);
             }
             let report_at = Instant::now() + self.io_timeout;

@@ -2,6 +2,7 @@
 //! `07-hotplug.md`).
 
 use super::*;
+use crate::devices::Health;
 use crate::hotplug::NotMade;
 
 /// The registers of the ACPI code: the ports whose devices the guest shall give back, and the one with
@@ -535,7 +536,16 @@ fn writes_that_wait_for_the_operator_are_lost() {
         test.check_lost(true);
         assert_eq!(test.machine.pausing.slots(), []);
         assert_eq!(host.calls(), [Call::Flush], "the write was tried again");
+        // The operator can do nothing for it, so nothing asks for that.
+        let function = &test.machine.functions[0];
+        let waits_for_nobody = || {
+            assert_eq!(function.failed_io(), None);
+            assert!(matches!(function.health(), Health::Works));
+        };
+        waits_for_nobody();
         everything_fails(&mut driver);
+        waits_for_nobody();
+        test.check_lost(true);
         assert_eq!(test.events(), []);
         assert_eq!(*test.port.events.lock().unwrap(), []);
     }
@@ -567,6 +577,44 @@ fn a_detached_disk_reports_a_failed_flush() {
         |event: &Event| matches!(event, Event::DiskError { slot, .. } if *slot == HOTPLUG_SLOT);
     assert!(events.len() == 1 && is_expected(&events[0]), "{events:?}");
     everything_fails(&mut driver);
+}
+
+/// The limit for the events has delayed the last error of the disk. Whoever hears that the file is free has
+/// that event already: nothing else wakes the control thread here, so it would come much later.
+#[test]
+fn a_delayed_error_comes_before_the_result() {
+    for has_io in [false, true] {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options());
+        let test = Test::with_disk(&disk);
+        drop(disk);
+        let _unblock = unblock_at_the_end(&host);
+        let mut driver = Driver::new(test.machine.first(), FLUSH_FEATURE);
+        for count in [1, 0] {
+            host.lock().errors.push_back(Some(libc::EIO));
+            driver.send(0, WRITE, 0, &[1; 512]);
+            assert_eq!(driver.result(), (IO_ERROR, 1));
+            assert_eq!(test.events().len(), count, "there is a limit");
+        }
+        if has_io {
+            host.block();
+            driver.send(0, WRITE, 0, &[2; 512]);
+            wait_until("the I/O", || host.lock().blocked == 1);
+        }
+        let result = test.detach();
+        if has_io {
+            test.is_not_over(&result);
+            host.unblock();
+        }
+        test.check_detached(&result, &Flushed::Done, 0, 0);
+        let events = Vec::from_iter(test.machine.events.lock().unwrap().try_iter());
+        let is_expected =
+            |event: &Event| matches!(event, Event::DiskError { slot, .. } if *slot == HOTPLUG_SLOT);
+        assert!(
+            events.len() == 1 && is_expected(&events[0]),
+            "{has_io}: {events:?}"
+        );
+    }
 }
 
 /// Somebody stops all devices, for example to save the VM, while this one waits for its I/O. The end of
@@ -708,6 +756,14 @@ fn a_detached_disk_does_not_grow() {
     let capacity = || u64::from(device.read32(pci::CONFIG)) * 512;
     // Before that, it does.
     disk.set_size_for_test(disk.size() * 2);
+    assert_eq!(capacity(), disk.size());
+    // Nothing changes while it stops. If it continues, the guest learns it.
+    let (stopped, _io) = UnfinishedIo::begin(HOTPLUG_SLOT);
+    test.machine.functions[0].begin_detach(stopped).unwrap();
+    let old = disk.size();
+    disk.set_size_for_test(old * 2);
+    assert_eq!(capacity(), old);
+    test.machine.functions[0].cancel_detach(&mut SlowOperations::default());
     let before = disk.size();
     assert_eq!(capacity(), before);
     let result = test.detach();

@@ -1496,6 +1496,62 @@ fn a_new_disk_has_its_own_limit_for_events() {
     machine.end();
 }
 
+/// The limit for the events can delay the last error of a disk. But whoever hears that the file is free also
+/// has all errors of it, in whatever way the disk goes.
+#[test]
+fn the_last_error_of_a_disk_comes_before_the_result() {
+    #[derive(Debug, Clone, Copy)]
+    enum Goes {
+        Removed,
+        Detached,
+        /// While it is detached, the VM is reset.
+        WithTheVm,
+    }
+    for goes in [Goes::Removed, Goes::Detached, Goes::WithTheVm] {
+        println!("{goes:?}");
+        let machine = TestMachine::new();
+        let disk = machine.add_disk(6);
+        machine.disk_errors();
+        disk.0.report_disk_error("first".into());
+        let mut errors = Vec::new();
+        wait_until("the first error", || {
+            errors.extend(machine.disk_errors());
+            !errors.is_empty()
+        });
+        disk.0.report_disk_error("second".into());
+        machine.wait_for_control();
+        assert_eq!(machine.disk_errors(), [], "there is a limit");
+        let (result, io) = match goes {
+            Goes::Removed => begin_removal(&machine, 6),
+            Goes::Detached | Goes::WithTheVm => begin_detach(&machine, 6),
+        };
+        if let Goes::WithTheVm = goes {
+            // The I/O ends after the devices, or the disk could still be detached.
+            machine.wishes.keeps_io.store(true, SeqCst);
+            machine.handle().reset().unwrap();
+            let ios = &machine.wishes.io;
+            wait_until("the devices end", || {
+                ios.lock().unwrap().len() == PORTS.len()
+            });
+            machine.wishes.keeps_io.store(false, SeqCst);
+            std::mem::take(&mut *ios.lock().unwrap())
+                .into_iter()
+                .for_each(IoCompletion::complete);
+        }
+        io.complete();
+        let end = result.recv_timeout(TIMEOUT).unwrap();
+        // Without waiting: they are there already.
+        assert_eq!(machine.disk_errors(), [(6, "second".into())], "{end:?}");
+        let is_expected = match goes {
+            Goes::Detached => matches!(end, ChangeEnd::Detached(_)),
+            Goes::Removed | Goes::WithTheVm => matches!(end, ChangeEnd::Removed(_)),
+        };
+        assert!(is_expected, "{end:?}");
+        machine.guest.assert_works();
+        machine.end();
+    }
+}
+
 /// At which step the end of a removed device hangs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hangs {
