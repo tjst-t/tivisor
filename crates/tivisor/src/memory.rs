@@ -123,6 +123,62 @@ impl Watch {
     }
 }
 
+/// Maps `len` bytes of `file`, shared and writable, at a multiple of 2 MiB.
+///
+/// If this fails, it can leave a range of `len` addresses that nothing can use, without memory. With
+/// `tivisor run` and `tivisor restore`, the process ends then, because it has no RAM for the VM, so
+/// these ranges do not add up. A program that uses this crate and tries again can lose one each time.
+///
+/// Only tests need `failed`. It is called directly after a failure with the start of the
+/// reservation and the address for the file.
+fn map_aligned(
+    file: &File,
+    len: usize,
+    failed: impl FnOnce(*mut libc::c_void, *mut libc::c_void),
+) -> io::Result<*mut libc::c_void> {
+    // The kernel would choose any address, so reserve enough to find an aligned one.
+    let reserved = len
+        .checked_add(HUGE_PAGE)
+        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+    // SAFETY: a new mapping at an address chosen by the kernel does not affect
+    // existing memory. The result is checked below.
+    let start = unsafe { libc::mmap(ptr::null_mut(), reserved, libc::PROT_NONE, flags, -1, 0) };
+    if start == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let before = start.addr().next_multiple_of(HUGE_PAGE) - start.addr();
+    let wanted = start.wrapping_byte_add(before);
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    let flags = libc::MAP_SHARED | libc::MAP_FIXED;
+    // SAFETY: `before` is less than `HUGE_PAGE`, so all of this is inside the
+    // reservation, which nothing else uses.
+    let host = unsafe { libc::mmap(wanted, len, access, flags, file.as_raw_fd(), 0) };
+    let result = if host == libc::MAP_FAILED {
+        let error = io::Error::last_os_error();
+        failed(start, wanted);
+        // The kernel can have removed this part of the reservation before it failed, and another
+        // thread can use the addresses since then, for example for its stack. Nobody can tell, so
+        // this part must stay as it is (#405).
+        //
+        // `MAP_FIXED_NOREPLACE` after removing the reservation would leave nothing. But then
+        // others can take the addresses first. In tests with many threads that map memory, this
+        // failed 16 times in a row.
+        Err(error)
+    } else {
+        Ok(host)
+    };
+    // SAFETY: the parts around the range for the file still belong to the reservation, because the
+    // call above does not change them, and nothing uses them.
+    unsafe {
+        if before > 0 {
+            libc::munmap(start, before);
+        }
+        libc::munmap(wanted.byte_add(len), HUGE_PAGE - before);
+    }
+    result
+}
+
 /// A shared, writable mapping of a whole file. It begins at a multiple of 2 MiB.
 #[derive(Debug)]
 struct Mapping {
@@ -149,41 +205,7 @@ impl Mapping {
         if !len.is_multiple_of(0x1000) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // The kernel would choose any address, so reserve enough to find an aligned one.
-        let reserved = len
-            .checked_add(HUGE_PAGE)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        // SAFETY: a new mapping at an address chosen by the kernel does not affect
-        // existing memory. The result is checked below.
-        let start = unsafe { libc::mmap(ptr::null_mut(), reserved, libc::PROT_NONE, flags, -1, 0) };
-        if start == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let before = start.addr().next_multiple_of(HUGE_PAGE) - start.addr();
-        // SAFETY: `before` is less than `HUGE_PAGE`, so all of this is inside the
-        // reservation, which nothing else uses. The parts around the new mapping are
-        // released.
-        let host = unsafe {
-            let host = libc::mmap(
-                start.byte_add(before),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                file.as_raw_fd(),
-                0,
-            );
-            if host == libc::MAP_FAILED {
-                let error = io::Error::last_os_error();
-                libc::munmap(start, reserved);
-                return Err(error);
-            }
-            if before > 0 {
-                libc::munmap(start, before);
-            }
-            libc::munmap(host.byte_add(len), HUGE_PAGE - before);
-            host
-        };
+        let host = map_aligned(&file, len, |_, _| {})?;
         Self::finish(host, file, len, None)
     }
 
@@ -948,6 +970,133 @@ mod tests {
         drop(other);
         assert_eq!(unmapped.try_recv(), Ok((false, false, false)));
         assert!(watch.is_gone());
+    }
+
+    /// A page of another thread, which a failure to map the RAM must not touch.
+    struct OtherPage(*mut u8);
+
+    impl OtherPage {
+        const CONTENT: [u8; 0x1000] = [0xa5; 0x1000];
+
+        /// `None` if somebody uses the address.
+        fn at(address: *mut libc::c_void) -> Option<Self> {
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+            // SAFETY: with this flag, the kernel does not replace existing memory.
+            let page = unsafe { libc::mmap(address, 0x1000, access, flags, -1, 0) };
+            if page != address {
+                assert_eq!(page, libc::MAP_FAILED);
+                return None;
+            }
+            // SAFETY: the page is new, writable and only used here.
+            unsafe { ptr::copy_nonoverlapping(Self::CONTENT.as_ptr(), page.cast(), 0x1000) };
+            Some(Self(page.cast()))
+        }
+
+        /// The kernel copies the content, so a page that is gone is an error and no crash.
+        fn is_kept(&self) -> bool {
+            let mut content = [0; 0x1000];
+            let to = libc::iovec {
+                iov_base: content.as_mut_ptr().cast(),
+                iov_len: 0x1000,
+            };
+            let from = libc::iovec {
+                iov_base: self.0.cast(),
+                iov_len: 0x1000,
+            };
+            // SAFETY: `content` is writable, and the kernel checks the other address.
+            let read = unsafe {
+                libc::process_vm_readv(libc::getpid(), &raw const to, 1, &raw const from, 1, 0)
+            };
+            read == 0x1000 && content == Self::CONTENT
+        }
+    }
+
+    impl Drop for OtherPage {
+        fn drop(&mut self) {
+            // After a failure of the test, the address can belong to somebody else.
+            if self.is_kept() {
+                // SAFETY: this is the page from `at`, and nothing else uses it.
+                unsafe { libc::munmap(self.0.cast(), 0x1000) };
+            }
+        }
+    }
+
+    const RAM_LEN: usize = HUGE_PAGE + 0x3000;
+
+    /// Other tests map memory at the same time, so a page can be in use by chance.
+    fn at_some_time<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        (0..100).find_map(|_| f()).unwrap()
+    }
+
+    /// Fails to map the RAM, and returns what `failed` found directly after that.
+    fn fail_to_map<T>(failed: impl FnOnce(*mut libc::c_void, *mut libc::c_void) -> T) -> T {
+        let file = sealed_memfd(RAM_LEN as u64).unwrap();
+        // It cannot be mapped for writing.
+        let read_only = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        let mut found = None;
+        let result = map_aligned(&read_only, RAM_LEN, |start, wanted| {
+            found = Some(failed(start, wanted));
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        found.unwrap()
+    }
+
+    /// The kernel can remove the reservation although it fails. Then another thread gets the
+    /// addresses.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no memfd")]
+    fn a_failure_removes_nothing_of_other_threads() {
+        for offset in [0, HUGE_PAGE, RAM_LEN - 0x1000] {
+            let other = at_some_time(|| {
+                fail_to_map(|_, wanted| {
+                    let address = wanted.wrapping_byte_add(offset);
+                    // SAFETY: a part of the reservation, which nothing uses.
+                    assert_eq!(unsafe { libc::munmap(address, 0x1000) }, 0);
+                    OtherPage::at(address)
+                })
+            });
+            assert!(other.is_kept(), "{offset:#x}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no memfd")]
+    fn the_page_behind_the_reservation_is_kept() {
+        at_some_time(|| {
+            // The kernel usually puts the next reservation directly below this one.
+            let (next, address) = fail_to_map(|_, wanted| {
+                // SAFETY: a part of the reservation, which nothing uses.
+                assert_eq!(unsafe { libc::munmap(wanted, 0x1000) }, 0);
+                (OtherPage::at(wanted), wanted)
+            });
+            let next = next?;
+            let (start, wanted) = fail_to_map(|start, wanted| (start, wanted));
+            assert!(next.is_kept());
+            let end = start.wrapping_byte_add(RAM_LEN + HUGE_PAGE);
+            (end == address && start != wanted).then_some(())
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no memfd")]
+    fn nothing_stays_around_the_ram() {
+        at_some_time(|| {
+            let (start, wanted) = fail_to_map(|start, wanted| (start, wanted));
+            if start != wanted {
+                OtherPage::at(start)?;
+                OtherPage::at(wanted.wrapping_byte_sub(0x1000))?;
+            }
+            OtherPage::at(wanted.wrapping_byte_add(RAM_LEN))?;
+            OtherPage::at(start.wrapping_byte_add(RAM_LEN + HUGE_PAGE - 0x1000))
+        });
+        at_some_time(|| {
+            let file = sealed_memfd(RAM_LEN as u64).unwrap();
+            let mapping = Mapping::new(file, RAM_LEN).unwrap();
+            let start = mapping.host.as_ptr();
+            assert!(start.addr().is_multiple_of(HUGE_PAGE), "{start:?}");
+            OtherPage::at(start.wrapping_byte_add(RAM_LEN).cast())
+        });
     }
 
     /// Another program that this process starts must not get the RAM.
