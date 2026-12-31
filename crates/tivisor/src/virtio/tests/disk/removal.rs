@@ -9,7 +9,7 @@ use super::super::net::unused_nic;
 use super::*;
 use crate::control::DeviceChanges;
 use crate::hotplug::{
-    Change, Cleaner, End, Flushed, LostWrites, NotChanged, PortInUse, Ports, Removed,
+    Change, Cleaner, End, Flushed, LeftOpen, LostWrites, NotChanged, PortInUse, Ports, Removed,
     RemovedDevice, Wanted,
 };
 use crate::pci::PciFunction;
@@ -458,4 +458,34 @@ fn writes_that_an_earlier_vm_has_lost_are_known_after_the_removal() {
         second.check(&result, &Flushed::Done, 1, 0);
         second.check_lost(false);
     }
+}
+
+/// A device of the last VM can have the same file as one that was never in this VM. The cleanup of both
+/// has to end, although each one wants to be the last user of the file.
+#[test]
+fn two_cleanups_do_not_wait_for_each_other() {
+    let disk = FakeHost::new(DIRECT).disk(options());
+    let nic = unused_nic();
+    let files: [&dyn Fn() -> LeftOpen; 2] = [&|| disk.left_open(), &|| nic.left_open()];
+    let left = files.map(|file| [file(), file()]);
+    let closed = disk.file_for_test();
+    drop((disk, nic));
+    let (cleaner, port) = (Cleaner::new().unwrap(), Arc::<Port>::default());
+    for [removed, discarded] in left {
+        let ports = || Arc::downgrade(&port) as Weak<dyn Ports>;
+        let results = [
+            (removed, PortInUse::new(6, ports())),
+            (discarded, PortInUse::discarded(7, ports())),
+        ]
+        .map(|(left, in_use)| {
+            let (reply, result) = channel();
+            let device = RemovedDevice::detached(left, Instant::now() + TIMEOUT, in_use);
+            cleaner.clean(device, reply);
+            result
+        });
+        for result in results {
+            result.recv_timeout(TIMEOUT).unwrap();
+        }
+    }
+    assert_eq!(closed.strong_count(), 0);
 }

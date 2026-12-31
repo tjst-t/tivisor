@@ -27,7 +27,7 @@ use self::cleanup::Cleaning;
 #[cfg(test)]
 pub(crate) use self::cleanup::Flushed;
 pub use self::cleanup::LeftOpen;
-pub(crate) use self::cleanup::{FlushFailure, LostWrites, OpenFile, Removed};
+pub(crate) use self::cleanup::{FlushFailure, IsShared, LostWrites, OpenFile, Reference, Removed};
 
 /// What somebody wants to change behind a port.
 pub(crate) enum Wanted {

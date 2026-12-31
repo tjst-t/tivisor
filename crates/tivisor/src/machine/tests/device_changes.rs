@@ -330,6 +330,7 @@ impl OpenFile for WalkerFile {
     fn close(&mut self) -> bool {
         self.wishes.holds_file_of.load(SeqCst) != self.port && self.closes_at <= Instant::now()
     }
+    fn leave_to_others(&mut self) {}
     fn lost(&self) -> LostWrites {
         LostWrites {
             failed: self.wishes.lost.load(SeqCst).into(),
@@ -2153,6 +2154,37 @@ fn writes_that_were_lost_before_are_known_when_the_device_is_gone() {
     assert_eq!(handle.failed_writes().removed, slots(&[6]));
 }
 
+/// The guest can give a disk back whose writes fail while somebody ends the VM. Then only one of the two
+/// is told: a second warning would look like another loss. The disks of `run/defects/end.rs` show the
+/// warnings and the exit code for each list.
+#[test]
+fn a_write_is_lost_only_once_at_the_end() {
+    let machine = TestMachine::new();
+    let handle = machine.handle().clone();
+    let [six, seven, eight] = [6, 7, 8].map(|port| PciSlot::behind_port(port, 0));
+    // Another disk was there before.
+    handle.0.has_lost_writes(seven);
+    machine.add_disk(7).pause_vm(&machine);
+    machine.add_disk(6).fail();
+    wait_until("both wait", || {
+        handle.failed_writes().waiting == [six, seven]
+    });
+    let mut expected = FailedWrites {
+        waiting: vec![six, seven],
+        removed: vec![seven],
+        ..FailedWrites::default()
+    };
+    assert_eq!(handle.failed_writes(), expected);
+    assert!(handle.end());
+    for slot in [six, seven, eight] {
+        handle.0.has_lost_writes(slot);
+    }
+    expected.removed.push(eight);
+    assert_eq!(handle.failed_writes(), expected);
+    machine.guest.wait_for_end();
+    assert_eq!(handle.failed_writes(), expected);
+}
+
 /// The rest of a removed device can end after the VM. Whoever waits for its file is then the last one who
 /// can tell what was lost. This is only about removed devices.
 #[test]
@@ -2217,6 +2249,15 @@ fn an_event_before_the_vm_is_announced_does_not_wait_for_another_request() {
     super::restore::ended(&result);
 }
 
+/// Lets a device go on whose drop hangs.
+struct OpenAtTheEnd(Arc<AtomicBool>);
+
+impl Drop for OpenAtTheEnd {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
+}
+
 /// Who has asked for a new device can have stopped waiting for the result. The control thread then must
 /// not drop a device that was refused, because that can take long.
 #[test]
@@ -2234,12 +2275,19 @@ fn a_refused_device_that_nobody_wants_delays_nothing() {
         let handle = machine.handle();
         let port = if let Why::NoPort = why { 9 } else { 6 };
         let gate = Arc::new(AtomicBool::new(true));
+        // If the test fails, the machine can end nevertheless.
+        let _open = OpenAtTheEnd(Arc::clone(&gate));
         let wanted = || {
             let mut walker = Walker::without_ram(&machine.memory(), port, &machine.wishes);
             walker.hangs = Some(Arc::clone(&gate));
             Wanted::Add(vec![Arc::new(walker)])
         };
         let (wanted, boot) = (wanted(), machine.boot());
+        // The devices that were there really are removed, and would tell this.
+        if !matches!(why, Why::Guest) {
+            machine.wishes.flush_fails.store(true, SeqCst);
+            machine.wishes.lost.store(1, SeqCst);
+        }
         if let Why::Guest = why {
             let (handle, choice) = (handle.clone(), Arc::clone(&machine.guest.choice));
             let view = machine.view.clone();
@@ -2282,6 +2330,9 @@ fn a_refused_device_that_nobody_wants_delays_nothing() {
         gate.store(false, SeqCst);
         ended.wait_until_unused(TIMEOUT).unwrap();
         assert_eq!(with_files(), []);
+        // The operator would believe that this is about the device that works.
+        assert_eq!(machine.disk_errors(), []);
+        assert_eq!(handle.failed_writes(), FailedWrites::default());
     }
 }
 
@@ -2347,15 +2398,6 @@ fn a_restored_vm_does_not_wait_for_a_removed_device() {
     check_made(removed, false);
     assert!(handle.end());
     super::pause::assert_requested(&result);
-}
-
-/// Lets a device go on whose drop hangs.
-struct OpenAtTheEnd(Arc<AtomicBool>);
-
-impl Drop for OpenAtTheEnd {
-    fn drop(&mut self) {
-        self.0.store(false, SeqCst);
-    }
 }
 
 /// There is no thread that could drop the device, so the control thread must not get it.

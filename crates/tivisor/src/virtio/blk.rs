@@ -27,7 +27,7 @@ use super::{
     Signal, Turn, VirtioPci,
 };
 use crate::host_work::WaitCause;
-use crate::hotplug::{FlushFailure, LeftOpen, LostWrites, OpenFile};
+use crate::hotplug::{FlushFailure, IsShared, LeftOpen, LostWrites, OpenFile, Reference};
 use crate::pci::{
     DeviceNotRestored, FailureReporter, FlushCompletion, RecordedContent, SlowOperations,
 };
@@ -383,38 +383,82 @@ impl Inner {
     }
 }
 
+/// The disks that have a device in one VM.
+#[derive(Default)]
+pub(crate) struct Disks(Mutex<Vec<Weak<Inner>>>);
+
+impl fmt::Debug for Disks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Disks").finish_non_exhaustive()
+    }
+}
+
+impl Disks {
+    fn lock(&self) -> MutexGuard<'_, Vec<Weak<Inner>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fails if the disk is there already: the guest would believe that it has two, and after a removal
+    /// of one, its file would never be closed.
+    pub(super) fn add(&self, disk: &Disk) -> io::Result<()> {
+        let mut disks = self.lock();
+        // Those that were removed and are closed. Such a weak reference would keep a little memory.
+        disks.retain(|known| known.strong_count() > 0);
+        let disk = Arc::downgrade(&disk.0);
+        if disks.iter().any(|known| known.ptr_eq(&disk)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the VM already has a device for this disk",
+            ));
+        }
+        disks.push(disk);
+        Ok(())
+    }
+
+    /// Forgets a disk that [`Self::add`] has added, because it has no device.
+    pub(super) fn remove(&self, disk: &Disk) {
+        let disk = Arc::downgrade(&disk.0);
+        self.lock().retain(|known| !known.ptr_eq(&disk));
+    }
+}
+
 /// A disk whose device was removed. When nobody else has it any more, only the file is left.
 struct OpenDisk {
-    disk: Option<Disk>,
+    disk: Reference<Inner>,
     file: Option<Arc<OwnedFd>>,
     lost: LostWrites,
 }
 
 impl OpenFile for OpenDisk {
     fn to_flush(&self) -> Option<BorrowedFd<'_>> {
-        let disk = self.disk.as_ref()?;
-        (!disk.0.options.read_only).then(|| disk.0.file.as_fd())
+        let Reference::Own(disk) = &self.disk else {
+            return None;
+        };
+        (!disk.options.read_only).then(|| disk.file.as_fd())
     }
 
     fn flush(&mut self) -> Result<(), FlushFailure> {
-        self.disk.as_ref().map_or(Ok(()), Disk::flush)
+        match &self.disk {
+            Reference::Own(disk) => Disk(Arc::clone(disk)).flush(),
+            _ => Ok(()),
+        }
     }
 
     fn close(&mut self) -> bool {
-        if let Some(disk) = self.disk.take() {
-            match Arc::try_unwrap(disk.0) {
-                Ok(inner) => {
-                    // Whoever could change that is gone.
-                    self.lost = *inner.lost();
-                    self.file = Some(inner.file);
-                }
-                Err(inner) => {
-                    self.disk = Some(Disk(inner));
-                    return false;
-                }
+        match self.disk.take() {
+            Ok(None) => {}
+            Ok(Some(inner)) => {
+                // Whoever could change that is gone.
+                self.lost = *inner.lost();
+                self.file = Some(inner.file);
             }
+            Err(IsShared) => return false,
         }
         close(&mut self.file)
+    }
+
+    fn leave_to_others(&mut self) {
+        self.disk.leave_to_others();
     }
 
     fn lost(&self) -> LostWrites {
@@ -562,7 +606,7 @@ impl Disk {
     /// What is left of the disk after its removal from a VM.
     pub(super) fn left_open(&self) -> LeftOpen {
         LeftOpen::new(OpenDisk {
-            disk: Some(self.clone()),
+            disk: Reference::Own(Arc::clone(&self.0)),
             file: None,
             lost: LostWrites::default(),
         })

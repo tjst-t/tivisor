@@ -2178,13 +2178,26 @@ impl MachineHandle {
     /// failed, those of the moment when nothing of it runs any more, so what fails or has a result
     /// until then still counts.
     ///
-    /// The writes of removed disks always count, because their cleanup can find them after that moment.
+    /// The writes of removed disks also count if their cleanup finds them after that moment, unless they
+    /// are in another list already.
     pub fn failed_writes(&self) -> FailedWrites {
         let state = self.0.lock();
         let Some(mut decided) = state.disks_at_end.clone() else {
             return state.failed_writes();
         };
-        decided.removed = state.lost_with_removed.slots();
+        let FailedWrites {
+            waiting,
+            unknown,
+            dropped,
+            removed,
+        } = &mut decided;
+        let mut later = state.lost_with_removed.slots();
+        // A removal can still end after the VM, and it moves the writes of its disk to that list.
+        later.retain(|slot| {
+            let mut others = waiting.iter().chain(&*unknown).chain(&*dropped);
+            removed.contains(slot) || !others.any(|other| other == slot)
+        });
+        *removed = later;
         decided
     }
 

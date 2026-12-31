@@ -9,7 +9,9 @@ use super::*;
 use crate::bus::ConfigChange;
 use crate::config_space::Decoding;
 use crate::host_work::UnfinishedIo;
-use crate::hotplug::{FlushFailure, Flushed, LeftOpen, LostWrites, OpenFile, PortInUse, Removed};
+use crate::hotplug::{
+    FlushFailure, Flushed, LeftOpen, LostWrites, OpenFile, PortInUse, Reference, Removed,
+};
 use crate::lists;
 use crate::pci::{IoCompletion, PciFunction, Saveable, SlowOperations, StopCompletion};
 use crate::seccomp::tests::THREADS_LEFT;
@@ -49,6 +51,10 @@ enum Step {
     Tell,
     /// The port can be used again.
     Free,
+    /// Whoever waits for the same file can close it.
+    Leave,
+    /// Nothing is left of a device that was never behind its port.
+    Discarded,
 }
 
 const STEPS: [Step; 7] = [
@@ -130,8 +136,8 @@ impl Ports for World {
     fn change_ended(&self, port: u8) {
         self.reach(port, Step::Free);
     }
-    fn discard_ended(&self, _: u8) {
-        unreachable!("the machine knows all of these");
+    fn discard_ended(&self, port: u8) {
+        self.reach(port, Step::Discarded);
     }
     fn has_lost_writes(&self, slot: PciSlot) {
         self.reach(slot.device(), Step::Tell);
@@ -153,6 +159,8 @@ struct Options {
     flush: Result<(), FlushFailure>,
     /// Until then, somebody else has the file too.
     is_shared_until: Option<Instant>,
+    /// Somebody else has it and wants to be the last.
+    is_wanted: bool,
     /// No threads can be created at first.
     has_no_threads: bool,
 }
@@ -163,6 +171,7 @@ impl Default for Options {
             needs_flush: true,
             flush: Ok(()),
             is_shared_until: None,
+            is_wanted: false,
             has_no_threads: false,
         }
     }
@@ -232,7 +241,11 @@ impl OpenFile for DeviceFile {
     fn close(&mut self) -> bool {
         self.world.reach(self.port, Step::Close);
         let end = self.options.is_shared_until;
-        end.is_none_or(|end| end <= Instant::now())
+        !self.options.is_wanted && end.is_none_or(|end| end <= Instant::now())
+    }
+    fn leave_to_others(&mut self) {
+        self.world.reach(self.port, Step::Leave);
+        self.options.is_wanted = false;
     }
     fn lost(&self) -> LostWrites {
         self.world.reach(self.port, Step::Lost);
@@ -563,4 +576,81 @@ fn a_panic_with_the_event_does_not_repeat_the_flush() {
     test.check(6, &result, &Flushed::Failed("new".into()));
     assert_eq!(test.world.count(6, Step::Flush), 1);
     assert_eq!(test.world.events().len(), 1);
+}
+
+/// Another device can be behind the port, so nothing may look like a failure of that one: there is no flush,
+/// no event and no lost write. But whoever wants all files waits until this one is closed.
+#[test]
+fn a_device_that_was_never_there_only_goes() {
+    let test = Test::new();
+    let discard = |port, options| {
+        let mut device = test.device(port, options, Instant::now());
+        // The change that this has begun with must not end the one of the other device.
+        device.in_use.is_discarded = true;
+        device.report_at = None;
+        test.clean(device)
+    };
+    let fails = || Options {
+        flush: Err(FlushFailure {
+            error: "it was not even written".into(),
+            is_new: true,
+        }),
+        ..Options::default()
+    };
+    let result = discard(6, fails());
+    result.recv_timeout(TIMEOUT).unwrap();
+    let expected = [Step::Find, Step::Drop, Step::Close, Step::Discarded];
+    assert_eq!(test.world.steps(6), expected);
+
+    // The threads of the device can need a moment.
+    let end = Instant::now() + WATCH;
+    let options = Options {
+        is_shared_until: Some(end),
+        ..fails()
+    };
+    discard(7, options).recv_timeout(TIMEOUT).unwrap();
+    assert!(Instant::now() >= end);
+    assert_eq!(test.world.count(7, Step::Leave), 0);
+
+    // Two that wait for each other would wait forever.
+    let options = Options {
+        is_wanted: true,
+        ..fails()
+    };
+    discard(8, options).recv_timeout(TIMEOUT).unwrap();
+    let steps = test.world.steps(8);
+    assert_eq!(
+        steps[steps.len() - 3..],
+        [Step::Leave, Step::Close, Step::Discarded]
+    );
+    for port in 6..9 {
+        for step in [Step::Flush, Step::Lost, Step::Tell, Step::Free] {
+            assert_eq!(test.world.count(port, step), 0, "{port} {step:?}");
+        }
+    }
+    assert_eq!(test.world.events(), []);
+}
+
+#[test]
+fn only_the_last_reference_gets_the_value() {
+    let value = Arc::new(1);
+    let mut first = Reference::Own(Arc::clone(&value));
+    let mut second = Reference::Own(Arc::clone(&value));
+    drop(value);
+    assert!(first.take().is_err());
+    assert!(second.take().is_err());
+    first.leave_to_others();
+    assert!(first.take().is_err());
+    assert!(matches!(second.take(), Ok(Some(1))));
+    for reference in [&mut first, &mut second] {
+        assert!(matches!(reference.take(), Ok(None)));
+    }
+
+    // It can also be the last after all.
+    let value = Arc::new(2);
+    let mut last = Reference::Own(Arc::clone(&value));
+    last.leave_to_others();
+    assert!(last.take().is_err());
+    drop(value);
+    assert!(matches!(last.take(), Ok(None)));
 }

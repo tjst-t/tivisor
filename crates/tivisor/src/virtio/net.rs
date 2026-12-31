@@ -26,7 +26,7 @@ use super::{
     BATCH, Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues,
     RegistersState, Signal, Turn, VirtioPci, blk,
 };
-use crate::hotplug::{FlushFailure, LeftOpen, LostWrites, OpenFile};
+use crate::hotplug::{FlushFailure, IsShared, LeftOpen, LostWrites, OpenFile, Reference};
 use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::received;
 use crate::virtqueue::{Batch, DataBudget};
@@ -314,7 +314,7 @@ impl Interfaces {
 /// A network interface whose device was removed. When nobody else has it any more, only the tap is
 /// left.
 struct OpenNic {
-    nic: Option<Nic>,
+    nic: Reference<Inner>,
     file: Option<Arc<OwnedFd>>,
 }
 
@@ -328,17 +328,17 @@ impl OpenFile for OpenNic {
     }
 
     fn close(&mut self) -> bool {
-        if let Some(nic) = self.nic.take() {
-            match Arc::try_unwrap(nic.0) {
-                // The rest of it has a reference to the tap too, and is gone after this.
-                Ok(inner) => self.file = Some(inner.file),
-                Err(inner) => {
-                    self.nic = Some(Nic(inner));
-                    return false;
-                }
-            }
+        match self.nic.take() {
+            Ok(None) => {}
+            // The rest of it has a reference to the tap too, and is gone after this.
+            Ok(Some(inner)) => self.file = Some(inner.file),
+            Err(IsShared) => return false,
         }
         blk::close(&mut self.file)
+    }
+
+    fn leave_to_others(&mut self) {
+        self.nic.leave_to_others();
     }
 
     fn lost(&self) -> LostWrites {
@@ -539,7 +539,7 @@ impl Nic {
     /// What is left of the interface after its removal from a VM.
     pub(super) fn left_open(&self) -> LeftOpen {
         LeftOpen::new(OpenNic {
-            nic: Some(self.clone()),
+            nic: Reference::Own(Arc::clone(&self.0)),
             file: None,
         })
     }

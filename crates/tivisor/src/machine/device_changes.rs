@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
 use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared, State};
-use crate::control::{Control, DeviceChanges, Event, IO_TIMEOUT};
+use crate::control::{Control, DeviceChanges, Event};
 use crate::devices::{NotStopped, Unfinished};
 use crate::hotplug::{
     Change, Cleaner, End, NotChanged, NotMade, PortInUse, Ports, RemovedDevice, Wanted,
@@ -210,6 +210,7 @@ impl Shared {
     }
 
     /// The device was never in the VM. As for a removed one, whoever wants all files waits for its end.
+    /// But there is no event if that takes long: another device can be behind the port.
     fn discard(
         self: &Arc<Self>,
         port: u8,
@@ -218,7 +219,8 @@ impl Shared {
     ) {
         self.lock().changes.begin_discard(port);
         let in_use = PortInUse::discarded(port, Arc::downgrade(self) as _);
-        let device = RemovedDevice::new(functions, Instant::now() + IO_TIMEOUT, in_use);
+        let mut device = RemovedDevice::new(functions, Instant::now(), in_use);
+        device.report_at = None;
         cleaner.clean(device, mpsc::channel().0);
     }
 }

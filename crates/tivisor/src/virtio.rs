@@ -63,6 +63,7 @@ use crate::pci::{
 };
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
+pub(crate) use blk::Disks;
 pub use blk::{
     Disk, DiskContent, DiskError, DiskOptions, DiskState, RecordedBlock, WriteErrors, WrittenBlocks,
 };

@@ -76,8 +76,54 @@ pub(crate) trait OpenFile: Send {
     /// can take forever.
     fn close(&mut self) -> bool;
 
+    /// Gives up what keeps others from closing the file. From now on, [`Self::close`] returns true as soon as
+    /// nobody has it any more.
+    fn leave_to_others(&mut self);
+
     /// The writes that are lost. This is complete when [`Self::close`] has returned true.
     fn lost(&self) -> LostWrites;
+}
+
+/// Something that ends with its last reference. Whoever has this wants to be the last.
+pub(crate) enum Reference<T> {
+    Own(Arc<T>),
+    /// Somebody else can be the last instead.
+    Weak(Weak<T>),
+    Gone,
+}
+
+/// Somebody else has a reference.
+pub(crate) struct IsShared;
+
+impl<T> Reference<T> {
+    /// Takes the value if this is the last reference. `None` if the value is gone.
+    pub(crate) fn take(&mut self) -> Result<Option<T>, IsShared> {
+        match std::mem::replace(self, Self::Gone) {
+            Self::Own(value) => match Arc::try_unwrap(value) {
+                Ok(value) => Ok(Some(value)),
+                Err(value) => {
+                    *self = Self::Own(value);
+                    Err(IsShared)
+                }
+            },
+            Self::Weak(value) => match value.upgrade().map(Arc::try_unwrap) {
+                Some(Ok(value)) => Ok(Some(value)),
+                // The reference of this moment is given up again, and can have become the last one.
+                Some(Err(_)) => {
+                    *self = Self::Weak(value);
+                    Err(IsShared)
+                }
+                None => Ok(None),
+            },
+            Self::Gone => Ok(None),
+        }
+    }
+
+    pub(crate) fn leave_to_others(&mut self) {
+        if let Self::Own(value) = self {
+            *self = Self::Weak(Arc::downgrade(value));
+        }
+    }
 }
 
 /// Why the data of a disk may not survive a power failure of the host.
@@ -176,7 +222,8 @@ impl Cleaning {
 
     /// It stays open as long as this exists.
     pub(super) fn file_to_flush(&self) -> Option<RawFd> {
-        let is_open = self.left.as_ref().filter(|_| self.flushed.is_none());
+        let may_flush = self.flushed.is_none() && !self.in_use.is_discarded;
+        let is_open = self.left.as_ref().filter(|_| may_flush);
         is_open.and_then(|left| left.file.to_flush().map(|file| file.as_raw_fd()))
     }
 
@@ -191,6 +238,9 @@ impl Cleaning {
         while let Some(act) = self.left.as_mut().and_then(|left| left.first.pop_front()) {
             act();
         }
+        if self.in_use.is_discarded {
+            return self.close_unused();
+        }
         if self.flushed.is_none() {
             self.flush();
         }
@@ -203,6 +253,28 @@ impl Cleaning {
             && let Some(ports) = self.in_use.ports.upgrade()
         {
             ports.has_lost_writes(self.slot());
+        }
+    }
+
+    /// The device was never in the VM, so the guest has written nothing with it, and the port can have
+    /// another device. So nothing here may look like a failure of that one.
+    fn close_unused(&mut self) {
+        /// Much more than the threads of a device without I/O need.
+        const PATIENCE: Duration = Duration::from_secs(1);
+        let Some(left) = &mut self.left else {
+            return;
+        };
+        let until = Instant::now() + PATIENCE;
+        let mut is_closed = false;
+        wait_until(|| {
+            is_closed = left.file.close();
+            is_closed || Instant::now() >= until
+        });
+        if !is_closed {
+            // Whoever has it too can wait for this one in the same way, for example to clean up a device
+            // that has used the file. Then that one closes it.
+            left.file.leave_to_others();
+            wait_until(|| left.file.close());
         }
     }
 

@@ -34,7 +34,7 @@ use crate::saved::{Configuration, VcpuConfiguration};
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{HostMsrs, MsrList, NewVcpus, StateError};
-use crate::virtio::Interfaces;
+use crate::virtio::{Disks, Interfaces};
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -548,6 +548,7 @@ impl VmBuilder {
             topology: self.topology,
             map: self.map,
             ram_status: self.ram_status,
+            disks: Disks::default(),
             nics: Interfaces::default(),
         }
     }
@@ -648,6 +649,7 @@ pub struct Vm {
     topology: Topology,
     map: AddressMap,
     ram_status: RamStatus,
+    disks: Disks,
     nics: Interfaces,
 }
 
@@ -659,6 +661,11 @@ impl Vm {
 
     pub(crate) fn topology(&self) -> &Topology {
         &self.topology
+    }
+
+    /// The disks that have a device in this VM.
+    pub(crate) fn disks(&self) -> &Disks {
+        &self.disks
     }
 
     /// The network interfaces that have a device in this VM.

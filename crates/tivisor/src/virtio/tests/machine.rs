@@ -391,6 +391,33 @@ fn a_second_device_for_an_interface_is_refused() {
     assert_eq!(refused.get(), Some(&io::ErrorKind::AlreadyExists));
 }
 
+/// The same for a disk: two devices would keep its file open for each other after a removal.
+#[test]
+fn a_second_device_for_a_disk_is_refused() {
+    let host = FakeHost::new(DIRECT);
+    let [disk, other] = [&host, &FakeHost::new(DIRECT)].map(|host| host.disk(options()));
+    let (_events, _machine) = machine(Box::new(move |vm, root, _| {
+        let is_known = |disk: &crate::virtio::Disk| {
+            // A clone is the same disk.
+            let error = VirtioPci::disk(vm, &disk.clone()).map(drop).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        };
+        root.add(SLOT + 1, VirtioPci::disk(vm, &other)?)?;
+        THREADS_LEFT.set(0);
+        let result = VirtioPci::disk(vm, &disk).map(drop);
+        THREADS_LEFT.set(usize::MAX);
+        let error = result.unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        is_known(&other);
+        root.add(SLOT, VirtioPci::disk(vm, &disk)?)?;
+        for _ in 0..2 {
+            is_known(&disk);
+            is_known(&other);
+        }
+        Ok(())
+    }));
+}
+
 /// An interface whose device could not be created can be added again. But the attempt to add another
 /// device for one that has a device changes nothing.
 #[test]

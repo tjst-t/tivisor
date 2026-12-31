@@ -1028,14 +1028,26 @@ impl VirtioPci {
 
     /// A disk. Nobody else may use it at the same time, also not the last VM: see
     /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused).
+    ///
+    /// Fails if the VM has it already, also if that device was removed but its file is not closed yet.
     pub fn disk(vm: &Vm, disk: &Disk) -> io::Result<Arc<Self>> {
-        disk.connect(|description, create| Self::new(Host::of(vm), description, create))
+        Self::disk_at(vm, disk, Host::of(vm))
     }
 
     /// The same as a function of a device behind a root port
     /// ([`PciRoot::add_behind_port`](crate::pci::PciRoot::add_behind_port)).
     pub fn disk_behind_port(vm: &Vm, disk: &Disk) -> io::Result<Arc<Self>> {
-        disk.connect(|description, create| Self::new(Host::behind_port(vm), description, create))
+        Self::disk_at(vm, disk, Host::behind_port(vm))
+    }
+
+    fn disk_at(vm: &Vm, disk: &Disk, host: Host) -> io::Result<Arc<Self>> {
+        vm.disks().add(disk)?;
+        let device = disk.connect(|description, create| Self::new(host, description, create));
+        if device.is_err() {
+            // The caller can try again.
+            vm.disks().remove(disk);
+        }
+        device
     }
 
     /// A network interface. As with a disk, only one VM may use it at a time.
