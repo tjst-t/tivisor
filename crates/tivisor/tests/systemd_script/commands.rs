@@ -71,21 +71,33 @@ end_vm() {
 # The conditions in the real unit.
 is_accepted() {
     file=@EXAMPLES@/${1%%@*}@.service
-    sed "s,%n,$1.service,; s,%i,vm1,g; s,%t/tivisor/,run/,; s,%t/,run-,; s,/var/lib/tivisor,vms,; s,/etc/systemd/system,etc," "$file" |
+    # At least one of the lines with `|` has to be true.
+    any=none
+    sed "s,%n,$1.service,; s,%i,vm1,g; s,%t/tivisor/,run/,; s,%t/,run-,; s,/run/tivisor-vm/,locks/,; s,/var/lib/tivisor,vms,; s,/etc/systemd/system,etc," "$file" >conditions
     while IFS='=' read -r key value; do
-        path=${value#!}
+        rest=${value#|}
+        path=${rest#!}
         case $key in
         AssertPathExists) test=-e ;;
+        AssertPathExistsGlob) test=-e; set -- $path; path=$1 ;;
         AssertPathIsSymbolicLink) test=-L ;;
+        Assert*) echo "unknown: $key" >>wrong ;;
         *) continue ;;
         esac
         if [ $test "$path" ]; then is=yes; else is=no; fi
-        if [ "$path" = "$value" ]; then wanted=yes; else wanted=no; fi
-        [ $is = $wanted ] || exit 1
-    done
+        case $rest in !*) wanted=no ;; *) wanted=yes ;; esac
+        if [ "$rest" != "$value" ]; then
+            [ $any = yes ] || any=no
+            [ $is != $wanted ] || any=yes
+        else
+            [ $is = $wanted ] || return 1
+        fi
+    done <conditions
+    [ $any != no ]
 }
 start() {
     unit=$1
+    code=0
     [ "$(get "$unit" ActiveState)" != active ] || return 0
     is_accepted "$unit" || { echo "Assertion failed for $unit" >&2; return 1; }
     echo "$(cat calls)" >"units/$unit.InvocationID"
@@ -123,12 +135,15 @@ start() {
     # An error before the start of the main process.
     not-renamed) set_unit "$unit" failed exit-code 0 ;;
     # For example, a directory is missing.
-    not-started) set_unit "$unit" failed exit-code 0; echo "Job for $unit failed" >&2; return 1 ;;
+    not-started) set_unit "$unit" failed exit-code 0; echo "Job for $unit failed" >&2; code=1 ;;
+    # systemd still ends it.
+    not-ended) set_unit "$unit" deactivating exit-code 1; code=1 ;;
     *) set_unit "$unit" failed exit-code "$result" ;;
     esac
     # For systemd, it has ended.
     [ ! -e hangs ] || { rm hangs; mkdir -p cgroup/vm1; echo "populated 1" >cgroup/vm1/cgroup.events
         echo /vm1 >"units/$unit.ControlGroup"; }
+    return $code
 }
 
 case $name in
@@ -143,10 +158,9 @@ systemctl)
         fi
         case $2 in
         --property=Environment)
-            echo "TIVISOR_BOTH=--disk disk.raw"
             if [ @KEEPS@ = yes ]; then
                 # Its settings do not decide about the record.
-                echo "TIVISOR_CLAIM=continues"
+                echo "\"TIVISOR_BOTH=--disk disk.raw\" $(cat claim 2>/dev/null)"
             elif has_record; then
                 echo "TIVISOR_OWNERSHIP=--ownership DIR --ownership-claim continues"
             else
@@ -470,7 +484,7 @@ impl Host {
     }
 
     /// In a process group of its own, which includes everything that it starts.
-    fn spawn(&self, arguments: &[&str]) -> Child {
+    pub(super) fn spawn(&self, arguments: &[&str]) -> Child {
         Command::new("sh")
             .arg("script")
             .args(arguments)
@@ -531,7 +545,7 @@ impl Host {
     }
 
     #[track_caller]
-    fn wait(&self, condition: impl Fn() -> bool) {
+    pub(super) fn wait(&self, condition: impl Fn() -> bool) {
         let start = Instant::now();
         while !condition() {
             assert!(
@@ -569,8 +583,8 @@ impl Host {
                 !others.contains(&name.as_str())
             })
             .map(|name| match name.rsplit_once('-') {
-                Some((_, kind)) => format!("old-{kind}"),
-                None => name,
+                Some((_, kind)) if name.starts_with("old-") => format!("old-{kind}"),
+                _ => name,
             })
             .collect();
         found.sort();
@@ -616,7 +630,7 @@ impl Host {
     }
 
     /// Ends the VM as a crash does.
-    fn crash_vm(&self) {
+    pub(super) fn crash_vm(&self) {
         let _ = fs::remove_file(self.path("vm"));
         let _ = fs::remove_dir_all(self.path("run/vm1"));
         for unit in [NORMAL, RESTORE] {
@@ -649,7 +663,7 @@ impl Host {
     }
 }
 
-fn signal_group(child: &Child, signal: libc::c_int) {
+pub(super) fn signal_group(child: &Child, signal: libc::c_int) {
     // SAFETY: this has no pointers, and the group exists because nobody has waited for the child.
     assert_eq!(
         unsafe { libc::kill(-(child.id() as libc::pid_t), signal) },
@@ -657,7 +671,7 @@ fn signal_group(child: &Child, signal: libc::c_int) {
     );
 }
 
-fn end(mut child: Child) -> Done {
+pub(super) fn end(mut child: Child) -> Done {
     // A command that waits forever must not stop all tests, or stay when they have ended.
     let limit = Instant::now() + Duration::from_secs(120);
     while child.try_wait().unwrap().is_none() {
@@ -700,7 +714,7 @@ fn save_continue_and_start_from_the_disk() {
     );
     host.check("save", 0, "the VM vm1 is saved, and its service has ended");
     assert_eq!(host.places(), ["saved"]);
-    host.check("save", 0, "the VM vm1 is saved already");
+    host.check("save", SAVED_ALREADY.0, SAVED_ALREADY.1);
     host.check(
         "continue",
         0,
@@ -853,13 +867,27 @@ fn only_one_command_at_a_time() {
         } else {
             Some(first)
         };
-        for command in ["save", "continue", "start-from-disk", "remove", "resume"] {
-            host.check(
-                command,
-                1,
-                "another tivisor-vm works on the VM vm1 just now, so nothing was changed",
-            );
-        }
+        let is_refused = || {
+            for command in ["save", "continue", "start-from-disk", "remove", "resume"] {
+                host.check(
+                    command,
+                    1,
+                    "another tivisor-vm works on the VM vm1 just now, so nothing was changed",
+                );
+            }
+        };
+        is_refused();
+        // The other command can be creating a VM of another kind just now, so nothing may look at the
+        // settings before.
+        let other = if KEEPS_VARIABLES {
+            "tivisor@vm1"
+        } else {
+            "tivisor-launch@vm1"
+        };
+        let other = host.path(&format!("etc/{other}.service.d"));
+        fs::create_dir(&other).unwrap();
+        is_refused();
+        fs::remove_dir(&other).unwrap();
         assert_eq!(host.all(), before);
         fs::remove_file(host.path("block")).unwrap();
         fs::remove_file(host.path("blocked")).unwrap();
@@ -1111,7 +1139,7 @@ fn a_record_that_was_put_aside() {
         host.start_vm();
         for (command, text) in [
             ("save", "is saved, and"),
-            ("save", "is saved already"),
+            ("save", SAVED_ALREADY.1),
             ("continue", "the saved VM is back"),
             ("save", "is saved, and"),
             ("start-from-disk", "has started from its disk"),
@@ -1120,8 +1148,11 @@ fn a_record_that_was_put_aside() {
         ] {
             let done = host.run(&[command, "vm1"]);
             let what = format!("{command} {record} {old}: {}", done.text);
-            assert_eq!(done.code, Some(0), "{what}");
             assert!(done.text.contains(text), "{what}");
+            if done.code == Some(1) && text == SAVED_ALREADY.1 {
+                continue;
+            }
+            assert_eq!(done.code, Some(0), "{what}");
             // This kind of VMs always has a record that is used.
             let warns = warns && !KEEPS_VARIABLES;
             assert_eq!(done.text.contains(warning), warns, "{what}");
@@ -1182,7 +1213,9 @@ fn systemd_does_not_answer() {
             assert!(data.iter().all(|one| after.contains(one)), "{what}");
             // The same command does the rest.
             host.set("start", "runs");
-            host.check(command, 0, "");
+            let is_saved = command == "save" && host.places() == ["saved"];
+            let code = if is_saved { SAVED_ALREADY.0 } else { 0 };
+            host.check(command, code, "");
             assert!(!host.is_corrupted(), "{what}");
         }
     }
@@ -1270,8 +1303,14 @@ fn a_claim_that_cannot_be_written() {
     // The claim does not stay for another start if the saved data cannot get another name.
     host.set("race", "");
     host.check("start-from-disk", 1, "so it still has its old name");
-    assert_eq!(host.places(), ["old-saved", "saved"]);
     assert!(!host.claims_a_rollback());
+    if KEEPS_VARIABLES {
+        // Nobody but root can create this name.
+        assert_eq!(host.places(), ["discarding-saved", "saved"]);
+        fs::remove_dir(host.file("discarding-saved")).unwrap();
+    } else {
+        assert_eq!(host.places(), ["old-saved", "saved"]);
+    }
     host.check("start-from-disk", 0, "has started from its disk");
 }
 
@@ -1414,7 +1453,20 @@ fn what_is_stored_before_the_next_step() {
     let aside = |name| [format!("mv -nT {name} old-TIME-{name}"), "sync .".into()];
     assert_eq!(host.log(&["continue", "vm1"]), aside("restored"));
     host.check("save", 0, "");
-    assert_eq!(host.log(&["start-from-disk", "vm1"]), aside("saved"));
+    // The saved VM of the other kind is only given up when the VM has started.
+    let given_up = [
+        "mv -nT saved discarding-saved",
+        "sync .",
+        "mv -nT discarding-saved old-TIME-saved",
+        "sync .",
+    ]
+    .map(String::from);
+    let given_up = if KEEPS_VARIABLES {
+        given_up.to_vec()
+    } else {
+        aside("saved").to_vec()
+    };
+    assert_eq!(host.log(&["start-from-disk", "vm1"]), given_up);
     host.check("save", 0, "");
 
     // After a start that has failed, the data get their name again.
@@ -1637,8 +1689,13 @@ fn names_that_exist_already() {
         if kind == "race" {
             host.check("start-from-disk", 1, "so it still has its old name");
             assert!(host.active().is_empty());
-            assert_eq!(fs::read_dir(host.file(&name)).unwrap().count(), 0);
-            assert_eq!(host.places(), ["old-saved", "saved"]);
+            let (name, place) = if KEEPS_VARIABLES {
+                ("discarding-saved", "discarding-saved")
+            } else {
+                (&*name, "old-saved")
+            };
+            assert_eq!(fs::read_dir(host.file(name)).unwrap().count(), 0);
+            assert_eq!(host.places(), [place, "saved"]);
         } else {
             let old: Vec<_> = host.all();
             let old = old
@@ -1793,6 +1850,16 @@ impl Host {
     }
 }
 
+/// `save` for a VM that is saved. Only one kind has a record that decides whether it can continue.
+const SAVED_ALREADY: (i32, &str) = if KEEPS_VARIABLES {
+    (
+        1,
+        "there is a saved VM already, and its service has ended, so nothing was saved now. Only this tells whether it can still continue: sudo tivisor-vm continue vm1",
+    )
+} else {
+    (0, "the VM vm1 is saved already")
+};
+
 const LEFT: &str = "it still has a process, which can write to the disks";
 const NO_EVENTS: &str = "did not tell whether";
 
@@ -1848,7 +1915,8 @@ fn a_process_that_is_left() {
             }
             // Only `restored` is there, and then there is nothing that is saved already.
             let code = i32::from(restored && command == "save");
-            host.check(command, code, "");
+            let is_saved = !restored && command == "save";
+            host.check(command, if is_saved { SAVED_ALREADY.0 } else { code }, "");
             assert!(!host.is_corrupted(), "{what}");
         }
     }
@@ -1865,7 +1933,12 @@ fn a_process_that_ends_soon() {
         fs::create_dir(host.path("cgroup/vm1")).unwrap();
         host.set("cgroup/vm1/cgroup.events", "populated 1\n");
         host.set("ends-soon", "");
-        host.check(command, 0, "");
+        let code = if command == "save" {
+            SAVED_ALREADY.0
+        } else {
+            0
+        };
+        host.check(command, code, "");
         assert!(!host.path("ends-soon").exists(), "{command}");
     }
 }
@@ -1891,7 +1964,7 @@ fn a_process_that_hangs_at_the_end() {
     assert!((10..=12).contains(&(sleeps() - before)), "{}", sleeps());
     assert_eq!(host.places(), ["saved"]);
     host.set("cgroup/vm1/cgroup.events", "populated 0\n");
-    host.check("save", 0, "is saved already");
+    host.check("save", SAVED_ALREADY.0, SAVED_ALREADY.1);
 
     // It is not certain that nobody uses `restored` any more.
     host.set("start", "1");
@@ -2340,7 +2413,10 @@ fn killed_at_every_step() {
                 let data = host.data();
                 let done = host.run(&[command, "vm1"]);
                 assert!(is_kept(&data), "{what}: {}", done.text);
-                assert_eq!(done.code, Some(0), "{what}: {}", done.text);
+                // It can have been complete.
+                if command != "save" || !done.text.contains(SAVED_ALREADY.1) {
+                    assert_eq!(done.code, Some(0), "{what}: {}", done.text);
+                }
                 if command == "save" {
                     host.check("continue", 0, "the saved VM is back");
                 }
@@ -2349,6 +2425,10 @@ fn killed_at_every_step() {
                 assert!(!host.claims_a_rollback(), "{what}");
                 let left = host.places();
                 let is_done = |name| !left.iter().any(|place| place == name);
+                assert!(
+                    !left.iter().any(|place| place.starts_with("discarding")),
+                    "{what}: {left:?}"
+                );
                 assert!(
                     command == "save"
                         || is_done("saved") && (command == "resume" || is_done("restored")),

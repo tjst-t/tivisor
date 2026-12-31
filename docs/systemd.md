@@ -223,7 +223,9 @@ If the command itself was killed, and the VM is still there, save it again too, 
    ```
 
    **Only go on if the last line is `the old version is in …`.** After any error, correct the reason, and delete what is not complete with `sudo rm -r /usr/local/lib/tivisor-before-update.part`. Then run the commands again. If `mv` says that the directory is not empty, `tivisor-before-update` exists already. **If you have made it during this update, keep it, delete only the `.part`, and go on:** it is the old version. If it is from an earlier update, delete it too, but only if neither a saved nor a running VM needs that version any more.
-3. [Install the new files](#set-up-a-vm), and continue or start the VMs.
+3. [Install the new files](#set-up-a-vm). **If you have [VMs that keep their UEFI variables](#a-vm-that-keeps-its-uefi-variables), also build and install `tivisor-launch`, `tivisor-variables` and `OVMF-variables.fd` again,** with the commands of that section. Then continue or start the VMs.
+
+   All of these have to come from the same version. If they do not, such a VM usually does not start, and nothing has changed: the message says `Use tivisor and tivisor-variables of the same release`, or that this version of TiVisor `was not tested with the version of EDK II` of the image. As long as these VMs are experimental, do not rely on this check: a difference can also be missed.
 4. **If `continue` says that the guest has not run, and you cannot correct the reason, put the old version back.** Do not use `start-from-disk`, which gives the saved VM up:
 
    ```sh
@@ -234,7 +236,7 @@ If the command itself was killed, and the VM is still there, save it again too, 
        sudo systemctl daemon-reload
    ```
 
-   Then run `continue` again, also for all other VMs that the new version has refused. These commands do not put back `OVMF.fd` and the template `vm.conf` in `/usr/local/share/tivisor`: a saved VM contains its firmware, and existing VMs have their own settings.
+   Then run `continue` again, also for all other VMs that the new version has refused. These commands do not put back `OVMF.fd` and the template `vm.conf` in `/usr/local/share/tivisor`: a saved VM contains its firmware, and existing VMs have their own settings. If the old version refuses the new `OVMF-variables.fd` at a normal start, nothing has changed: start that VM with the new version.
 
    **As soon as they run, install the new version again.** VMs that the new version runs already go on in the meantime, but the old version may not be able to save them, or to continue what the new one has saved.
 
@@ -424,6 +426,7 @@ If `ownership` still exists after this, there was an older `old-ownership`: use 
 
 - **There are no steps yet for the keys of Secure Boot**, so it does not protect the VM.
 - The programs are not in the archive of a release. Build them from the source.
+- **There are no steps yet to set the disks back to a backup,** or to go on after the ownership record is lost. Do not use this service for a VM that needs them: `start-from-disk` is not made for older disks, see [below](#if-such-a-vm-does-not-start-or-continue). You can only create a new VM from a copy of the disk. Its UEFI variables are new.
 - A VM of `tivisor@.service` cannot become one of these. Create a new one from its disk.
 
 Set up everything [as above](#set-up-a-vm) first. Then build the firmware that keeps variables, and install the other programs, as a normal user in the directory of the source:
@@ -463,10 +466,11 @@ What is different:
 
 - **Three users for each VM:** `tivisor-vm1` for TiVisor, `tivars-vm1` for the process that keeps the variables, and `tiop-vm1` for the commands that control the VM. So a guest that has taken over TiVisor cannot read or write the files with the variables or a saved VM. **Nothing else may run as one of these users,** and none of their numbers may be used elsewhere, also not in a container: the VM does not start as long as there is such a process.
 - **The service starts as root.** `tivisor-launch` needs that to change to the users, and becomes TiVisor in the first seconds. [This page](launcher.md) explains what it does. After that, nothing in the service is root, or has a privilege. A list of the service (`CapabilityBoundingSet=`) still names three, but no process can get them.
-- **The ownership record is always there**, in `/var/lib/tivisor/vm1/ownership`. Do not add `TIVISOR_OWNERSHIP`. If you need a new one, do not use the steps [above](#a-new-record), but [these](#if-such-a-vm-does-not-start-or-continue).
+- **The ownership record is always there**, in `/var/lib/tivisor/vm1/ownership`. Do not add `TIVISOR_OWNERSHIP`, and never write `TIVISOR_CLAIM` or `--ownership-claim` into `vm.conf`: the record would not protect the VM any more. The steps for [a new record](#a-new-record) are not for these VMs.
 - **If the process that keeps the variables ends, the VM ends too,** as after a power failure, and the service has failed with exit code 3. Nothing starts it again by itself. Start it again with the usual command. No change that the guest was told to be stored is lost.
 - **`continue` can be tried again, also if the guest has perhaps run.** The record decides it: if the guest has run with the saved data, TiVisor refuses them, and nothing changes. Then use `start-from-disk`. Do not let anything run `continue` automatically.
-- **`start-from-disk` does not accept an older copy of the variables,** and changes nothing then: a saved VM keeps its name.
+- **`save` fails if there is a saved VM already.** It cannot tell whether the guest has run with it since the save. `continue` finds that out.
+- **`start-from-disk` does not accept an older copy of the variables,** and changes nothing then: a saved VM keeps its name. Until the VM runs, this name is `discarding-saved` or `discarding-restored`. If you see it later, the command was interrupted, for example with Ctrl+C or because the host has crashed. No service starts the VM then. Run `start-from-disk` again to give the saved VM up, or `continue` to keep it: if the guest has already run from its disk, the record refuses the saved VM.
 - **Always use `tivisor-vm` after a failure.** It refuses to go on as long as a process of the last start is left. `systemctl start` also refuses that, but then systemd kills what is left, before you can see it.
 - **A start while the VM is ending waits for its end,** also after the guest has turned its power off itself. There is one exception: while a VM that was restored is ending, `systemctl start tivisor-launch@vm1` can say `Assertion failed`. Nothing has changed then. Run it again when the VM has ended.
 - **A network interface** needs all of these lines in `vm.conf`. The first one replaces the one with `TIVISOR_BOTH`. `lan` is only a name that connects them, `vm1` is [the tap](#other-disks-and-the-network), and `MAC` its address in the guest:
@@ -492,10 +496,31 @@ Read the messages in the journal first: `sudo journalctl -u tivisor-launch@vm1 -
 | `tivisor run` with `continues` | `sudo systemctl start tivisor-launch@vm1` |
 | `tivisor restore` with `continues` | `sudo tivisor-vm continue vm1` |
 | `tivisor run` with `discards-saved` | `sudo tivisor-vm start-from-disk vm1` |
-| `tivisor run` or `tivisor restore` with `rolled-back` | The services do not offer this. After you have set all disks back to an earlier moment, leave the store and the record as they are, and use `start-from-disk`. If only an older store is left, or if you want to continue a saved VM whose disks you have set back, there are no steps for a service yet |
-| `tivisor ownership …` | With `sudo -u tivisor-vm1` in front of it |
-| `tivisor-variables create …` | With `sudo -u tivars-vm1` in front of it. The new directory belongs to this user, with `0700` |
+| `tivisor run` or `tivisor restore` with `rolled-back`, for example **after you have set the disks back to an earlier moment** | **There are no steps for a service yet.** Do not use `start-from-disk` for this: TiVisor would treat it as a power failure, and the guest could not notice that its disks are older. It could then use random numbers and identifiers again that it has already used |
+| `tivisor ownership show …` and `set-variables …` | With `sudo -u tivisor-vm1` in front of it, and `/var/lib/tivisor/vm1/ownership` as `DIR` |
+| `tivisor ownership create …`, for a new record | There are no steps for a service yet, because the VM needs `rolled-back` after that |
+| Give the VM a new store | See below |
 | `tivisor saved show …` | With `sudo -u tiop-vm1` in front of it |
+
+**For a new store,** first read [the conditions](uefi-variables.md#give-the-vm-a-new-store): all UEFI variables are lost. If there is still something with the name `variables`, give it another name with `sudo mv -nT /var/lib/tivisor/vm1/variables /var/lib/tivisor/vm1/old-variables`. Then create the store. The first command makes its directory, because its user cannot do that:
+
+```sh
+sudo install -d -m 0700 -o tivars-vm1 -g tivars-vm1 /var/lib/tivisor/vm1/variables &&
+    sudo sync /var/lib/tivisor/vm1 &&
+    sudo -u tivars-vm1 tivisor-variables create /var/lib/tivisor/vm1/variables --template none
+```
+
+The last line of the output is the generation. Write it instead of `GENERATION` below, and what the line `Revision` of the next command shows instead of `REVISION`:
+
+```sh
+sudo -u tivisor-vm1 tivisor ownership show /var/lib/tivisor/vm1/ownership
+```
+
+```sh
+sudo -u tivisor-vm1 tivisor ownership set-variables /var/lib/tivisor/vm1/ownership --revision REVISION --to GENERATION
+```
+
+If the disks are the newest ones, `sudo systemctl start tivisor-launch@vm1` starts the VM.
 
 ## The output of the guest
 
@@ -531,6 +556,8 @@ LogNamespace=tivisor-%i
 - the commands of [its section](#a-vm-that-keeps-its-uefi-variables), users, files and privileges, and that a variable is still there after a new start and in a VM that continues
 - starting it again at once, several times: after `restart`, after the guest has turned its power off, after TiVisor or both processes were killed
 - a save, a restore, a start from the disk, and an older copy of the store, which is refused
+- each condition of the two services alone, a new store, and an image of the firmware for another version
+- a start from the disk that was interrupted, or killed after the guest has run: no command uses the old saved data after that
 - a restore that fails before TiVisor starts, while the variables are loaded, or because of a signal: no process is left, and nothing else starts the VM meanwhile
 - a guest that has run after a restore, and then TiVisor or the other process is killed, or the host has a power failure: `continue` refuses, and the disk, the variables and the saved data stay the same
 - a service that has failed while a process of any of the three users is left

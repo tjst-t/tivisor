@@ -13,6 +13,8 @@ After=network.target
 AssertPathExists=/var/lib/tivisor/%i/saved/state
 # Old data of a VM that has run. It must not look like the data of a start that has failed later.
 AssertPathExists=!/var/lib/tivisor/%i/restored
+# `tivisor-vm start-from-disk` was interrupted while it gave a saved VM up.
+AssertPathExistsGlob=!/var/lib/tivisor/%i/discarding-*
 # Behind a link, a saved VM could be on a file system that is not mounted, and nothing would notice it.
 AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/saved
 AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/restored
@@ -21,6 +23,7 @@ AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/restored
 AssertPathExists=!%t/tivisor-launch/%i
 # Two kinds of VMs with the same name would use the same directories.
 AssertPathExists=!/etc/systemd/system/tivisor@%i.service.d
+AssertPathExists=!/etc/systemd/system/tivisor-restore@%i.service.d
 # Not without the settings of the VM, because the limits for memory and CPU time are there.
 AssertPathExists=/etc/systemd/system/%n.d/vm.conf
 # Otherwise, after five starts within 10 seconds, the result would not tell any more why the last one
@@ -36,13 +39,13 @@ ExecStartPre=+/usr/bin/mv -T /var/lib/tivisor/%i/saved /var/lib/tivisor/%i/resto
 ExecStartPre=+/usr/bin/sync /var/lib/tivisor/%i
 # The other variables come from the settings of the VM. Without a network interface, the first one stays
 # empty.
-Environment=TIVISOR_DEVICES= TIVISOR_CLAIM=continues
+Environment=TIVISOR_DEVICES=
 ExecStart=/usr/local/bin/tivisor-launch \
     --vmm-user tivisor-%i --vmm-group kvm --operator-user tiop-%i \
     --api %t/tivisor/%i/api --variables-user tivars-%i --variables /var/lib/tivisor/%i/variables \
     --for-restore --saved /var/lib/tivisor/%i/restored $TIVISOR_DEVICES -- \
     /usr/local/bin/tivisor restore $TIVISOR_BOTH \
-    --ownership /var/lib/tivisor/%i/ownership --ownership-claim $TIVISOR_CLAIM
+    --ownership /var/lib/tivisor/%i/ownership --ownership-claim continues
 # Do not give it the name `saved` again yourself. `tivisor-vm continue` does it, and only if the ownership
 # record is there, which refuses the saved VM if the guest has run with it.
 #

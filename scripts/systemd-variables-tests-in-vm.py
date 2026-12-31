@@ -22,6 +22,11 @@ PROGRAMS = "target/release/tivisor-launch"
 CREATE = "disk.raw --variables"
 STOP = "systemctl stop tivisor-launch@vm1"
 KEEPER = "/usr/local/bin/tivisor-variables"
+FIRMWARE = Path("/usr/local/share/tivisor/OVMF-variables.fd.info")
+NEW_STORE = "tivisor-variables create"
+SHOW_RECORD = "ownership show"
+CHOOSE_STORE = "ownership set-variables"
+OTHER_KINDS = [UNITS / f"tivisor{part}@vm1.service.d" for part in ("", "-restore")]
 PRIVILEGES = 1 << 6 | 1 << 7 | 1 << 21  # CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN
 NOT_RUN = "the guest has not run this time"
 
@@ -301,6 +306,9 @@ def save_and_continue():
         check("a normal start is refused", result.returncode != 0 and "saved" in places(vm))
         code, text = follow(vm, CONTINUE)
         check("continue", code == 0 and "the saved VM is back" in text, text, vm.why())
+        result = start(vm.unit)
+        check("a normal start next to the restored VM is refused", result.returncode != 0
+              and state(vm.unit) != "active", state(vm.unit), result.stderr)
         check("the same guest runs on", vm.runs_on() and len(vm.counts()) == len(counts)
               and len(vm.boots()) == boots, vm.text()[-500:])
         base.delete_old(vm)
@@ -405,6 +413,8 @@ def ran_and_killed():
         wait_end(vm.restore)
         say(f"     {vm.end()}")
         is_refused(kind, (CONTINUE, CONTINUE))
+        code, text = follow(vm, SAVE)
+        check(f"{kind}: save does not call it saved", code == 1 and "there is a saved VM already" in text, text)
     run_from_saved()
     say("== the host has a power failure")
     os.sync()
@@ -442,6 +452,243 @@ def after_the_power_failure():
     # The log is not a part of the VM, and has perhaps lost its end.
     check("the guest runs", vm.runs_on(400), vm.why())
     time.sleep(8)
+
+
+def conditions():
+    """`systemctl start`, without the script, when only one of the conditions of the service is not true."""
+    say("== each condition of the services")
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    base.delete_old(vm)
+    saved, restored = vm.directory / "saved", vm.directory / "restored"
+    kept = STATE / "kept"
+    claim = Path("/run/tivisor-vm/vm1.from-disk")
+
+    def is_stopped(unit, what, make, undo):
+        make()
+        before = vm.everything()
+        result = start(unit)
+        time.sleep(1)
+        check(f"{unit.split('@')[0]} does not start: {what}", result.returncode != 0
+              and "Assertion failed" in result.stderr and state(unit) != "active" and vm.has_no_process()
+              and vm.everything() == before, result.returncode, result.stderr, state(unit))
+        undo()
+
+    def with_directory(unit, path):
+        is_stopped(unit, str(path), path.mkdir, path.rmdir)
+
+    def with_link(unit, path):
+        is_stopped(unit, f"a link {path}", lambda: path.symlink_to("/nothing"), path.unlink)
+
+    for unit in (vm.unit, vm.restore):
+        if unit == vm.unit:
+            # The record would refuse this start only later.
+            saved.rename(kept)
+            with_directory(unit, saved)
+            with_link(unit, saved)
+            mark = vm.directory / "vm"
+            is_stopped(unit, "without the file `vm`", mark.unlink, mark.touch)
+        else:
+            is_stopped(unit, "a link for `saved`", lambda: (saved.rename(kept), saved.symlink_to(kept)),
+                       lambda: (saved.unlink(), kept.rename(saved)))
+            part = saved / "state.partial"
+            is_stopped(unit, "a save that was interrupted", lambda: (saved / "state").rename(part),
+                       lambda: part.rename(saved / "state"))
+        with_directory(unit, restored)
+        with_link(unit, restored)
+        for name in ("discarding-saved", "discarding-restored"):
+            with_directory(unit, vm.directory / name)
+        for path in OTHER_KINDS:
+            with_directory(unit, path)
+        other = Path("/run") / (vm.restore if unit == vm.unit else vm.unit).split("@")[0]
+        other.mkdir(exist_ok=True)
+        with_directory(unit, other / "vm1")
+        aside = settings.with_name("aside")
+        is_stopped(unit, "without vm.conf", lambda: settings.rename(aside), lambda: aside.rename(settings))
+        if unit == vm.unit:
+            kept.rename(saved)
+
+    say("== a start from the disk that was interrupted")
+    discarding = vm.directory / "discarding-saved"
+    saved.rename(discarding)
+    code, text = follow(vm, SAVE)
+    check("save says so", code == 1 and "was interrupted" in text and discarding.exists(), text)
+    record = vm.directory / "ownership/record"
+    record.rename(STATE / "record")
+    code, text = follow(vm, CONTINUE)
+    check("not without the record", code == 1 and "nothing was changed" in text and discarding.exists(), text)
+    (STATE / "record").rename(record)
+    must("sh", "-c", f"echo 'Environment=TIVISOR_CLAIM=rolled-back' >>{settings}")
+    must("systemctl", "daemon-reload")
+    code, text = follow(vm, CONTINUE)
+    check("not with another claim", code == 1 and "TIVISOR_CLAIM" in text and "nothing was changed" in text
+          and discarding.exists(), text)
+    change("Environment=TIVISOR_CLAIM=rolled-back\n", "")
+    code, text = follow(vm, CONTINUE)
+    check("the saved VM is back", code == 0 and vm.runs_on() and not discarding.exists(), text, vm.why())
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    base.delete_old(vm)
+
+    # Ctrl-C while the VM starts. It has run then, so the saved VM is too old.
+    boots = len(vm.boots())
+    code, text = base.interrupted(vm, FROM_DISK, lambda: state(vm.unit) == "active")
+    say(f"     {code}, {places(vm)}")
+    is_up("the VM starts anyway", boots)
+    code, text = follow(vm, FROM_DISK)
+    check("the same command does the rest", code == 0 and "runs already" in text
+          and places(vm) == ["disks", "old-TIME-saved", "ownership", "variables"], text, places(vm))
+    old = next(vm.directory.glob("old-*-saved"))
+    must("systemctl", "stop", vm.unit)
+    # As if the command had not run again.
+    old.rename(discarding)
+    is_refused("the guest has run from its disk")
+    code, text = follow(vm, SAVE)
+    check("save does not call it saved", code == 1 and "there is a saved VM already" in text, text)
+    claim.unlink(missing_ok=True)
+    boots = len(vm.boots())
+    code, text = follow(vm, FROM_DISK)
+    check("a start from the disk", code == 0, text, vm.why())
+    is_up("the guest runs", boots)
+    base.delete_old(vm)
+
+
+def runs_from_the_disk(data="saved"):
+    """`start-from-disk` is killed after the guest has run from its disk, and before the command gives the
+    saved data their last name. These data no longer fit to the disk."""
+    boots = len(vm.boots())
+    process = base.begin(vm, FROM_DISK)
+    # It must not go on when the VM can be used, however long the guest needs to start.
+    has_begun = wait(lambda: state(vm.unit) in ("activating", "active"), 60)
+    os.killpg(process.pid, signal.SIGSTOP)
+    is_up("the guest runs from its disk", boots)
+    was_there = process.poll() is None
+    os.killpg(process.pid, signal.SIGKILL)
+    text = process.communicate(timeout=60)[0]
+    check("the command was killed in time", has_begun and was_there
+          and places(vm).count(f"discarding-{data}") == 1, text, places(vm))
+
+
+def killed_after_the_guest_has_run():
+    """What each command does then, with the real record. None may use the old data."""
+    say("== a start from the disk that is killed after the guest has run")
+
+    def refuses(word, text):
+        before = vm.everything()
+        code, seen = follow(vm, word)
+        check(f"{word}: refused", code == 1 and text in seen and vm.everything() == before, code, seen)
+
+    def gives_up():
+        boots = len(vm.boots())
+        code, text = follow(vm, FROM_DISK)
+        check("the VM starts from its disk", code == 0 and "old-TIME-saved" in places(vm)
+              and not vm.directory.joinpath("discarding-saved").exists(), text, places(vm))
+        is_up("the guest runs", boots)
+        base.delete_old(vm)
+
+    def save():
+        code, text = follow(vm, SAVE)
+        check("save", code == 0, text, vm.why())
+
+    def kill():
+        for pid, name in vm.processes(vm.unit).items():
+            if name == "tivisor":
+                os.kill(pid, signal.SIGKILL)
+        check("the VM has ended", wait_end(vm.unit) and vm.has_no_process(), vm.why())
+
+    # `save`, then `continue`.
+    save()
+    runs_from_the_disk()
+    kill()
+    refuses(SAVE, "was interrupted")
+    is_refused("discarding-saved", (CONTINUE, CONTINUE))
+    refuses(SAVE, "there is a saved VM already")
+    gives_up()
+
+    # `continue`, with the other name.
+    save()
+    result = start(vm.restore)
+    check("it continues", result.returncode == 0 and vm.runs_on(), result.stderr, vm.why())
+    time.sleep(3)
+    must("systemctl", "stop", vm.restore)
+    check("only `restored` is left", vm.has_no_process() and places(vm).count("restored") == 1
+          and places(vm).count("saved") == 0, places(vm))
+    runs_from_the_disk("restored")
+    must("systemctl", "stop", vm.unit)
+    is_refused("discarding-restored", (CONTINUE, CONTINUE))
+    gives_up()
+
+    # `start-from-disk`.
+    save()
+    runs_from_the_disk()
+    kill()
+    gives_up()
+
+    # The VM still runs. Only the new data can continue.
+    save()
+    runs_from_the_disk()
+    code, text = follow(vm, CONTINUE)
+    check("continue changes nothing", code == 1 and "nothing was changed" in text
+          and "discarding-saved" in places(vm) and state(vm.unit) == "active", text)
+    old = hashlib.sha256((vm.directory / "discarding-saved/state").read_bytes()).digest()
+    save()
+    new = hashlib.sha256((vm.directory / "saved/state").read_bytes()).digest()
+    check("the old data have another name", old != new and "old-TIME-saved" in places(vm)
+          and "discarding-saved" not in places(vm), places(vm))
+    base.delete_old(vm)
+    code, text = follow(vm, CONTINUE)
+    check("the new ones continue", code == 0 and vm.runs_on(), text, vm.why())
+    time.sleep(3)
+
+
+def other_versions():
+    """The image of the firmware is for another version, and the documented copy of the old programs."""
+    say("== an update")
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    kept = Path("/usr/local/lib/tivisor-before-update")
+    shell = Shell(HOME)
+    code, text = shell.run(documented(base.KEEP_OLD))
+    files = {path.name for path in (kept / "bin").iterdir()}
+    units = {path.name for path in (kept / "units").iterdir()}
+    check("the copy has all programs and services", code == 0
+          and {"tivisor", "tivisor-launch", "tivisor-variables"} <= files
+          and {f"{unit.split('@')[0]}@.service" for unit in (vm.unit, vm.restore)} <= units, text, files, units)
+    text = FIRMWARE.read_text()
+    source = re.search(r"(?m)^edk2 (\w+)$", text)[1]
+    FIRMWARE.write_text(text.replace(source, source[::-1]))
+    is_refused("an image for another version", (FROM_DISK,), "was not tested with the version of EDK II")
+    code, text = shell.run(documented(PROGRAMS))
+    check("the documented commands for the new version", code == 0 and source in FIRMWARE.read_text(), text)
+    code, text = follow(vm, CONTINUE)
+    check("the saved VM is back", code == 0 and vm.runs_on(), text, vm.why())
+    shutil.rmtree(kept)
+    base.delete_old(vm)
+
+
+def new_store():
+    say("== a new store")
+    code, text = Shell(HOME).run(documented(STOP))
+    check("stop", code == 0 and vm.has_no_process(), text, vm.why())
+    [aside] = re.findall(r"`(sudo mv -nT [^`]*/old-variables)`", (SOURCE / "systemd.md").read_text())
+    must("sh", "-c", aside.replace("sudo ", ""))
+    code, text = Shell(HOME).run(documented(NEW_STORE))
+    generation = text.splitlines()[-1].strip() if text.strip() else ""
+    check("the store", code == 0 and re.fullmatch(r"[0-9a-f:-]+", generation), text)
+    code, text = Shell(HOME).run(documented(SHOW_RECORD))
+    revision = re.search(r"(?m)^Revision: +(\S+)", text)
+    check("the revision", code == 0 and revision, text)
+    result = start(vm.unit)
+    check("not before the record knows it", wait_end(vm.unit) and vm.has_no_process()
+          and show(vm.unit, "ExecMainStatus") == "1", result.stderr, vm.why())
+    code, text = Shell(HOME).run(documented(CHOOSE_STORE).replace("REVISION", revision[1])
+                                 .replace("GENERATION", generation))
+    check("the choice", code == 0, text)
+    vm.log.write_text("")
+    must("systemctl", "start", vm.unit)
+    check("the guest begins with new variables", wait(lambda: vm.boots() == [1], 400), vm.boots(), vm.why())
+    time.sleep(8)
+    shutil.rmtree(vm.directory / "old-variables")
 
 
 def old_store():
@@ -556,15 +803,24 @@ def process_left():
 
 def removal():
     say("== remove")
+    # Also with data that must not be used any more: they are not in the way of a new VM.
+    must("systemctl", "start", vm.unit)
+    is_up("the guest runs", len(vm.boots()))
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    runs_from_the_disk()
+    must("systemctl", "stop", vm.unit)
     code, text = follow(vm, REMOVE)
     users = [user for user in (vm.vmm, vm.user, vm.keeper) if run("id", user).returncode == 0]
     [new] = base.VMS.glob("removed-vm1-*")
     check("remove", code == 0 and not users and not vm.settings.exists() and not vm.restore_settings.exists()
           and not vm.directory.exists() and (new / "vm1/disks/disk.raw").exists()
-          and (new / "vm1/variables").is_dir() and new.stat().st_mode & 0o777 == 0o700, text, users)
+          and (new / "vm1/variables").is_dir() and (new / "vm1/discarding-saved/state").exists()
+          and new.stat().st_mode & 0o777 == 0o700, text, users)
 
 
 PHASES = [
     [set_up, missing_lines, start_again, save_and_continue, restores_that_fail, ran_and_killed],
-    [after_the_power_failure, old_store, process_left, removal],
+    [after_the_power_failure, conditions, killed_after_the_guest_has_run, other_versions, old_store,
+     new_store, process_left, removal],
 ]

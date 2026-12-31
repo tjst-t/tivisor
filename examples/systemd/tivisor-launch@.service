@@ -25,6 +25,10 @@ AssertPathExists=!/var/lib/tivisor/%i/restored
 # Behind a link, a saved VM could be on a file system that is not mounted, and nothing would notice it.
 AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/saved
 AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/restored
+# `tivisor-vm start-from-disk` gives a saved VM up under this name, until the VM runs. If it was interrupted,
+# only that command starts the VM, which writes the file in /run. One of the two lines has to be true.
+AssertPathExistsGlob=|!/var/lib/tivisor/%i/discarding-*
+AssertPathExists=|/run/tivisor-vm/%i.from-disk
 # The last step of the setup creates this file. It is missing if the setup was not finished, or if the
 # directory should be on another file system that is not mounted. A saved VM would be invisible then.
 AssertPathExists=/var/lib/tivisor/%i/vm
@@ -33,6 +37,7 @@ AssertPathExists=/var/lib/tivisor/%i/vm
 AssertPathExists=!%t/tivisor-launch-restore/%i
 # Two kinds of VMs with the same name would use the same directories.
 AssertPathExists=!/etc/systemd/system/tivisor@%i.service.d
+AssertPathExists=!/etc/systemd/system/tivisor-restore@%i.service.d
 # Not without the settings of the VM, because the limits for memory and CPU time are there.
 AssertPathExists=/etc/systemd/system/%n.d/vm.conf
 
@@ -40,7 +45,9 @@ AssertPathExists=/etc/systemd/system/%n.d/vm.conf
 Type=exec
 # The other variables come from the settings of the VM. Without a network interface, the first one stays
 # empty.
-Environment=TIVISOR_DEVICES= TIVISOR_CLAIM=continues
+Environment=TIVISOR_DEVICES=
+# Do not change this in the settings of the VM.
+Environment=TIVISOR_CLAIM=continues
 ExecStart=/usr/local/bin/tivisor-launch \
     --vmm-user tivisor-%i --vmm-group kvm --operator-user tiop-%i \
     --api %t/tivisor/%i/api --variables-user tivars-%i --variables /var/lib/tivisor/%i/variables $TIVISOR_DEVICES -- \

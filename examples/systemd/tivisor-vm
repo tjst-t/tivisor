@@ -264,15 +264,41 @@ rename() {
 }
 
 put_aside() {
-    old=old-$(date +%Y%m%d-%H%M%S)-$1
+    kind=${1#discarding-}
+    old=old-$(date +%Y%m%d-%H%M%S)-$kind
     while exists "$old"; do
         sleep 1
-        old=old-$(date +%Y%m%d-%H%M%S)-$1
+        old=old-$(date +%Y%m%d-%H%M%S)-$kind
     done
     rename "$1" "$old"
     sync .
-    put_back="$1 $old $put_back"
     say "$files/$1 has the name $files/$old now. It uses as much space as before, perhaps as much as the RAM of the VM"
+}
+
+# Only for a VM that keeps its variables. Its store or its record can refuse a start from the disk, and
+# then the saved VM is as good as before. So `start-from-disk` only calls it `discarding-saved` (or
+# `discarding-restored`) until the VM runs. Whoever interrupts this command, also with a crash of the host,
+# leaves this name. The services do not start by themselves then, and the next command does the rest:
+# - The VM runs: it has started from its disk, so finish_discarding() puts the data aside.
+# - It does not, and no process is left: `start-from-disk` starts it again. `continue` gives the data their
+#   old name with stop_discarding(), and the record refuses them if the guest has run since then.
+is_discarding() {
+    [ "$keeps_variables" = yes ] && { exists discarding-saved || exists discarding-restored; }
+}
+finish_discarding() {
+    is_discarding || return 0
+    for data in saved restored; do
+        ! exists "discarding-$data" || put_aside "discarding-$data"
+    done
+}
+stop_discarding() {
+    is_discarding || return 0
+    for data in saved restored; do
+        exists "discarding-$data" || continue
+        rename "discarding-$data" "$data"
+        sync .
+        say "$files/$data has its name again"
+    done
 }
 
 # Without the user, setpriv would only say that it does not understand the name.
@@ -382,7 +408,13 @@ save() {
     enter
     look_for_record
     refuse_left
+    if is_discarding; then
+        is_up || fail "a start of the VM from its disk was interrupted, so nothing was saved now. To give the saved VM up, and start from the disk: sudo tivisor-vm start-from-disk $name. To try whether the saved VM can still continue: sudo tivisor-vm continue $name"
+        finish_discarding
+    fi
     if [ -e saved/state ] && has_ended; then
+        # `continue` can have given it this name again, after the guest has run with it.
+        [ "$keeps_variables" = no ] || fail "there is a saved VM already, and its service has ended, so nothing was saved now. Only this tells whether it can still continue: sudo tivisor-vm continue $name"
         say "the VM $name is saved already, and its service has ended"
         tell_missing_record
         return
@@ -448,6 +480,20 @@ need_record() {
         fail "there is no ownership record in $files/ownership, or it is not a regular file, so nothing was changed. First check whether its file system is mounted. If the record is really lost, $about_lost_record tells how to go on"
 }
 
+# The settings are for both services. With another claim, the record would not notice that the guest has run
+# with the saved VM.
+need_claim() {
+    [ "$keeps_variables" = yes ] || return 0
+    show "$restore" Environment
+    case " $value " in
+    *TIVISOR_CLAIM=*TIVISOR_CLAIM=*) ;;
+    *" TIVISOR_CLAIM=continues "*) return ;;
+    *TIVISOR_CLAIM=*) ;;
+    *) return ;;
+    esac
+    fail "the settings of the VM contain TIVISOR_CLAIM with another value than continues, so nothing was changed. Remove it from $units/$normal.service.d/vm.conf, and run: sudo systemctl daemon-reload"
+}
+
 start_restore() {
     if [ -e saved/state ]; then
         # The VM has run with this, and was saved again after that.
@@ -511,6 +557,12 @@ continue_vm() {
             has_waited=yes
         elif [ $has_started = no ]; then
             refuse_left
+            need_claim
+            if is_discarding; then
+                # The guest can have started from its disk, and only the record knows it.
+                need_record
+                stop_discarding
+            fi
             start_restore
             has_started=yes
         else
@@ -570,22 +622,10 @@ start_normal() {
 }
 
 # After a start of a VM that keeps its variables, which its store or its record has refused, or that has
-# failed in another way before the guest could run. The saved VM is then as good as before. With
-# `not-started`, systemd has not even started TiVisor, for example because a directory is missing.
-give_names_back() {
+# failed in another way before the guest could run.
+refuse_discarding() {
     [ "$keeps_variables" = yes ] || return 0
-    if [ "$1" != not-started ]; then
-        # With 0, the VM has run, and only a command after it has failed.
-        { has_not_run "$normal" && [ "$value" -ne 0 ]; } || return 0
-    fi
-    # Names of this script, without spaces.
-    set -- $put_back
-    while [ $# -gt 0 ]; do
-        rename "$2" "$1"
-        say "$files/$1 has its name again"
-        shift 2
-    done
-    sync .
+    stop_discarding
     fail "the guest has not run. Correct the reason, and try it again. If it is the ownership record or the UEFI variables, first read \"If such a VM does not start or continue\" in docs/systemd.md"
 }
 
@@ -601,10 +641,20 @@ start_from_disk() {
     running | paused) ;;
     *) claim_rollback ;;
     esac
-    put_back=
+    # The VM has run with `restored`, and was saved again after that.
+    [ "$keeps_variables" = no ] || ! exists saved || ! exists restored || put_aside restored
     for data in saved restored; do
-        ! exists "$data" || put_aside "$data"
+        exists "$data" || continue
+        if [ "$keeps_variables" = no ] || [ "$vm" = running ] || [ "$vm" = paused ]; then
+            put_aside "$data"
+        else
+            rename "$data" "discarding-$data"
+            sync .
+        fi
     done
+    case $vm in
+    running | paused) finish_discarding ;;
+    esac
     case $vm in
     running) say "the VM $name runs already. It was not changed, and has not started again from its disk" ;;
     paused) say "the VM $name was not changed, and has not started again from its disk. It is paused$pause" ;;
@@ -618,21 +668,30 @@ start_from_disk() {
             [ -z "$left" ] || fail "systemd could not start the service $normal: $about_left"
             [ "$keeps_variables" = no ] || show_journal "$id"
             say "error: systemd could not start the service $normal" >&2
-            ! has_ended || give_names_back not-started
+            ! has_ended || refuse_discarding
             exit 1
         fi
         seconds=0
         until is_up; do
-            [ "$vm" != failed ] || fail "the VM has failed. sudo tivisor-vm status $name tells more"
+            if [ "$vm" = failed ]; then
+                finish_discarding
+                fail "the VM has failed. sudo tivisor-vm status $name tells more"
+            fi
             if ! is_active "$normal"; then
                 wait_for_processes
                 show_journal "$id"
                 [ -z "$left" ] || fail "the VM has ended again already: $about_left"
-                give_names_back ended
+                # With 0, the VM has run, and only a command after it has failed.
+                if has_not_run "$normal" && [ "$value" -ne 0 ]; then
+                    refuse_discarding
+                else
+                    finish_discarding
+                fi
                 fail "the VM has ended again already. Correct the reason, and try it again"
             fi
             wait_more "$normal"
         done
+        finish_discarding
         say "the VM $name has started from its disk, in the service $normal. It is $vm$pause"
         ;;
     esac
@@ -642,6 +701,7 @@ start_from_disk() {
 resume() {
     lock
     enter
+    ! is_discarding || ! is_up || finish_discarding
     if exists saved; then
         # Without a VM, this has the newest state. But once a VM runs on, it does not match the disk.
         is_up || fail "$files/saved exists, and the VM cannot be used just now, so nothing was changed"
@@ -719,7 +779,6 @@ files=$vms/$name
 run=$runs/$name
 set_kind no
 left=
-put_back=
 waits_for_end=no
 
 case $command in
