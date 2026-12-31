@@ -285,6 +285,15 @@ put_aside() {
 is_discarding() {
     [ "$keeps_variables" = yes ] && { exists discarding-saved || exists discarding-restored; }
 }
+# No command here leaves both names, so somebody has given one of them by hand. Only the record knows which
+# data fit to the disk, if any do.
+refuse_two_names() {
+    is_discarding || return 0
+    for data in saved restored; do
+        ! exists "$data" || ! exists "discarding-$data" ||
+            fail "there are both $files/$data and $files/discarding-$data, so nothing was changed. TiVisor cannot know which of them fits to the disk. \"If saved data have two names\" in docs/systemd.md tells how to find it out"
+    done
+}
 finish_discarding() {
     is_discarding || return 0
     for data in saved restored; do
@@ -557,6 +566,7 @@ continue_vm() {
             has_waited=yes
         elif [ $has_started = no ]; then
             refuse_left
+            refuse_two_names
             need_claim
             if is_discarding; then
                 # The guest can have started from its disk, and only the record knows it.
@@ -639,7 +649,10 @@ start_from_disk() {
     # First, because the saved VM must stay as it is if this fails.
     case $vm in
     running | paused) ;;
-    *) claim_rollback ;;
+    *)
+        refuse_two_names
+        claim_rollback
+        ;;
     esac
     # The VM has run with `restored`, and was saved again after that.
     [ "$keeps_variables" = no ] || ! exists saved || ! exists restored || put_aside restored

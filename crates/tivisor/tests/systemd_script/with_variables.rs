@@ -525,6 +525,50 @@ fn a_vm_that_fails_or_waits_after_a_start_from_the_disk() {
     assert_eq!(host.places(), ["old-saved"]);
 }
 
+/// Somebody has given one of the names by hand. The script cannot know which data are the right ones.
+#[test]
+fn saved_data_with_two_names() {
+    for name in ["saved", "restored"] {
+        for other in ["", "saved", "restored"] {
+            for keep in [false, true] {
+                let host = Host::new();
+                host.start_vm();
+                host.check("save", 0, "");
+                let discarding = format!("discarding-{name}");
+                host.put(&discarding, "state", false);
+                if name == "restored" {
+                    fs::rename(host.file("saved"), host.file(name)).unwrap();
+                }
+                if !other.is_empty() && other != name {
+                    host.put(other, "state", false);
+                }
+                let before = host.all();
+                let text =
+                    format!("/vm1/{discarding}, so nothing was changed. TiVisor cannot know");
+                for command in ["continue", "start-from-disk", "continue"] {
+                    host.check(command, 1, &text);
+                    assert_eq!(host.all(), before, "{command} {name} {other}");
+                    assert!(!host.claims_a_rollback());
+                }
+                host.check("save", 1, "so nothing was saved now");
+                assert_eq!(host.all(), before, "{name} {other}");
+                if !other.is_empty() {
+                    continue;
+                }
+                // As the documentation says.
+                let aside = if keep { &discarding } else { name };
+                fs::rename(host.file(aside), host.file("old-20260101-000000-saved")).unwrap();
+                if keep {
+                    host.check("continue", 0, "the saved VM is back");
+                } else {
+                    host.check("start-from-disk", 0, "has started from its disk");
+                }
+                assert!(!host.is_corrupted());
+            }
+        }
+    }
+}
+
 /// The VM has run with `restored`, and was saved again. Only the new data can get their name back.
 #[test]
 fn a_start_from_the_disk_with_older_data() {
@@ -545,7 +589,7 @@ fn a_start_from_the_disk_with_older_data() {
 /// With another claim, the record would accept the saved VM after the guest has run.
 #[test]
 fn settings_with_another_claim() {
-    for restored in [false, true] {
+    for name in ["saved", "restored", "discarding-saved"] {
         for claim in [
             "TIVISOR_CLAIM=rolled-back",
             "TIVISOR_CLAIM=",
@@ -556,10 +600,13 @@ fn settings_with_another_claim() {
             let host = Host::new();
             host.start_vm();
             host.check("save", 0, "");
-            if restored {
+            if name == "restored" {
                 host.set("start", "3");
                 host.start_restore_by_hand();
                 host.set("start", "runs");
+            }
+            if name == "discarding-saved" {
+                fs::rename(host.file("saved"), host.file(name)).unwrap();
             }
             host.set("claim", claim);
             let before = host.all();

@@ -502,7 +502,7 @@ Read the messages in the journal first: `sudo journalctl -u tivisor-launch@vm1 -
 | Give the VM a new store | See below |
 | `tivisor saved show …` | With `sudo -u tiop-vm1` in front of it |
 
-**For a new store,** first read [the conditions](uefi-variables.md#give-the-vm-a-new-store): all UEFI variables are lost. If there is still something with the name `variables`, give it another name with `sudo mv -nT /var/lib/tivisor/vm1/variables /var/lib/tivisor/vm1/old-variables`. Then create the store. The first command makes its directory, because its user cannot do that:
+**For a new store,** first read [the conditions](uefi-variables.md#give-the-vm-a-new-store): all UEFI variables are lost, and a saved VM too. If there is still something with the name `variables`, give it another name with `sudo mv -nT /var/lib/tivisor/vm1/variables /var/lib/tivisor/vm1/old-variables`. Then create the store. The first command makes its directory, because its user cannot do that:
 
 ```sh
 sudo install -d -m 0700 -o tivars-vm1 -g tivars-vm1 /var/lib/tivisor/vm1/variables &&
@@ -521,6 +521,23 @@ sudo -u tivisor-vm1 tivisor ownership set-variables /var/lib/tivisor/vm1/ownersh
 ```
 
 If the disks are the newest ones, `sudo systemctl start tivisor-launch@vm1` starts the VM.
+
+**If the VM is saved,** `set-variables` and `systemctl start` refuse. The saved data contain the UEFI variables too, so perhaps you do not need a new store. **First make sure that you can give up what was in the memory of the guest:** the saved VM can never continue after this. Then add `--discard-saved` at the end of the command with `set-variables`, and start the VM with `sudo tivisor-vm start-from-disk vm1` instead.
+
+### If saved data have two names
+
+The message `there are both … and …` means that somebody has given saved data one of these names by hand, for example `saved` next to `discarding-saved`. **TiVisor cannot know which of them fits to the disk, so do not delete any of them.** These commands print the ID of each after `Saved VM:`. If the message shows `restored`, write that instead of `saved`:
+
+```sh
+sudo -u tiop-vm1 tivisor saved show /var/lib/tivisor/vm1/saved
+sudo -u tiop-vm1 tivisor saved show /var/lib/tivisor/vm1/discarding-saved
+```
+
+Compare them with `Last saved VM` in the output of `sudo -u tivisor-vm1 tivisor ownership show /var/lib/tivisor/vm1/ownership`:
+
+- **One of them has the same ID:** only this one can perhaps continue. Give the other one a name like those that `tivisor-vm` gives, for example with `sudo mv -nT /var/lib/tivisor/vm1/discarding-saved /var/lib/tivisor/vm1/old-20270101-120000-saved`. Then run `sudo tivisor-vm continue vm1`.
+- **The record says `none`:** the VM has run since then, so neither can continue. Give both such a name, each with another time. Then `sudo systemctl start tivisor-launch@vm1` starts the VM from its disk.
+- **The record has another ID:** other saved data have the last state of the VM. Look for them before you do anything else.
 
 ## The output of the guest
 

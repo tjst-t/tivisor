@@ -26,6 +26,7 @@ FIRMWARE = Path("/usr/local/share/tivisor/OVMF-variables.fd.info")
 NEW_STORE = "tivisor-variables create"
 SHOW_RECORD = "ownership show"
 CHOOSE_STORE = "ownership set-variables"
+TWO_NAMES = "tivisor saved show"
 OTHER_KINDS = [UNITS / f"tivisor{part}@vm1.service.d" for part in ("", "-restore")]
 PRIVILEGES = 1 << 6 | 1 << 7 | 1 << 21  # CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN
 NOT_RUN = "the guest has not run this time"
@@ -666,6 +667,34 @@ def other_versions():
     base.delete_old(vm)
 
 
+def two_names():
+    """Somebody has used `mv`. The documented way finds the data that can continue."""
+    say("== saved data with two names")
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    kept, discarding = STATE / "older", vm.directory / "discarding-saved"
+    must("cp", "-a", str(vm.directory / "saved"), str(kept))
+    code, text = follow(vm, CONTINUE)
+    check("the saved VM is back", code == 0, text, vm.why())
+    time.sleep(3)
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    base.delete_old(vm)
+    must("mv", "-nT", str(kept), str(discarding))
+    is_refused("two names", (CONTINUE, FROM_DISK, CONTINUE), "there are both")
+    code, text = Shell(HOME).run(documented(TWO_NAMES))
+    found = re.findall(r"(?m)^Saved VM: +(\S+)", text)
+    code, text = Shell(HOME).run(documented(SHOW_RECORD))
+    last = re.search(r"(?m)^Last saved VM: +(\S+)", text)
+    check("the IDs tell it", len(found) == 2 and last and found[0] == last[1] != found[1], found, text)
+    [aside] = re.findall(r"`(sudo mv -nT [^`]*/old-[0-9-]+-saved)`", (SOURCE / "systemd.md").read_text())
+    must("sh", "-c", aside.replace("sudo ", ""))
+    code, text = follow(vm, CONTINUE)
+    check("the right one is back", code == 0 and vm.runs_on(), text, vm.why())
+    base.delete_old(vm)
+    time.sleep(3)
+
+
 def new_store():
     say("== a new store")
     code, text = Shell(HOME).run(documented(STOP))
@@ -689,6 +718,33 @@ def new_store():
     check("the guest begins with new variables", wait(lambda: vm.boots() == [1], 400), vm.boots(), vm.why())
     time.sleep(8)
     shutil.rmtree(vm.directory / "old-variables")
+
+    say("== a new store for a saved VM")
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    must("sh", "-c", aside.replace("sudo ", ""))
+    code, text = Shell(HOME).run(documented(NEW_STORE))
+    check("the store", code == 0, text)
+    generation = text.splitlines()[-1].strip()
+    code, text = Shell(HOME).run(documented(SHOW_RECORD))
+    revision = re.search(r"(?m)^Revision: +(\S+)", text)
+    check("the record has an ID", code == 0 and re.search(r"(?m)^Last saved VM: +[0-9a-f-]{8}", text), text)
+    choose = documented(CHOOSE_STORE).replace("REVISION", revision[1]).replace("GENERATION", generation).strip()
+    before = vm.everything()
+    code, text = Shell(HOME).run(choose)
+    check("not with a saved VM", code == 1 and vm.everything() == before, text)
+    check("no normal start", start(vm.unit).returncode != 0 and vm.everything() == before, vm.why())
+    [option] = re.findall(r"add `(--discard-saved)`", (SOURCE / "systemd.md").read_text())
+    code, text = Shell(HOME).run(f"{choose} {option}")
+    check("the choice", code == 0, text)
+    check("still no normal start", start(vm.unit).returncode != 0, vm.why())
+    vm.log.write_text("")
+    code, text = follow(vm, FROM_DISK)
+    check("a start from the disk", code == 0, text, vm.why())
+    check("the guest begins with new variables", wait(lambda: vm.boots() == [1], 400), vm.boots(), vm.why())
+    time.sleep(8)
+    shutil.rmtree(vm.directory / "old-variables")
+    base.delete_old(vm)
 
 
 def old_store():
@@ -822,5 +878,5 @@ def removal():
 PHASES = [
     [set_up, missing_lines, start_again, save_and_continue, restores_that_fail, ran_and_killed],
     [after_the_power_failure, conditions, killed_after_the_guest_has_run, other_versions, old_store,
-     new_store, process_left, removal],
+     two_names, new_store, process_left, removal],
 ]

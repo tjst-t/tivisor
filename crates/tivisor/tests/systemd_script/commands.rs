@@ -2541,7 +2541,7 @@ fn every_state() {
 
 impl Host {
     /// Creates `saved` or `restored`. Data that are not new have another number than the disk.
-    fn put(&self, name: &str, kind: &str, is_new: bool) {
+    pub(super) fn put(&self, name: &str, kind: &str, is_new: bool) {
         let path = self.file(name);
         match kind {
             "" => {}
