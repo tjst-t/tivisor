@@ -340,7 +340,7 @@ fn ports_for_hotplug_have_the_documented_bytes() {
         (5, [1, 0, 0, 0, 1, 1]),
         (6, [0, 1, 1, 0, 0, 1]),
         (7, [0, 0, 1, 0, 0, 1]),
-        (8, [0, 0, 0, 1, 1, 1]),
+        (8, [0, 0, 1, 1, 1, 1]),
     ] {
         assert_eq!(data[place(slot) - 6..][..6], [0; 6]);
         assert_eq!(data[place(slot)..][..2], [3, 0], "{slot}");

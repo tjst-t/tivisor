@@ -402,7 +402,8 @@ pub fn add_root_port(contents: &mut Contents) {
 /// Adds root ports for hotplug in the slots 5 to 8. The first one is empty. Behind the others are the
 /// network interface, the disk, and another disk that is the same.
 ///
-/// Each value in the state of the ports is `true` for other ports, so that another order is noticed.
+/// Each value in the state of the ports is `true` for other ports, so that another order is noticed. All
+/// ports have values that can be together (7.1 in `07-hotplug.md`).
 #[allow(dead_code, reason = "not all tests need it")]
 pub fn add_hotplug_ports(contents: &mut Contents) {
     let devices = &mut contents.configuration.devices;
@@ -415,7 +416,7 @@ pub fn add_hotplug_ports(contents: &mut Contents) {
         let state = HotplugPortState {
             check_pending: slot == 5,
             eject_pending: slot == 6,
-            is_removing: [6, 7].contains(&slot),
+            is_removing: slot >= 6,
             is_kept: slot == 8,
             leaves_boot_order: [5, 8].contains(&slot),
             guest_was_ready: true,

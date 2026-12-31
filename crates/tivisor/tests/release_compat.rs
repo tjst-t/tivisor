@@ -300,6 +300,9 @@ fn an_old_version_refuses_ports_for_hotplug() {
             "{version}: {messages}"
         );
         println!("{version}, {name} ports: {messages}");
+        if name == "with" && !expected {
+            println!("NOT TESTED, this is not an old version that does not know the ports");
+        }
         let entries = fs::read_dir(&saved).unwrap();
         let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
         names.sort();

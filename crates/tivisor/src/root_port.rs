@@ -26,19 +26,22 @@ pub(crate) struct RootPort {
 /// What a port for hotplug remembers besides its registers (7.1 in `07-hotplug.md`).
 ///
 /// **Nothing uses these values yet**, so a new VM has only `false`. They are in the format already
-/// because a release must not change it later.
+/// because a release must not change it later. Which values can be together is in 7.1, too. A restore does
+/// not check that yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HotplugPortState {
     /// The guest has not handled yet that a device came, or was taken away without asking.
     pub check_pending: bool,
-    /// The guest has not handled yet that it shall give the device back.
+    /// The guest has not handled yet that it shall give the device back. Only while `is_removing`.
     pub eject_pending: bool,
-    /// The guest shall give the device back. If it has not when the VM is reset, the next VM does not
-    /// get the device.
+    /// Somebody has asked the guest to give the device back, and it is still there. Nobody can take that
+    /// request back. The next VM after a reset does not get the device, unless `is_kept`.
     pub is_removing: bool,
-    /// Somebody has said that the device stays after all. The guest can still give it back.
+    /// The next VM after a reset gets the device all the same. Only while `is_removing`, because the guest
+    /// can still answer the request.
     pub is_kept: bool,
-    /// The disk from the start of the VM is gone. The next VM does not start from this place.
+    /// The disk from the start of the VM is gone, and the boot order of this VM still names its place. That
+    /// of the next VM does not, whether another disk is there by then or not.
     pub leaves_boot_order: bool,
     /// The guest has allowed the event for hotplug at least once. This is the same for all ports of a
     /// VM.

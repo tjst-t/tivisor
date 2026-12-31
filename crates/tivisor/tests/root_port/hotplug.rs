@@ -2,7 +2,7 @@
 //! `07-hotplug.md`). Here, nothing changes while the VM runs. The tests of the control thread do that.
 
 use super::*;
-use tivisor::pci::DeviceItem;
+use tivisor::pci::{DeviceItem, DeviceNotRestored, DeviceState, HotplugPortState};
 
 /// A fixed port is in slot [`PORT`]. These two are for hotplug, with a device from the start and
 /// without one.
@@ -293,6 +293,50 @@ fn a_restore_keeps_the_registers_of_the_ports() {
         assert_eq!(everything(&new, numbers), everything(&last, numbers));
         assert_eq!(new.read((9, 0, 0, 0)), u32::MAX);
         last = new;
+    }
+}
+
+/// All six values that a port remembers come back, and only a port for hotplug takes them.
+#[test]
+fn a_restore_keeps_what_a_port_for_hotplug_remembers() {
+    let state = machine().handle().pci_state().unwrap();
+    let with = |port: u8, new: DeviceState| {
+        let mut state = state.clone();
+        let mut functions = state.functions.iter_mut();
+        let port = functions.find(|f| f.slot == port.into()).unwrap();
+        port.device = new;
+        state
+    };
+    let one = |number: u32| {
+        let is = |other| number == other;
+        DeviceState::HotplugPort(HotplugPortState {
+            check_pending: is(0),
+            eject_pending: is(1),
+            is_removing: is(2),
+            is_kept: is(3),
+            leaves_boot_order: is(4),
+            guest_was_ready: is(5),
+        })
+    };
+    for port in [FULL, EMPTY] {
+        for number in 0..6 {
+            let state = with(port, one(number));
+            let new = Machine::restored_to(parts_with(&PORTS), &state).unwrap();
+            assert_eq!(new.handle().pci_state().as_ref(), Ok(&state));
+        }
+    }
+    for (port, wrong) in [
+        (PORT, one(6)),
+        (FULL, DeviceState::Empty),
+        (EMPTY, DeviceState::Empty),
+    ] {
+        let result = Machine::restored_to(parts_with(&PORTS), &with(port, wrong));
+        let error = result.map(|_| ()).unwrap_err();
+        let PciNotRestored::Device { slot, error } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(slot, port.into());
+        assert_eq!(error, DeviceNotRestored::OtherKind);
     }
 }
 

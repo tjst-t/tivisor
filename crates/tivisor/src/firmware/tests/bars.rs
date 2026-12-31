@@ -635,6 +635,25 @@ fn the_advice_about_ram_is_right() {
     }
 }
 
+/// The advice counts what a port for hotplug reserves: with less RAM, there is exactly room for the BARs.
+#[test]
+fn the_advice_about_ram_includes_ports_for_hotplug() {
+    let windows = Firmware::windows_for_bars(&Firmware::address_map(&host(), 2 * GIB).unwrap());
+    let all = devices(on_bus_0(), LOW, powers(windows.memory_32.unwrap().len()));
+    for (ports, most) in [(&[][..], Some(2 * GIB)), (&[30], None)] {
+        let devices = all
+            .iter()
+            .map(|(slot, bars)| (*slot, Arc::new(TestDevice::with_bars(bars))));
+        let devices: Vec<_> = devices.collect();
+        let config = config_with_ports(3 * GIB, &devices, ports, |_| {});
+        let error = Machine::new(host(), config).unwrap_err();
+        let MachineError::Bars(error) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(error.most_ram, most, "{ports:?}");
+    }
+}
+
 /// The same without firmware.
 #[test]
 fn the_advice_about_ram_is_right_for_direct_boot() {
