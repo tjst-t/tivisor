@@ -10,9 +10,9 @@ use std::mem::zeroed;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio, exit};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
-use std::{env, io, panic, ptr, thread};
+use std::{env, io, iter, panic, ptr, thread};
 
 use tivisor::terminal::{Charset, Keys, Terminal, TerminalError};
 
@@ -20,6 +20,8 @@ use tivisor::terminal::{Charset, Keys, Terminal, TerminalError};
 const TIMEOUT: Duration = Duration::from_secs(300);
 /// The name of the function that the shell runs.
 const SCENARIO: &str = "TIVISOR_TEST_SCENARIO";
+/// The [`Shift`] of a job.
+const SHIFT: &str = "TIVISOR_TEST_SHIFT";
 /// All signals that the terminal handles.
 const SIGNALS: [libc::c_int; 6] = [
     libc::SIGHUP,
@@ -216,6 +218,39 @@ impl Shell {
         });
     }
 
+    /// Shows the output in this thread, until the window has got this.
+    fn show_until(&self, end: &[u8]) -> Vec<u8> {
+        let mut window = self.window.as_ref().unwrap();
+        let start = Instant::now();
+        let mut shown = Vec::new();
+        let mut buffer = [0; 4096];
+        while !shown.ends_with(end) {
+            let mut file = libc::pollfd {
+                fd: window.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: the pointer is valid for one entry.
+            if unsafe { libc::poll(&mut file, 1, 1000) } == 1 {
+                let length = window.read(&mut buffer).unwrap();
+                shown.extend(&buffer[..length]);
+            }
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "{} bytes without the end: {}",
+                shown.len(),
+                tail(&shown)
+            );
+        }
+        shown
+    }
+
+    /// Drops what the window has not got yet.
+    fn drop_output(&self) {
+        // SAFETY: the call has no memory operand.
+        unsafe { libc::tcflush(self.tty.as_raw_fd(), libc::TCOFLUSH) };
+    }
+
     fn type_keys(&self, keys: &[u8]) {
         self.window.as_ref().unwrap().write_all(keys).unwrap();
     }
@@ -259,6 +294,8 @@ impl Shell {
             false => terminal(),
         });
         command.stdout(terminal()).stderr(Stdio::piped());
+        let Shift { unit, count } = options.shift;
+        command.env(SHIFT, format!("{unit} {count}"));
         let Options {
             is_background,
             ignores_hangup,
@@ -358,6 +395,29 @@ impl Shell {
     }
 }
 
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+            eprintln!("the window got {} bytes: {}", shown.len(), tail(&shown));
+        }
+    }
+}
+
+/// The end of an output, for a message.
+fn tail(shown: &[u8]) -> String {
+    let start = shown.len().saturating_sub(1000);
+    shown[start..].escape_ascii().to_string()
+}
+
+/// Characters among the units of [`FILLING`], which move the units after them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Shift {
+    /// They are in front of this unit.
+    unit: usize,
+    count: usize,
+}
+
 #[derive(Default)]
 struct Options {
     is_background: bool,
@@ -368,6 +428,8 @@ struct Options {
     has_own_session: bool,
     /// As with a shell that has not reset them.
     ignores_background: bool,
+    /// For the output of `f`.
+    shift: Shift,
 }
 
 /// How a job has changed.
@@ -677,62 +739,153 @@ mod scenario {
     }
 
     pub fn a_stop_in_the_middle_of_a_sequence_does_not_leave_its_rest(shell: Shell) {
-        // Nobody shows it, so the terminal takes a part of the output only.
-        let mut job = shell.start_until_open();
-        job.expect("size 50 200");
-        shell.type_keys(b"f");
-        job.expect("full");
-        job.signal(libc::SIGTSTP);
-        assert_eq!(job.wait(), Change::Stopped(libc::SIGTSTP));
-        shell.assert_restored();
-        shell.show();
-        shell.give_terminal_to(job.group);
-        job.signal(libc::SIGCONT);
-        // The states of the terminal, and then what it had not taken.
-        let mut expected = b"\x18\x0f\x1b(B\x1b)B\x1b[?1h".to_vec();
-        expected.extend(FILLING.repeat(10));
-        wait_until("the output continues", || shell.count(&expected) == 1);
-        shell.type_keys(b"\x1dq");
-        assert_eq!(job.wait(), Change::Exited(0));
-        shell.assert_restored();
+        for_every_cut(&shell, libc::SIGTSTP);
     }
 
     pub fn a_pause_in_the_middle_of_a_sequence_does_not_leave_its_rest(shell: Shell) {
         // As above, but the job cannot do anything before it stops.
-        let mut job = shell.start_until_open();
-        job.expect("size 50 200");
-        shell.type_keys(b"f");
-        job.expect("full");
-        job.signal(libc::SIGSTOP);
-        assert_eq!(job.wait(), Change::Stopped(libc::SIGSTOP));
-        shell.show();
-        job.signal(libc::SIGCONT);
-        // The job had at least this much left.
-        wait_until("the output continues", || {
-            shell.shown.lock().unwrap().len() > 65536
-        });
-        let shown = shell.shown.lock().unwrap().clone();
+        for_every_cut(&shell, libc::SIGSTOP);
+    }
+
+    /// Stops a job while the terminal has only a part of its output, and compares everything that the
+    /// terminal gets. This is repeated until that part has ended at every byte of [`FILLING`].
+    fn for_every_cut(shell: &Shell, signal: libc::c_int) {
+        const UNIT: usize = FILLING.len();
+        let mut seen = [false; UNIT];
+        let mut shift = Shift::default();
+        // The first one always shows how much the terminal takes.
+        let mut signals = iter::once(libc::SIGTSTP).chain(iter::repeat(signal));
+        let mut taken = 0;
+        let mut wanted = None;
+        for _ in 0..200 {
+            let signal = signals.next().unwrap();
+            let mut job = shell.start_with(&Options {
+                shift,
+                ..Options::default()
+            });
+            job.expect("open");
+            job.expect("size 50 200");
+            // Nobody shows it, so the terminal only takes a part.
+            shell.type_keys(b"f");
+            job.expect("full");
+            job.signal(signal);
+            assert_eq!(job.wait(), Change::Stopped(signal));
+            let was_restored = signal == libc::SIGTSTP;
+            if was_restored {
+                shell.assert_restored();
+                shell.give_terminal_to(job.group);
+            }
+            job.signal(libc::SIGCONT);
+            // With the settings of the shell, the terminal would show the key.
+            wait_until("raw again", || is_raw(&settings(&shell.tty)));
+            shell.type_keys(b"e");
+            let shown = shell.show_until(FILLING_END);
+            let units = job.lines.recv_timeout(TIMEOUT).unwrap();
+            let units = units.strip_prefix("units ").unwrap().parse().unwrap();
+            let cut = check_continued(&shown, units, shift, was_restored);
+            shell.type_keys(b"\x1dq");
+            assert_eq!(job.wait(), Change::Exited(0));
+            shell.assert_restored();
+            shell.drop_output();
+
+            let place = match cut {
+                Some(cut) => {
+                    taken = cut - FILLING_START.len();
+                    let is_after = taken >= shift.unit * UNIT + shift.count;
+                    (taken - if is_after { shift.count } else { 0 }) % UNIT
+                }
+                // It was in front of the sequence or of the character. Nothing shows which one.
+                None => match wanted {
+                    Some(place @ (0 | CHARACTER)) => place,
+                    _ => continue,
+                },
+            };
+            if signal == signals.clone().next().unwrap() {
+                seen[place] = true;
+            }
+            let Some(next) = seen.iter().position(|seen| !seen) else {
+                return;
+            };
+            // The terminal takes the same length the next time, so more characters shortly before the
+            // end of that move the end. If it takes another length, there are more rounds.
+            wanted = Some(next);
+            shift = Shift {
+                unit: taken / UNIT - 10,
+                count: (taken - next) % UNIT,
+            };
+        }
+        panic!("not every place was tested: {seen:?}");
+    }
+
+    /// Checks what the terminal has got from a job that has filled it, was stopped and has continued.
+    /// Returns how much it had got before the stop. `None` if that ended between two characters or
+    /// sequences, and the output does not show where.
+    fn check_continued(
+        shown: &[u8],
+        units: usize,
+        shift: Shift,
+        was_restored: bool,
+    ) -> Option<usize> {
+        const CAN: u8 = 0x18;
         // The test program writes a line before.
         let mut start = shown.windows(FILLING_START.len());
-        let start = start.position(|w| w == FILLING_START).unwrap();
-        let mut parts = shown[start..].split(|b| *b == 0x18);
-        let mut output = parts.next().unwrap().to_vec();
-        if let Some(rest) = parts.next() {
-            let part = (output.len() - FILLING_START.len()) % FILLING.len();
-            // The sequence is written completely in front of the character.
-            let part = part.checked_sub(FILLING.len() - 2).unwrap_or(part);
-            assert_ne!(part, 0);
-            output.truncate(output.len() - part);
-            output.extend(rest);
+        let start = start.position(|w| w == FILLING_START);
+        let shown = &shown[start.unwrap_or_else(|| panic!("{}", shown.escape_ascii()))..];
+        let mut output = FILLING_START.to_vec();
+        // The places where a character or a sequence starts.
+        let mut starts = vec![0];
+        for unit in 0..units {
+            if unit == shift.unit {
+                starts.extend(output.len()..output.len() + shift.count);
+                output.extend(vec![b'x'; shift.count]);
+            }
+            starts.extend([output.len(), output.len() + CHARACTER]);
+            output.extend(FILLING);
         }
-        assert!(parts.next().is_none());
-        let mut expected = FILLING_START.to_vec();
-        expected.extend(FILLING.repeat(output.len() / FILLING.len()));
-        expected.extend(FILLING);
-        assert!(expected.starts_with(&output));
-        shell.type_keys(b"\x1dq");
-        assert_eq!(job.wait(), Change::Exited(0));
-        shell.assert_restored();
+        starts.push(output.len());
+        output.extend(FILLING_END);
+
+        let is_can = |b: &u8| *b == CAN;
+        let Some(cut) = shown.iter().position(is_can) else {
+            assert!(!was_restored);
+            assert_same(shown, &output);
+            return None;
+        };
+        assert_same(&shown[..cut], &output[..cut]);
+        let last = shown.iter().rposition(is_can).unwrap();
+        // The terminal can have taken a part of what restores it.
+        let reset = b"\x18\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b)B\x1b[0m\x1b[4l\x1b[?7h\x1b[?25h\x1b[?1l\x1b[?2004l\x1b>\r\r\n";
+        let part = &shown[cut..last];
+        assert!(reset.starts_with(part), "{}", part.escape_ascii());
+        assert!(was_restored || part.is_empty());
+        // Then the states of the terminal again, and what it had not taken completely.
+        let mut rest = match was_restored {
+            true => b"\x18\x0f\x1b(B\x1b)B\x1b[?1h".to_vec(),
+            false => vec![CAN],
+        };
+        let whole = starts.iter().rfind(|&&start| start <= cut).unwrap();
+        assert!(was_restored || *whole < cut, "nothing had to be canceled");
+        rest.extend(&output[*whole..]);
+        assert_same(&shown[last..], &rest);
+        Some(cut)
+    }
+
+    /// Shows only the place of a difference, because the output is long.
+    fn assert_same(shown: &[u8], expected: &[u8]) {
+        let same = shown.iter().zip(expected).take_while(|(a, b)| a == b);
+        let same = same.count();
+        let near = |data: &[u8]| {
+            let part = &data[same.saturating_sub(40)..data.len().min(same + 80)];
+            part.escape_ascii().to_string()
+        };
+        assert!(
+            shown == expected,
+            "different after {same} bytes, of {} and {}:\n{}\ninstead of\n{}",
+            shown.len(),
+            expected.len(),
+            near(shown),
+            near(expected)
+        );
     }
 
     pub fn a_job_in_the_background_does_not_use_the_terminal(shell: Shell) {
@@ -854,8 +1007,7 @@ mod scenario {
             assert_eq!(job.wait(), Change::Exited(code));
             shell.assert_restored();
             // For the next one.
-            // SAFETY: the call has no memory operand.
-            unsafe { libc::tcflush(shell.tty.as_raw_fd(), libc::TCOFLUSH) };
+            shell.drop_output();
         }
     }
 
@@ -931,8 +1083,7 @@ mod scenario {
             } else {
                 assert_eq!(change, Change::Exited(0));
             }
-            // SAFETY: the call has no memory operand.
-            unsafe { libc::tcflush(shell.tty.as_raw_fd(), libc::TCOFLUSH) };
+            shell.drop_output();
         }
         panic!("the job was never stopped in time");
     }
@@ -995,6 +1146,9 @@ mod scenario {
 const FILLING_START: &[u8] = b"\x1b[?1h";
 /// What fills the terminal. Mostly, it takes only a part of one of these units at the end.
 const FILLING: &[u8] = b"\x1b[1;31m\xc3\xa9";
+/// Where its character starts, after the sequence.
+const CHARACTER: usize = FILLING.len() - "é".len();
+const FILLING_END: &[u8] = b"end";
 
 /// Whether SIGTERM would end the process now, if it came to this thread.
 fn is_termination_blocked() -> bool {
@@ -1043,6 +1197,7 @@ fn job_process() {
 
 fn use_terminal(mut terminal: Terminal) -> libc::c_int {
     let mut keys = Keys::new();
+    let mut units = 0;
     loop {
         let file = |fd, events| libc::pollfd {
             fd,
@@ -1121,13 +1276,27 @@ fn use_terminal(mut terminal: Terminal) -> libc::c_int {
                 return 0;
             }
             [b'f'] => {
+                let shift = env::var(SHIFT).unwrap();
+                let (unit, count) = shift.split_once(' ').unwrap();
+                let (unit, count): (usize, usize) = (unit.parse().unwrap(), count.parse().unwrap());
                 terminal.show(FILLING_START);
                 while !terminal.is_full() {
-                    terminal.show(&FILLING.repeat(100));
+                    for _ in 0..100 {
+                        if units == unit {
+                            terminal.show(&vec![b'x'; count]);
+                        }
+                        terminal.show(FILLING);
+                        units += 1;
+                    }
                     terminal.write().unwrap();
                 }
                 assert!(terminal.has_output());
                 eprintln!("full");
+            }
+            // The end of that.
+            [b'e'] => {
+                terminal.show(FILLING_END);
+                eprintln!("units {units}");
             }
             [other, ..] => eprintln!("key {other}"),
         }
