@@ -2399,7 +2399,10 @@ fn a_refused_device_that_nobody_wants_delays_nothing() {
         ended.wait_until_unused(TIMEOUT).unwrap();
         assert_eq!(with_files(), []);
         // The operator would believe that this is about the device that works.
-        assert_eq!(machine.disk_errors(), []);
+        let is_wrong =
+            |event: &Event| matches!(event, Event::DiskError { .. } | Event::IoNotFinished { .. });
+        let wrong = Vec::from_iter(machine.guest.events.try_iter().filter(is_wrong));
+        assert!(wrong.is_empty(), "{wrong:?}");
         assert_eq!(handle.failed_writes(), FailedWrites::default());
     }
 }

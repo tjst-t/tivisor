@@ -659,7 +659,10 @@ fn only_the_last_reference_gets_the_value() {
     let value = Arc::new(2);
     let mut last = Reference::Own(Arc::clone(&value));
     last.leave_to_others();
-    assert!(last.take().is_err());
+    // Asking changes nothing: who believes that the value is gone also believes that its file is closed.
+    for _ in 0..2 {
+        assert!(last.take().is_err());
+    }
     drop(value);
     assert!(matches!(last.take(), Ok(None)));
 }
