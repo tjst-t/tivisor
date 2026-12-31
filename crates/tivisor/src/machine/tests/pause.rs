@@ -37,6 +37,10 @@ const COMPUTE: u8 = 0;
 const HALT: u8 = 1;
 const MOVE_BAR: u8 = 2;
 const RESET: u8 = 3;
+/// Give all devices behind ports for hotplug back.
+const GIVE_BACK: u8 = 4;
+/// Allow the event for hotplug, and then no event.
+const ALLOW_EVENT: u8 = 5;
 
 // The first vCPU starts the others. It has no handler for interrupts, so it does not halt.
 machine_code!(
@@ -62,6 +66,10 @@ machine_code!(
     "je 3f",
     "cmp al, 3",
     "je 4f",
+    "cmp al, 4",
+    "je 6f",
+    "cmp al, 5",
+    "je 7f",
     "mov ecx, 500",
     "2: inc dword ptr [0xa000]",
     "dec ecx",
@@ -78,6 +86,16 @@ machine_code!(
     "4: mov dx, 0xcf9",
     "mov al, 6",
     "out dx, al",
+    "jmp 1b",
+    "6: mov dx, 0x64c",
+    "mov eax, 0xffffffff",
+    "out dx, eax",
+    "jmp 1b",
+    "7: mov dx, 0x622",
+    "mov ax, 2",
+    "out dx, ax",
+    "xor eax, eax",
+    "out dx, ax",
     "jmp 1b",
 );
 
@@ -121,6 +139,10 @@ machine_code!(
     "je 3f",
     "cmp al, 3",
     "je 4f",
+    "cmp al, 4",
+    "je 6f",
+    "cmp al, 5",
+    "je 7f",
     "mov ecx, 500",
     "2: inc dword ptr [edi * 4 + 0xa000]",
     "dec ecx",
@@ -137,6 +159,16 @@ machine_code!(
     "4: mov dx, 0xcf9",
     "mov al, 6",
     "out dx, al",
+    "jmp 1b",
+    "6: mov dx, 0x64c",
+    "mov eax, 0xffffffff",
+    "out dx, eax",
+    "jmp 1b",
+    "7: mov dx, 0x622",
+    "mov ax, 2",
+    "out dx, ax",
+    "xor eax, eax",
+    "out dx, ax",
     "jmp 1b",
     "5: xor edx, edx",
     "mov ecx, 0x838",
@@ -176,6 +208,8 @@ pub(super) struct Choice {
     pub(super) next_reset: Mutex<Option<Instant>>,
     /// The guest turns the power off.
     pub(super) power_off: AtomicBool,
+    /// The guest gives devices back, and allows the event for hotplug.
+    pub(super) uses_hotplug: AtomicBool,
     /// While a test has this, no other VM can be created.
     pub(super) creation: Mutex<()>,
 }
@@ -188,6 +222,7 @@ impl Choice {
             answers: AtomicU64::new(0),
             next_reset: Mutex::new(resets.then(Instant::now)),
             power_off: AtomicBool::new(false),
+            uses_hotplug: AtomicBool::new(false),
             creation: Mutex::default(),
         })
     }
@@ -214,7 +249,9 @@ impl Device for Choice {
             data.fill(RESET);
             return None;
         }
-        data.fill([COMPUTE, HALT, MOVE_BAR][(random >> 32) as usize % 3]);
+        let choices = [COMPUTE, HALT, MOVE_BAR, GIVE_BACK, ALLOW_EVENT];
+        let count = if self.uses_hotplug.load(SeqCst) { 5 } else { 3 };
+        data.fill(choices[(random >> 32) as usize % count]);
         None
     }
     fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {

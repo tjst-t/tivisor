@@ -144,7 +144,10 @@ fn describe() -> Description {
         let (kind, version) = machine.numbers();
         // A machine keeps its version for ever, so this is not a version that replaces another.
         let title = format!("machine {kind} of version {version}");
-        all.insert(title, (None, describe_machine(*machine)));
+        // Of its own, so that releases without these ports can be compared.
+        let with_ports = format!("{title} with ports for hotplug");
+        all.insert(title, (None, describe_machine(*machine, &[])));
+        all.insert(with_ports, (None, describe_machine(*machine, &[3, 17, 30])));
     }
     all.insert(
         "file of the RAM".into(),
@@ -158,7 +161,7 @@ fn describe() -> Description {
 }
 
 /// What the guest finds, for VMs with the same numbers on every host.
-fn describe_machine(machine: MachineVersion) -> Vec<String> {
+fn describe_machine(machine: MachineVersion, hotplug_ports: &[u8]) -> Vec<String> {
     let identity = SystemIdentity {
         uuid: Uuid::parse("d1d2d3d4-d5d6-d7d8-d9da-dbdcdddedfe0"),
         serial_number: SerialNumber::new("S/N 1"),
@@ -197,13 +200,13 @@ fn describe_machine(machine: MachineVersion) -> Vec<String> {
         };
         match machine {
             MachineVersion::DirectBoot3 => {
-                add("ACPI", &acpi::tables(&ids, &map));
+                add("ACPI", &acpi::tables(&ids, &map, hotplug_ports));
                 add("SMBIOS", &smbios::tables(&hardware));
                 add("zero page", &linux::tests::zero_page(&map));
             }
             MachineVersion::Uefi1 | MachineVersion::UefiVariables1 => {
                 let order = [2.into(), PciSlot::behind_port(5, 1)];
-                let items = firmware::items(&ids, &hardware, &order);
+                let items = firmware::items(&ids, &hardware, &order, hotplug_ports);
                 for (key, content) in items.finish() {
                     add(&format!("fw_cfg {key:#06x}"), &content);
                 }

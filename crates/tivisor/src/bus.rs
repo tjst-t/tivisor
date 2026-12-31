@@ -11,13 +11,14 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, PoisonError, RwLock, mpsc};
+use std::sync::{Arc, PoisonError, RwLock, Weak, mpsc};
 use std::time::Instant;
 
 use crate::address_map::AddressMap;
 use crate::ending::Ending;
 use crate::pci::PciSlot;
 use crate::pci_layout::PciLayout;
+use crate::power::PowerManagement;
 use crate::range_map::{AddressRange, RangeError, RangeMap};
 use crate::stop::REPEAT;
 use crate::uefi_variables::VariableDevice;
@@ -43,6 +44,14 @@ pub enum ConfigChange {
     /// when nobody reads them. A device asks for this only once, because the answer takes time
     /// and the operator is told only once.
     IgnoredSleep(u8),
+    /// Take the devices behind some root ports away, because the guest gives them back (S-H3). The vCPU
+    /// waits until nobody can find them any more, but not for their I/O.
+    Eject {
+        /// The slots of the ports, one bit for each.
+        slots: u32,
+        /// How many devices had come when the guest wrote this. Later ones stay.
+        seen: u64,
+    },
     /// Change nothing, but look for BARs that could not respond if the guest enabled them, and
     /// tell the operator about them (S-F4). The firmware has just finished giving addresses to all
     /// BARs. The vCPU waits, so that the registers are still those of the firmware.
@@ -60,6 +69,7 @@ impl ConfigChange {
             Self::UpdatePci(_) => Self::UpdatePci(Some(slot)),
             Self::Reset
             | Self::PowerOff
+            | Self::Eject { .. }
             | Self::IgnoredSleep(_)
             | Self::CheckBars
             | Self::WaitForVariables => self,
@@ -195,6 +205,7 @@ impl DeviceBus {
             ending: Arc::new(Ending::new()),
             pci: None,
             variables: None,
+            power: Weak::new(),
         };
         (Self(current), editor)
     }
@@ -263,6 +274,8 @@ pub struct BusEditor {
     pub(crate) pci: Option<PciLayout>,
     /// The device for the UEFI variables, if the VM has one.
     pub(crate) variables: Option<Arc<VariableDevice>>,
+    /// The power management, after it was attached.
+    pub(crate) power: Weak<PowerManagement>,
 }
 
 /// A range and what belongs there.

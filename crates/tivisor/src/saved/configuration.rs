@@ -46,6 +46,13 @@ impl Configuration {
         ranges.iter().map(|range| range.len()).sum()
     }
 
+    /// The slots of the root ports for hotplug, in ascending order.
+    pub(crate) fn hotplug_ports(&self) -> Vec<u8> {
+        let ports = self.devices.iter();
+        let ports = ports.filter(|device| device.kind == DeviceKind::HotplugPort);
+        ports.map(|device| device.slot.device()).collect()
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         if self.vcpus.len() as u64 != u64::from(self.topology.vcpus()) {
             return Err("the number of vCPUs");

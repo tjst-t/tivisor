@@ -4,9 +4,12 @@
 //! itself, so it gets files instead ([`firmware_files`]).
 //!
 //! They describe only hardware that exists: the interrupt controllers, the power
-//! management, the real-time clock, the PCI root and the VM Generation ID. The layouts
+//! management, the real-time clock, the PCI root and the VM Generation ID, and root ports for
+//! hotplug if there are any. The layouts
 //! come from the ACPI specification, chapter 5.2, and the encoding of the DSDT from
 //! chapter 20. The MCFG is defined in the PCI Firmware Specification.
+
+mod hotplug;
 
 use std::ops::Range;
 
@@ -44,12 +47,12 @@ const TABLES_FILE: &str = "etc/acpi/tables";
 /// Buses that MMCONFIG has room for. Each needs 1 MiB.
 const PCI_BUSES: AddressRange = AddressRange::constant(0, PCI_CONFIG.len() >> 20);
 
-/// Builds the tables for vCPUs with these APIC IDs and this layout. The result belongs
-/// at [`START`] and begins with the RSDP.
-pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap) -> Vec<u8> {
+/// Builds the tables for vCPUs with these APIC IDs, this layout, and root ports for hotplug in these
+/// slots. The result belongs at [`START`] and begins with the RSDP.
+pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap, hotplug_ports: &[u8]) -> Vec<u8> {
     const BEFORE: usize = RSDP_LEN.next_multiple_of(ALIGNMENT);
     let start = START + BEFORE as u64;
-    let tables = Tables::new(apic_ids, map);
+    let tables = Tables::new(apic_ids, map, hotplug_ports);
     let mut result = rsdp(start + tables.xsdt as u64).to_vec();
     result.resize(BEFORE, 0);
     result.extend(tables.at(start));
@@ -61,8 +64,12 @@ pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap) -> Vec<u8> {
 /// windows for BARs come from it.
 ///
 /// There is no RSDP, because the firmware makes its own one, and a new XSDT.
-pub(crate) fn firmware_files(apic_ids: &[u32], map: &AddressMap) -> [(&'static str, Vec<u8>); 2] {
-    let tables = Tables::new(apic_ids, map);
+pub(crate) fn firmware_files(
+    apic_ids: &[u32],
+    map: &AddressMap,
+    hotplug_ports: &[u8],
+) -> [(&'static str, Vec<u8>); 2] {
+    let tables = Tables::new(apic_ids, map, hotplug_ports);
     let mut commands = Commands::default();
     commands.load(TABLES_FILE, ALIGNMENT as u32);
     for &(offset, width) in &tables.pointers {
@@ -92,7 +99,7 @@ struct Tables {
 }
 
 impl Tables {
-    fn new(apic_ids: &[u32], map: &AddressMap) -> Self {
+    fn new(apic_ids: &[u32], map: &AddressMap, hotplug_ports: &[u8]) -> Self {
         let mut tables = Self {
             content: Vec::new(),
             pointers: Vec::new(),
@@ -100,7 +107,7 @@ impl Tables {
             xsdt: 0,
         };
         let facs = tables.add(&facs(), &[]);
-        let dsdt = tables.add(&dsdt(map), &[]);
+        let dsdt = tables.add(&dsdt(map, hotplug_ports), &[]);
         let fadt = fadt(facs as u32, dsdt as u32, apic_ids.len());
         let listed = [
             tables.add(&fadt, &FADT_POINTERS),
@@ -272,9 +279,9 @@ fn port_registers(port: u16, len: u8, access_size: u8) -> [u8; 12] {
     address
 }
 
-/// The AML code: the values that turn the power off, the PCI root, the real-time clock and
-/// the VM Generation ID. The other sleep states are not offered (S-A5).
-fn dsdt(map: &AddressMap) -> Vec<u8> {
+/// The AML code: the values that turn the power off, the PCI root with the ports for hotplug, the
+/// real-time clock and the VM Generation ID. The other sleep states are not offered (S-A5).
+fn dsdt(map: &AddressMap, hotplug_ports: &[u8]) -> Vec<u8> {
     const PCI_EXPRESS_ROOT: u16 = 0x0a08;
     const PCI_ROOT: u16 = 0x0a03;
     const RESERVED_RESOURCES: u16 = 0x0c02;
@@ -294,20 +301,26 @@ fn dsdt(map: &AddressMap) -> Vec<u8> {
     let memory = windows.memory_32.into_iter().chain(windows.memory_64);
     // Not marked as prefetchable, because only prefetchable BARs could then be there.
     resources.extend(memory.map(|range| aml::window(Window::Memory, range)));
-    let root = aml::device(
-        b"PCI0",
-        &[
-            aml::name(b"_HID", &aml::pnp_id(PCI_EXPRESS_ROOT)),
-            aml::name(b"_CID", &aml::pnp_id(PCI_ROOT)),
-            aml::name(b"_UID", &aml::integer(0)),
-            aml::name(b"_CRS", &aml::resources(&resources)),
-        ],
-    );
+    let mut root = vec![
+        aml::name(b"_HID", &aml::pnp_id(PCI_EXPRESS_ROOT)),
+        aml::name(b"_CID", &aml::pnp_id(PCI_ROOT)),
+        aml::name(b"_UID", &aml::integer(0)),
+        aml::name(b"_CRS", &aml::resources(&resources)),
+    ];
+    // Without a port for hotplug, the tables have nothing about it.
+    let has_hotplug = !hotplug_ports.is_empty();
+    if has_hotplug {
+        root.push(hotplug::in_root(hotplug_ports));
+    }
+    let root = aml::device(b"PCI0", &root);
     // The PCI Firmware Specification wants MMCONFIG to be reserved outside the root. The
     // addresses that nothing may use have no other device to belong to (S-A3).
     let unusable = map.regions().filter(|r| r.kind == RegionKind::HostReserved);
     let reserved = [PCI_CONFIG].into_iter().chain(unusable.map(|r| r.range));
-    let reserved: Vec<_> = reserved.map(aml::fixed_memory).collect();
+    let mut reserved: Vec<_> = reserved.map(aml::fixed_memory).collect();
+    if has_hotplug {
+        reserved.push(hotplug::resources());
+    }
     let reserved = aml::device(
         b"RES0",
         &[
@@ -326,13 +339,19 @@ fn dsdt(map: &AddressMap) -> Vec<u8> {
             aml::name(b"_CRS", &aml::resources(&clock)),
         ],
     );
-    let events = [aml::method(
+    let generation = aml::path(&[b"_SB_", GENERATION_ID]);
+    let mut events = vec![aml::method(
         &event_method(GeneralEvent::GenerationId),
-        &[aml::notify(b"_SB_", GENERATION_ID, vmgenid::CHANGED)],
+        &[aml::notify(&generation, vmgenid::CHANGED)],
     )];
+    let mut devices = vec![root, reserved, clock, generation_id()];
+    if has_hotplug {
+        devices.push(hotplug::registers());
+        events.push(hotplug::event(hotplug_ports));
+    }
     let code = [
         aml::name(b"_S5_", &s5),
-        aml::scope(b"_SB_", &[root, reserved, clock, generation_id()]),
+        aml::scope(b"_SB_", &devices),
         aml::scope(b"_GPE", &events),
     ];
     // Revision 2 makes integers 64 bits wide.
@@ -417,6 +436,7 @@ mod tests {
     use super::*;
 
     mod firmware;
+    mod hotplug;
 
     fn sum(data: &[u8]) -> u8 {
         data.iter().fold(0, |sum, b| sum.wrapping_add(*b))
@@ -457,7 +477,7 @@ mod tests {
 
     #[test]
     fn the_xsdt_lists_all_tables() {
-        let tables = listed_tables(&tables(&[0], &map()));
+        let tables = listed_tables(&tables(&[0], &map(), &[]));
         let signatures: Vec<_> = tables.iter().map(|t| &t[..4]).collect();
         assert_eq!(signatures, [b"FACP", b"APIC", b"MCFG"]);
     }
@@ -475,7 +495,7 @@ mod tests {
 
     #[test]
     fn fadt_describes_the_power_management() {
-        let tables = tables(&[0], &map());
+        let tables = tables(&[0], &map(), &[]);
         let fadt = &listed_tables(&tables)[0];
         assert_eq!((fadt.len(), fadt[8], fadt[131]), (276, 6, 3));
 
@@ -523,7 +543,7 @@ mod tests {
     fn more_than_8_vcpus_need_the_cluster_model() {
         let flags = |vcpus| {
             let ids: Vec<_> = (0..vcpus).collect();
-            number(&listed_tables(&tables(&ids, &map()))[0][112..116])
+            number(&listed_tables(&tables(&ids, &map(), &[]))[0][112..116])
         };
         assert_eq!(flags(8), 0x565);
         assert_eq!(flags(9), 0x4_0565);
@@ -554,7 +574,7 @@ mod tests {
 
     #[test]
     fn dsdt_describes_the_power_off_state_and_the_devices() {
-        let dsdt = dsdt(&map());
+        let dsdt = dsdt(&map(), &[]);
         assert_eq!(sum(&dsdt), 0);
         let code = [
             &b"\x08_S5_\x12\x06\x04\0\0\0\0"[..],

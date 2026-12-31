@@ -230,7 +230,7 @@ fn placed_by_firmware(host: Host) -> Placed {
 /// there. The other tables and the memory map must not give the addresses to anything else.
 fn check_mmconfig(pciexbar: u64, map: &AddressMap) {
     let number = |data: &[u8]| u64::from_le_bytes(data.try_into().unwrap());
-    let [(_, tables), _] = acpi::firmware_files(&[0, 1], map);
+    let [(_, tables), _] = acpi::firmware_files(&[0, 1], map, &[]);
     let find = |bytes: &[u8]| tables.windows(bytes.len()).position(|part| part == bytes);
     let mcfg = &tables[find(b"MCFG").unwrap()..];
     let (start, first_bus, last_bus) = (number(&mcfg[44..52]), mcfg[54], mcfg[55]);
@@ -346,7 +346,7 @@ fn check_tables(guest: &Running, apic_ids: &[u32], map: &AddressMap) {
     let dsdt = table(number(&fadt[140..148]));
     assert!(dsdt.starts_with(b"DSDT"));
     // Nothing changes the tables without addresses.
-    let [(_, sent), _] = acpi::firmware_files(apic_ids, map);
+    let [(_, sent), _] = acpi::firmware_files(apic_ids, map, &[]);
     for table in [find(b"APIC"), find(b"MCFG"), &dsdt] {
         assert!(
             sent.windows(table.len()).any(|part| part == table),
@@ -581,7 +581,7 @@ fn check_configuration(map: &AddressMap, last: Option<(&str, Vec<u8>)>) {
     let device = FwCfg::attach(
         &mut editor,
         Arc::new(ram),
-        items(&apic_ids, &hardware, &[2.into(), 10.into(), 30.into()]),
+        items(&apic_ids, &hardware, &[2.into(), 10.into(), 30.into()], &[]),
     )
     .unwrap();
     let read = |key: u16, len: usize| -> Vec<u8> {
@@ -594,7 +594,7 @@ fn check_configuration(map: &AddressMap, last: Option<(&str, Vec<u8>)>) {
     };
     assert_eq!(read(0x05, 3), [3, 0, 0]);
     assert_eq!(read(0x0f, 3), [3, 0, 0]);
-    let [(tables_name, tables), (loader_name, loader)] = acpi::firmware_files(&apic_ids, map);
+    let [(tables_name, tables), (loader_name, loader)] = acpi::firmware_files(&apic_ids, map, &[]);
     let [
         (entry_point_name, entry_point),
         (structures_name, structures),

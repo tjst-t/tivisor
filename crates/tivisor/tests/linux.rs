@@ -863,6 +863,7 @@ fn run(
         command_line: command_line.as_bytes(),
         generation_id: FIRST_ID,
         identity: &SystemIdentity::default(),
+        hotplug_ports: &[],
     };
     let load = Instant::now();
     linux::boot(&vm, &mut vcpus, &source).unwrap();
@@ -1832,6 +1833,7 @@ fn kernel_starts_in_the_documented_state() {
         command_line: b"some options",
         generation_id: FIRST_ID,
         identity: &SystemIdentity::default(),
+        hotplug_ports: &[],
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();
     // The control thread does not run, so the request of `EndBus` ends the guest.
@@ -1979,6 +1981,7 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
             command_line: b"",
             generation_id: GenerationId::from_bytes([1; 16]),
             identity: &SystemIdentity::default(),
+            hotplug_ports: &[],
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();
         let (bus, mut editor) = DeviceBus::new(map.clone());
@@ -2081,6 +2084,7 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
             command_line: b"",
             generation_id: GenerationId::from_bytes([1; 16]),
             identity: &SystemIdentity::default(),
+            hotplug_ports: &[],
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();
 

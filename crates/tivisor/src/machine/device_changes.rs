@@ -13,10 +13,10 @@
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
-use super::{Action, Hold, MachineHandle, Operation, OperationError, Shared, State};
-use crate::control::Control;
+use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared, State};
+use crate::control::{Control, DeviceChanges};
 use crate::devices::{NotStopped, Unfinished};
-use crate::hotplug::{Change, End, NotMade, PortInUse, Ports, Wanted};
+use crate::hotplug::{Change, End, NotChanged, NotMade, PortInUse, Ports, Wanted};
 use crate::limit::Limit;
 use crate::pci::PciSlot;
 use crate::save::SaveError;
@@ -62,6 +62,15 @@ impl State {
         !self.is_last() && !self.reset && vcpus.is_some_and(|vcpus| !vcpus.is_ending())
     }
 
+    /// Whether the guest can still use its devices, so that it can give one back.
+    fn may_lose_devices(&self) -> bool {
+        let is_running = |phase: &Phase| match phase {
+            Phase::Running { vcpus, .. } => !vcpus.is_ending(),
+            _ => false,
+        };
+        !self.is_last() && !self.reset && is_running(&self.phase)
+    }
+
     /// Call this when nothing holds the changes any more. The control thread then begins those that wait.
     pub(super) fn look_at_changes(&self) {
         if self.changes.has_waiting()
@@ -80,10 +89,20 @@ impl State {
 
 /// Lets the control thread get the changes that it may begin.
 pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
-    control.on_device_changes(move || {
-        let shared = shared.upgrade();
+    control.change_devices_for(OfMachine(shared));
+}
+
+struct OfMachine(Weak<Shared>);
+
+impl DeviceChanges for OfMachine {
+    fn begin(&mut self) -> Vec<Change> {
+        let shared = self.0.upgrade();
         shared.map_or_else(Vec::new, |shared| shared.begin_changes())
-    });
+    }
+
+    fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change> {
+        self.0.upgrade()?.begin_removal_by_guest(port)
+    }
 }
 
 impl Shared {
@@ -99,6 +118,35 @@ impl Shared {
             in_use: PortInUse::new(port, Weak::clone(&ports)),
         };
         begun.map(change).collect()
+    }
+
+    /// The guest gives the device behind this port back. This does not wait for the end of a pause or a
+    /// save, which itself waits for the vCPU that has done this, and then for the end of the change.
+    pub(super) fn begin_removal_by_guest(self: &Arc<Self>, port: u8) -> Option<Change> {
+        let mut state = self.lock();
+        // A VM that is about to end keeps its devices, so that the next one gets them.
+        if !state.may_lose_devices() {
+            return None;
+        }
+        // The rest of a change that has begun knows the device.
+        let waiting = state.changes.begin_removal_by_guest(port).ok()?;
+        drop(state);
+        let mut change = Change::removal_by_guest(port);
+        change.in_use = PortInUse::new(port, Arc::downgrade(self) as _);
+        match waiting {
+            // The guest was faster.
+            Some(Waiting {
+                wanted: Wanted::Remove,
+                reply,
+            }) => change.reply = reply,
+            // It was wrong when it was asked for.
+            Some(waiting @ Waiting { .. }) => {
+                let reason = NotMade::Refused(NotChanged::InUse);
+                Withdrawn(vec![(port, waiting)]).tell(reason);
+            }
+            None => {}
+        }
+        Some(change)
     }
 }
 

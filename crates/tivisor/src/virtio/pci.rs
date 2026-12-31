@@ -896,9 +896,17 @@ impl VirtioPci {
     /// Fails if the VM has it already, or if it does not have the same
     /// [`OffloadLimit`](super::OffloadLimit) as the others.
     pub fn nic(vm: &Vm, nic: &Nic) -> io::Result<Arc<Self>> {
+        Self::nic_at(vm, nic, Host::of(vm))
+    }
+
+    /// The same as a function of a device behind a root port, as [`Self::disk_behind_port`].
+    pub fn nic_behind_port(vm: &Vm, nic: &Nic) -> io::Result<Arc<Self>> {
+        Self::nic_at(vm, nic, Host::behind_port(vm))
+    }
+
+    fn nic_at(vm: &Vm, nic: &Nic, host: Host) -> io::Result<Arc<Self>> {
         vm.nics().add(nic)?;
-        let device =
-            nic.connect(|description, create| Self::new(Host::of(vm), description, create));
+        let device = nic.connect(|description, create| Self::new(host, description, create));
         if device.is_err() {
             // The caller can try again.
             vm.nics().remove(nic);

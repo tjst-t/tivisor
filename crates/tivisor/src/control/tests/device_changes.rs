@@ -23,6 +23,10 @@ struct Queue {
     root: OnceLock<Weak<PciRoot>>,
     /// For each of `ended`, whether there was a device behind the port at that moment.
     had_device: Mutex<Vec<bool>>,
+    /// What the guest has given back.
+    removed_by_guest: Mutex<Vec<(u8, mpsc::Receiver<End>)>>,
+    /// The guest cannot give anything back now.
+    keeps_devices: AtomicBool,
 }
 
 impl Ports for Queue {
@@ -35,6 +39,27 @@ impl Ports for Queue {
             list.functions().any(|(slot, _)| is_there(slot))
         });
         self.had_device.lock().unwrap().push(has_device);
+    }
+}
+
+impl DeviceChanges for Arc<Queue> {
+    fn begin(&mut self) -> Vec<Change> {
+        mem::take(&mut *self.changes.lock().unwrap())
+    }
+
+    fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change> {
+        if self.keeps_devices.load(Ordering::SeqCst) {
+            return None;
+        }
+        let ports = Arc::downgrade(self) as Weak<dyn Ports>;
+        let (reply, result) = mpsc::channel();
+        self.removed_by_guest.lock().unwrap().push((port, result));
+        Some(Change {
+            port,
+            wanted: Wanted::Remove,
+            reply,
+            in_use: PortInUse::new(port, ports),
+        })
     }
 }
 
@@ -87,7 +112,7 @@ impl Machine {
         });
         let queue = Arc::<Queue>::default();
         let begun = Arc::clone(&queue);
-        control.on_device_changes(move || mem::take(&mut *begun.changes.lock().unwrap()));
+        control.change_devices_for(begun);
         let root = Arc::clone(control.editor.pci.as_ref().unwrap().root());
         queue.root.set(Arc::downgrade(&root)).unwrap();
         let disks = control.pausing_disks();
@@ -643,4 +668,164 @@ fn a_new_device_reports_failures_and_a_removed_one_only_losses() {
         device = endpoint(value);
         assert!(matches!(machine.add(1, &device), End::Added));
     }
+}
+
+/// The register with which the guest gives a device back, and the one with the devices that are there.
+const REMOVE: u16 = 0x64c;
+const PRESENT: u16 = 0x648;
+
+impl Machine {
+    /// Writes the register as a vCPU does.
+    fn give_back(&self, slots: u32) -> Option<mpsc::Receiver<Outcome>> {
+        let change = self.bus.port_write(REMOVE, &slots.to_le_bytes())?;
+        Some(send(&self.handle, change))
+    }
+
+    /// Whether there is a device, as the ACPI code of the guest asks for it.
+    fn present(&self) -> u32 {
+        let mut data = [0; 4];
+        assert_eq!(self.bus.port_read(PRESENT, &mut data), None);
+        u32::from_le_bytes(data)
+    }
+
+    /// The device of the only removal by the guest since the last call.
+    #[track_caller]
+    fn given_back(&self, port: u8) -> mpsc::Receiver<End> {
+        let mut removed = mem::take(&mut *self.queue.removed_by_guest.lock().unwrap());
+        assert_eq!(removed.len(), 1);
+        let (removed_port, result) = removed.remove(0);
+        assert_eq!(removed_port, port);
+        result
+    }
+}
+
+/// S-H3: when the vCPU continues, it cannot find the device any more. It does not wait for the I/O.
+#[test]
+fn a_guest_that_gives_a_device_back_does_not_wait_for_its_io() {
+    let machine = Machine::new();
+    let function = &machine.functions[0];
+    function.busy.store(true, Ordering::SeqCst);
+    let stop = machine.write(at(1, 0, COMMAND), &[0b010]).unwrap();
+    wait_until(|| function.in_flight.lock().unwrap().len() == 1);
+    assert_eq!(machine.present(), 0b110);
+
+    let done = machine.give_back(0b010).unwrap();
+    assert_eq!(done.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    assert_eq!(machine.present(), 0b100);
+    assert_eq!(machine.values(1), [0xff; 2]);
+    assert_eq!(machine.values(2), [2; 2]);
+    let result = machine.given_back(1);
+    has_no_result(&result);
+    assert!(is_waiting(&stop));
+    assert_eq!(machine.ended(), []);
+    // There is nothing left to give back, so nobody asks the control thread.
+    assert!(machine.give_back(0b010).is_none());
+    function.finish_io();
+    assert_eq!(stop.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    drop(removed(&result));
+    assert_eq!(machine.ended(), [1]);
+}
+
+/// Several vCPUs write at once, with bits of ports that do not exist, of a fixed one, and of a device on
+/// bus 0. Each device goes once.
+#[test]
+fn a_guest_can_give_back_only_what_can_go() {
+    let machine = Machine::new();
+    // All have read the register before the first of them is handled.
+    let changes: Vec<_> = (0..8)
+        .map(|_| {
+            let change = machine.bus.port_write(REMOVE, &u32::MAX.to_le_bytes());
+            assert!(matches!(
+                change,
+                Some(ConfigChange::Eject { slots: 0b110, .. })
+            ));
+            change.unwrap()
+        })
+        .collect();
+    let done = changes.into_iter().map(|c| send(&machine.handle, c));
+    for done in done.collect::<Vec<_>>() {
+        assert_eq!(done.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        assert_eq!(machine.present(), 0);
+    }
+    let removals = mem::take(&mut *machine.queue.removed_by_guest.lock().unwrap());
+    let ports: Vec<_> = removals.iter().map(|(port, _)| *port).collect();
+    assert_eq!(ports, PORTS);
+    for (_, result) in &removals {
+        drop(removed(result));
+    }
+    let fixed = PciSlot::behind_port(FIXED_PORT, 0);
+    let list = machine.root.list();
+    for slot in [NO_PORT.into(), FIXED_PORT.into(), fixed] {
+        assert!(list.functions().any(|(there, _)| there == slot), "{slot}");
+    }
+}
+
+/// The write was about the last device. A vCPU can be interrupted between the write and the request.
+#[test]
+fn a_late_request_of_the_guest_does_not_take_the_next_device() {
+    let machine = Machine::new();
+    let write = || {
+        let change = machine.bus.port_write(REMOVE, &0b010u32.to_le_bytes());
+        change.unwrap()
+    };
+    let late = write();
+    drop(removed(&machine.remove(1)));
+    assert!(matches!(machine.add(1, &endpoint(3)), End::Added));
+    let done = send(&machine.handle, late);
+    assert_eq!(done.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    assert_eq!(machine.present(), 0b110);
+    machine.use_device(1);
+    assert_eq!(machine.values(1), [3; 2]);
+    let done = send(&machine.handle, write());
+    assert_eq!(done.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    assert_eq!(machine.present(), 0b100);
+    drop(removed(&machine.given_back(1)));
+}
+
+/// If the device has to stay, the vCPU continues, and the guest sees that the device is still there.
+#[test]
+fn a_guest_does_not_wait_for_a_device_that_stays() {
+    let machine = Machine::new();
+    machine.queue.keeps_devices.store(true, Ordering::SeqCst);
+    let done = machine.give_back(0b010).unwrap();
+    assert_eq!(done.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    assert_eq!(machine.present(), 0b110);
+    assert_eq!(machine.values(1), [1; 2]);
+}
+
+/// Without anybody who changes devices, for example in a program that uses only [`Control`].
+#[test]
+fn a_guest_can_give_a_device_back_that_nobody_knows() {
+    let function = endpoint(1);
+    let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+    let mut root = PciRoot::new();
+    root.add_hotplug_port(1, vec![Arc::clone(&function) as _])
+        .unwrap();
+    root.configure(&map).unwrap();
+    let (bus, mut editor) = DeviceBus::new(map);
+    root.attach(&mut editor).unwrap();
+    let (handle, control) = Control::new(editor);
+    let _ended = spawn(move || control.run());
+    let change = bus.port_write(REMOVE, &2u32.to_le_bytes()).unwrap();
+    let done = send(&handle, change);
+    assert_eq!(done.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    wait_until(|| Arc::strong_count(&function) == 1);
+}
+
+/// S-H1: the guest is told after it can find the device, and the last device leaves no notification.
+#[test]
+fn a_new_device_is_announced() {
+    let machine = Machine::new();
+    let check = || {
+        let mut data = [0; 4];
+        assert_eq!(machine.bus.port_read(0x640, &mut data), None);
+        u32::from_le_bytes(data)
+    };
+    assert_eq!(check(), 0, "devices from the start are none");
+    drop(removed(&machine.remove(1)));
+    assert_eq!(check(), 0);
+    assert!(matches!(machine.add(1, &endpoint(3)), End::Added));
+    assert_eq!(check(), 0b010);
+    drop(removed(&machine.remove(1)));
+    assert_eq!(check(), 0);
 }

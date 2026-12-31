@@ -1006,6 +1006,9 @@ fn no_change_begins_when_the_end_is_known() {
             let answer = vcpus.wait_for_control(None);
             assert!(answer.is_ok() || !has_failed, "{name}");
             assert!(!vcpus.is_ending(), "{name}");
+            // The guest cannot give a device back any more either. No change waits for this one.
+            let other = PORTS.into_iter().find(|port| *port != 6).unwrap();
+            assert!(handle.0.begin_removal_by_guest(other).is_none(), "{name}");
             // The next VM waits until nobody has the devices.
             drop(vcpus);
             let result = result.take().expect("the pause has begun");
@@ -1129,6 +1132,17 @@ fn a_device_never_gets_into_the_next_vm() {
 /// All of it at the same time and in a random order, while others read the registers of the devices.
 #[test]
 fn random_changes_stops_and_resets() {
+    random_rounds(false);
+}
+
+/// The same with a guest whose vCPUs all give the devices back all the time, and allow and forbid the
+/// event for hotplug. A save finds what the guest has allowed and that it was ready as one state.
+#[test]
+fn random_changes_while_the_guest_gives_devices_back() {
+    random_rounds(true);
+}
+
+fn random_rounds(uses_hotplug: bool) {
     let number = |name: &str, default: u64| {
         let value = std::env::var(name).ok();
         value.map_or(default, |value| value.parse().unwrap())
@@ -1138,15 +1152,17 @@ fn random_changes_stops_and_resets() {
     let first = number("TIVISOR_CHANGE_SEED", 1);
     for seed in first..first + rounds {
         println!("seed {seed}");
-        random_round(seed, steps);
+        random_round(seed, steps, uses_hotplug);
     }
 }
 
 /// Runs until the flag says that the round is over.
 type ThreadOfTest = Box<dyn FnOnce(&View, &AtomicBool) + Send>;
 
-fn random_round(seed: u64, steps: u64) {
+fn random_round(seed: u64, steps: u64, uses_hotplug: bool) {
     let machine = TestMachine::new();
+    let guest = &machine.guest.choice.uses_hotplug;
+    guest.store(uses_hotplug, SeqCst);
     *machine.wishes.delays_io.lock().unwrap() = Some(Random(!seed));
     let is_over = Arc::new(AtomicBool::new(false));
     // Whoever fails must not leave the others alone forever.
@@ -1212,6 +1228,20 @@ fn random_round(seed: u64, steps: u64) {
     }
     // The last step can be a reset that is not done yet.
     machine.guest.assert_works();
+    if uses_hotplug {
+        // Whatever came before, the guest still can give everything back.
+        wait_until("the guest has given all back", || {
+            machine.devices().is_empty()
+        });
+        guest.store(false, SeqCst);
+        // Each vCPU may still do what it was told last.
+        machine.save().unwrap();
+        handle.resume(TIMEOUT).unwrap();
+        machine.guest.assert_works();
+        for port in PORTS {
+            machine.change(port, true);
+        }
+    }
     let devices = machine.devices();
     machine.check(&devices);
     let saved = machine.save().unwrap();
@@ -1284,4 +1314,78 @@ fn read_registers(machine: &View) {
         // It does nothing, but looks at everything that a write needs.
         let _ = registers.write(bus << 20 | 0x3c, &[0]);
     }
+}
+
+/// The guest gives a device back while the operator pauses the VM, when changes wait already. It does not
+/// wait for the end of the pause. The change of the operator is over, because the device is gone.
+#[test]
+fn a_guest_that_gives_a_device_back_is_faster_than_a_change_that_waits() {
+    for saves in [false, true] {
+        let machine = TestMachine::new();
+        let handle = machine.handle().clone();
+        // A mistake of the operator: there is a device.
+        let wanted = Walker::without_ram(&machine.memory(), 7, &machine.wishes);
+        let wanted = Wanted::Add(vec![Arc::new(wanted)]);
+        let (view, choice) = (machine.view.clone(), Arc::clone(&machine.guest.choice));
+        let is_done = Rc::new(Cell::new(false));
+        let for_hook = Rc::clone(&is_done);
+        hook::set(Point::PauseWanted, move || {
+            let boot = view.boot();
+            let change = |port, wanted| handle.change_device(port, wanted, boot).unwrap();
+            let [removal, addition] = [change(6, Wanted::Remove), change(7, wanted)];
+            thread::sleep(WATCH);
+            assert_eq!(view.devices(), PORTS);
+            choice.uses_hotplug.store(true, SeqCst);
+            check_made(removal, false);
+            check_given_back(&addition, true, NotMade::Refused(NotChanged::InUse));
+            assert_eq!(view.devices(), []);
+            choice.uses_hotplug.store(false, SeqCst);
+            for_hook.set(true);
+        });
+        let handle = machine.handle();
+        if saves {
+            let saved = machine.save().unwrap();
+            machine.check_files(&saved, &[]);
+        } else {
+            handle.pause(TIMEOUT).unwrap();
+        }
+        assert!(is_done.get());
+        handle.resume(TIMEOUT).unwrap();
+        machine.check(&[]);
+        for port in PORTS {
+            machine.change(port, true);
+        }
+        machine.check(&PORTS);
+        machine.end();
+    }
+}
+
+/// A vCPU can still write while the VM is reset or ends, or while its device goes already. Nothing
+/// happens then, and the next VM has its devices.
+#[test]
+fn a_guest_cannot_give_a_device_back_that_is_not_its_own_any_more() {
+    let machine = TestMachine::new();
+    let handle = machine.handle();
+    let give_back = || handle.0.begin_removal_by_guest(6).map(drop);
+    let (result, io) = begin_removal(&machine, 6);
+    assert_eq!(give_back(), None);
+    io.complete();
+    check_made(result, false);
+    machine.change(6, true);
+
+    let creation = machine.guest.choice.creation.lock().unwrap();
+    handle.reset().unwrap();
+    assert_eq!(give_back(), None);
+    drop(creation);
+    machine.check(&PORTS);
+
+    // The first one has it, until it has ended.
+    let change = handle.0.begin_removal_by_guest(6).unwrap();
+    assert_eq!(give_back(), None);
+    drop(change);
+    assert_eq!(give_back(), Some(()));
+    machine.check(&PORTS);
+    assert!(handle.end());
+    assert_eq!(give_back(), None);
+    machine.guest.wait_for_end();
 }

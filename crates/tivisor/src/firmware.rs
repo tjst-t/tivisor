@@ -169,18 +169,21 @@ pub(crate) struct AttachedFirmware {
 }
 
 impl AttachedFirmware {
-    /// Adds the devices that the firmware needs, in their initial state. This comes before all other
-    /// PCI devices, so that none of them can take the slot of the bridge. `items` are those of
+    /// Adds the bridge where the firmware looks for the power management. This comes before all other
+    /// PCI devices, so that none of them can take its slot.
+    pub(crate) fn add_bridge(root: &mut PciRoot) {
+        root.add_fixed(lpc::SLOT, Arc::new(lpc::bridge()))
+            .expect("the bus is still empty");
+    }
+
+    /// Adds the other devices that the firmware needs, in their initial state. `items` are those of
     /// [`Self::items`].
     pub(crate) fn new(
         firmware: Firmware,
         items: Items,
         vm: &Vm,
-        root: &mut PciRoot,
         editor: &mut BusEditor,
     ) -> Result<Self, BusError> {
-        root.add_fixed(lpc::SLOT, Arc::new(lpc::bridge()))
-            .expect("the bus is still empty");
         let device = FwCfg::attach(editor, vm.ram(), items)?;
         let variables = firmware.variables.clone();
         let variables = variables.map(|v| VariableDevice::attach(editor, vm.ram(), v));
@@ -191,16 +194,19 @@ impl AttachedFirmware {
         })
     }
 
-    /// What the firmware can read in a VM with these vCPUs.
+    /// What the firmware can read in a VM with these vCPUs, and with root ports for hotplug in these
+    /// slots.
     pub(crate) fn items(
         firmware: &Firmware,
         identity: &SystemIdentity,
         vm: &Vm,
         vcpus: &[Vcpu],
+        hotplug_ports: &[u8],
     ) -> Result<Items, VmError> {
         let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
         let hardware = Hardware::of(vm, vcpus, identity)?;
-        Ok(items(&apic_ids, &hardware, &firmware.boot_order))
+        let order = &firmware.boot_order;
+        Ok(items(&apic_ids, &hardware, order, hotplug_ports))
     }
 
     /// Takes the state while all vCPUs are stopped. The bridge is a part of the PCI bus.
@@ -272,7 +278,12 @@ impl AttachedFirmware {
 }
 
 /// What the firmware can read. The order of the files decides their keys, so it must stay.
-pub(crate) fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[PciSlot]) -> Items {
+pub(crate) fn items(
+    apic_ids: &[u32],
+    hardware: &Hardware,
+    boot_order: &[PciSlot],
+    hotplug_ports: &[u8],
+) -> Items {
     let map = hardware.map;
     // `MAX_VCPUS` is smaller.
     let vcpus = (apic_ids.len() as u16).to_le_bytes();
@@ -280,7 +291,7 @@ pub(crate) fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[PciSlot
     items.add(KEY_VCPUS, &vcpus);
     items.add(KEY_MAX_VCPUS, &vcpus);
     items.add_file(fw_cfg::E820, &fw_cfg::e820(map));
-    for (name, content) in acpi::firmware_files(apic_ids, map) {
+    for (name, content) in acpi::firmware_files(apic_ids, map, hotplug_ports) {
         items.add_file(name, &content);
     }
     let (name, content) = PXE;

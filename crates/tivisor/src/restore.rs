@@ -630,7 +630,8 @@ impl PreparedVm {
         // Before the vCPUs get their states. The tables contain parts of the CPUID, and those can
         // depend on the state.
         let items = firmware.as_ref().map(|firmware| {
-            AttachedFirmware::items(firmware, &configuration.identity, &vm, new.vcpus())
+            let ports = configuration.hotplug_ports();
+            AttachedFirmware::items(firmware, &configuration.identity, &vm, new.vcpus(), &ports)
         });
         let items = items.transpose()?;
         let vcpus = new.prepare(vcpus)?;
@@ -650,7 +651,8 @@ impl PreparedVm {
         )?;
         let mut root = PciRoot::new();
         let firmware = firmware.zip(items).map(|(firmware, items)| {
-            AttachedFirmware::new(firmware, items, &vm, &mut root, &mut editor)
+            AttachedFirmware::add_bridge(&mut root);
+            AttachedFirmware::new(firmware, items, &vm, &mut editor)
         });
         let firmware = firmware.transpose()?;
         if let (Some(firmware), Some(state)) = (&firmware, &firmware_state) {
@@ -660,6 +662,8 @@ impl PreparedVm {
         if let Some(slot) = other_device(&configuration.devices, &kinds(&root.list())) {
             return Err(VmNotRestored::OtherDevice { slot });
         }
+        // Before the power management gets its state, which has the event of these ports.
+        root.connect_events(&editor);
         let pci = root.restore(map, &pci)?;
         Ok(Self {
             common: Common {

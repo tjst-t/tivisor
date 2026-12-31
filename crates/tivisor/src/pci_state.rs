@@ -348,16 +348,24 @@ record!(PciState {
 
 impl PciState {
     fn check(&self) -> Result<(), &'static str> {
-        let mut ports = self.functions.iter().filter_map(|f| match f.device {
-            DeviceState::HotplugPort(state) => Some(state.guest_was_ready),
-            _ => None,
-        });
-        // There is only one such event in a VM.
-        let first = ports.next();
-        if ports.any(|other| Some(other) != first) {
-            return Err("the ports for hotplug do not agree about the guest");
+        let mut was_ready = None;
+        for (slot, state) in self.hotplug_ports() {
+            let behind = PciSlot::behind_port(slot.device(), 0);
+            state.check(self.functions.iter().any(|f| f.slot == behind))?;
+            // There is only one such event in a VM.
+            if *was_ready.get_or_insert(state.guest_was_ready) != state.guest_was_ready {
+                return Err("the ports for hotplug do not agree about the guest");
+            }
         }
         Ok(())
+    }
+
+    /// What the ports for hotplug remember.
+    pub(crate) fn hotplug_ports(&self) -> impl Iterator<Item = (PciSlot, &HotplugPortState)> {
+        self.functions.iter().filter_map(|f| match &f.device {
+            DeviceState::HotplugPort(state) => Some((f.slot, state)),
+            _ => None,
+        })
     }
 }
 

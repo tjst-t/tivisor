@@ -5,10 +5,11 @@
 //! The register block for general-purpose events comes from chapter 4.8.4.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::device_state::InvalidState;
+use crate::hotplug_registers::HotplugRegisters;
 use crate::interrupts::{Interrupts, IrqLine};
 use crate::pm_timer::{self, PmTimer};
 use crate::saved::format::record;
@@ -63,16 +64,20 @@ const SLEEP_ENABLE: u16 = 1 << 13;
 pub(crate) enum GeneralEvent {
     /// The VM Generation ID has changed.
     GenerationId = 0,
+    /// A device has come, or shall go. Only a VM with a root port for hotplug has this event.
+    Hotplug = 1,
 }
 
 impl GeneralEvent {
-    const fn bit(self) -> u16 {
+    pub(crate) const fn bit(self) -> u16 {
         1 << self as u8
     }
 }
 
-/// The bits of all events that exist. The guest cannot enable others.
-const GENERAL_EVENTS: u16 = GeneralEvent::GenerationId.bit();
+/// The bits of the events that every VM has. The guest cannot enable others.
+const COMMON_EVENTS: u16 = GeneralEvent::GenerationId.bit();
+/// The bits of the events that a VM can have.
+const POSSIBLE_EVENTS: u16 = COMMON_EVENTS | GeneralEvent::Hotplug.bit();
 
 /// The state of the power management, for saving and restoring a VM. The timer belongs to the
 /// clocks of the VM ([`Vm::clocks`](crate::vm::Vm::clocks)).
@@ -101,7 +106,7 @@ pub struct GeneralEventState {
 record!(GeneralEventState {
     status: u16,
     enable: u16,
-} check |state: &GeneralEventState| GeneralRegisters::from_state(state).map(drop));
+} check |state: &GeneralEventState| GeneralRegisters::from_state(state, POSSIBLE_EVENTS).map(drop));
 
 /// The state of the PM1 registers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -214,14 +219,15 @@ impl GeneralRegisters {
         GeneralEventState { status, enable }
     }
 
-    fn from_state(state: &GeneralEventState) -> Result<Self, InvalidState> {
+    /// `events` are those that the VM has.
+    fn from_state(state: &GeneralEventState, events: u16) -> Result<Self, InvalidState> {
         // Names all fields, so that none can be forgotten.
         let &GeneralEventState { status, enable } = state;
         InvalidState::check(
             "general-purpose events",
             &[
-                (status & !GENERAL_EVENTS == 0, "status"),
-                (enable & !GENERAL_EVENTS == 0, "enabled events"),
+                (status & !events == 0, "status"),
+                (enable & !events == 0, "enabled events"),
             ],
         )?;
         Ok(Self { status, enable })
@@ -231,10 +237,10 @@ impl GeneralRegisters {
         read_words(&[self.status, self.enable], offset, data);
     }
 
-    fn write(&mut self, offset: usize, data: &[u8]) {
+    fn write(&mut self, offset: usize, data: &[u8], events: u16) {
         let [cleared, enable] = write_words([0, self.enable], offset, data);
         self.status &= !cleared;
-        self.enable = enable & GENERAL_EVENTS;
+        self.enable = enable & events;
     }
 
     fn sci(&self) -> bool {
@@ -263,6 +269,8 @@ fn write_words<const N: usize>(words: [u16; N], offset: usize, data: &[u8]) -> [
 struct State {
     registers: Registers,
     general: GeneralRegisters,
+    /// The bits of the general-purpose events that this VM has.
+    general_events: u16,
     /// The guest has asked for a sleep type that is not offered. The operator knows it.
     sleep_reported: bool,
     sci: IrqLine,
@@ -275,6 +283,8 @@ struct State {
 pub struct PowerManagement {
     state: Mutex<State>,
     timer: Arc<PmTimer>,
+    /// Only a VM with a root port for hotplug has these. Weak, because they have this value too.
+    hotplug: OnceLock<Weak<HotplugRegisters>>,
 }
 
 impl fmt::Debug for PowerManagement {
@@ -297,6 +307,7 @@ impl PowerManagement {
         // A device of its own, so that reading it never waits for the lock above (S-A2).
         editor.add_ports(PM_TIMER, pm_timer::LEN.into(), device.timer())?;
         editor.add_ports(KEYBOARD_COMMAND, 1, Arc::new(KeyboardReset))?;
+        editor.power = Arc::downgrade(&device);
         Ok(device)
     }
 
@@ -305,11 +316,24 @@ impl PowerManagement {
             state: Mutex::new(State {
                 registers: Registers::default(),
                 general: GeneralRegisters::default(),
+                general_events: COMMON_EVENTS,
                 sci,
                 sleep_reported: false,
             }),
             timer,
+            hotplug: OnceLock::new(),
         }
+    }
+
+    /// Lets the guest use the event for hotplug, before any vCPU has run.
+    pub(crate) fn connect_hotplug(&self, registers: Weak<HotplugRegisters>) {
+        if self.hotplug.set(registers).is_ok() {
+            self.lock().general_events |= GeneralEvent::Hotplug.bit();
+        }
+    }
+
+    fn hotplug(&self) -> Option<Arc<HotplugRegisters>> {
+        self.hotplug.get()?.upgrade()
     }
 
     /// The timer. It belongs to the clocks of the VM ([`Vm::clocks`](crate::vm::Vm::clocks)).
@@ -327,12 +351,20 @@ impl PowerManagement {
         }
     }
 
-    /// Continues with a state, before any vCPU has run. This also sets the interrupt line.
+    /// Continues with a state, before any vCPU has run. This also sets the interrupt line. The registers
+    /// for hotplug must have their state already.
     pub fn set_state(&self, state: &PowerState) -> Result<(), InvalidState> {
         let PowerState { pm1, general } = state;
         let registers = Registers::from_state(pm1)?;
-        let general = GeneralRegisters::from_state(general)?;
         let mut state = self.lock();
+        let general = GeneralRegisters::from_state(general, state.general_events)?;
+        // Whoever allows the event has allowed it once.
+        let is_enabled = general.enable & GeneralEvent::Hotplug.bit() != 0;
+        let was_ready = self.hotplug().is_some_and(|h| h.guest_was_ready());
+        InvalidState::check(
+            "general-purpose events",
+            &[(was_ready || !is_enabled, "the event for hotplug")],
+        )?;
         state.registers = registers;
         state.general = general;
         state.update_sci();
@@ -366,9 +398,19 @@ impl PowerManagement {
     /// kind yet, it only sees one. It sees an event that is not enabled when it enables it,
     /// unless it clears it first.
     pub(crate) fn raise(&self, event: GeneralEvent) {
+        self.raise_if(event, || true);
+    }
+
+    /// Raises the event if `change` returns true. The guest cannot clear or enable an event meanwhile, so
+    /// what `change` does and the event are one step for it. `change` must not lock anything here.
+    pub(crate) fn raise_if(&self, event: GeneralEvent, change: impl FnOnce() -> bool) -> bool {
         let mut state = self.lock();
-        state.general.status |= event.bit();
-        state.update_sci();
+        let is_raised = change();
+        if is_raised {
+            state.general.status |= event.bit();
+            state.update_sci();
+        }
+        is_raised
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -419,8 +461,21 @@ impl Device for GeneralEventBlock {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        const HOTPLUG: u16 = GeneralEvent::Hotplug.bit();
         let mut state = self.0.lock();
-        state.general.write(offset as usize, data);
+        let was_enabled = state.general.enable & HOTPLUG != 0;
+        let events = state.general_events;
+        state.general.write(offset as usize, data, events);
+        if state.general.enable & HOTPLUG != 0
+            && let Some(hotplug) = self.0.hotplug()
+        {
+            // A guest usually clears all events before it enables one, and with them those that it has
+            // not seen. So what it has to do is an event again.
+            let is_pending = hotplug.guest_is_ready();
+            if is_pending && !was_enabled {
+                state.general.status |= HOTPLUG;
+            }
+        }
         state.update_sci();
         None
     }

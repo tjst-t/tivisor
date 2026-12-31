@@ -108,7 +108,7 @@ fn the_commands_make_correct_tables() {
     for vcpus in [1, 8, 9, 254, 255] {
         let ids: Vec<_> = (0..vcpus).collect();
         let map = uefi(3 * GIB);
-        let files = firmware_files(&ids, &map);
+        let files = firmware_files(&ids, &map, &[]);
         for free in [0x10_0000, 0x7f12_3000, 0xbfff_0001] {
             let loaded = Loaded::new(&files, free);
             assert_eq!(loaded.start % 64, 0);
@@ -138,7 +138,7 @@ fn the_commands_make_correct_tables() {
             assert_eq!(number(&fadt[140..148]), signatures[b"DSDT"]);
             assert_eq!(loaded.table(signatures[b"APIC"]), madt(&ids));
             assert_eq!(loaded.table(signatures[b"MCFG"]), mcfg());
-            assert_eq!(loaded.table(signatures[b"DSDT"]), dsdt(&map));
+            assert_eq!(loaded.table(signatures[b"DSDT"]), dsdt(&map, &[]));
         }
     }
 }
@@ -148,8 +148,8 @@ fn the_commands_make_correct_tables() {
 #[test]
 fn both_ways_give_the_same_tables() {
     let ids: Vec<_> = (0..9).collect();
-    let direct = tables(&ids, &map());
-    let loaded = Loaded::new(&firmware_files(&ids, &map()), START + RSDP_LEN as u64);
+    let direct = tables(&ids, &map(), &[]);
+    let loaded = Loaded::new(&firmware_files(&ids, &map(), &[]), START + RSDP_LEN as u64);
     let offset = (loaded.start - START) as usize;
     assert_eq!(direct[offset..], loaded.content);
     let xsdt = number(&direct[24..32]);
@@ -183,7 +183,7 @@ fn the_root_has_the_windows_of_the_firmware() {
         (3 * GIB, 36, 3 * GIB, (0x8_0000_0000, 0x7_ffff_0000)),
     ] {
         let map = AddressMap::uefi(ram_size, bits).unwrap();
-        let files = firmware_files(&[0], &map);
+        let files = firmware_files(&[0], &map, &[]);
         let expected = [
             &ports[..],
             &memory(4, low, 0xe000_0000 - low),
@@ -202,7 +202,7 @@ fn the_root_has_the_windows_of_the_firmware() {
 #[test]
 fn the_files_fit_into_the_configuration_device() {
     let ids: Vec<_> = (0x1_0000..).take(MAX_VCPUS).collect();
-    let files = firmware_files(&ids, &uefi(3 * GIB));
+    let files = firmware_files(&ids, &uefi(3 * GIB), &[]);
     let names = files.each_ref().map(|(name, _)| *name);
     assert_eq!(names, ["etc/acpi/tables", "etc/table-loader"]);
     let mut items = Items::new();
@@ -288,9 +288,9 @@ fn the_tables_do_not_change() {
         let ids: Vec<_> = (0..vcpus).collect();
         let direct = AddressMap::direct_boot(ram_size, bits).unwrap();
         let uefi = AddressMap::uefi(ram_size, bits).unwrap();
-        let [(_, firmware_tables), (_, commands)] = firmware_files(&ids, &uefi);
+        let [(_, firmware_tables), (_, commands)] = firmware_files(&ids, &uefi, &[]);
         let found = [
-            digest(&tables(&ids, &direct)),
+            digest(&tables(&ids, &direct, &[])),
             digest(&firmware_tables),
             digest(&commands),
         ];

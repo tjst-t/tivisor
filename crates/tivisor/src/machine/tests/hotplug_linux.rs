@@ -1,0 +1,632 @@
+//! Linux finds devices that come while it runs, and gives them back (S-H1, S-H3). It runs the ACPI code
+//! for the ports, with the restrictions of the commands. These are for the whole process, so each test runs
+//! in one of its own ([`alone`]).
+//!
+//! The initramfs has the static BusyBox of the host, `busybox-static` on Debian and Ubuntu. For a kernel
+//! that `TIVISOR_TEST_KERNEL` names, `TIVISOR_TEST_MODULES` can name a directory with the drivers that
+//! are not in it. They are loaded in the order of their names.
+
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Weak;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+use super::pause::wait_until;
+use super::restore::memory_file;
+use super::*;
+use crate::clock::GuestTime;
+use crate::directory::Directory;
+use crate::firmware::Firmware;
+use crate::hotplug::{End as ChangeEnd, Wanted};
+use crate::isolation::{Isolation, Uses};
+use crate::linux::Kernel;
+use crate::pci::PciFunction;
+use crate::root_port::HotplugPortState;
+use crate::save::SaveFiles;
+use crate::saved::SavedState;
+use crate::serial::SerialInput;
+use crate::uefi::{Running, firmware};
+use crate::virtio::tests::net::{MAC, unused_nic};
+use crate::virtio::{Disk, DiskOptions, VirtioPci};
+use crate::vmgenid::OnRestore;
+use crate::{boot, efi};
+
+const TIMEOUT: Duration = Duration::from_secs(120);
+/// The slots of the ports, and the buses behind them. The last bit of the registers is not among them.
+const PORTS: [(u8, u8); 2] = [(29, 1), (30, 2)];
+/// Where the disk with the kernel is, for firmware.
+const BOOT_DISK: u8 = 4;
+const SECTOR: u64 = 512;
+const READY: &str = "Run /init as init process";
+
+/// The first program. It runs the commands from the serial port.
+const INIT: &str = r#"#!/busybox sh
+/busybox mkdir -p /bin /dev /proc /sys
+/busybox --install -s /bin
+mount -t devtmpfs dev /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+for module in /modules-*; do [ ! -e "$module" ] || insmod "$module"; done
+
+# Whatever the driver has made of the device on this bus.
+wait_for() {
+    while :; do
+        for found in /sys/bus/pci/devices/0000:0$1:00.0/virtio*/$2/*; do
+            [ ! -e "$found" ] || return 0
+        done
+        usleep 5000
+    done
+}
+# Prints the first line of the disk on this bus, and writes the text in its second sector.
+use_disk() {
+    wait_for "$1" block
+    disk=/dev/${found##*/}
+    # The file can be there before Linux can open the disk.
+    until head -c 1 "$disk" >/dev/null 2>&1; do usleep 5000; done
+    head -n 1 "$disk"
+    echo "$2" | dd of="$disk" bs=512 seek=1 conv=sync,fsync 2>/dev/null
+}
+wait_until_gone() {
+    while [ -e "/sys/bus/pci/devices/0000:0$1:00.0" ]; do usleep 5000; done
+}
+stty -echo </dev/ttyS0
+# Messages of the kernel would be between the results.
+dmesg -n 1
+while read -r line <&3; do
+    eval "$line"
+done 3</dev/ttyS0 >/dev/ttyS0 2>&1
+"#;
+
+fn initramfs() -> Option<Vec<u8>> {
+    let paths = ["/usr/bin/busybox", "/bin/busybox"];
+    let Some(busybox) = paths.iter().find_map(|path| fs::read(path).ok()) else {
+        println!("NOT TESTED: this host has no busybox");
+        return None;
+    };
+    let mut files = vec![
+        (String::from("init"), INIT.as_bytes().to_vec()),
+        (String::from("busybox"), busybox),
+    ];
+    if let Some(modules) = std::env::var_os("TIVISOR_TEST_MODULES") {
+        let paths = fs::read_dir(modules).unwrap().map(|e| e.unwrap().path());
+        let mut paths: Vec<_> = paths.collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            files.push((format!("modules-{name}"), fs::read(&path).unwrap()));
+        }
+    }
+    let files: Vec<_> = files.iter().map(|(n, c)| (n.as_str(), &c[..])).collect();
+    Some(boot::cpio_files(&files))
+}
+
+fn with_37_bits(cpuid: &mut kvm_bindings::CpuId) {
+    for leaf in cpuid.as_mut_slice() {
+        if leaf.function == 0x8000_0008 {
+            // Both widths.
+            leaf.eax = leaf.eax & 0xff00_ff00 | 37;
+        }
+    }
+}
+
+/// Runs a test of this module in a process of its own, because it restricts the whole process. For
+/// example, other tests could not look at the pages of their RAM any more.
+#[track_caller]
+fn alone(test: &str, run: impl FnOnce()) {
+    const VARIABLE: &str = "TIVISOR_TEST_ALONE";
+    if std::env::var_os(VARIABLE).is_some() {
+        return run();
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--include-ignored", "--exact", "--nocapture"])
+        .arg(format!("{module}::{test}"))
+        .env(VARIABLE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    println!("{text}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{}", output.status);
+    // With a wrong name, there would be no test.
+    assert!(text.contains("1 passed"));
+}
+
+/// The host as the commands use it, on the thread that will run the machine.
+fn host(has_37_bits: bool, restore: bool) -> Host {
+    let uses = Uses {
+        disks: true,
+        restore,
+        ..Uses::default()
+    };
+    let isolation = Isolation::begin(&uses).unwrap();
+    let mut host = Host::open().unwrap();
+    if has_37_bits {
+        host.change_cpuid(with_37_bits);
+    }
+    isolation.restrict(&mut host).unwrap();
+    host
+}
+
+/// What the devices behind the ports are at the start of each VM.
+type AtStart = Vec<(u8, Disk)>;
+
+struct Linux {
+    running: Running,
+    input: SerialInput,
+    commands: AtomicU32,
+    is_uefi: bool,
+    has_37_bits: bool,
+    files: Directory,
+    initramfs: Vec<u8>,
+}
+
+struct Saved {
+    state: SavedState,
+    ram: File,
+}
+
+impl Linux {
+    fn new(is_uefi: bool, has_37_bits: bool, at_start: AtStart) -> Option<Self> {
+        let linux = Self::begin(is_uefi, has_37_bits, at_start)?;
+        linux.wait_until_ready(1);
+        Some(linux)
+    }
+
+    /// Linux may not be ready yet.
+    fn begin(is_uefi: bool, has_37_bits: bool, at_start: AtStart) -> Option<Self> {
+        const COMMAND_LINE: &str = "console=ttyS0 panic=-1";
+        let initramfs = initramfs()?;
+        // The directory for temporary files can be on a file system without direct I/O.
+        let files = Directory::new_in(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.tmp")
+                .as_path(),
+        );
+        let source = if is_uefi {
+            let path = files.0.join("boot");
+            efi::create_linux_disk(&path, &boot::kernel(), &initramfs, COMMAND_LINE);
+            let mut firmware = Firmware::new(firmware());
+            firmware.boot_order = vec![BOOT_DISK.into()];
+            BootSource::Firmware(firmware)
+        } else {
+            BootSource::Kernel(Kernel {
+                image: boot::kernel(),
+                initramfs: initramfs.clone(),
+                command_line: COMMAND_LINE.into(),
+            })
+        };
+        let (config, input) = Self::config(source, is_uefi, &files, at_start);
+        let running = Running::new(config, move |config| {
+            Machine::new(host(has_37_bits, false), config).unwrap_or_else(|e| panic!("{e}"))
+        });
+        Some(Self {
+            running,
+            input,
+            commands: AtomicU32::new(0),
+            is_uefi,
+            has_37_bits,
+            files,
+            initramfs,
+        })
+    }
+
+    fn config(
+        boot: BootSource,
+        is_uefi: bool,
+        files: &Directory,
+        at_start: AtStart,
+    ) -> (Config, SerialInput) {
+        let mut config = Config::new(Topology::one_package(2), 256 << 20, boot, Duration::ZERO);
+        config.ram_allocation = RamAllocation::OnDemand;
+        let input = SerialInput::new();
+        config.serial_input = input.clone();
+        let boot = is_uefi.then(|| open(&files.0.join("boot")));
+        config.add_devices = Box::new(move |vm, root, _| {
+            if let Some(disk) = &boot {
+                root.add(BOOT_DISK, VirtioPci::disk(vm, disk)?)?;
+            }
+            for (port, _) in PORTS {
+                let disks = at_start.iter().filter(|(p, _)| *p == port);
+                let devices = disks.map(|(_, disk)| {
+                    VirtioPci::disk_behind_port(vm, disk).map(|d| d as Arc<dyn PciFunction>)
+                });
+                root.add_hotplug_port(port, devices.collect::<Result<_, _>>()?)?;
+            }
+            Ok(())
+        });
+        (config, input)
+    }
+
+    /// Ends this VM and continues from the state in another one, which has these devices.
+    fn restore(self, saved: Saved, at_start: AtStart) -> Self {
+        self.running.end();
+        let source = match self.is_uefi {
+            true => BootSource::SavedFirmware { variables: None },
+            false => BootSource::Kernel(Kernel {
+                image: boot::kernel(),
+                initramfs: self.initramfs.clone(),
+                command_line: b"console=ttyS0 panic=-1".to_vec(),
+            }),
+        };
+        let (config, input) = Self::config(source, self.is_uefi, &self.files, at_start);
+        let has_37_bits = self.has_37_bits;
+        let running = Running::new(config, move |config| {
+            let saved = SavedVm {
+                state: saved.state,
+                ram: &saved.ram,
+                generation_id: OnRestore::New,
+                waits: false,
+                time: GuestTime::Saved,
+            };
+            Machine::restore(host(has_37_bits, true), config, saved, &|| false)
+                .unwrap_or_else(|e| panic!("{e}"))
+        });
+        Self {
+            running,
+            input,
+            commands: self.commands,
+            is_uefi: self.is_uefi,
+            has_37_bits: self.has_37_bits,
+            files: self.files,
+            initramfs: self.initramfs,
+        }
+    }
+
+    fn save(&self) -> Saved {
+        let [state, ram] = [(); 2].map(|()| memory_file());
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        let handle = &self.running.handle;
+        handle.save(&files, TIMEOUT, &|| false).unwrap();
+        let state = SavedState::read_from_file(&state).unwrap();
+        Saved { state, ram }
+    }
+
+    /// Waits until the output says so many times that the program runs.
+    #[track_caller]
+    fn wait_until_ready(&self, count: usize) {
+        self.running.wait_for(READY, count);
+        self.run("true");
+    }
+
+    #[track_caller]
+    fn reset(&self) {
+        // This repeats all messages of the last start.
+        self.check();
+        let count = self.running.output.text().matches(READY).count();
+        self.running.handle.reset().unwrap();
+        self.wait_until_ready(count + 1);
+    }
+
+    /// Runs a command and returns its output.
+    #[track_caller]
+    fn run(&self, command: &str) -> String {
+        let number = self.commands.fetch_add(1, SeqCst);
+        // The quotes make the line itself another text, if the terminal shows it.
+        let line = format!("echo BEGIN''{number}; {command}; echo END''{number}\n");
+        let mut left = line.as_bytes();
+        wait_until("the guest has the command", || {
+            left = &left[self.input.send(left)..];
+            left.is_empty()
+        });
+        let (begin, end) = (format!("BEGIN{number}"), format!("END{number}"));
+        self.running.wait_for(&end, 1);
+        let text = self.running.output.text();
+        let (_, text) = text.split_once(&begin).expect(&text);
+        let (text, _) = text.split_once(&end).unwrap();
+        text.replace('\r', "")
+    }
+
+    /// Looks at the VM of now.
+    fn with_vm<T>(&self, look: impl FnOnce(&Vm, &PciRoot) -> T) -> T {
+        let handle = &self.running.handle;
+        wait_until("there is a VM", || handle.has_started());
+        let source = match &handle.0.lock().phase {
+            Phase::Running { source, .. } => Arc::clone(source),
+            _ => panic!("there is no VM"),
+        };
+        let root = source.devices.root().unwrap().unwrap();
+        look(&source.vm, &root)
+    }
+
+    fn state(&self, port: u8) -> HotplugPortState {
+        self.with_vm(|_, root| root.hotplug().port_state(port))
+    }
+
+    fn add(&self, port: u8, create: impl FnOnce(&Vm) -> Arc<VirtioPci>) -> Weak<VirtioPci> {
+        let device = self.with_vm(|vm, _| create(vm));
+        let weak = Arc::downgrade(&device);
+        let handle = &self.running.handle;
+        let boot = handle.status().boot;
+        let result = handle.change_device(port, Wanted::Add(vec![device]), boot);
+        let result = result.unwrap().recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(result, ChangeEnd::Added), "{result:?}");
+        weak
+    }
+
+    fn add_disk(&self, port: u8, disk: &TestDisk) -> Weak<VirtioPci> {
+        self.add(port, |vm| {
+            VirtioPci::disk_behind_port(vm, &disk.open()).unwrap()
+        })
+    }
+
+    /// A new disk with this name.
+    fn disk(&self, name: &str) -> TestDisk {
+        let path = self.files.0.join(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(1 << 20).unwrap();
+        file.write_all_at(format!("{name}\n").as_bytes(), 0)
+            .unwrap();
+        TestDisk {
+            name: name.into(),
+            file,
+            path,
+        }
+    }
+
+    /// Linux finds this disk on the bus, reads and writes it.
+    #[track_caller]
+    fn use_disk(&self, bus: u8, disk: &TestDisk) {
+        let text = format!("from the guest to {}", disk.name);
+        let found = self.run(&format!("use_disk {bus} \"{text}\""));
+        assert_eq!(found.trim(), disk.name);
+        let mut content = vec![0; text.len()];
+        disk.file.read_exact_at(&mut content, SECTOR).unwrap();
+        assert_eq!(String::from_utf8_lossy(&content), text);
+        // Linux has turned the notification off, and nothing else is left.
+        assert!(!self.state(slot(bus)).check_pending);
+    }
+
+    /// Asks Linux to give the device back, and waits until the VMM has nothing of it any more.
+    #[track_caller]
+    fn ask_for_device(&self, port: u8) {
+        assert!(self.with_vm(|_, root| root.hotplug().ask_for_device(port)));
+    }
+
+    #[track_caller]
+    fn wait_until_gone(&self, port: u8, device: &Weak<VirtioPci>) {
+        wait_until("the guest has given the device back", || {
+            device.strong_count() == 0
+        });
+        self.run(&format!("wait_until_gone {}", bus(port)));
+        let expected = HotplugPortState {
+            guest_was_ready: true,
+            ..HotplugPortState::default()
+        };
+        assert_eq!(self.state(port), expected);
+    }
+
+    /// Linux has found no problem until now.
+    #[track_caller]
+    fn check(&self) {
+        let text = self.running.output.text() + &self.run("dmesg");
+        if self.is_uefi {
+            boot::has_no_problems_with_firmware(&text);
+        } else {
+            boot::has_no_problems(&text);
+        }
+    }
+
+    #[track_caller]
+    fn end(self) {
+        self.check();
+        self.running.end();
+    }
+}
+
+fn bus(port: u8) -> u8 {
+    PORTS.iter().find(|(p, _)| *p == port).unwrap().1
+}
+
+fn slot(bus: u8) -> u8 {
+    PORTS.iter().find(|(_, b)| *b == bus).unwrap().0
+}
+
+struct TestDisk {
+    name: String,
+    file: File,
+    path: std::path::PathBuf,
+}
+
+impl TestDisk {
+    fn open(&self) -> Disk {
+        open(&self.path)
+    }
+}
+
+fn open(path: &Path) -> Disk {
+    let mut options = OpenOptions::new();
+    let file = options
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path);
+    Disk::new(file.unwrap().into(), DiskOptions::default()).unwrap()
+}
+
+/// Devices come and go behind both ports, because the operator asks and because a user of the guest does
+/// it. Each new one works.
+fn devices_come_and_go(is_uefi: bool, has_37_bits: bool) {
+    let Some(linux) = Linux::new(is_uefi, has_37_bits, Vec::new()) else {
+        return;
+    };
+    let mut number = 0;
+    let mut new_disk = || {
+        number += 1;
+        linux.disk(&format!("disk-{number}"))
+    };
+    for (port, bus) in [PORTS[1], PORTS[0], PORTS[1]] {
+        let disk = new_disk();
+        let device = linux.add_disk(port, &disk);
+        linux.use_disk(bus, &disk);
+        linux.ask_for_device(port);
+        linux.wait_until_gone(port, &device);
+    }
+    // Both at the same time.
+    let disks = [new_disk(), new_disk()];
+    let devices = [0, 1].map(|i| linux.add_disk(PORTS[i].0, &disks[i]));
+    for i in [0, 1] {
+        linux.use_disk(PORTS[i].1, &disks[i]);
+    }
+    for (port, _) in PORTS {
+        linux.ask_for_device(port);
+    }
+    for i in [0, 1] {
+        linux.wait_until_gone(PORTS[i].0, &devices[i]);
+    }
+
+    // Nobody has asked for this.
+    let (port, bus) = PORTS[1];
+    let disk = new_disk();
+    let device = linux.add_disk(port, &disk);
+    linux.use_disk(bus, &disk);
+    linux.run(&format!("echo 0 >/sys/bus/pci/slots/{port}/power"));
+    linux.wait_until_gone(port, &device);
+
+    let nic = unused_nic();
+    let device = linux.add(port, |vm| VirtioPci::nic_behind_port(vm, &nic).unwrap());
+    let found = linux.run(&format!("wait_for {bus} net; cat $found/address"));
+    let mac = MAC.map(|byte| format!("{byte:02x}")).join(":");
+    assert_eq!(found.trim(), mac);
+    linux.run("ip link set ${found##*/} up");
+    linux.ask_for_device(port);
+    linux.wait_until_gone(port, &device);
+    linux.end();
+}
+
+#[test]
+fn devices_come_and_go_with_direct_boot() {
+    alone("devices_come_and_go_with_direct_boot", || {
+        devices_come_and_go(false, false);
+    });
+}
+
+#[test]
+fn devices_come_and_go_with_firmware() {
+    alone("devices_come_and_go_with_firmware", || {
+        devices_come_and_go(true, false);
+    });
+}
+
+/// S-W2: with so few bits, the ports have no addresses above 4 GiB, where the BAR of a virtio device
+/// would be.
+#[test]
+fn devices_come_and_go_with_37_address_bits() {
+    alone("devices_come_and_go_with_37_address_bits", || {
+        devices_come_and_go(false, true);
+        devices_come_and_go(true, true);
+    });
+}
+
+/// A save and a restore between the event and the answer of Linux lose nothing (S-W6). A reset begins
+/// anew.
+fn a_request_survives_a_move(is_uefi: bool) {
+    const EVENT: &str = "/sys/firmware/acpi/interrupts/gpe01";
+    let Some(linux) = Linux::new(is_uefi, false, Vec::new()) else {
+        return;
+    };
+    let [(first, first_bus), (second, second_bus)] = PORTS;
+    let disks = [linux.disk("first"), linux.disk("second")];
+    linux.add_disk(first, &disks[0]);
+    linux.use_disk(first_bus, &disks[0]);
+    // Linux does not see the event for now.
+    linux.run(&format!("echo disable >{EVENT}"));
+    linux.ask_for_device(first);
+    linux.add_disk(second, &disks[1]);
+    let expected = [
+        HotplugPortState {
+            eject_pending: true,
+            is_removing: true,
+            guest_was_ready: true,
+            ..HotplugPortState::default()
+        },
+        HotplugPortState {
+            check_pending: true,
+            guest_was_ready: true,
+            ..HotplugPortState::default()
+        },
+    ];
+    let states = |linux: &Linux| [first, second].map(|port| linux.state(port));
+    assert_eq!(states(&linux), expected);
+    let saved = linux.save();
+    let general = saved.state.contents.power.general;
+    assert_eq!((general.status, general.enable & 2), (2, 0));
+
+    let at_start = || vec![(first, disks[0].open()), (second, disks[1].open())];
+    let mut linux = linux.restore(saved, at_start());
+    assert_eq!(states(&linux), expected);
+    linux.run(&format!("echo enable >{EVENT}"));
+    linux.use_disk(second_bus, &disks[1]);
+    linux.run(&format!("wait_until_gone {first_bus}"));
+    wait_until("the guest has given the device back", || {
+        linux.with_vm(|_, root| root.hotplug().port_state(first) == linux.state(second))
+    });
+
+    // The device is still away after another move, and both are back after a reset.
+    let saved = linux.save();
+    linux = linux.restore(saved, vec![(second, disks[1].open())]);
+    linux.use_disk(second_bus, &disks[1]);
+    let disk = linux.disk("third");
+    linux.add_disk(first, &disk);
+    linux.use_disk(first_bus, &disk);
+    linux.reset();
+    linux.use_disk(second_bus, &disks[1]);
+    let none = linux.run(&format!(
+        "ls /sys/bus/pci/devices | grep -c 0000:0{first_bus}"
+    ));
+    assert_eq!(none.trim(), "0");
+    linux.add_disk(first, &disk);
+    linux.use_disk(first_bus, &disk);
+    linux.end();
+}
+
+#[test]
+fn a_request_survives_a_move_with_direct_boot() {
+    alone("a_request_survives_a_move_with_direct_boot", || {
+        a_request_survives_a_move(false);
+    });
+}
+
+#[test]
+fn a_request_survives_a_move_with_firmware() {
+    alone("a_request_survives_a_move_with_firmware", || {
+        a_request_survives_a_move(true);
+    });
+}
+
+/// A device that comes at any time while Linux starts is found at the latest when Linux allows the event.
+#[test]
+#[ignore = "takes minutes"]
+fn a_device_can_come_while_linux_starts() {
+    alone("a_device_can_come_while_linux_starts", || {
+        for (is_uefi, has_37_bits) in [(false, false), (true, false), (false, true)] {
+            for step in 0..30 {
+                let time = Duration::from_millis(step * 10);
+                println!("UEFI {is_uefi}, 37 bits {has_37_bits}, after {time:?}");
+                let Some(linux) = Linux::begin(is_uefi, has_37_bits, Vec::new()) else {
+                    return;
+                };
+                // Firmware takes longer until the kernel begins.
+                linux.running.wait_for("Command line:", 1);
+                thread::sleep(time);
+                let disk = linux.disk("early");
+                let (port, bus) = PORTS[1];
+                let device = linux.add_disk(port, &disk);
+                linux.wait_until_ready(1);
+                linux.use_disk(bus, &disk);
+                linux.ask_for_device(port);
+                linux.wait_until_gone(port, &device);
+                linux.end();
+            }
+        }
+    });
+}

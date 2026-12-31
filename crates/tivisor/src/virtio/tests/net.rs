@@ -21,7 +21,7 @@ const TRANSMIT: u16 = 1;
 const CONTROL: u16 = 2;
 const HEADER: usize = 12;
 
-const MAC: [u8; 6] = [0x52, 0x54, 0, 1, 2, 3];
+pub(crate) const MAC: [u8; 6] = [0x52, 0x54, 0, 1, 2, 3];
 const MTU: u16 = 1500;
 
 const GUEST_CHECKSUM: u64 = 1 << 1;

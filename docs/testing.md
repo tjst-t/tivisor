@@ -41,6 +41,12 @@ cargo test
 
 A test with an ownership record can fail once in a while with `the VM is already running or starting on this host` (`Running`), although nothing else uses it: `systemd-tmpfiles-clean.service` locks each directory in `/tmp` for a moment while it looks for old files, usually once a day. `systemctl show systemd-tmpfiles-clean.service -p ExecMainStartTimestamp` tells when that was. If it is not the same moment, look for another reason.
 
+The tests that add and remove devices while Linux runs need a static BusyBox (package `busybox-static`), and the ones of the ACPI code behind that need `acpiexec` (package `acpica-tools`). Without these programs, they say `NOT TESTED`, which `cargo test` hides, and succeed. To use another kernel for the first ones, name it, and a directory with the drivers that it does not contain. The drivers are loaded in the order of their file names:
+
+```sh
+TIVISOR_TEST_KERNEL=FILE TIVISOR_TEST_MODULES=DIR cargo test --lib hotplug_linux -- --nocapture
+```
+
 The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` directory on a file system with direct I/O in units of 512 bytes, such as ext4 on most disks.
 
 Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.

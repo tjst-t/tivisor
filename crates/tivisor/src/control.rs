@@ -32,6 +32,7 @@ use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
 use crate::host_work::{FailureKind, HostWork, PausingDisks, ReportedFailures, UnfinishedIo, Wake};
 use crate::hotplug::{self, Change, NotChanged, NotMade, PortInUse, RemovedDevice, Wanted};
+use crate::hotplug_registers;
 use crate::machine::PauseReasons;
 use crate::pci::PciSlot;
 use crate::pci::{PciFunction, PciNotSaved, PciState, RestoredBus};
@@ -78,7 +79,7 @@ enum Request {
     PauseError(String),
     /// Answer with the devices of the VM and their state.
     PciState(mpsc::Sender<Result<SavedPci, PciNotSaved>>),
-    /// There can be changes of the devices to begin ([`Control::on_device_changes`]).
+    /// There can be changes of the devices to begin ([`DeviceChanges::begin`]).
     DeviceChanges,
     /// All vCPUs are paused, and what they have asked for is done.
     VcpusPaused,
@@ -146,6 +147,7 @@ impl ControlHandle {
             ConfigChange::Reset => self.ending.begin_for_guest(ControlEnd::ResetRequested),
             ConfigChange::PowerOff => self.ending.begin_for_guest(ControlEnd::PoweredOff),
             ConfigChange::UpdatePci(_)
+            | ConfigChange::Eject { .. }
             | ConfigChange::IgnoredSleep(_)
             | ConfigChange::CheckBars
             | ConfigChange::WaitForVariables => {}
@@ -1072,12 +1074,19 @@ pub struct Control {
     /// `None` if nobody pauses the VM because of a disk.
     on_disk_pause: Option<OnDiskPause>,
     /// `None` if nobody changes the devices.
-    on_device_changes: Option<OnDeviceChanges>,
+    device_changes: Option<Box<dyn DeviceChanges>>,
     removals: Vec<Removal>,
 }
 
-/// Returns the changes that begin now.
-type OnDeviceChanges = Box<dyn FnMut() -> Vec<Change> + Send>;
+/// Decides which changes of the devices begin. The control thread calls this.
+pub(crate) trait DeviceChanges: Send {
+    /// The changes that begin now. As long as they last, nobody may stop the devices.
+    fn begin(&mut self) -> Vec<Change>;
+
+    /// The guest gives the device behind this port back. Returns `None` if the device has to stay,
+    /// because something else happens to it or to the VM.
+    fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change>;
+}
 
 /// A device that is not in the list any more, but that somebody can still use.
 struct Removal {
@@ -1171,7 +1180,7 @@ impl Control {
             hidden: BTreeMap::new(),
             clock_check: None,
             on_disk_pause: None,
-            on_device_changes: None,
+            device_changes: None,
             removals: Vec::new(),
         };
         (handle, control)
@@ -1203,10 +1212,10 @@ impl Control {
         self.on_disk_pause = Some(Box::new(f));
     }
 
-    /// Calls `f` on the control thread to get the changes of the devices that begin now
-    /// ([`ControlHandle::look_at_device_changes`]). As long as they last, nobody may stop the devices.
-    pub(crate) fn on_device_changes(&mut self, f: impl FnMut() -> Vec<Change> + Send + 'static) {
-        self.on_device_changes = Some(Box::new(f));
+    /// Asks `changes` for what begins, after each [`ControlHandle::look_at_device_changes`]. Without
+    /// this, only the guest can take devices away.
+    pub(crate) fn change_devices_for(&mut self, changes: impl DeviceChanges + 'static) {
+        self.device_changes = Some(Box::new(changes));
     }
 
     /// The disks whose failed writes pause the VM.
@@ -1348,6 +1357,16 @@ impl Control {
                         reply,
                     });
                 }
+                Ok(Request::Change(ConfigChange::Eject { slots, seen }, reply)) => {
+                    match self.remove_for_guest(slots, seen) {
+                        Ok(()) => {}
+                        Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
+                        Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
+                    }
+                    // Not after the I/O: a disk that does not answer would keep the vCPU (S-H3).
+                    // Nobody waits for the answer if the VM is ending.
+                    let _ = reply.send(());
+                }
                 Ok(Request::Change(ConfigChange::IgnoredSleep(sleep_type), reply)) => {
                     self.limits.report_sleep(sleep_type);
                     // Nobody waits for the answer if the VM is ending.
@@ -1421,7 +1440,7 @@ impl Control {
 
     /// Makes the changes that may begin.
     fn change_devices(&mut self) -> Result<(), UpdateError> {
-        let changes = self.on_device_changes.as_mut().map(|begin| begin());
+        let changes = self.device_changes.as_mut().map(|changes| changes.begin());
         let mut result = Ok(());
         for change in changes.into_iter().flatten() {
             if result.is_ok() {
@@ -1431,6 +1450,26 @@ impl Control {
             }
         }
         result
+    }
+
+    /// Takes the devices behind these ports away, which the guest gives back. When this returns, it cannot
+    /// find them any more. Only those are meant that were there when it asked ([`ConfigChange::Eject`]).
+    fn remove_for_guest(&mut self, slots: u32, seen: u64) -> Result<(), UpdateError> {
+        let Some(pci) = &self.editor.pci else {
+            return Ok(());
+        };
+        // Another vCPU can have done the same.
+        let there = pci.root().hotplug().still_there(slots, seen);
+        for port in hotplug_registers::slots(there) {
+            let change = match &mut self.device_changes {
+                Some(changes) => changes.begin_removal_by_guest(port),
+                None => Some(Change::removal_by_guest(port)),
+            };
+            if let Some(change) = change {
+                self.change_device(change)?;
+            }
+        }
+        Ok(())
     }
 
     fn change_device(&mut self, change: Change) -> Result<(), UpdateError> {

@@ -41,7 +41,7 @@ use crate::cpuid::told_uefi_address_bits;
 use crate::interrupts::IoapicState;
 use crate::lpc;
 use crate::pci::{PciSlot, PciState};
-use crate::power::PowerState;
+use crate::power::{GeneralEvent, PowerState};
 use crate::rtc::RtcState;
 use crate::serial::SerialState;
 use crate::vcpu_state::VcpuState;
@@ -348,7 +348,7 @@ impl SavedState {
             ioapic,
             // These depend on nothing else.
             rtc: _,
-            power: _,
+            power,
             serial: _,
             pci,
             firmware,
@@ -387,7 +387,20 @@ impl SavedState {
             .chain(configuration.devices.iter().map(|d| d.slot))
             .chain(has_firmware.then_some(lpc::SLOT.into()));
         let is_same = pci.functions.iter().map(|f| f.slot).eq(slots);
-        check("pci", is_same, "the slots of the devices")
+        check("pci", is_same, "the slots of the devices")?;
+        // Only ports for hotplug have this event, and they remember that the guest has allowed it. A
+        // file for a VM without them is as strict as before there were any.
+        let has_event = |bits| bits & GeneralEvent::Hotplug.bit() != 0;
+        let (happened, allowed) = (
+            has_event(power.general.status),
+            has_event(power.general.enable),
+        );
+        let mut ports = pci.hotplug_ports().map(|(_, port)| port.guest_was_ready);
+        let is_possible = match ports.next() {
+            None => !happened && !allowed,
+            Some(was_ready) => was_ready || !allowed,
+        };
+        check("power", is_possible, "the event for hotplug")
     }
 
     /// Replaces the content of `file` by the data, and returns when they are on the disk.

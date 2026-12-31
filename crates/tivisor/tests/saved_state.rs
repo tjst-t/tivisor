@@ -9,6 +9,7 @@ use std::os::fd::FromRawFd;
 
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciSlot};
+use tivisor::power::GeneralEventState;
 use tivisor::range_map::AddressRange;
 use tivisor::rtc::Time;
 use tivisor::saved::{
@@ -337,8 +338,8 @@ fn ports_for_hotplug_have_the_documented_bytes() {
         pci.start + at.unwrap() + port.len() + 6
     };
     for (slot, values) in [
-        (5, [1, 0, 0, 0, 1, 1]),
-        (6, [0, 1, 1, 0, 0, 1]),
+        (5, [0, 0, 0, 0, 1, 1]),
+        (6, [1, 1, 1, 0, 0, 1]),
         (7, [0, 0, 1, 0, 0, 1]),
         (8, [0, 0, 1, 1, 1, 1]),
     ] {
@@ -356,15 +357,40 @@ fn ports_for_hotplug_have_the_documented_bytes() {
         read(&data)
     };
     for slot in 5..=8 {
+        let old: [u8; 6] = data[place(slot) + 2..][..6].try_into().unwrap();
         for value in 0..5 {
-            let old = data[place(slot) + 2 + value];
-            change(&[(slot, value, 1 - old)]).unwrap();
+            let mut new = old;
+            new[value] = 1 - old[value];
+            // From 7.1 of the document. Only the first port is empty.
+            let [check, eject, removing, kept, ..] = new.map(|value| value == 1);
+            let is_possible = if slot == 5 {
+                !(check || eject || removing || kept)
+            } else {
+                removing || !(eject || kept)
+            };
+            let result = change(&[(slot, value, new[value])]);
+            assert_eq!(result.is_ok(), is_possible, "{slot} {new:?}");
             change(&[(slot, value, 2)]).unwrap_err();
         }
         let error = change(&[(slot, 5, 0)]).unwrap_err();
         assert!(error.to_string().contains("ports for hotplug"), "{error}");
     }
-    change(&[5, 6, 7, 8].map(|slot| (slot, 5, 0))).unwrap();
+    // The guest has the event enabled in this example, so it was ready.
+    change(&[5, 6, 7, 8].map(|slot| (slot, 5, 0))).unwrap_err();
+    let mut events = |status, enable, was_ready| {
+        for function in &mut state.contents.pci.functions {
+            if let DeviceState::HotplugPort(port) = &mut function.device {
+                port.guest_was_ready = was_ready;
+            }
+        }
+        state.contents.power.general = GeneralEventState { status, enable };
+        state.to_bytes().is_ok()
+    };
+    for (status, enable) in [(0, 0), (2, 0), (0, 2), (2, 2), (3, 3)] {
+        assert!(events(status, enable, true));
+        assert_eq!(events(status, enable, false), enable & 2 == 0);
+    }
+    assert!(!events(4, 0, true) && !events(0, 4, true));
 }
 
 /// Collects bytes. The names are those of the document.
@@ -931,9 +957,15 @@ fn impossible_states_are_neither_written_nor_read() {
     );
     wrong(
         "power",
-        &|c| c.power.general.enable = 2,
+        &|c| c.power.general.enable = 4,
         "general-purpose events",
     );
+    // These belong to the ports for hotplug, which this VM does not have.
+    for change in [(|c| c.power.general.enable = 2) as fn(&mut Contents), |c| {
+        c.power.general.status = 2
+    }] {
+        wrong("power", &change, "the event for hotplug");
+    }
     wrong(
         "serial",
         &|c| c.serial.interrupt_enable = 0x10,

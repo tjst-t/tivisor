@@ -90,6 +90,10 @@ pub struct LinuxBoot<'a> {
     pub generation_id: GenerationId,
     /// What the guest reads about the system (S-A6).
     pub identity: &'a SystemIdentity,
+    /// The slots of the root ports for hotplug ([`PciRoot::hotplug_ports`]).
+    ///
+    /// [`PciRoot::hotplug_ports`]: crate::pci::PciRoot::hotplug_ports
+    pub hotplug_ports: &'a [u8],
 }
 
 /// A kernel to boot without firmware, with what belongs to it. It is kept to boot it again
@@ -117,6 +121,7 @@ impl Kernel {
         &'a self,
         identity: &'a SystemIdentity,
         generation_id: GenerationId,
+        hotplug_ports: &'a [u8],
     ) -> LinuxBoot<'a> {
         LinuxBoot {
             kernel: &self.image,
@@ -124,6 +129,7 @@ impl Kernel {
             command_line: &self.command_line,
             generation_id,
             identity,
+            hotplug_ports,
         }
     }
 }
@@ -238,7 +244,7 @@ pub(crate) fn check(map: &AddressMap, source: &LinuxBoot) -> Result<(), BootErro
 pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
     let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
-    let acpi = acpi::tables(&apic_ids, vm.address_map());
+    let acpi = acpi::tables(&apic_ids, vm.address_map(), source.hotplug_ports);
     check_table_size(&acpi, acpi::START..smbios::START)?;
     let smbios = smbios::tables(&Hardware::of(vm, vcpus, source.identity)?);
     check_table_size(&smbios, smbios::START..smbios::END)?;
@@ -616,6 +622,7 @@ pub(crate) mod tests {
             command_line: b"console=ttyS0",
             generation_id: GenerationId::from_bytes([1; 16]),
             identity: &NO_IDENTITY,
+            hotplug_ports: &[],
         };
         Plan::new(map, &source).unwrap().zero_page
     }
@@ -632,6 +639,7 @@ pub(crate) mod tests {
             command_line,
             generation_id: GenerationId::from_bytes([1; 16]),
             identity: &NO_IDENTITY,
+            hotplug_ports: &[],
         };
         Plan::new(&AddressMap::direct_boot(ram, 46).unwrap(), &source)
     }

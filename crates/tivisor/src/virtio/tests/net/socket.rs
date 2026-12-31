@@ -7,7 +7,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use super::*;
+pub(super) use crate::boot;
 use crate::clock::GuestTime;
+use crate::efi;
 use crate::host::Host;
 use crate::isolation::{Isolation, Uses};
 use crate::machine::{AddDevices, Machine, SavedVm};
@@ -19,10 +21,6 @@ use crate::virtio::net::HostTap;
 use crate::virtio::thread::{DeviceThread, Work};
 use crate::vmgenid::OnRestore;
 
-#[path = "../../../../tests/common/boot.rs"]
-pub(super) mod boot;
-#[path = "../../../../tests/common/efi.rs"]
-mod efi;
 #[path = "../../../../tests/common/linux_events.rs"]
 mod linux_events;
 #[path = "../../../../tests/common/net_guest.rs"]

@@ -411,10 +411,15 @@ pub fn add_hotplug_ports(contents: &mut Contents) {
     // The host bridge and the first device stay.
     let mut behind = devices.split_off(1).into_iter().zip(functions.split_off(2));
     let (nic, disk) = (behind.next().unwrap(), behind.next().unwrap());
+    // The event for hotplug.
+    let event = 1 << 1;
+    contents.power.general.status |= event;
+    contents.power.general.enable |= event;
     let contents = [None, Some(nic), Some(disk.clone()), Some(disk)];
     for (slot, content) in (5..).zip(contents) {
         let state = HotplugPortState {
-            check_pending: slot == 5,
+            // The first port is empty, so it asks for nothing.
+            check_pending: slot == 6,
             eject_pending: slot == 6,
             is_removing: slot >= 6,
             is_kept: slot == 8,

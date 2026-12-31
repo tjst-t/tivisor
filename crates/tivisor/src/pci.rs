@@ -20,6 +20,7 @@ use crate::config_space::{
 use crate::devices::Health;
 use crate::host_work::{HostWork, Wake};
 use crate::hotplug::NotChanged;
+use crate::hotplug_registers::{self, HotplugRegisters};
 use crate::pci_layout::PciLayout;
 use crate::pci_list::{Behind, ControlOfLists, Found, Function, List, OldList, Slot, Slots};
 use crate::pci_slot::FUNCTIONS;
@@ -349,6 +350,8 @@ pub struct PciRoot {
     /// the control thread changes them. Readers hold the lock only to copy the `Arc`.
     list: RwLock<Arc<List>>,
     control: ControlOfLists,
+    /// What the ports for hotplug have in common.
+    hotplug: Arc<HotplugRegisters>,
     /// The slots of the devices that belong to the type of machine, one bit for each. The others are
     /// in the configuration of the VM.
     fixed: u32,
@@ -373,6 +376,7 @@ impl PciRoot {
             host_bridge: Arc::clone(&host_bridge),
             list: RwLock::new(List::new([const { None }; SLOTS], &control)),
             control,
+            hotplug: Arc::default(),
             fixed: 0,
             stopped: AtomicBool::new(false),
             port_registers: Mutex::default(),
@@ -434,14 +438,16 @@ impl PciRoot {
     /// [`Changes`](crate::hotplug::Changes) prevents that.
     pub(crate) fn replace_behind_port(
         &self,
-        port: u8,
+        slot_of_port: u8,
         functions: Vec<Function>,
     ) -> Result<OldList, NotChanged> {
         if !self.may_replace() {
             return Err(NotChanged::Stopped);
         }
         let mut slots = self.list().slots().clone();
-        let slot = slots.get_mut(usize::from(port)).and_then(Option::as_mut);
+        let slot = slots
+            .get_mut(usize::from(slot_of_port))
+            .and_then(Option::as_mut);
         let behind = slot.and_then(|slot| slot.port.as_mut());
         // The registers of the other kind say that nothing can change.
         let behind = behind.filter(|behind| behind.port.is_for_hotplug());
@@ -460,6 +466,12 @@ impl PciRoot {
         let old = self.publish(slots);
         if has_device {
             port.change_presence(true);
+        }
+        // Not before the device is gone: a vCPU that finds nothing to give back does not wait for this
+        // thread, and could still find the device.
+        self.hotplug.change_presence(slot_of_port, has_device);
+        if has_device {
+            self.hotplug.ask_to_look(slot_of_port);
         }
         Ok(old)
     }
@@ -487,8 +499,34 @@ impl PciRoot {
         if !functions.is_empty() {
             check_one_function(&functions)?;
         }
-        let port = RootPort::for_hotplug(slot, !functions.is_empty());
-        self.add_port(slot, port, functions)
+        let has_device = !functions.is_empty();
+        let port = RootPort::for_hotplug(slot, has_device, Arc::clone(&self.hotplug));
+        self.add_port(slot, port, functions)?;
+        self.hotplug.add_port(slot, has_device);
+        Ok(())
+    }
+
+    /// The slots of the ports for hotplug, in ascending order. The ACPI tables describe them.
+    pub fn hotplug_ports(&self) -> Vec<u8> {
+        self.hotplug.ports()
+    }
+
+    /// What the ports for hotplug have in common.
+    pub(crate) fn hotplug(&self) -> &HotplugRegisters {
+        &self.hotplug
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hotplug_for_test(&self) -> Arc<HotplugRegisters> {
+        Arc::clone(&self.hotplug)
+    }
+
+    /// Lets the ports for hotplug use the power management of this bus, if there are any. This is needed
+    /// before that gets a saved state.
+    pub(crate) fn connect_events(&self, editor: &BusEditor) {
+        if !self.hotplug_ports().is_empty() {
+            self.hotplug.connect(&editor.power);
+        }
     }
 
     fn add_port(
@@ -586,6 +624,16 @@ impl PciRoot {
         let root = Arc::new(self);
         let ports = ConfigPorts(Arc::clone(&root));
         editor.add_ports(CONFIG_PORTS, CONFIG_PORTS_LEN.into(), Arc::new(ports))?;
+        // The ACPI tables describe these only for a VM that has such a port.
+        if !root.hotplug_ports().is_empty() {
+            root.connect_events(editor);
+            let registers = Arc::<HotplugRegisters>::clone(&root.hotplug);
+            editor.add_ports(
+                hotplug_registers::PORT,
+                hotplug_registers::PORTS_LEN.into(),
+                registers,
+            )?;
+        }
         Ok(root)
     }
 
@@ -952,9 +1000,16 @@ mod tests {
                 data[0] & LINK_ACTIVE == 0
             });
             assert!(is_there(&list));
+            // Another vCPU that gives the device back has to wait too, as long as it finds the device.
+            let gives_back = || {
+                let slots = (1u32 << SLOT).to_le_bytes();
+                root.hotplug.write(hotplug_registers::REMOVE, &slots)
+            };
+            assert!(gives_back().is_some());
             drop(list);
             end.join().unwrap();
             assert!(!is_there(&root.list()));
+            assert!(gives_back().is_none());
 
             // The registers of the port cannot change yet, but the device is there already.
             let registers = port.space();

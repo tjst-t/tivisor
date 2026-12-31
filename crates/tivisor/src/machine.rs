@@ -151,7 +151,7 @@ impl Start {
         id: GenerationId,
     ) -> Result<(), MachineError> {
         match self {
-            Self::Kernel(kernel) => linux::check(map, &kernel.source(identity, id))?,
+            Self::Kernel(kernel) => linux::check(map, &kernel.source(identity, id, &[]))?,
             Self::Firmware(firmware) => {
                 vm::check_firmware(map, &firmware.image)?;
                 if !Firmware::is_possible_order(&firmware.boot_order) {
@@ -221,23 +221,31 @@ impl Start {
         }
     }
 
-    /// Adds the devices that only this kind of start needs, before all other PCI devices.
+    /// Adds the PCI devices that only this kind of start needs, before all others.
+    fn add_devices(&self, root: &mut PciRoot) {
+        match self {
+            Self::Kernel(_) => {}
+            Self::Firmware(_) => AttachedFirmware::add_bridge(root),
+        }
+    }
+
+    /// Adds the other devices that only this kind of start needs. All PCI devices must be there, because
+    /// the firmware gets a description of the ports for hotplug.
     fn attach(
         &self,
         identity: &SystemIdentity,
         vm: &Vm,
         vcpus: &[Vcpu],
-        root: &mut PciRoot,
+        root: &PciRoot,
         editor: &mut BusEditor,
     ) -> Result<Option<AttachedFirmware>, MachineError> {
         match self {
             Self::Kernel(_) => Ok(None),
             Self::Firmware(firmware) => {
-                let items = AttachedFirmware::items(firmware, identity, vm, vcpus)?;
+                let ports = root.hotplug_ports();
+                let items = AttachedFirmware::items(firmware, identity, vm, vcpus, &ports)?;
                 let firmware = firmware.clone();
-                Ok(Some(AttachedFirmware::new(
-                    firmware, items, vm, root, editor,
-                )?))
+                Ok(Some(AttachedFirmware::new(firmware, items, vm, editor)?))
             }
         }
     }
@@ -285,9 +293,12 @@ impl Start {
         id: GenerationId,
         vm: &Vm,
         vcpus: &mut [Vcpu],
+        hotplug_ports: &[u8],
     ) -> Result<(), BootError> {
         match self {
-            Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source(identity, id)),
+            Self::Kernel(kernel) => {
+                linux::boot(vm, vcpus, &kernel.source(identity, id, hotplug_ports))
+            }
             // New vCPUs are at the reset vector already, and the RAM is empty, as after a reset
             // of a real machine. Only the value has a fixed place, which the firmware leaves alone.
             // Everything else is up to the firmware.
@@ -2565,10 +2576,12 @@ impl Plan {
         let com1 = Arc::new(Serial::new(output, interrupts.line(serial::COM1_IRQ)));
         editor.add_ports(serial::COM1, serial::PORTS, Arc::<SerialPort>::clone(&com1))?;
         let mut root = PciRoot::new();
+        self.boot.add_devices(&mut root);
+        (self.add_devices)(vm, &mut root, &mut editor)?;
+        let ports = root.hotplug_ports();
         let firmware = self
             .boot
-            .attach(&self.identity, vm, &vcpus, &mut root, &mut editor)?;
-        (self.add_devices)(vm, &mut root, &mut editor)?;
+            .attach(&self.identity, vm, &vcpus, &root, &mut editor)?;
         self.boot.configure(&root, &self.map).map_err(|error| {
             // A restored VM keeps its RAM.
             let is_new = self.origin.is_none();
@@ -2582,7 +2595,7 @@ impl Plan {
             }
         })?;
         root.attach(&mut editor)?;
-        self.boot.load(&self.identity, id, vm, &mut vcpus)?;
+        self.boot.load(&self.identity, id, vm, &mut vcpus, &ports)?;
         // It never changes, so nobody has to ask for it while the VM runs.
         let configuration = vcpus.iter().map(|vcpu| {
             let cpuid = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES);
@@ -3408,6 +3421,8 @@ mod tests {
     // Miri has no KVM and no shared memory files.
     #[cfg(not(miri))]
     mod device_changes;
+    #[cfg(not(miri))]
+    mod hotplug_linux;
     #[cfg(not(miri))]
     mod save;
     #[cfg(not(miri))]

@@ -1,11 +1,12 @@
 //! The root ports of PCI Express on bus 0 (S-E1, D-29). Behind one kind is one device from the start.
 //! Behind the other, a device can come and go while the VM runs (S-H1, S-H3).
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use crate::bus::ConfigChange;
 use crate::config_space::{BridgeWindows, ConfigSpace, Decoding, ExpressKind, Identity};
+use crate::hotplug_registers::HotplugRegisters;
 use crate::pci::{
     DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, PciFunction, Saveable,
     SlowOperations, StopCompletion,
@@ -20,17 +21,22 @@ use crate::saved::format::record;
 pub(crate) struct RootPort {
     space: Mutex<ConfigSpace>,
     /// Only a port for hotplug has this.
-    hotplug: Option<Mutex<HotplugPortState>>,
+    hotplug: Option<Hotplug>,
+}
+
+struct Hotplug {
+    slot: u8,
+    /// All ports for hotplug of a VM share this. It has everything that this one remembers.
+    registers: Arc<HotplugRegisters>,
 }
 
 /// What a port for hotplug remembers besides its registers (7.1 in `07-hotplug.md`).
 ///
-/// **Nothing uses these values yet**, so a new VM has only `false`. They are in the format already
-/// because a release must not change it later. Which values can be together is in 7.1, too. A restore does
-/// not check that yet.
+/// A new VM has only `false`, and so has the next one after each reset. `Self::check` knows which values
+/// can be together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HotplugPortState {
-    /// The guest has not handled yet that a device came, or was taken away without asking.
+    /// The guest has not handled yet that a device came. Only while it is there.
     pub check_pending: bool,
     /// The guest has not handled yet that it shall give the device back. Only while `is_removing`.
     pub eject_pending: bool,
@@ -57,6 +63,30 @@ record!(HotplugPortState {
     guest_was_ready: bool,
 });
 
+impl HotplugPortState {
+    /// Finds values that cannot be together. `has_device` tells whether a device is behind the port.
+    pub(crate) fn check(&self, has_device: bool) -> Result<(), &'static str> {
+        // Names all fields, so that none can be forgotten.
+        let &Self {
+            check_pending,
+            eject_pending,
+            is_removing,
+            is_kept,
+            // This is about a disk that is gone, and another device can be there.
+            leaves_boot_order: _,
+            // Only all ports together can be wrong.
+            guest_was_ready: _,
+        } = self;
+        if !has_device && (check_pending || eject_pending || is_removing || is_kept) {
+            return Err("a request to the guest about a device that is not there");
+        }
+        if !is_removing && (eject_pending || is_kept) {
+            return Err("a part of a request to give a device back, without the request");
+        }
+        Ok(())
+    }
+}
+
 impl RootPort {
     /// `slot` is its device number, and also the number of the port.
     pub(crate) fn new(slot: u8) -> Self {
@@ -68,12 +98,16 @@ impl RootPort {
 
     /// As [`Self::new`], but devices can come and go behind it. `has_device` tells whether one is there
     /// from the start.
-    pub(crate) fn for_hotplug(slot: u8, has_device: bool) -> Self {
+    pub(crate) fn for_hotplug(
+        slot: u8,
+        has_device: bool,
+        registers: Arc<HotplugRegisters>,
+    ) -> Self {
         let mut space = Self::registers(ExpressKind::HotplugPort { number: slot });
         space.set_present(has_device);
         Self {
             space: Mutex::new(space),
-            hotplug: Some(Mutex::default()),
+            hotplug: Some(Hotplug { slot, registers }),
         }
     }
 
@@ -94,7 +128,8 @@ impl RootPort {
         self.hotplug.is_some()
     }
 
-    /// Shows the guest that a device has come, or has gone. Only for a port for hotplug.
+    /// Shows the guest in the registers of this port that a device has come, or has gone. Only for a port
+    /// for hotplug.
     pub(crate) fn change_presence(&self, has_device: bool) {
         let mut space = self.space();
         space.set_present(has_device);
@@ -163,14 +198,18 @@ impl Saveable for RootPort {
     fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
         Ok(match &self.hotplug {
             None => DeviceState::Empty,
-            Some(state) => DeviceState::HotplugPort(*lock(state)),
+            Some(Hotplug { slot, registers }) => {
+                DeviceState::HotplugPort(registers.port_state(*slot))
+            }
         })
     }
 
     fn set_state(&self, state: &DeviceState) -> Result<(), DeviceNotRestored> {
         match (&self.hotplug, state) {
             (None, DeviceState::Empty) => {}
-            (Some(own), DeviceState::HotplugPort(state)) => *lock(own) = *state,
+            (Some(Hotplug { slot, registers }), DeviceState::HotplugPort(state)) => {
+                registers.set_port_state(*slot, state)?;
+            }
             _ => return Err(DeviceNotRestored::OtherKind),
         }
         Ok(())

@@ -312,7 +312,8 @@ fn a_restore_keeps_what_a_port_for_hotplug_remembers() {
         DeviceState::HotplugPort(HotplugPortState {
             check_pending: is(0),
             eject_pending: is(1),
-            is_removing: is(2),
+            // Without this, the restore refuses the two others about a removal.
+            is_removing: is(1) || is(2) || is(3),
             is_kept: is(3),
             leaves_boot_order: is(4),
             guest_was_ready: is(5),
@@ -320,8 +321,25 @@ fn a_restore_keeps_what_a_port_for_hotplug_remembers() {
     };
     for port in [FULL, EMPTY] {
         for number in 0..6 {
-            let state = with(port, one(number));
-            let new = Machine::restored_to(parts_with(&PORTS), &state).unwrap();
+            let mut state = with(port, one(number));
+            // The same for the whole VM.
+            for function in &mut state.functions {
+                if let DeviceState::HotplugPort(port) = &mut function.device {
+                    port.guest_was_ready = number == 5;
+                }
+            }
+            let new = Machine::restored_to(parts_with(&PORTS), &state);
+            if port == EMPTY && number < 4 {
+                // There is no device that a request could be about.
+                let error = new.map(|_| ()).unwrap_err();
+                assert!(matches!(
+                    error,
+                    PciNotRestored::Device { slot, error: DeviceNotRestored::Invalid(_) }
+                        if slot == port.into()
+                ));
+                continue;
+            }
+            let new = new.unwrap();
             assert_eq!(new.handle().pci_state().as_ref(), Ok(&state));
         }
     }

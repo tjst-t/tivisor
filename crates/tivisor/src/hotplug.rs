@@ -1,6 +1,7 @@
 //! Changes of the devices behind root ports while the VM runs (6.1 in `07-hotplug.md`).
 //!
-//! Nothing in the product asks for such a change yet. The parts that use this come later.
+//! A guest can give a device back at any time ([`Changes::begin_removal_by_guest`]). Nothing in the product
+//! asks for a change from the side of the host yet. The parts that do so come later.
 //!
 //! The devices are stopped and continue on the thread of an operation, and the control thread changes
 //! the list of the devices. [`Changes`] keeps the two apart. It belongs to the state of the machine, so
@@ -84,6 +85,20 @@ impl<W> Changes<W> {
         begun
     }
 
+    /// The guest gives its device back. This begins at once, also while changes are held: the vCPU that
+    /// does it waits, and only when it continues can it stop. Whoever holds the changes waits for the end
+    /// of this one as for the others.
+    ///
+    /// Returns the change of this port that waited, which must get an answer. Returns an error if one has
+    /// begun already.
+    pub(crate) fn begin_removal_by_guest(&mut self, port: u8) -> Result<Option<W>, HasBegun> {
+        if self.running.contains_key(&port) {
+            return Err(HasBegun);
+        }
+        self.running.insert(port, Instant::now());
+        Ok(self.cancel(port))
+    }
+
     /// The change of this port is complete.
     pub(crate) fn end(&mut self, port: u8) {
         self.running.remove(&port);
@@ -111,10 +126,21 @@ impl<W> Changes<W> {
     }
 }
 
+/// Another change of the same port has begun.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HasBegun;
+
 /// Learns when a change is complete.
 pub(crate) trait Ports: Send + Sync {
     /// This can lock the state of the machine.
     fn change_ended(&self, port: u8);
+}
+
+/// Nobody waits for the end of a change.
+struct Nobody;
+
+impl Ports for Nobody {
+    fn change_ended(&self, _: u8) {}
 }
 
 /// The change of a port lasts until this is dropped. **Never drop it with the lock of the machine.**
@@ -145,6 +171,20 @@ pub(crate) struct Change {
     pub(crate) reply: mpsc::Sender<End>,
     /// The last field, so that everything else is gone first.
     pub(crate) in_use: PortInUse,
+}
+
+impl Change {
+    /// The removal of a device that the guest gives back. Nobody else changes the devices of this VM.
+    ///
+    /// Without a receiver, the control thread drops the device when nobody uses it any more.
+    pub(crate) fn removal_by_guest(port: u8) -> Self {
+        Self {
+            port,
+            wanted: Wanted::Remove,
+            reply: mpsc::channel().0,
+            in_use: PortInUse::new(port, Weak::<Nobody>::new()),
+        }
+    }
 }
 
 /// How a change has ended.
@@ -306,17 +346,20 @@ mod tests {
     enum Step {
         Request(u8),
         End(u8),
+        /// The guest gives the device back.
+        GiveBack(u8),
         Cancel(u8),
         CancelAll,
         Hold,
         Release,
     }
 
-    const STEPS: [Step; 9] = [
+    const STEPS: [Step; 10] = [
         Step::Request(6),
         Step::Request(7),
         Step::End(6),
         Step::End(7),
+        Step::GiveBack(6),
         Step::Cancel(6),
         Step::Cancel(7),
         Step::CancelAll,
@@ -359,6 +402,18 @@ mod tests {
                 Step::End(port) => {
                     changes.end(port);
                     running.retain(|(p, _)| *p != port);
+                }
+                // The guest does not wait, and it is not held: it cannot do that while it stands still.
+                Step::GiveBack(port) => {
+                    let result = changes.begin_removal_by_guest(port);
+                    if running.iter().any(|(p, _)| *p == port) {
+                        assert_eq!(result, Err(HasBegun));
+                    } else {
+                        let index = waiting.iter().position(|(p, _)| *p == port);
+                        let expected = index.map(|index| waiting.remove(index).1);
+                        assert_eq!(result, Ok(expected));
+                        running.push((port, number));
+                    }
                 }
                 Step::Cancel(port) => {
                     let index = waiting.iter().position(|(p, _)| *p == port);

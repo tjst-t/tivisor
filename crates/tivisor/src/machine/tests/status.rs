@@ -222,6 +222,34 @@ fn nothing_can_let_a_vm_run_before_its_start_was_announced() {
     }
 }
 
+/// As soon as a reset or the end is decided, no device goes any more, also when the vCPUs do not know the
+/// decision. That is only so before the start is announced, when no guest can give anything back yet.
+#[test]
+fn a_decision_about_the_vm_keeps_its_devices() {
+    let reset = |handle: &MachineHandle| assert_eq!(handle.reset(), Ok(0));
+    let end = |handle: &MachineHandle| assert!(handle.end());
+    for decide in [reset as fn(&_), end] {
+        let (mut machine, events) = resetting_machine(|_| {});
+        let handle = machine.handle();
+        let (sender, seen) = channel();
+        let (sender_of_result, result) = channel();
+        let for_thread = handle.clone();
+        thread::spawn(move || {
+            hook::set(Point::Starting, move || {
+                let goes = || for_thread.0.begin_removal_by_guest(6).is_some();
+                let before = goes();
+                decide(&for_thread);
+                let _ = sender.send([before, goes()]);
+            });
+            sender_of_result.send(machine.run())
+        });
+        assert_eq!(seen.recv_timeout(TIMEOUT), Ok([true, false]));
+        handle.end();
+        assert_requested(&result);
+        drop(events);
+    }
+}
+
 /// The end is not lost either.
 #[test]
 fn a_vm_can_be_ended_before_its_start_was_announced() {

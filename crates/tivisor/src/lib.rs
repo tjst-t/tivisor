@@ -16,8 +16,14 @@ compile_error!("TiVisor supports only x86-64 Linux hosts");
 #[path = "../tests/common/mod.rs"]
 mod machine_code;
 #[cfg(test)]
+#[path = "../tests/common/boot.rs"]
+mod boot;
+#[cfg(test)]
 #[path = "../tests/common/directory.rs"]
 mod directory;
+#[cfg(test)]
+#[path = "../tests/common/efi.rs"]
+mod efi;
 #[cfg(test)]
 #[path = "../../tivisor-common/tests/common/filter.rs"]
 mod filter;
@@ -63,6 +69,7 @@ pub mod host;
 mod host_files;
 mod host_work;
 mod hotplug;
+mod hotplug_registers;
 pub mod interrupts;
 mod ioapic;
 // Public only for the command `tivisor`.

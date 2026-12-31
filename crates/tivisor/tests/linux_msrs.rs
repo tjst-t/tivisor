@@ -145,6 +145,7 @@ fn every_msr_that_linux_writes_is_saved() {
         command_line: b"console=ttyS0 panic=-1 reboot=t",
         generation_id: GenerationId::from_bytes([1; 16]),
         identity: &SystemIdentity::default(),
+        hotplug_ports: &[],
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();
     let (sender, output) = mpsc::channel();
