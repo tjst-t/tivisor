@@ -23,10 +23,10 @@
       <div class="dayhead-date">12/30<small>2026 年・水曜日</small></div>
       <div>
         <h1>最初のバージョン v0.1.0 を公開した</h1>
-        <div class="counts">main へのコミット 41、追加された機能 4、修正されたバグ 7、設計の決定 2</div>
+        <div class="counts">main へのコミット 52、追加された機能 7、修正されたバグ 8、設計の決定 2</div>
       </div>
     </div>
-    <p class="lede">最初のバージョン v0.1.0 を公開した。その前に、保存した VM を次の系列のバージョンでも復元できるという約束を決め、約束を破る変更に気付くテストを作った。実行権の記録が見つからないときや、プロセスが残ったときの誤った案内も直した。公開の後の main には、UEFI 変数を保存する VM の保存と復元、ゲストの停止を待つ時間の引数が入った。</p>
+    <p class="lede">最初のバージョン v0.1.0 を公開した。その前に、保存した VM を次の系列のバージョンでも復元できるという約束を決め、約束を破る変更に気付くテストを作った。実行権の記録が見つからないときや、プロセスが残ったときの誤った案内も直した。公開の後の main には、UEFI 変数を保存する VM の保存と復元、ゲストの停止を待つ時間の引数、コマンドごとのヘルプ、VMM を別のユーザーで起動するプログラムが入った。</p>
     <div class="strata" aria-hidden="true"></div>
     <nav class="toc" aria-label="この日の内容">
       <div><h4>追加された機能</h4><ul>
@@ -34,6 +34,9 @@
         <li><a href="#f-restore">UEFI 変数のある VM の復元</a></li>
         <li><a href="#f-compat">保存データの互換の約束</a></li>
         <li><a href="#f-shutdown">停止を待つ時間の指定</a></li>
+        <li><a href="#f-help">コマンドごとのヘルプ</a></li>
+        <li><a href="#f-launch">別のユーザーでの起動</a></li>
+        <li><a href="#f-list">装置の一覧の差し替え</a></li>
       </ul></div>
       <div><h4>修正されたバグ</h4><ul>
         <li><a href="#b-notfound">古い記録と、見つからない記録の案内</a></li>
@@ -41,6 +44,7 @@
         <li><a href="#b-rules">変数の検査の抜け</a></li>
         <li><a href="#b-first">終わる理由の順番</a></li>
         <li><a href="#b-apt">復元後の apt の失敗</a></li>
+        <li><a href="#b-ssh">起動の途中の ssh</a></li>
         <li><a href="#b-minor">そのほかの修正</a></li>
         <li><a href="#b-tests">テストの見逃しと誤った失敗</a></li>
       </ul></div>
@@ -61,7 +65,7 @@
       <dt>配るもの</dt><dd><code>tivisor</code> と文書のアーカイブと、SHA-256 の一覧（<code>SHA256SUMS</code>）。ファームウェアのイメージは入れず、<code>scripts/build-firmware.sh</code> でビルドしてもらう。試験段階の <code>tivisor-variables</code> も入れず、ソースからのビルドが必要である。</dd>
       <dt>公開前の確認</dt><dd>新しい Debian 13 で、書いてあるとおりに操作し、迷う所を直した。最初の <code>apt-get update</code>、cloud-init 用のディスクを置く場所、<code>--help</code> の件数の誤りなどである。Linux 6.18 では、全テスト 2,711 件が成功した。そのうち 3 件は一般ユーザーでは確かめられず、2 件を 6.12 の VM で root として実行した。残る停電を模擬するテストは、この確認では実行していない。</dd>
       <dt>脆弱性の報告</dt><dd><code>SECURITY.md</code> に、GitHub の非公開のフォームで報告する方法と、守る対象の範囲を書いた。修正するのは最新のバージョンだけである。</dd>
-      <dt>公開の後</dt><dd>main を 0.2.0 の開発に切り替えた。この日のページのうち、UEFI 変数を保存する VM の保存と復元と、停止を待つ時間の引数は、v0.1.0 に入っていない。</dd>
+      <dt>公開の後</dt><dd>main を 0.2.0 の開発に切り替えた。この日のページのうち、UEFI 変数を保存する VM の保存と復元、停止を待つ時間の引数、コマンドごとのヘルプ、別のユーザーでの起動、装置の一覧の差し替え、起動の途中の <code>ssh</code> の修正は、v0.1.0 に入っていない。</dd>
       <dt>確かめていないこと</dt><dd>AMD の CPU では試していない。</dd>
     </dl>
     <figure>
@@ -161,6 +165,82 @@
         <text x="700" y="130" text-anchor="middle" class="t-s">強制終了</text>
       </svg>
       <figcaption>ホストのストレージが応答する場合。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-help">
+    <h3>コマンドごとのヘルプを出す</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">61e659f</span>、<span class="hash">4b53ed7</span>、<span class="hash">3d823c4</span></span><span>Backlog #402</span><span><code>crates/tivisor/src/help.rs</code></span><span>VMM のソケット 10.2</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd><code>tivisor run --help</code> は「そのような引数はない」と断っていた。全体のヘルプは 400 行を超え、知りたい引数を見つけにくかった。</dd>
+      <dt>仕組み</dt><dd><code>tivisor COMMAND --help</code> と <code>tivisor help COMMAND</code> が、そのコマンドの引数、注意、終了コードを出す。<code>tivisor help</code> はコマンドの一覧だけにした。どちらも 1 つの表 <code>COMMANDS</code> から作る。</dd>
+      <dt>受け付ける位置</dt><dd><code>--help</code> は、コマンドのすぐ後だけで受け付ける。後の位置では、別の引数の値かもしれない。ヘルプとみなすと、VM を動かさないまま、成功の終了コードで終わり得る。</dd>
+      <dt>誤りの検出</dt><dd>コマンドが受け付ける引数がヘルプにないと、テストが失敗する。全文も <code>help.txt</code> と比べ、警告が消えたことに気付けるようにした。</dd>
+      <dt>エラーの案内</dt><dd><code>/dev/kvm</code> を開けないとき、グループの不足か、サービスやコンテナが装置を許可していないかを分けて示す。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 150" role="img" aria-label="help.rs の 1 つの表から、一覧とコマンドごとのヘルプを作り、テストが固定の全文と比べる">
+        <g class="vm"><rect class="tint" x="20" y="48" width="170" height="52" rx="4"/><text x="105.0" y="71.0" text-anchor="middle" class="t-b">COMMANDS</text><text x="105.0" y="88.0" text-anchor="middle" class="t-s">1 つの表</text></g>
+        <path class="ln" d="M190,74 H230 V40 H266" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="270" y="14" width="220" height="52" rx="4"/><text x="380.0" y="37.0" text-anchor="middle" class="t-b">tivisor help</text><text x="380.0" y="54.0" text-anchor="middle" class="t-s">コマンドの一覧</text></g>
+        <path class="ln" d="M190,74 H230 V110 H266" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="270" y="84" width="220" height="52" rx="4"/><text x="380.0" y="107.0" text-anchor="middle" class="t-b">run --help など</text><text x="380.0" y="124.0" text-anchor="middle" class="t-s">引数、注意、終了コード</text></g>
+        <path class="ln" d="M490,110 H566" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="570" y="84" width="170" height="52" rx="4"/><text x="655.0" y="107.0" text-anchor="middle" class="t-b">help.txt と比較</text><text x="655.0" y="124.0" text-anchor="middle" class="t-s">全文のテスト</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-launch">
+    <h3>VMM を別のユーザーで起動する <code>tivisor-launch</code>（試験段階）</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">3fdeef3</span>、<span class="hash">c5939d2</span>、<span class="hash">a2343e1</span></span><span>Backlog #390</span><span><code>crates/tivisor-launch</code></span><span><code>docs/launcher.md</code></span><span>起動用の部品の設計 2〜4 章</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>VMM と変数の処理を別のユーザーで動かすには、どちらのユーザーも開けないものを、先に開いて渡すプログラムが要る。</dd>
+      <dt>仕組み</dt><dd>root で始まり、cgroup の上限を確かめ、API のソケット、tap、ブロックデバイスを開く。ネットワーク名前空間とユーザーを替え、<code>execve</code> で <code>tivisor</code> に置き換わる。VM が動いている間、root のプロセスは残らない。</dd>
+      <dt>権限の確認</dt><dd>捨てた権限を読み直し、1 つでも違えば起動しない。起動した人の鍵束（session keyring）も VMM に渡さない。</dd>
+      <dt>断る場合</dt><dd>メモリ、プロセス数、CPU 時間のどれかに上限がないとき、VMM のユーザーのプロセスが残っているとき、root 以外が途中のディレクトリを変えられるときは断る。</dd>
+      <dt>残るソケット</dt><dd>VM が終わっても、API のソケットのファイルは残り、次の起動は断られる。接続できないことは、VM が終わった証拠にならないため、自動では消さない。消してよい条件を表示する。</dd>
+      <dt>確認</dt><dd>作る前に、<code>tivisor</code> と <code>tivisor-variables</code> を別々のユーザーで動かし、起動、リセット、保存、復元が成り立つことを Linux 6.12 で確かめた。</dd>
+      <dt>この時点で未対応</dt><dd>保存データの受け渡しと、変数の処理の起動は、翌日に入った。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 136" role="img" aria-label="root で上限を確かめ、ソケットと装置を開き、名前空間とユーザーを替えて tivisor に置き換わる">
+        <g class="vm"><rect class="tint" x="10" y="40" width="150" height="52" rx="4"/><text x="85.0" y="63.0" text-anchor="middle" class="t-b">上限を確かめる</text><text x="85.0" y="80.0" text-anchor="middle" class="t-s">root</text></g>
+        <path class="ln" d="M160,66 H186" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="190" y="40" width="180" height="52" rx="4"/><text x="280.0" y="63.0" text-anchor="middle" class="t-b">ソケット、tap、ディスク</text><text x="280.0" y="80.0" text-anchor="middle" class="t-s">root で開く</text></g>
+        <path class="ln" d="M370,66 H396" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="400" y="40" width="160" height="52" rx="4"/><text x="480.0" y="63.0" text-anchor="middle" class="t-b">ユーザーを替える</text><text x="480.0" y="80.0" text-anchor="middle" class="t-s">権限を捨てて確認</text></g>
+        <path class="ln" d="M560,66 H586" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="590" y="40" width="160" height="52" rx="4"/><text x="670.0" y="63.0" text-anchor="middle" class="t-b">tivisor</text><text x="670.0" y="80.0" text-anchor="middle" class="t-s">execve で置き換わる</text></g>
+        <path class="ln-soft" d="M575,18 V112"/>
+        <text x="567" y="126" text-anchor="end" class="t-s">ここまで tivisor-launch</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-pci" id="f-list">
+    <h3>動作中に装置の一覧を差し替える土台</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">d5d41e8</span>、<span class="hash">e1d8527</span></span><span>Backlog #378</span><span><code>crates/tivisor/src/pci_list.rs</code>、<code>machine/device_changes.rs</code></span><span>ホットプラグの設計 6.1</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>内部の部品だけである。使う引数も管理 API もまだなく、保存データと利用者に見える動作は変わらない。</dd>
+      <dt>課題</dt><dd>起動した後の PCI の装置の一覧は、変わらないことを前提にしていた。装置を足して外すには、vCPU などが読んでいる間に変える必要がある。</dd>
+      <dt>仕組み</dt><dd>一覧（<code>List</code>）は、作った後は変えない。制御スレッドが新しい一覧を作り、差し替える。使う側は、1 回の処理で 1 つの一覧だけを見る。差し替えられるのは、ルートポートの下だけである。</dd>
+      <dt>待たない</dt><dd>古い一覧を使う人がいなくなったことは、後から制御スレッドに知らせる。待つと、調べる処理が長いときに、ほかの仕事が止まる。</dd>
+      <dt>停止との重なり</dt><dd>一時停止と保存の間に頼まれた変更は、再開の後に行う。保存は、始まっている変更が終わるのを期限まで待つ。リセットと終了では、始まっていない変更を、理由をつけて返す。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 190" role="img" aria-label="制御スレッドが新しい一覧に差し替え、読んでいる vCPU は古い一覧を使い終える">
+        <g class="vcpu"><rect class="tint" x="20" y="20" width="160" height="52" rx="4"/><text x="100.0" y="43.0" text-anchor="middle" class="t-b">vCPU A</text><text x="100.0" y="60.0" text-anchor="middle" class="t-s">読んでいる途中</text></g>
+        <g class="vcpu"><rect class="tint" x="20" y="114" width="160" height="52" rx="4"/><text x="100.0" y="137.0" text-anchor="middle" class="t-b">vCPU B</text><text x="100.0" y="154.0" text-anchor="middle" class="t-s">次に読む</text></g>
+        <g class="pci"><rect class="tint" x="290" y="20" width="180" height="52" rx="4"/><text x="380.0" y="43.0" text-anchor="middle" class="t-b">一覧 1</text><text x="380.0" y="60.0" text-anchor="middle" class="t-s">装置なし</text></g>
+        <g class="pci"><rect class="tint" x="290" y="114" width="180" height="52" rx="4"/><text x="380.0" y="137.0" text-anchor="middle" class="t-b">一覧 2</text><text x="380.0" y="154.0" text-anchor="middle" class="t-s">装置あり</text></g>
+        <g class="io"><rect class="tint" x="570" y="66" width="170" height="52" rx="4"/><text x="655.0" y="89.0" text-anchor="middle" class="t-b">制御スレッド</text><text x="655.0" y="106.0" text-anchor="middle" class="t-s">差し替える</text></g>
+        <path class="ln" d="M180,46 H286" marker-end="url(#ah)"/>
+        <path class="ln" d="M180,140 H286" marker-end="url(#ah)"/>
+        <path class="ln" d="M570,92 H520 V140 H474" marker-end="url(#ah)"/>
+        <path class="ln-soft" d="M470,46 H655 V62" marker-end="url(#ah-soft)"/>
+        <text x="560" y="38" text-anchor="middle" class="t-s">使い終わった知らせ</text>
+      </svg>
     </figure>
   </article>
 
@@ -333,6 +413,42 @@
     </div>
   </article>
 
+  <article class="entry bug c-base" id="b-ssh">
+    <h3><code>start</code> と同時に <code>ssh</code> を実行すると、VM の起動が断られる</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">23e0895</span>、<span class="hash">e47fb9c</span>、<span class="hash">4b53ed7</span></span><span>Backlog #398、#403、#400</span><span><code>scripts/try-ubuntu.sh</code>、<code>examples/systemd/tivisor-vm</code></span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>Ubuntu で試すスクリプトで <code>start</code> と <code>ssh</code> を同時に実行すると、まだ動いていないのに「VM は動いている」と <code>start</code> が断られることがあった。</dd>
+      <dt>原因</dt><dd><code>ssh</code> は、VM が動いているかを、排他ロックを一瞬取って調べていた。その瞬間に <code>start</code> がロックを取ろうとすると、失敗した。</dd>
+      <dt>修正</dt><dd>調べる側は共有ロックを使う。<code>start</code> は最大 2 秒待つ。<code>ssh</code> と <code>console</code> は、起動の準備が終わるまで待つようにした。</dd>
+      <dt>起動前の確認</dt><dd><code>/dev/net/tun</code> を開けなければ、ダウンロードの前に断り、直し方を示す。以前は、起動の最後に失敗していた。</dd>
+      <dt>systemd の設定例</dt><dd><code>tivisor-vm continue</code> は、VM が終わる途中でも「まだ始まっていない」と表示していた。終わりを待っていると表示する。VM の名前が違うときは、VM がないと伝える。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="修正前。ssh の排他ロックと重なり、start が失敗する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="base"><rect class="tint" x="10" y="34" width="130" height="52" rx="4"/><text x="75.0" y="57.0" text-anchor="middle" class="t-b">ssh</text><text x="75.0" y="74.0" text-anchor="middle" class="t-s">状態を調べる</text></g>
+        <g class="bugc"><rect class="tint" x="220" y="34" width="130" height="52" rx="4"/><text x="285.0" y="57.0" text-anchor="middle" class="t-b">排他ロック</text><text x="285.0" y="74.0" text-anchor="middle" class="t-s">一瞬だけ取る</text></g>
+        <path class="ln-bug" d="M140,60 H216" marker-end="url(#ah-bug)"/>
+        <g class="base"><rect class="tint" x="10" y="106" width="130" height="52" rx="4"/><text x="75.0" y="129.0" text-anchor="middle" class="t-b">start</text><text x="75.0" y="146.0" text-anchor="middle" class="t-s">1 回だけ試す</text></g>
+        <g class="bugc"><rect class="tint" x="220" y="106" width="130" height="34" rx="4"/><text x="285.0" y="128.0" text-anchor="middle" class="t-b">断られる</text></g>
+        <path class="ln-bug" d="M140,123 H216" marker-end="url(#ah-bug)"/>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 170" role="img" aria-label="修正後。ssh は共有ロックで調べ、start は 2 秒まで待つ">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="base"><rect class="tint" x="10" y="34" width="130" height="52" rx="4"/><text x="75.0" y="57.0" text-anchor="middle" class="t-b">ssh</text><text x="75.0" y="74.0" text-anchor="middle" class="t-s">状態を調べる</text></g>
+        <g class="base"><rect class="tint" x="220" y="34" width="130" height="52" rx="4"/><text x="285.0" y="57.0" text-anchor="middle" class="t-b">共有ロック</text><text x="285.0" y="74.0" text-anchor="middle" class="t-s">一瞬だけ取る</text></g>
+        <path class="ln" d="M140,60 H216" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="10" y="106" width="130" height="52" rx="4"/><text x="75.0" y="129.0" text-anchor="middle" class="t-b">start</text><text x="75.0" y="146.0" text-anchor="middle" class="t-s">2 秒まで待つ</text></g>
+        <g class="base"><rect class="tint" x="220" y="106" width="130" height="34" rx="4"/><text x="285.0" y="128.0" text-anchor="middle" class="t-b">起動する</text></g>
+        <path class="ln" d="M140,123 H216" marker-end="url(#ah)"/>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
   <article class="entry bug c-base" id="b-minor">
     <h3>そのほかの修正</h3>
     <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">faa370c</span>、<span class="hash">5a2d5f8</span>、<span class="hash">a1929c5</span>、<span class="hash">0ad87fe</span></span><span>Backlog #376、#365、#397、#372</span></p>
@@ -347,10 +463,11 @@
 
   <article class="entry bug c-base" id="b-tests">
     <h3>テストの見逃しと、製品が正しくても失敗するテスト</h3>
-    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">0ad87fe</span>、<span class="hash">5a2d5f8</span>、<span class="hash">c0112d7</span>、<span class="hash">71b40b6</span>、<span class="hash">d337ab3</span>、<span class="hash">db48af1</span></span><span>Backlog #372、#365、#376、#389</span></p>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">0ad87fe</span>、<span class="hash">5a2d5f8</span>、<span class="hash">c0112d7</span>、<span class="hash">71b40b6</span>、<span class="hash">d337ab3</span>、<span class="hash">db48af1</span>、<span class="hash">ad4a7c7</span></span><span>Backlog #372、#365、#376、#389</span></p>
     <dl class="why">
       <dt>偶然に頼る検査</dt><dd>Linux の保存と復元の試験は、電源ボタンの割り込みの処理中を一度も捉えないと失敗した。捉えるまで、上限つきで回数を増やす。上限でも 0 回なら失敗にする。</dd>
       <dt>早すぎる一時停止</dt><dd>変数のテストは、ゲストが要求を送る直前に止めることがあり、約 2% の割合で失敗していた。要求が届くのを待ってから止める。</dd>
+      <dt>始め直したタイマー</dt><dd>復元後の時計のテストは、180 回中 7 回失敗した。タイマーを設定する直前に保存すると、復元したゲストがタイマーを始め直していた。ゲストが指示を読んだと確かめてから保存する。</dd>
       <dt>見逃しを補うテスト</dt><dd>わざと壊したコードを見逃していた所に、テストを足した。検査した後に書き換えられた要求の内容を使わないこと、ファイルを読む前に制限をかけることなどである。</dd>
       <dt>実行の環境</dt><dd>Linux 6.12 の試験で足りなかったファイルを加えた。端末のない場所では必ず失敗する項目を、長い試験の一覧から外した。</dd>
       <dt>Miri</dt><dd>メモリの扱いの誤りを探す Miri 用のコードが、コンパイルできなくなっていた。直して、短時間で確かめる <code>scripts/miri.sh</code> を加えた。</dd>
@@ -364,7 +481,7 @@
     <h3>動いている VM に、ディスクと NIC を足して外す設計案</h3>
     <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">9a14321</span></span><span>Backlog #34</span><span><code>docs/spec/04-devices/07-hotplug.md</code>、D-29</span></p>
     <dl class="why">
-      <dt>状態</dt><dd>提案で、実装はまだない。OS の動作は確かめておらず、ポートのレジスターの値も資料と照合していない。</dd>
+      <dt>状態</dt><dd>提案である。書いた時点では実装がなく、OS の動作も確かめていなかった。この日のうちに、<a href="#f-list">装置の一覧の差し替え</a>が入った。</dd>
       <dt>範囲</dt><dd>対象は virtio のディスクと NIC で、ゲストは Linux だけとする。<code>--hotplug</code> を付けた VM だけが、専用のポートを持つ。付けない VM の形、保存データ、許可するシステムコールは変わらない。</dd>
       <dt>追加</dt><dd>検査とロックを終えた装置だけを、VM に付ける。リセットで付けるときも同じである。別の VM が使っているディスクを付けないためである。</dd>
       <dt>取り外し</dt><dd>ゲストに頼む方法と、待たない方法（強制）がある。強制でも、処理中の I/O が終わるまでは装置を見えなくしない。古い読み込みが、使い直されたゲストのメモリに書くことを防ぐためである。終わらなければ、元に戻す。</dd>
@@ -391,7 +508,7 @@
     <h3>VMM と変数の処理を、別々のユーザーで起動する設計案</h3>
     <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">9dbeb74</span>、<span class="hash">e192433</span>、<span class="hash">97e8f1e</span>、<span class="hash">cfbf4ea</span>、<span class="hash">36f5cda</span></span><span>Backlog #174</span><span><code>docs/spec/05-isolation/03-launcher.md</code>、D-69〜D-77</span></p>
     <dl class="why">
-      <dt>状態</dt><dd>提案で、実装はまだない。小さい試作で、順序や権限の一部を確かめた。確かめた点と未確認の点は、設計に分けて書いた。</dd>
+      <dt>状態</dt><dd>提案である。書いた時点では実装がなかった。この日のうちに、<a href="#f-launch">土台のプログラム</a>が入った。小さい試作で、順序や権限の一部を確かめた。確かめた点と未確認の点は、設計に分けて書いた。</dd>
       <dt>論点</dt><dd>VMM が乗っ取られても変数を守るには、VMM と変数の処理を別のユーザーにする必要がある。ユーザーを替えるには、起動のときに root が要る。</dd>
       <dt>案</dt><dd>小さいプログラム <code>tivisor-launch</code> を root で起動する。変数の処理を起動し、tap などを開き、ユーザーを替えて、最後に <code>execve</code> で自分を <code>tivisor</code> に置き換える。VM が動いている間、root で動く TiVisor のプロセスはない。</dd>
       <dt>採らない案</dt><dd>root のプロセスを残して監視させると、乗っ取られた VMM の要求が root に届く。systemd の 2 つのサービスに分けると、終わりがずれ、次の起動と重なる。</dd>
@@ -418,7 +535,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>41 件の一覧（時刻は日本時間）</summary>
+    <summary>52 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">b631af9</span><span class="time">00:01</span><span>開発の履歴を 12/29 の変更に合わせて更新（#20）</span></li>
       <li><span class="hash">ab68cb0</span><span class="time">00:35</span><span>記録が古いコピーのときも誤らない案内にする（#371）</span></li>
@@ -450,8 +567,8 @@
       <li><span class="hash">78d6cba</span><span class="time">11:01</span><span>残ったプロセスの確認で、名前の誤りに気付けるようにする（#389）</span></li>
       <li><span class="hash">178e394</span><span class="time">11:40</span><span>Ubuntu で試すスクリプトで、復元の後も <code>apt</code> を使えるようにする（#397）</span></li>
       <li><span class="hash">c971c6a</span><span class="time">11:40</span><span>公開前の確認で見つけた点を文書に反映（#397）</span></li>
-      <li><span class="hash">9f5b14a</span><span class="time">11:45</span><span>cloud-init 用のディスクを足す時点を systemd の説明に書く（#397）</span></li>
       <li><span class="hash">a1929c5</span><span class="time">11:45</span><span><code>--help</code> の件数と <code>tivisor check</code> の表示を直す（#397）</span></li>
+      <li><span class="hash">9f5b14a</span><span class="time">11:45</span><span>cloud-init 用のディスクを足す時点を systemd の説明に書く（#397）</span></li>
       <li><span class="hash">bd3f505</span><span class="time">12:02</span><span>ゲストの停止を待つ時間の引数（#177）</span></li>
       <li><span class="hash">db48af1</span><span class="time">12:21</span><span>残ったプロセスの試験を直し、試験用の VM の容量を空ける（#389）</span></li>
       <li><span class="hash">9d20333</span><span class="time">13:07</span><span>systemd の停止の期限を 240 秒にする（#177）</span></li>
@@ -459,8 +576,19 @@
       <li><span class="hash">02553de</span><span class="time">15:04</span><span>停止を待つ時間のテストと説明を補う（#177）</span></li>
       <li><span class="hash">45c937d</span><span class="time">15:44</span><span>systemd で最初の VM を作るときの説明を補う（#401）</span></li>
       <li><span class="hash">d337ab3</span><span class="time">16:33</span><span>長い試験の一覧から、単独では失敗する項目を外す</span></li>
+      <li><span class="hash">61e659f</span><span class="time">17:51</span><span>コマンドごとの <code>--help</code>（#402）</span></li>
+      <li><span class="hash">23e0895</span><span class="time">17:51</span><span>起動の途中の <code>ssh</code> と、使えない <code>/dev/net/tun</code> への対応（#398、#403）</span></li>
+      <li><span class="hash">e47fb9c</span><span class="time">17:51</span><span><code>tivisor-vm</code> の待つ間の表示と、VM がないときのエラー（#400、#403）</span></li>
       <li><span class="hash">05feec0</span><span class="time">18:02</span><span>0.2.0 の開発を始め、v0.1.0 からの復元を試験に加える（#373）</span></li>
+      <li><span class="hash">4b53ed7</span><span class="time">18:52</span><span>ヘルプに足りない警告を補い、全文を比べるテストを足す（#402 など）</span></li>
       <li><span class="hash">dddbe1d</span><span class="time">20:01</span><span>変数を保存する VM の復元でも、停止を待つ時間を確かめる（#177）</span></li>
+      <li><span class="hash">3fdeef3</span><span class="time">20:03</span><span>VMM と変数の処理を別々のユーザーで動かすテスト（#390）</span></li>
+      <li><span class="hash">c5939d2</span><span class="time">20:46</span><span><code>tivisor-launch</code> を足す（#390）</span></li>
+      <li><span class="hash">a2343e1</span><span class="time">22:18</span><span><code>tivisor-launch</code> のレビューの指摘を直す（#390）</span></li>
+      <li><span class="hash">3d823c4</span><span class="time">22:26</span><span>ヘルプと起動の案内の変更を CHANGELOG に書く（#402 など）</span></li>
+      <li><span class="hash">d5d41e8</span><span class="time">22:59</span><span>装置の一覧を、変わらないものの差し替えにする（#378）</span></li>
+      <li><span class="hash">ad4a7c7</span><span class="time">23:07</span><span>復元の時計のテストで、タイマーの始め直しを避ける</span></li>
+      <li><span class="hash">e1d8527</span><span class="time">23:11</span><span>装置の変更と、停止、保存、リセットを重ねない（#378）</span></li>
     </ol>
   </details>
 

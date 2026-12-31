@@ -68,7 +68,7 @@
       <h1>いまの全体像</h1>
       <div class="asof">データの時点 <span data-stat="generatedAt">—</span><br>main の <span class="hash" data-stat="head">—</span></div>
     </div>
-    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルからの直接起動か、UEFI のファームウェアからディスクの Linux を起動できる。virtio のディスクとネットワークを使え、動いている VM は、管理 API とシリアルコンソールで操作できる。VM をファイルに保存し、後で続きを動かすこともできる。UEFI 変数を保存する VM は、試験段階である。最初のバージョン v0.1.0 は <a data-day="2026-12-30">2026-12-30</a> に公開した。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルからの直接起動か、UEFI のファームウェアからディスクの Linux を起動できる。virtio のディスクとネットワークを使え、動いている VM は、管理 API とシリアルコンソールで操作できる。VM をファイルに保存し、後で続きを動かすこともできる。UEFI 変数を保存する VM と、VMM を別のユーザーで起動する <code>tivisor-launch</code> は、試験段階である。最初のバージョン v0.1.0 は <a data-day="2026-12-30">2026-12-30</a> に公開した。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
   </header>
 
   <figure class="hero">
@@ -135,7 +135,7 @@
       <path class="ln" d="M170,206 H130 V775 H166" marker-end="url(#ah)"/>
       <text x="136" y="742" text-anchor="start" class="t-s">KVM_RUN</text>
     </svg>
-    <figcaption>色は領域を表す。<code>tivisor run</code> か <code>restore</code> の 1 つのプロセスの中に、VM 1 台分の部品がすべて入る。IOAPIC も KVM に割り込みを送るが、線は省いた。<code>tivisor status</code> などのコマンドは別のプロセスで、ソケットでつながる。UEFI 変数を保存する <code>tivisor-variables</code>（試験段階）も別のプロセスで、図から省いた。保存データと、二重の起動を防ぐ実行権の記録は、図から省いた。</figcaption>
+    <figcaption>色は領域を表す。<code>tivisor run</code> か <code>restore</code> の 1 つのプロセスの中に、VM 1 台分の部品がすべて入る。IOAPIC も KVM に割り込みを送るが、線は省いた。<code>tivisor status</code> などのコマンドは別のプロセスで、ソケットでつながる。UEFI 変数を保存する <code>tivisor-variables</code>（試験段階）も別のプロセスで、図から省いた。<code>tivisor-launch</code> は、起動の準備をして <code>tivisor</code> に置き換わる別のプログラムで、これも省いた。保存データと、二重の起動を防ぐ実行権の記録は、図から省いた。</figcaption>
   </figure>
 
   <h2>主な流れ</h2>
@@ -149,6 +149,13 @@
       <li><code>AddressMap</code> で配置を決め、<code>VmBuilder</code> で RAM を登録し、割り込みコントローラーの方式を決める。<code>build()</code> で <code>Vm</code> にする。</li>
       <li>シリアル、電源、RTC、PCI の装置を付け、BAR の最初の番地を決める。カーネルと ACPI の表を RAM に置く。</li>
       <li><code>VcpuThreads</code> が vCPU ごとにスレッドを作り、Linux を実行する。シリアルの出力は <code>Output</code> が標準出力に書く。</li>
+    </ol>
+
+    <h3>別のユーザーでの起動（試験段階）<small>D-69、D-70</small></h3>
+    <ol>
+      <li><code>tivisor-launch</code> が root で始まり、上限と、前のプロセスが残っていないことを確かめ、API のソケットを作る。</li>
+      <li>UEFI 変数を保存する VM なら、<code>tivisor-variables</code> を別のユーザーで起動する。</li>
+      <li>保存データ、tap、ブロックデバイスを開き、VMM のユーザーに替わって、<code>execve</code> で <code>tivisor</code> に置き換わる。</li>
     </ol>
 
     <h3>UEFI からの起動<small>S-F1〜S-F4、S-B1</small></h3>
@@ -196,14 +203,14 @@
       <li>リセットなら、前の VM の I/O と参照がなくなるまで待ち、同じ手順で新しい VM を作る。電源断なら、<code>tivisor run</code> は終了コード 0 で終わる。</li>
       <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、<code>--shutdown-timeout</code> の時間（既定は 30 秒）まで待つ。一時停止中なら、頼まずに終わる。</li>
     </ol>
-    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a> のページにある。</p>
+    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a> のページにある。</p>
   </div>
 
   <h2>コンポーネント</h2>
   <table class="parts">
     <thead><tr><th>ファイル</th><th>役割</th></tr></thead>
     <tbody>
-      <tr class="c-vm"><td><i></i>main.rs、run.rs</td><td>コマンドと、<code>run</code> と <code>restore</code> の引数、終了コード、警告</td></tr>
+      <tr class="c-vm"><td><i></i>main.rs、run.rs、help.rs</td><td>コマンドと、<code>run</code> と <code>restore</code> の引数、終了コード、警告、ヘルプ</td></tr>
       <tr class="c-vm"><td><i></i>output.rs、signals.rs</td><td>VM を待たせない出力と、SIGINT、SIGTERM の受け取り</td></tr>
       <tr class="c-vm"><td><i></i>machine.rs、ending.rs</td><td>VM の組み立て、一時停止、リセット、終了、ほかのスレッドからの操作</td></tr>
       <tr class="c-vm"><td><i></i>host.rs</td><td>必要な機能の一覧と、確認結果のレポート</td></tr>
@@ -220,6 +227,7 @@
       <tr class="c-io"><td><i></i>serial.rs</td><td>シリアルの送受信</td></tr>
       <tr class="c-io"><td><i></i>devices.rs</td><td>全装置の停止と再開</td></tr>
       <tr class="c-irq"><td><i></i>interrupts.rs、ioapic.rs</td><td>IOAPIC と、割り込みの送信</td></tr>
+      <tr class="c-irq"><td><i></i>hotplug_registers.rs、acpi/hotplug.rs</td><td>装置の追加と取り外しの通知（引数はまだない）</td></tr>
       <tr class="c-irq"><td><i></i>msix.rs</td><td>MSI-X の表と保留</td></tr>
       <tr class="c-irq"><td><i></i>acpi.rs、aml.rs</td><td>ACPI の表の作成</td></tr>
       <tr class="c-irq"><td><i></i>power.rs、pm_timer.rs、rtc.rs</td><td>電源の操作、PM timer、RTC と CMOS</td></tr>
@@ -227,7 +235,8 @@
       <tr class="c-irq"><td><i></i>stop_time.rs</td><td>ゲストが止まっていた時間の記録</td></tr>
       <tr class="c-irq"><td><i></i>vmgenid.rs</td><td>VM Generation ID</td></tr>
       <tr class="c-pci"><td><i></i>pci.rs、config_space.rs</td><td>PCI のルートと設定空間</td></tr>
-      <tr class="c-pci"><td><i></i>pci_slot.rs、root_port.rs</td><td>装置の場所と、固定のルートポート（引数はまだない）</td></tr>
+      <tr class="c-pci"><td><i></i>pci_slot.rs、root_port.rs</td><td>装置の場所と、固定とホットプラグ用のルートポート（引数はまだない）</td></tr>
+      <tr class="c-pci"><td><i></i>pci_list.rs、hotplug.rs、machine/device_changes.rs</td><td>動作中に差し替える装置の一覧と、停止や保存との排他</td></tr>
       <tr class="c-pci"><td><i></i>bars.rs、pci_layout.rs</td><td>BAR の配置の計算と、差分の適用</td></tr>
       <tr class="c-pci"><td><i></i>pci_state.rs</td><td>PCI の装置の状態の取得と設定</td></tr>
       <tr class="c-pci"><td><i></i>host_work.rs</td><td>重い操作の数、I/O の完了、装置の故障の報告</td></tr>
@@ -239,7 +248,7 @@
       <tr class="c-disk"><td><i></i>machine/disk_pause.rs</td><td>書き込みエラーでの停止と、残した要求の一覧</td></tr>
       <tr class="c-disk"><td><i></i>virtio/net.rs、nic.rs</td><td>virtio-net と、tap を開く処理</td></tr>
       <tr class="c-mem"><td><i></i>address_map.rs、range_map.rs</td><td>ゲスト物理アドレスの配置と、重なりを許さない範囲の表</td></tr>
-      <tr class="c-mem"><td><i></i>memory.rs と memory/</td><td>ゲスト RAM の確保、範囲を検査する読み書き、2 MiB ページ</td></tr>
+      <tr class="c-mem"><td><i></i>memory.rs と memory/</td><td>ゲスト RAM の確保、範囲を検査する読み書き、2 MiB ページ、予約済みのヒュージページ</td></tr>
       <tr class="c-mem"><td><i></i>dirty.rs</td><td>VMM が書いたページの記録</td></tr>
       <tr class="c-save"><td><i></i>save.rs、restore.rs、machine/</td><td>VM の保存と復元の手順</td></tr>
       <tr class="c-save"><td><i></i>save_command.rs、run/saved.rs</td><td><code>tivisor save</code> と <code>restore</code></td></tr>
@@ -254,7 +263,8 @@
       <tr class="c-fw"><td><i></i>firmware/info.rs、run/image_info.rs</td><td>ファームウェアの像の種類の検査</td></tr>
       <tr class="c-fw"><td><i></i>uefi_variables/、run/variables.rs</td><td>UEFI 変数の装置と、別プロセスとの接続（試験段階）</td></tr>
       <tr class="c-fw"><td><i></i>tivisor-variables（別のクレート）</td><td>UEFI 変数を検査して保存するプロセス</td></tr>
-      <tr class="c-vm"><td><i></i>tivisor-common（別のクレート）</td><td>2 つの実行ファイルで使う、隔離、検査値、通信の部品</td></tr>
+      <tr class="c-vm"><td><i></i>tivisor-launch（別のクレート）</td><td>root で準備し、別のユーザーで <code>tivisor</code> を起動するプログラム（試験段階）</td></tr>
+      <tr class="c-vm"><td><i></i>tivisor-common（別のクレート）</td><td>3 つの実行ファイルで使う、隔離、検査値、通信の部品</td></tr>
       <tr class="c-api"><td><i></i>api/</td><td>ソケットのサーバー、要求の処理、イベント、保存のジョブ、コンソール</td></tr>
       <tr class="c-api"><td><i></i>client.rs</td><td><code>tivisor status</code> などのコマンド</td></tr>
       <tr class="c-api"><td><i></i>json/</td><td>JSON の読み書き</td></tr>

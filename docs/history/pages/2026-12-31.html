@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2026-12-31：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+</head>
+<body data-date="2026-12-31">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"/></marker>
+    <marker id="ah-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+    <marker id="ah-bug" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--bug)"/></marker>
+  </defs>
+</svg>
+<main class="page">
+
+  <header>
+    <div class="dayhead">
+      <div class="dayhead-date">12/31<small>2026 年・木曜日</small></div>
+      <div>
+        <h1>VMM を別のユーザーで動かし、装置を動作中に足す準備を進めた</h1>
+        <div class="counts">main へのコミット 34、追加された機能 5、修正されたバグ 8、設計の決定 1</div>
+      </div>
+    </div>
+    <p class="lede">起動用のプログラム <code>tivisor-launch</code>（試験段階）が、保存データの受け渡しと、UEFI 変数の処理の起動に対応した。VMM、変数の処理、操作する人を別々のユーザーにできる。RAM を、ホストが予約したヒュージページに置けるようにもなった。動作中に装置を足して外す機能は、ポートとゲストへの通知ができたが、使う引数はまだない。どれも v0.1.0 には入っていない。</p>
+    <div class="strata" aria-hidden="true"></div>
+    <nav class="toc" aria-label="この日の内容">
+      <div><h4>追加された機能</h4><ul>
+        <li><a href="#f-hugetlb">RAM の予約済みヒュージページ</a></li>
+        <li><a href="#f-saved">保存データの受け渡し</a></li>
+        <li><a href="#f-variables">変数の処理の別ユーザーでの起動</a></li>
+        <li><a href="#f-port">ホットプラグ用のポート</a></li>
+        <li><a href="#f-acpi">追加と取り外しの通知</a></li>
+      </ul></div>
+      <div><h4>修正されたバグ</h4><ul>
+        <li><a href="#b-panic">panic で装置が止まったままになる</a></li>
+        <li><a href="#b-again">動かずに終わった復元のやり直し</a></li>
+        <li><a href="#b-wait">早すぎる「待っている」の表示</a></li>
+        <li><a href="#b-chmod">危険な chmod の案内</a></li>
+        <li><a href="#b-count">残ったプロセスの見逃し</a></li>
+        <li><a href="#b-change">終わる VM での装置の変更</a></li>
+        <li><a href="#b-map">RAM の片付けの誤り</a></li>
+        <li><a href="#b-tests">テストの誤った失敗</a></li>
+      </ul></div>
+      <div><h4>設計の決定</h4><ul>
+        <li><a href="#d-force">強制の取り外し</a></li>
+      </ul></div>
+    </nav>
+  </header>
+
+  <h2>追加された機能</h2>
+
+  <article class="entry c-mem" id="f-hugetlb">
+    <h3>RAM を、ホストが予約したヒュージページに置ける</h3>
+    <p class="refs"><span class="area-tag" data-area="mem"></span><span>commit <span class="hash">210d717</span>、<span class="hash">5593740</span>、<span class="hash">1ae9404</span>、<span class="hash">d0cb3f5</span></span><span>Backlog #329</span><span><code>docs/running.md</code></span><span>D-11、D-52</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>2 MiB ページを使う今までの方法は、ホストのメモリが断片化していると、ページを用意できないことがあった。RAM の全体を固定する装置の直接割り当てでは、より確実な方法が要る。</dd>
+      <dt>使い方</dt><dd><code>--memory-allocation</code> に <code>hugetlb-2m</code> と <code>hugetlb-1g</code> を加えた。ホストの管理者が先に予約した 2 MiB か 1 GiB のページだけを使う。直接割り当て以外の VM でも使える。</dd>
+      <dt>足りないとき</dt><dd>ほかの大きさのページでは補わず、エラーで終わる。cgroup の上限を超えると、予約に成功しても、使うときに失敗する。このため、ゲストを動かす前に全ページを確保する。</dd>
+      <dt>後から足すページ</dt><dd>カーネルがページを後から足す設定では、先に空きメモリを調べ、足りなければ断る。調べずに頼むと、カーネルがほかのプロセスを終了させてまで集めることがある。調べた後に空きが減ることはあり得る。</dd>
+      <dt>リセット</dt><dd>足したページのメモリは、解放の後に少しずつ戻ることがある。リセットのときだけ、戻るのを待つ。空きが 30 秒間増えないか、「30 秒＋RAM 1 GiB ごとに 30 秒」が過ぎたら諦める。</dd>
+      <dt>保存データ</dt><dd>形式は変わらない。どの方法で保存した VM も、別の方法で復元できる。</dd>
+      <dt>確認した範囲</dt><dd>Linux 6.12 の使い捨ての VM で、RAM 2 GiB までを確かめた。<code>prepared</code> との速さの比較、物理ホスト、複数の NUMA ノードは確かめていない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 216" role="img" aria-label="起動の順序。空きメモリを調べ、全ページを予約し、確保してからゲストを動かす。足りなければ断る">
+        <g class="mem"><rect class="tint" x="10" y="34" width="170" height="52" rx="4"/><text x="95.0" y="57.0" text-anchor="middle" class="t-b">空きメモリ</text><text x="95.0" y="74.0" text-anchor="middle" class="t-s">足すページがあるとき</text></g>
+        <path class="ln" d="M180,60 H206" marker-end="url(#ah)"/>
+        <g class="mem"><rect class="tint" x="210" y="34" width="150" height="52" rx="4"/><text x="285.0" y="57.0" text-anchor="middle" class="t-b">予約する</text><text x="285.0" y="74.0" text-anchor="middle" class="t-s">mmap</text></g>
+        <path class="ln" d="M360,60 H386" marker-end="url(#ah)"/>
+        <g class="mem"><rect class="tint" x="390" y="34" width="170" height="52" rx="4"/><text x="475.0" y="57.0" text-anchor="middle" class="t-b">全ページを確保</text><text x="475.0" y="74.0" text-anchor="middle" class="t-s">最大 8 スレッド</text></g>
+        <path class="ln" d="M560,60 H586" marker-end="url(#ah)"/>
+        <g class="vcpu"><rect class="tint" x="590" y="34" width="160" height="34" rx="4"/><text x="670.0" y="56.0" text-anchor="middle" class="t-b">ゲストを動かす</text></g>
+        <path class="ln-soft" d="M95,86 V136" marker-end="url(#ah-soft)"/>
+        <path class="ln-soft" d="M285,86 V136" marker-end="url(#ah-soft)"/>
+        <path class="ln-soft" d="M475,86 V136" marker-end="url(#ah-soft)"/>
+        <g class="base"><rect class="tint" x="10" y="140" width="550" height="52" rx="4"/><text x="285.0" y="163.0" text-anchor="middle" class="t-b">断る</text><text x="285.0" y="180.0" text-anchor="middle" class="t-s">ほかの大きさのページでは補わない</text></g>
+      </svg>
+      <figcaption>リセットでは、空きが足りないとき、メモリが戻るのを待ってから進む。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-save" id="f-saved">
+    <h3>VMM が自分で開けない保存データから復元する</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">cbb4f43</span>、<span class="hash">2f25961</span></span><span>Backlog #391</span><span><code>docs/launcher.md</code>、<code>docs/running.md</code></span><span>起動用の部品の設計 8.3</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>操作する人が <code>tivisor save</code> を実行すると、保存データはその人のものになる。別のユーザーで動く VMM は、自分では開けない。中にはゲストのメモリの内容があるので、VMM に読む権限は付けたくない。</dd>
+      <dt><code>tivisor restore</code></dt><dd><code>--saved-with ram-fd=M,state-fd=N</code> で、開いた 2 つのファイルを受け取る。通常のファイルか、読み取り専用か、別々のファイルかを先に調べる。取り違えや、別の保存との組み合わせは、何も変えずに断る。</dd>
+      <dt><code>tivisor-launch</code></dt><dd><code>--saved DIR</code> を付けると、操作する人の権限で 2 つのファイルを開いて渡す。<code>DIR</code> と中のファイルを、ほかの人が書けないことも確かめる。</dd>
+      <dt>権限の切り替え</dt><dd>ファイルを開く間だけ、実効ユーザーと補助グループを替える。替えた後と戻した後に読み直す。最初の実装では root の補助グループが残っていたので、空にした。</dd>
+      <dt>コピーを渡す手順</dt><dd>root がコピーした保存データは、中のファイルを先に、ディレクトリを最後に渡す。先にディレクトリを渡すと、受け取った人が中のファイルをリンクに替えられる。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 184" role="img" aria-label="保存データは操作する人のもので、tivisor-launch がその人の権限で開き、記述子を tivisor に渡す">
+        <g class="base"><rect class="tint" x="10" y="30" width="170" height="52" rx="4"/><text x="95.0" y="53.0" text-anchor="middle" class="t-b">操作する人</text><text x="95.0" y="70.0" text-anchor="middle" class="t-s">tivisor save</text></g>
+        <path class="ln" d="M180,56 H216" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="220" y="30" width="170" height="52" rx="4"/><text x="305.0" y="53.0" text-anchor="middle" class="t-b">ram、state</text><text x="305.0" y="70.0" text-anchor="middle" class="t-s">操作する人のもの</text></g>
+        <path class="ln" d="M305,120 V86" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="220" y="120" width="170" height="52" rx="4"/><text x="305.0" y="143.0" text-anchor="middle" class="t-b">tivisor-launch</text><text x="305.0" y="160.0" text-anchor="middle" class="t-s">操作する人の権限で開く</text></g>
+        <path class="ln" d="M390,146 H546" marker-end="url(#ah)"/>
+        <text x="468" y="138" text-anchor="middle" class="t-s">記述子</text>
+        <g class="vm"><rect class="tint" x="550" y="120" width="200" height="52" rx="4"/><text x="650.0" y="143.0" text-anchor="middle" class="t-b">tivisor restore</text><text x="650.0" y="160.0" text-anchor="middle" class="t-s">VMM のユーザー</text></g>
+        <path class="ln-soft" d="M470,20 V96"/>
+        <text x="480" y="48" text-anchor="start" class="t-s">VMM のユーザーは、ディレクトリも</text>
+        <text x="480" y="66" text-anchor="start" class="t-s">ファイルも自分では開けない</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-fw" id="f-variables">
+    <h3>UEFI 変数の処理を、3 人目のユーザーで起動する</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">a3ec97a</span>、<span class="hash">f3ba7e8</span></span><span>Backlog #392、#408</span><span><code>crates/tivisor-launch/src/variables.rs</code></span><span><code>docs/launcher.md</code></span><span>起動用の部品の設計 2.2、3.1、9 章</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>VMM と変数の処理が同じユーザーだと、VMM を乗っ取ったゲストが、変数の保存先のファイルを直接変えられる。</dd>
+      <dt>仕組み</dt><dd><code>--variables-user</code> と <code>--variables</code> を付けると、<code>tivisor-launch</code> が <code>tivisor-variables serve</code> を別のユーザーで起動し、接続を <code>tivisor</code> に渡す。変数の処理は、ほかのグループとネットワークを持たず、アドレス空間は 64 MiB までである。</dd>
+      <dt>順序</dt><dd>装置と保存データを開くより先に、変数の処理を起動する。後で開いたものの複製が、その中に残らないようにするためである。</dd>
+      <dt>起動の失敗</dt><dd>変数の処理が終わったと確かめてから、終了コード 1 か 2 で終わる。30 秒で確かめられなければ 3 とし、残っているかもしれないものと、読む文書を表示する。</dd>
+      <dt>実行するプログラム</dt><dd><code>tivisor</code> と <code>tivisor-variables</code> のどちらも、root 以外が差し替えられる場所にあれば断る。差し替えたプログラムに、VM のユーザーの権限と、開いた装置が渡るのを防ぐ。<code>target/</code> のものは使えず、<code>install</code> でコピーする。</dd>
+      <dt>まだないもの</dt><dd>変数の処理が動作中に終わると、VM も終了コード 3 で終わる。変数の処理だけを起動し直す機能はない。</dd>
+      <dt>確認</dt><dd>3 人のユーザーで、起動、リセット、保存、復元の後も変数が残ることを、Linux 6.12 で確かめた。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 220" role="img" aria-label="tivisor-launch が変数の処理を先に起動し、装置を開いてから tivisor に置き換わる。3 つは別々のユーザーで動く">
+        <g class="vm"><rect class="tint" x="20" y="24" width="190" height="52" rx="4"/><text x="115.0" y="47.0" text-anchor="middle" class="t-b">tivisor-launch</text><text x="115.0" y="64.0" text-anchor="middle" class="t-s">root、起動の間だけ</text></g>
+        <path class="ln" d="M115,76 V136" marker-end="url(#ah)"/>
+        <text x="123" y="112" text-anchor="start" class="t-s">1. 起動する</text>
+        <g class="fw"><rect class="tint" x="20" y="140" width="190" height="52" rx="4"/><text x="115.0" y="163.0" text-anchor="middle" class="t-b">tivisor-variables</text><text x="115.0" y="180.0" text-anchor="middle" class="t-s">変数の処理のユーザー</text></g>
+        <path class="ln" d="M210,50 H506" marker-end="url(#ah)"/>
+        <text x="358" y="42" text-anchor="middle" class="t-s">2. 装置を開いて、置き換わる</text>
+        <g class="vm"><rect class="tint" x="510" y="24" width="220" height="52" rx="4"/><text x="620.0" y="47.0" text-anchor="middle" class="t-b">tivisor</text><text x="620.0" y="64.0" text-anchor="middle" class="t-s">VMM のユーザー</text></g>
+        <path class="ln" d="M214,166 H620 V80" marker-start="url(#ah)" marker-end="url(#ah)"/>
+        <text x="410" y="158" text-anchor="middle" class="t-s">接続（変数の読み書き）</text>
+        <text x="410" y="186" text-anchor="middle" class="t-s">保存先のファイルは、変数の処理だけが使える</text>
+      </svg>
+      <figcaption>操作する人も別のユーザーなので、VM ごとに 3 人のユーザーを使う。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-pci" id="f-port">
+    <h3>動作中に装置を足せるルートポート</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">7f7c07d</span>、<span class="hash">814fdc3</span>、<span class="hash">98d30e5</span>、<span class="hash">3869960</span></span><span>Backlog #379</span><span><code>PciRoot::add_hotplug_port</code></span><span>ホットプラグの設計 2.1、2.4、7.1</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>内部の部品だけで、使う引数はまだない。</dd>
+      <dt>空のポート</dt><dd>下に何もなくてもよい、新しい種類のルートポートを作った。装置の有無をレジスターで示す。装置は、起動時に置くか、機能 1 つのものを後から足す。</dd>
+      <dt>番地の予約</dt><dd>後から足す装置のために、4 GiB より下に 2 MiB と、その上に UEFI のファームウェアと同じ量を予約する。収まらない構成は、VM を動かす前に断る。黙って続けると、装置を足せない VM が動き出すためである。</dd>
+      <dt>見せる順序</dt><dd>足すときは、装置を見えるようにしてから「装置あり」と示す。外すときは、「装置なし」と示してから見えなくする。変更の途中で止めるテストで、順序を確かめる。</dd>
+      <dt>レジスターの値</dt><dd>公開されている 5 つのデータシートと欄ごとに比べ、比べられなかった 2 つを設計に書いた。</dd>
+      <dt>保存データ</dt><dd>ポートの種類と、6 つの値を加えた。このポートのない VM の保存データは変わらない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 210" role="img" aria-label="足すときは装置を見せてから装置ありと示し、外すときは装置なしと示してから見えなくする">
+        <text x="14" y="30" text-anchor="start" class="t-b">設定空間</text>
+        <text x="14" y="100" text-anchor="start" class="t-b">ポートの表示</text>
+        <g class="pci"><rect class="tint" x="240" y="10" width="390" height="34" rx="4"/><text x="435.0" y="32.0" text-anchor="middle" class="t-b">装置が見える</text></g>
+        <g class="pci"><rect class="tint" x="300" y="80" width="230" height="34" rx="4"/><text x="415.0" y="102.0" text-anchor="middle" class="t-b">「装置あり」</text></g>
+        <path class="ln-soft" d="M240,48 V160"/>
+        <path class="ln-soft" d="M300,118 V160"/>
+        <path class="ln-soft" d="M530,118 V160"/>
+        <path class="ln-soft" d="M630,48 V160"/>
+        <text x="232" y="178" text-anchor="end" class="t-s">見せる</text>
+        <text x="300" y="178" text-anchor="middle" class="t-s">示す</text>
+        <text x="530" y="178" text-anchor="middle" class="t-s">消す</text>
+        <text x="638" y="178" text-anchor="start" class="t-s">見えなくする</text>
+        <text x="265" y="200" text-anchor="middle" class="t-s">足すとき</text>
+        <text x="580" y="200" text-anchor="middle" class="t-s">外すとき</text>
+      </svg>
+      <figcaption>「装置あり」と示している間は、ゲストは設定空間で必ず装置を見つけられる。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-irq" id="f-acpi">
+    <h3>装置の追加と取り外しを、ACPI でゲストに知らせる</h3>
+    <p class="refs"><span class="area-tag" data-area="irq"></span><span>commit <span class="hash">75a2c33</span></span><span>Backlog #380</span><span><code>crates/tivisor/src/hotplug_registers.rs</code>、<code>acpi/hotplug.rs</code></span><span>ホットプラグの設計 2.2、2.3、10 章</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>Linux が、足した装置を見つけ、使うのをやめて返すところまで動く。ポートを作る引数と、管理側の操作はまだない。</dd>
+      <dt>仕組み</dt><dd>I/O ポート <code>0x640</code> に専用のレジスターを置き、GPE の 1 番で知らせる。ACPI のメソッドがレジスターを読み、どの装置を足したか、返してほしいかを OS に伝える。</dd>
+      <dt>知らせを失わない</dt><dd>OS は、GPE を最初に許可する前に、それまでの状態を消す。許可が 0 から 1 になるたびに、残っている知らせがあれば、状態を立て直す。</dd>
+      <dt>ゲストの書き込み</dt><dd>ゲストは、ACPI のメソッドを使わずにレジスターへ書ける。外してよい装置かどうかは、書き込みを受ける側と制御スレッドの両方で調べる。外れるのは、ホットプラグ用のポートの下の装置だけである。</dd>
+      <dt>保存との関係</dt><dd>知らせの途中の状態も保存し、復元したゲストで続きを処理できる。停止の途中でも、ゲストからの取り外しは待たせない。返事を待つ vCPU と、互いに待ち合うのを防ぐ。</dd>
+      <dt>確認した範囲</dt><dd>Linux 6.8、6.12、6.18 で、直接起動と UEFI の両方で確かめた。Windows では確かめていない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 250" role="img" aria-label="装置を足した知らせと、取り外しの頼みから装置が見えなくなるまでの流れ">
+        <g class="io"><rect class="tint" x="20" y="10" width="170" height="34" rx="4"/><text x="105.0" y="32.0" text-anchor="middle" class="t-b">TiVisor</text></g>
+        <g class="irq"><rect class="tint" x="295" y="10" width="170" height="34" rx="4"/><text x="380.0" y="32.0" text-anchor="middle" class="t-b">ACPI のメソッド</text></g>
+        <g class="vcpu"><rect class="tint" x="570" y="10" width="170" height="34" rx="4"/><text x="655.0" y="32.0" text-anchor="middle" class="t-b">ゲストの Linux</text></g>
+        <path class="ln-soft" d="M105,44 V236"/>
+        <path class="ln-soft" d="M380,44 V236"/>
+        <path class="ln-soft" d="M655,44 V236"/>
+        <path class="ln" d="M105,78 H376" marker-end="url(#ah)"/>
+        <text x="242" y="70" text-anchor="middle" class="t-s">GPE の 1 番</text>
+        <path class="ln" d="M380,104 H651" marker-end="url(#ah)"/>
+        <text x="517" y="96" text-anchor="middle" class="t-s">装置を調べる</text>
+        <path class="ln" d="M105,146 H376" marker-end="url(#ah)"/>
+        <text x="242" y="138" text-anchor="middle" class="t-s">取り外しを頼む</text>
+        <path class="ln" d="M380,172 H651" marker-end="url(#ah)"/>
+        <text x="517" y="164" text-anchor="middle" class="t-s">使うのをやめる</text>
+        <path class="ln" d="M655,204 H109" marker-end="url(#ah)"/>
+        <text x="517" y="196" text-anchor="middle" class="t-s">_EJ0：装置を返す</text>
+        <text x="113" y="228" text-anchor="start" class="t-s">装置を見えなくしてから、vCPU を進める</text>
+      </svg>
+    </figure>
+  </article>
+
+  <h2>修正されたバグ</h2>
+
+  <article class="entry bug c-pci" id="b-panic">
+    <h3>1 台の装置の中の誤りで、ほかの装置や VM まで止まる</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">1adead4</span></span><span>Backlog #410</span><span><code>crates/tivisor/src/virtio/pci.rs</code></span><span>S-Q5、D-28</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>装置の処理の中で誤り（panic）が起きると、一時停止や保存が失敗し、装置は正常と記録されたままになった。再開の途中なら、残りの装置が止まったままになった。制御スレッドで起きると、VM が終わった。</dd>
+      <dt>原因</dt><dd>panic をその装置だけの故障にしていたのは、装置用のスレッドだけだった。停止や再開を頼んだスレッドと、制御スレッドも、装置の処理を直接行う。</dd>
+      <dt>修正</dt><dd>動いている VM の装置を処理する入口を、どのスレッドのものも <code>Core::contained</code> で囲む。再開では 3 つの処理を別々に囲み、1 つが失敗しても残りを行う。</dd>
+      <dt>待つ側</dt><dd>I/O の終わりを待つ登録は、囲む前に済ませる。panic で登録が失われると、vCPU が待ち続けるためである。</dd>
+      <dt>例外</dt><dd>保存のための書き出しと状態の取得で起きた誤りは、保存の失敗にする。ゲストが MSI-X のマスクを外したときの割り込みは囲んでいない。</dd>
+      <dt>分かっていること</dt><dd>いまの製品で、この panic が起きる条件は見つかっていない。割り込みの送信をわざと失敗させる 8 件のテストを足した。高負荷でまれに失敗していたテストが、この誤りを見つけた。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 196" role="img" aria-label="修正前。再開の途中で 1 台が panic すると、残りの装置が止まったままになる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前：再開の途中</text>
+        <g class="bugc"><rect class="tint" x="10" y="34" width="140" height="52" rx="4"/><text x="80.0" y="57.0" text-anchor="middle" class="t-b">装置 1</text><text x="80.0" y="74.0" text-anchor="middle" class="t-s">panic</text></g>
+        <g class="bugc"><rect class="tint" x="210" y="34" width="140" height="34" rx="4"/><text x="280.0" y="56.0" text-anchor="middle" class="t-b">再開を中断</text></g>
+        <path class="ln-bug" d="M150,51 H206" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="10" y="118" width="340" height="52" rx="4"/><text x="180.0" y="141.0" text-anchor="middle" class="t-b">装置 2、装置 3</text><text x="180.0" y="158.0" text-anchor="middle" class="t-s">止まったまま</text></g>
+        <path class="ln-bug" d="M280,68 V114" marker-end="url(#ah-bug)"/>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 196" role="img" aria-label="修正後。panic した装置だけが故障になり、残りの装置は再開する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後：再開の途中</text>
+        <g class="bugc"><rect class="tint" x="10" y="34" width="140" height="52" rx="4"/><text x="80.0" y="57.0" text-anchor="middle" class="t-b">装置 1</text><text x="80.0" y="74.0" text-anchor="middle" class="t-s">panic</text></g>
+        <g class="pci"><rect class="tint" x="210" y="34" width="140" height="34" rx="4"/><text x="280.0" y="56.0" text-anchor="middle" class="t-b">装置 1 の故障</text></g>
+        <path class="ln" d="M150,51 H206" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="10" y="118" width="340" height="52" rx="4"/><text x="180.0" y="141.0" text-anchor="middle" class="t-b">装置 2、装置 3</text><text x="180.0" y="158.0" text-anchor="middle" class="t-s">再開する</text></g>
+        <path class="ln" d="M280,68 V114" marker-end="url(#ah)"/>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-save" id="b-again">
+    <h3>動かずに終わった復元を、同じ申告でやり直せない</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">ed6a3f4</span>、<span class="hash">d1a03a6</span></span><span>Backlog #409</span><span><code>Started::accepts_again</code></span><span>UEFI 変数の処理の設計 7.3</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>UEFI 変数を保存する VM の復元が、変数を使い始めるよう頼んだ後、ゲストが動く前に終わると、同じ保存データは <code>continues</code> では復元できなかった。ディスクは保存した時点のままなのに、<code>rolled-back</code> を使うしかなかった。</dd>
+      <dt>原因</dt><dd>頼んだ後は、変数の処理が何を変えたか分からないとみなし、実行権の記録を「使用中」か「停止」にしていた。<code>rolled-back</code> は、ディスクを前の時点に戻した後の申告で、この場合には合わない。</dd>
+      <dt>修正</dt><dd>次のすべてが成り立つときだけ、記録を起動の前の内容に戻す。装置も vCPU も動いていない。記録が、この保存データを最後の状態としていた。変数の世代が、保存データ、起動の前の記録、使った世代、最後の世代の 4 つで同じ。変数の処理が故障していない。</dd>
+      <dt>比べ方</dt><dd>世代は、保存先の識別子、番号、ハッシュ値のすべてを VMM が比べる。変数の処理の「何も変えていない」という答えは使わない。</dd>
+      <dt>変わらない場合</dt><dd>変数の処理が応答しない、終わった、または <code>rolled-back</code> の復元だったときは、以前と同じ案内をする。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 212" role="img" aria-label="修正前。動かずに終わっても記録が変わり、continues を断る">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="fw"><rect class="tint" x="10" y="34" width="150" height="34" rx="4"/><text x="85.0" y="56.0" text-anchor="middle" class="t-b">変数を使い始める</text></g>
+        <g class="bugc"><rect class="tint" x="200" y="34" width="150" height="34" rx="4"/><text x="275.0" y="56.0" text-anchor="middle" class="t-b">動かずに終わる</text></g>
+        <path class="ln-bug" d="M160,51 H196" marker-end="url(#ah-bug)"/>
+        <path class="ln-bug" d="M275,68 V94" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="160" y="98" width="190" height="34" rx="4"/><text x="255.0" y="120.0" text-anchor="middle" class="t-b">記録は「停止」など</text></g>
+        <path class="ln-bug" d="M255,132 V158" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="160" y="162" width="190" height="34" rx="4"/><text x="255.0" y="184.0" text-anchor="middle" class="t-b">continues を断る</text></g>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 212" role="img" aria-label="修正後。4 つの世代が同じなら記録を戻し、continues で復元できる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="fw"><rect class="tint" x="10" y="34" width="150" height="34" rx="4"/><text x="85.0" y="56.0" text-anchor="middle" class="t-b">変数を使い始める</text></g>
+        <g class="save"><rect class="tint" x="200" y="34" width="150" height="34" rx="4"/><text x="275.0" y="56.0" text-anchor="middle" class="t-b">動かずに終わる</text></g>
+        <path class="ln" d="M160,51 H196" marker-end="url(#ah)"/>
+        <path class="ln" d="M275,68 V94" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="130" y="98" width="220" height="34" rx="4"/><text x="240.0" y="120.0" text-anchor="middle" class="t-b">世代が同じなら記録を戻す</text></g>
+        <path class="ln" d="M255,132 V158" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="130" y="162" width="220" height="34" rx="4"/><text x="240.0" y="184.0" text-anchor="middle" class="t-b">continues で復元できる</text></g>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-api" id="b-wait">
+    <h3>「再開を待っている」と表示した直後の操作が断られる</h3>
+    <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">c2d6713</span>、<span class="hash">af096ba</span></span><span>Backlog #399</span><span><code>Machine::when_waiting</code>、<code>Interruption::tell_that_it_waits</code></span><span>VMM のソケット 10.1</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd><code>--paused</code> で起動し、「the VM waits for tivisor resume」という表示を見てすぐに <code>tivisor save</code> や <code>resume</code> を送ると、VM を作っている途中だと断られることがあった。</dd>
+      <dt>原因</dt><dd>表示を、<code>Machine::run</code> を呼ぶ前に出していた。API は、状態が <code>paused</code> か <code>prepared</code> になるまで操作を断る。</dd>
+      <dt>修正</dt><dd>新しい VM では、最初の <code>Event::Started</code> を受け取ったときに表示する。復元では、状態が <code>prepared</code> になった直後に表示する。</dd>
+      <dt>終わる VM</dt><dd>待ち始める前に終わると決まっていれば、表示しない。レビューで、UEFI 変数の故障で終わる場合を見落としていると分かり、これも加えた。</dd>
+      <dt>確認</dt><dd>表示の直後に操作するテストは、直す前は 2 回目までに失敗した。直した後は 200 回続けて成功した。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 190" role="img" aria-label="修正前は作成中に表示していた。修正後は paused になってから表示する">
+        <text x="14" y="34" text-anchor="start" class="t-b">VM の状態</text>
+        <g class="vm"><rect class="tint" x="120" y="14" width="310" height="34" rx="4"/><text x="275.0" y="36.0" text-anchor="middle" class="t-b">creating</text></g>
+        <g class="vm"><rect class="tint" x="430" y="14" width="310" height="34" rx="4"/><text x="585.0" y="36.0" text-anchor="middle" class="t-b">paused、prepared</text></g>
+        <path class="ln-soft" d="M430,52 V166"/>
+        <text x="14" y="92" text-anchor="start" class="t-b">修正前の表示</text>
+        <g class="bugc"><rect class="tint" x="240" y="72" width="110" height="34" rx="4"/><text x="295.0" y="94.0" text-anchor="middle" class="t-b">表示</text></g>
+        <path class="ln-bug" d="M350,89 H386" marker-end="url(#ah-bug)"/>
+        <text x="392" y="93" text-anchor="start" class="t-s">断る</text>
+        <text x="14" y="150" text-anchor="start" class="t-b">修正後の表示</text>
+        <g class="api"><rect class="tint" x="440" y="130" width="110" height="34" rx="4"/><text x="495.0" y="152.0" text-anchor="middle" class="t-b">表示</text></g>
+        <path class="ln" d="M550,147 H586" marker-end="url(#ah)"/>
+        <text x="594" y="151" text-anchor="start" class="t-s">受け付ける</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry bug c-fw" id="b-chmod">
+    <h3>変数の保存先の案内に従うと、別のファイルの権限が変わり得る</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">d16e75e</span></span><span><code>crates/tivisor-variables/src/directory.rs</code>、<code>store.rs</code></span><span><code>docs/uefi-variables.md</code></span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>保存先の所有者か権限が違うとき、<code>tivisor-variables</code> は <code>chown</code> と <code>chmod</code> のコマンドを示していた。root で実行すると、保存先の外のファイルの権限を変えることがあり得た。</dd>
+      <dt>原因</dt><dd><code>chmod</code> はリンクをたどる。保存先のディレクトリは別のユーザーのものなので、そのユーザーがファイルをリンクに替えられる。</dd>
+      <dt>修正</dt><dd>メッセージは、事実と、手順を書いた文書の節の名前だけにした。安全に実行できる条件は、1 行では書ききれないためである。</dd>
+      <dt>新しい手順</dt><dd>保存先を使うプロセスがないことを先に確かめる。権限だけの誤りは、保存先のユーザーになって直す。所有者の誤りは、root だけが使えるディレクトリにコピーしてから渡す。</dd>
+      <dt>確認</dt><dd>使い捨ての Debian 13 の VM で、文書のコマンドをそのまま実行した。保存先にリンクを置いても、その先のファイルは変わらなかった。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 176" role="img" aria-label="修正前。root の chmod がリンクをたどり、保存先の外のファイルを変える">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="bugc"><rect class="tint" x="10" y="34" width="140" height="52" rx="4"/><text x="80.0" y="57.0" text-anchor="middle" class="t-b">chmod</text><text x="80.0" y="74.0" text-anchor="middle" class="t-s">root で実行</text></g>
+        <path class="ln-bug" d="M150,60 H206" marker-end="url(#ah-bug)"/>
+        <g class="fw"><rect class="tint" x="210" y="34" width="140" height="52" rx="4"/><text x="280.0" y="57.0" text-anchor="middle" class="t-b">保存先の中</text><text x="280.0" y="74.0" text-anchor="middle" class="t-s">リンクに替わる</text></g>
+        <path class="ln-bug" d="M280,86 V114" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="140" y="118" width="210" height="52" rx="4"/><text x="245.0" y="141.0" text-anchor="middle" class="t-b">保存先の外のファイル</text><text x="245.0" y="158.0" text-anchor="middle" class="t-s">権限が変わる</text></g>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 176" role="img" aria-label="修正後。メッセージは文書を示し、手順は保存先のユーザーで実行する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="fw"><rect class="tint" x="10" y="34" width="140" height="52" rx="4"/><text x="80.0" y="57.0" text-anchor="middle" class="t-b">メッセージ</text><text x="80.0" y="74.0" text-anchor="middle" class="t-s">文書の節を示す</text></g>
+        <path class="ln" d="M150,60 H206" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="210" y="34" width="140" height="52" rx="4"/><text x="280.0" y="57.0" text-anchor="middle" class="t-b">権限を直す</text><text x="280.0" y="74.0" text-anchor="middle" class="t-s">保存先のユーザー</text></g>
+        <path class="ln" d="M280,86 V114" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="140" y="118" width="210" height="52" rx="4"/><text x="245.0" y="141.0" text-anchor="middle" class="t-b">保存先の外のファイル</text><text x="245.0" y="158.0" text-anchor="middle" class="t-s">変わらない</text></g>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-vm" id="b-count">
+    <h3>残ったプロセスの一部を、<code>tivisor-launch</code> が見逃す</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">8755678</span>、<span class="hash">78f2ea7</span></span><span>Backlog #390</span><span><code>crates/tivisor-launch/src/processes.rs</code>、<code>child.rs</code></span><span>起動用の部品の設計 3.1.2</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>VMM のユーザーのプロセスが残っていても、起動を止められない場合があった。残ったプロセスは、新しい VMM を乗っ取れる可能性がある。前の日に入った部品の、レビューで見つかった。</dd>
+      <dt>原因</dt><dd><code>/proc</code> の一覧だけで調べていた。子を作っては自分が終わるプロセスは、一覧を読む間に番号が替わる。別のスレッドだけがそのユーザーになったプロセスも、一覧に出ない。</dd>
+      <dt>修正</dt><dd>カーネルにも数えさせる。使い捨ての子が VMM のユーザーに替わり、<code>RLIMIT_NPROC</code> を 2 にして <code>fork</code> を試す。ほかに 1 つでもあれば断られる。<code>/proc</code> とこの方法の両方が「いない」と答えたときだけ起動する。</dd>
+      <dt>方法の確認</dt><dd>上限の設定が効かない環境では、必ず「いない」と答えてしまう。先に上限を 1 にして、<code>fork</code> が断られることを確かめる。</dd>
+      <dt>終わる途中のプロセス</dt><dd>前の VMM が終わる途中だと断っていたので、1 秒の間やり直す。</dd>
+      <dt>限界</dt><dd>VM のプロセスが残っていないことの証明にはならない。cgroup が空かどうかの確認は、別に必要である。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 176" role="img" aria-label="修正前。/proc の一覧に出ないプロセスがあっても起動する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="vm"><rect class="tint" x="10" y="34" width="150" height="52" rx="4"/><text x="85.0" y="57.0" text-anchor="middle" class="t-b">/proc の一覧</text><text x="85.0" y="74.0" text-anchor="middle" class="t-s">見つからない</text></g>
+        <path class="ln-bug" d="M160,60 H206" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="210" y="34" width="140" height="34" rx="4"/><text x="280.0" y="56.0" text-anchor="middle" class="t-b">起動する</text></g>
+        <g class="bugc"><rect class="tint" x="10" y="116" width="340" height="52" rx="4"/><text x="180.0" y="139.0" text-anchor="middle" class="t-b">残ったプロセス</text><text x="180.0" y="156.0" text-anchor="middle" class="t-s">番号が替わり続ける</text></g>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 176" role="img" aria-label="修正後。カーネルにも数えさせ、残っていれば断る">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="vm"><rect class="tint" x="10" y="34" width="150" height="52" rx="4"/><text x="85.0" y="57.0" text-anchor="middle" class="t-b">/proc の一覧</text><text x="85.0" y="74.0" text-anchor="middle" class="t-s">見つからない</text></g>
+        <g class="vm"><rect class="tint" x="10" y="112" width="150" height="52" rx="4"/><text x="85.0" y="135.0" text-anchor="middle" class="t-b">fork を試す</text><text x="85.0" y="152.0" text-anchor="middle" class="t-s">上限で断られる</text></g>
+        <path class="ln" d="M160,138 H206" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="210" y="112" width="140" height="52" rx="4"/><text x="280.0" y="135.0" text-anchor="middle" class="t-b">起動しない</text><text x="280.0" y="152.0" text-anchor="middle" class="t-s">残りがある</text></g>
+        <path class="ln" d="M85,86 V108" marker-end="url(#ah)"/>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-pci" id="b-change">
+    <h3>異常で終わる VM で、待っていた装置の変更が始まる</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">d1f9a95</span>、<span class="hash">c6ab6c0</span>、<span class="hash">3d8457c</span>、<span class="hash">95fdb4f</span></span><span>Backlog #407、#378</span><span><code>crates/tivisor/src/machine/device_changes.rs</code></span><span>ホットプラグの設計 6.1</span></p>
+    <dl class="why">
+      <dt>影響</dt><dd>装置の変更を頼む操作はまだないので、利用者には影響していない。</dd>
+      <dt>症状</dt><dd>vCPU に異常が起きた直後に一時停止や保存が終わると、待っていた装置の変更が、終わると決まった VM で始まった。</dd>
+      <dt>原因</dt><dd>異常は、vCPU が終わり始める少し前に記録される。始めてよいかの判定は、その間の異常を見ていなかった。</dd>
+      <dt>修正</dt><dd>異常か電源断が記録されていれば、変更を始めない。変更は、終了、リセット、異常のどれかの理由で、必ず頼んだ側に返る。</dd>
+      <dt>レビューでの修正</dt><dd>外したディスクの書き込みが後で失敗すると、もうないディスクのために VM が止まっていた。失われた書き込みとして数え、イベントで知らせるだけにした。VM が異常になっても、保留した変更が返らない誤りも直した。</dd>
+      <dt>まだ合わない動作</dt><dd>書き込みエラーの原因のディスクを外しても、VM は動き出さない。設計とは違うので、装置を外す処理を作るときに直すと設計に書いた。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 196" role="img" aria-label="異常の記録から vCPU が終わり始めるまでの間に、変更が始まっていた">
+        <path class="ln-soft" d="M20,60 H740"/>
+        <g class="vcpu"><rect class="tint" x="60" y="14" width="180" height="34" rx="4"/><text x="150.0" y="36.0" text-anchor="middle" class="t-b">異常を記録</text></g>
+        <g class="vcpu"><rect class="tint" x="520" y="14" width="200" height="34" rx="4"/><text x="620.0" y="36.0" text-anchor="middle" class="t-b">vCPU が終わり始める</text></g>
+        <path class="ln-soft" d="M150,48 V170"/>
+        <path class="ln-soft" d="M620,48 V170"/>
+        <text x="385" y="40" text-anchor="middle" class="t-s">一時停止が終わる</text>
+        <path class="ln" d="M385,48 V80" marker-end="url(#ah)"/>
+        <g class="bugc"><rect class="tint" x="290" y="84" width="190" height="34" rx="4"/><text x="385.0" y="106.0" text-anchor="middle" class="t-b">修正前：変更を始める</text></g>
+        <g class="pci"><rect class="tint" x="290" y="136" width="190" height="34" rx="4"/><text x="385.0" y="158.0" text-anchor="middle" class="t-b">修正後：始めずに返す</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry bug c-mem" id="b-map">
+    <h3>RAM のマッピングに失敗すると、ほかのスレッドのメモリを消し得る</h3>
+    <p class="refs"><span class="area-tag" data-area="mem"></span><span>commit <span class="hash">c7bc83c</span></span><span>Backlog #405</span><span><code>crates/tivisor/src/memory.rs</code> の <code>map_aligned</code></span><span>D-11</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>いまの RAM で起きる条件は見つかっていない。コードを調べて見つけた、起こり得る誤りである。</dd>
+      <dt>原因</dt><dd>RAM は、広めに予約した番地の中に <code>MAP_FIXED</code> で置く。これが失敗すると、その部分の予約が消えていることがある。空いた番地を別のスレッドが使った後に、予約の全体を <code>munmap</code> で外すと、そのスレッドのメモリも消える。</dd>
+      <dt>修正</dt><dd>失敗したら、置こうとした範囲には触れず、前後の余りだけを外す。番地は予約のまま残り得るが、物理メモリは使わない。</dd>
+      <dt>採らなかった案</dt><dd>予約を先に外し、<code>MAP_FIXED_NOREPLACE</code> で置く方法は、多くのスレッドが同時にマップする試験で、番地を取られて 16 回続けて失敗した。</dd>
+      <dt>テスト</dt><dd>失敗の直後に、対象の範囲へ別のページを割り込ませ、その内容が残ることを確かめる。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 156" role="img" aria-label="修正前。予約の全体を外し、別のスレッドのメモリも消える">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前：全体を外す</text>
+        <g class="bugc"><rect class="tint" x="10" y="40" width="70" height="34" rx="4"/><text x="45.0" y="62.0" text-anchor="middle" class="t-b">余り</text></g>
+        <g class="bugc"><rect class="tint" x="80" y="40" width="200" height="34" rx="4"/><text x="180.0" y="62.0" text-anchor="middle" class="t-b">RAM を置く範囲</text></g>
+        <g class="bugc"><rect class="tint" x="280" y="40" width="70" height="34" rx="4"/><text x="315.0" y="62.0" text-anchor="middle" class="t-b">余り</text></g>
+        <g class="io"><rect class="tint" x="120" y="100" width="190" height="34" rx="4"/><text x="215.0" y="122.0" text-anchor="middle" class="t-b">別のスレッドのメモリ</text></g>
+        <path class="ln-bug" d="M215,100 V78" marker-end="url(#ah-bug)"/>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 156" role="img" aria-label="修正後。前後の余りだけを外す">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後：余りだけを外す</text>
+        <g class="mem"><rect class="tint" x="10" y="40" width="70" height="34" rx="4"/><text x="45.0" y="62.0" text-anchor="middle" class="t-b">余り</text></g>
+        <g class="base"><rect class="tint" x="80" y="40" width="200" height="34" rx="4"/><text x="180.0" y="62.0" text-anchor="middle" class="t-b">触れない</text></g>
+        <g class="mem"><rect class="tint" x="280" y="40" width="70" height="34" rx="4"/><text x="315.0" y="62.0" text-anchor="middle" class="t-b">余り</text></g>
+        <g class="io"><rect class="tint" x="120" y="100" width="190" height="34" rx="4"/><text x="215.0" y="122.0" text-anchor="middle" class="t-b">別のスレッドのメモリ</text></g>
+        <path class="ln" d="M215,100 V78" marker-end="url(#ah)"/>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-base" id="b-tests">
+    <h3>製品が正しくても失敗するテスト</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">36906df</span>、<span class="hash">b3bcc71</span>、<span class="hash">5bf4203</span>、<span class="hash">754a7c9</span>、<span class="hash">bdc1540</span>、<span class="hash">362a67b</span>、<span class="hash">c06aa47</span>、<span class="hash">d1f9a95</span></span><span>Backlog #404、#406、#407、#409</span></p>
+    <dl class="why">
+      <dt>ロックの確認</dt><dd>記述子で受け取った保存データのロックを、閉じた直後に 1 回だけ調べていた。同時に起動した別のプロセスが、短い間だけ複製を持つことがある。期限つきで待つ。</dd>
+      <dt>端末の停止</dt><dd>出力が途中で止まる場所を、1 つに決めつけていた。繰り返す 9 バイトのすべての場所で止め、残りを 1 バイトずつ比べる。</dd>
+      <dt>来ないメッセージ</dt><dd>変数のテストは、本当は来ないメッセージを待ち、別の警告の同じ文字でたまたま成功していた。VM の状態を調べて待つ。</dd>
+      <dt>短い時期の保存</dt><dd>ファームウェアが変数を使い始めた直後の保存が、25 回の中に入らないことがあった。入るまで、最大 60 回足す。それでも入らなければ失敗にする。</dd>
+      <dt>装置の変更</dt><dd>装置を外したと記録される前に、結果を調べていた。記録が終わってから調べる。</dd>
+      <dt>6.12 の試験の環境</dt><dd><code>try-ubuntu.sh</code> のテストに要るファイルを加えた。コマンドは、<code>PATH</code> の先頭ではなく、システムの場所から先に探す。</dd>
+    </dl>
+  </article>
+
+  <h2>設計の決定</h2>
+
+  <article class="entry c-spec" id="d-force">
+    <h3>強制の取り外しでも、装置をゲストから見えたまま残す</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">75a2c33</span></span><span>Backlog #380、#381</span><span><code>docs/spec/04-devices/07-hotplug.md</code> 4.2、4.3</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>提案で、実装はまだない。</dd>
+      <dt>論点</dt><dd>ゲストが応じなくても、ディスクや tap をホスト側に取り戻す方法が要る。以前の案は、装置を見えなくしてから、ゲストに知らせるものだった。</dd>
+      <dt>決定</dt><dd>装置は見えたまま残し、ホスト側だけを切り離す。以後のディスクの要求にはエラーを返す。そのうえで、通常の取り外しをゲストに頼む。装置が見えなくなるのは、ゲストが応じるか、VM をリセットしたときである。</dd>
+      <dt>理由</dt><dd>以前の案では、試したゲストで、装置の片付けと、同じポートの再利用を確かめられなかった。新しい案は、使用中のディスクで 3 回試し、3 回とも装置が外れ、別のディスクを使えた。</dd>
+      <dt>変えないこと</dt><dd>処理中の I/O が期限までに終わらなければ、切り離さずに元へ戻す。古い読み込みが、使い直されたゲストのメモリに書くのを防ぐ。</dd>
+      <dt>まだ試していないこと</dt><dd>ファイルを閉じた後の動作と、NIC での動作。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 196" role="img" aria-label="以前の案は見えなくしてから知らせた。新しい案は切り離して、装置を残したまま取り外しを頼む">
+        <text x="14" y="24" text-anchor="start" class="t-b">以前の案</text>
+        <g class="base"><rect class="tint" x="110" y="10" width="170" height="34" rx="4"/><text x="195.0" y="32.0" text-anchor="middle" class="t-b">I/O の終わりを待つ</text></g>
+        <path class="ln" d="M280,27 H306" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="310" y="10" width="170" height="34" rx="4"/><text x="395.0" y="32.0" text-anchor="middle" class="t-b">見えなくする</text></g>
+        <path class="ln" d="M480,27 H506" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="510" y="10" width="200" height="34" rx="4"/><text x="610.0" y="32.0" text-anchor="middle" class="t-b">ゲストに知らせる</text></g>
+        <path class="ln-soft" d="M14,66 H740"/>
+        <text x="14" y="98" text-anchor="start" class="t-b">新しい案</text>
+        <g class="pci"><rect class="tint" x="110" y="84" width="170" height="34" rx="4"/><text x="195.0" y="106.0" text-anchor="middle" class="t-b">I/O の終わりを待つ</text></g>
+        <path class="ln" d="M280,101 H306" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="310" y="84" width="170" height="34" rx="4"/><text x="395.0" y="106.0" text-anchor="middle" class="t-b">ホスト側を切り離す</text></g>
+        <path class="ln" d="M480,101 H506" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="510" y="84" width="200" height="34" rx="4"/><text x="610.0" y="106.0" text-anchor="middle" class="t-b">取り外しを頼む</text></g>
+        <path class="ln" d="M610,118 V146" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="430" y="150" width="280" height="34" rx="4"/><text x="570.0" y="172.0" text-anchor="middle" class="t-b">応じるかリセットで見えなくする</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <h2>この日のコミット</h2>
+  <details class="commits">
+    <summary>34 件の一覧（時刻は日本時間）</summary>
+    <ol>
+      <li><span class="hash">66ed75b</span><span class="time">00:02</span><span>開発の履歴を 12/30 の変更に合わせて更新（#20）</span></li>
+      <li><span class="hash">c2d6713</span><span class="time">00:37</span><span>「再開を待っている」の表示を、操作できるようになってから出す（#399）</span></li>
+      <li><span class="hash">8755678</span><span class="time">00:41</span><span>残ったプロセスをカーネルにも数えさせる（#390）</span></li>
+      <li><span class="hash">af096ba</span><span class="time">01:18</span><span>変数が故障した VM では、待っていると表示しない（#399）</span></li>
+      <li><span class="hash">362a67b</span><span class="time">02:08</span><span><code>try-ubuntu.sh</code> のテストに要るものを、6.12 の試験の VM に入れる</span></li>
+      <li><span class="hash">78f2ea7</span><span class="time">02:48</span><span>残ったプロセスを数える方法が働くことを先に確かめる（#390）</span></li>
+      <li><span class="hash">210d717</span><span class="time">03:02</span><span>RAM を予約済みのヒュージページに置く（#329）</span></li>
+      <li><span class="hash">c6ab6c0</span><span class="time">03:09</span><span>装置の差し替えについて、レビューの指摘を直す（#378）</span></li>
+      <li><span class="hash">3d8457c</span><span class="time">03:23</span><span>外したディスクが、次のディスクのエラーを消さないことを確かめる（#378）</span></li>
+      <li><span class="hash">cbb4f43</span><span class="time">03:36</span><span>保存データを、開いた記述子で受け取って復元する（#391）</span></li>
+      <li><span class="hash">5bf4203</span><span class="time">04:33</span><span>変数のテストを、2 MiB ページのあるホストでも通るようにする</span></li>
+      <li><span class="hash">2f25961</span><span class="time">05:17</span><span>保存データの受け渡しについて、レビューの指摘を直す（#391）</span></li>
+      <li><span class="hash">95fdb4f</span><span class="time">06:00</span><span>ホットプラグの設計に、まだ実装していない動作を書く（#378）</span></li>
+      <li><span class="hash">754a7c9</span><span class="time">06:06</span><span>変数のテストで、時間ではなく状態を待つ</span></li>
+      <li><span class="hash">5593740</span><span class="time">06:06</span><span>ヒュージページを足すメモリがなければ、先に断る（#329）</span></li>
+      <li><span class="hash">d16e75e</span><span class="time">06:45</span><span>変数の保存先の所有者と権限を直す案内を、安全な手順に替える</span></li>
+      <li><span class="hash">a3ec97a</span><span class="time">06:45</span><span>UEFI 変数の処理を別のユーザーで起動する（#392）</span></li>
+      <li><span class="hash">7f7c07d</span><span class="time">07:14</span><span>ホットプラグ用のルートポートと、番地の予約（#379）</span></li>
+      <li><span class="hash">36906df</span><span class="time">07:22</span><span>復元の試験で、残ったロックを期限つきで待つ（#406）</span></li>
+      <li><span class="hash">814fdc3</span><span class="time">07:35</span><span>装置がある間だけ、ポートが装置を示すことのテスト（#379）</span></li>
+      <li><span class="hash">1ae9404</span><span class="time">07:53</span><span>リセットで、前の RAM のメモリが戻るのを待つ（#329）</span></li>
+      <li><span class="hash">98d30e5</span><span class="time">08:22</span><span>ポートが変更を示す順序のテスト（#379）</span></li>
+      <li><span class="hash">d0cb3f5</span><span class="time">08:44</span><span>リセットの待ちを知らせ、わずかな増加では待ち続けない（#329）</span></li>
+      <li><span class="hash">c06aa47</span><span class="time">09:13</span><span>6.12 の試験に入れるコマンドを、システムの場所から先に探す</span></li>
+      <li><span class="hash">b3bcc71</span><span class="time">10:10</span><span>端末の停止のテストで、どの場所で切れても確かめる（#404）</span></li>
+      <li><span class="hash">f3ba7e8</span><span class="time">10:46</span><span>ほかの人が差し替えられる <code>tivisor</code> を断る（#408）</span></li>
+      <li><span class="hash">3869960</span><span class="time">10:57</span><span>ポートの 6 つの値の意味を決め、テストを足す（#379）</span></li>
+      <li><span class="hash">d1f9a95</span><span class="time">12:54</span><span>異常や電源断の後は、待っていた装置の変更を始めない（#407）</span></li>
+      <li><span class="hash">ed6a3f4</span><span class="time">13:42</span><span>動かずに終わった復元を <code>continues</code> でやり直せるようにする（#409）</span></li>
+      <li><span class="hash">d1a03a6</span><span class="time">15:39</span><span>故障の前に保存したデータの案内をテストする（#409）</span></li>
+      <li><span class="hash">1adead4</span><span class="time">17:11</span><span>どのスレッドで起きた誤りも、その装置だけの故障にする（#410）</span></li>
+      <li><span class="hash">bdc1540</span><span class="time">17:12</span><span>長い試験が、短い時期の保存を必ず確かめる（#409）</span></li>
+      <li><span class="hash">75a2c33</span><span class="time">17:26</span><span>装置の追加と取り外しを ACPI で知らせる（#380）</span></li>
+      <li><span class="hash">c7bc83c</span><span class="time">18:45</span><span>RAM のマッピングの失敗で、ほかのスレッドのメモリを消さない（#405）</span></li>
+    </ol>
+  </details>
+
+  <nav class="pager" aria-label="前後の日"></nav>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/days.js"></script>
+<script src="../assets/page.js"></script>
+</body>
+</html>

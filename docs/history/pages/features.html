@@ -65,7 +65,7 @@
   <header>
     <div class="top-head">
       <h1>いま持っている機能</h1>
-      <div class="asof">基準 2026-12-30<br>main の <span class="hash">dddbe1d</span></div>
+      <div class="asof">基準 2026-12-31<br>main の <span class="hash">c7bc83c</span></div>
     </div>
     <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードを読んで確認した。コマンドからは使えず、ライブラリだけにある機能も含む。</p>
 
@@ -105,8 +105,8 @@
       </article>
       <article class="feat">
         <h3>1 台を動かすコマンド</h3>
-        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT か SIGTERM を受けると、書き込めるディスクがあれば電源ボタンを押し、ゲストの電源断を待つ。待つ時間は既定で 30 秒、最長 1 日。一時停止中なら、待たずに終わる。<code>--paused</code> を付けると、再開を受けるまでゲストを動かさない。引数は仮のもの。</p>
-        <ul class="keys"><li><code>tivisor run</code></li><li><code>--cpus</code></li><li><code>--memory-mib</code></li><li><code>--paused</code></li><li><code>--shutdown-timeout</code></li></ul>
+        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT か SIGTERM を受けると、書き込めるディスクがあれば電源ボタンを押し、ゲストの電源断を待つ。待つ時間は既定で 30 秒、最長 1 日。一時停止中なら、待たずに終わる。<code>--paused</code> を付けると、再開を受けるまでゲストを動かさない。<code>--help</code> は、コマンドごとの引数と終了コードを示す。引数は仮のもの。</p>
+        <ul class="keys"><li><code>tivisor run</code></li><li><code>--cpus</code></li><li><code>--memory-mib</code></li><li><code>--paused</code></li><li><code>--help</code></li><li><code>--shutdown-timeout</code></li></ul>
         <p class="fref">管理 API の設計案 3.2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-30">2026-12-30</a></p>
       </article>
       <article class="feat">
@@ -130,9 +130,9 @@
       <article class="feat partial">
         <h3>プロセスの隔離<span class="badge">一部</span></h3>
         <p>必要なファイルを開いた後、VM を作る前に、ファイル、プロセス、ソケットを作る権限を捨てる。使えるシステムコールは、プロセス全体とスレッドごとに制限する。root の権限は要らない。vCPU を止めるシグナルを送れない環境では、VM を作る前に断る。</p>
-        <p class="rest">残り：外側からかける制限（専用の起動用の部品）。</p>
+        <p class="rest">残り：起動用のプログラムを、リリース用のファイルと systemd の設定例に加えること。</p>
         <ul class="keys"><li><code>--isolation</code></li><li><code>Landlock</code></li><li><code>seccomp</code></li></ul>
-        <p class="fref">D-35、D-41〜D-43・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-28">2026-12-28</a></p>
+        <p class="fref">D-35、D-41〜D-43・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>systemd の設定例</h3>
@@ -142,9 +142,16 @@
       </article>
       <article class="feat">
         <h3>記述子を受け取る起動</h3>
-        <p>権限を持つプログラムが開いたディスク、tap、カーネル、ファームウェアを、記述子で受け取る。ロックは VMM が取る。VMM のユーザーが開けないファイルも使える。</p>
-        <ul class="keys"><li><code>fd=N</code></li><li><code>--nic-with</code></li><li><code>/dev/fd/N</code></li></ul>
-        <p class="fref">隔離の設計 5.3・<a data-day="2026-12-28">2026-12-28</a></p>
+        <p>権限を持つプログラムが開いたディスク、tap、カーネル、ファームウェア、保存データを、記述子で受け取る。ロックは VMM が取る。VMM のユーザーが開けないファイルも使える。</p>
+        <ul class="keys"><li><code>fd=N</code></li><li><code>--nic-with</code></li><li><code>--saved-with</code></li><li><code>/dev/fd/N</code></li></ul>
+        <p class="fref">隔離の設計 5.3・<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-31">2026-12-31</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>別のユーザーでの起動<span class="badge">一部</span></h3>
+        <p>root で始まる小さいプログラムが、ソケット、tap、ブロックデバイスを開き、VMM のユーザーに替わって <code>tivisor</code> に置き換わる。UEFI 変数の処理は、さらに別のユーザーで動かす。操作する人の保存データからも復元できる。上限がないとき、前のプロセスが残っているとき、プログラムを差し替えられるときは断る。試験段階で、ソースからのビルドが必要。</p>
+        <p class="rest">残り：変数の処理だけの起動し直し、systemd の設定例。</p>
+        <ul class="keys"><li><code>tivisor-launch</code></li><li><code>--saved</code></li><li><code>--variables-user</code></li></ul>
+        <p class="fref">起動用の部品の設計・<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>操作用コマンドの保護</h3>
@@ -265,8 +272,8 @@
       </article>
       <article class="feat">
         <h3>ACPI の表</h3>
-        <p>割り込みコントローラー、電源、RTC、PCI のルートを書いた表を渡す。直接起動では RAM に置き、UEFI ではファームウェアが読む形で渡す。</p>
-        <p class="fref">S-A1、S-K3・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-26">2026-12-26</a></p>
+        <p>割り込みコントローラー、電源、RTC、PCI のルートを書いた表を渡す。直接起動では RAM に置き、UEFI ではファームウェアが読む形で渡す。ホットプラグ用のポートがあれば、装置の追加と取り外しを知らせるメソッドも入れる。</p>
+        <p class="fref">S-A1、S-K3・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>電源の操作</h3>
@@ -322,16 +329,16 @@
     <div class="feat-grid">
       <article class="feat partial">
         <h3>PCI の設定空間<span class="badge">一部</span></h3>
-        <p>I/O ポート（<code>0xCF8</code>）と MMCONFIG の両方からアクセスできる。装置はバス 0 か、起動時に固定で置くルートポートの下に置く。</p>
-        <p class="rest">残り：ルートポートを使う引数と、実行中の装置の追加と取り外し。</p>
-        <ul class="keys"><li><code>PciRoot</code></li><li><code>ConfigSpace</code></li><li><code>add_behind_port</code></li></ul>
-        <p class="fref">S-E1、S-E2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a></p>
+        <p>I/O ポート（<code>0xCF8</code>）と MMCONFIG の両方からアクセスできる。装置はバス 0 か、ルートポートの下に置く。ホットプラグ用のポートの下の装置は、内部の部品とテストでは、動作中に足して外せる。</p>
+        <p class="rest">残り：ルートポートを使う引数と、装置を足して外す管理側の操作。</p>
+        <ul class="keys"><li><code>PciRoot</code></li><li><code>ConfigSpace</code></li><li><code>add_behind_port</code></li><li><code>add_hotplug_port</code></li></ul>
+        <p class="fref">S-E1、S-E2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>BAR の配置</h3>
-        <p>全装置のレジスターから、BAR の配置を毎回計算する。重なりや範囲外の BAR は見えなくし、管理側に知らせる。VM を動かす前に計算し、収まらなければ起動を拒否する。直接起動では最初の番地も割り当てる。UEFI では、ファームウェアが割り当てなかった BAR を知らせる。</p>
+        <p>全装置のレジスターから、BAR の配置を毎回計算する。重なりや範囲外の BAR は見えなくし、管理側に知らせる。VM を動かす前に計算し、収まらなければ起動を拒否する。ホットプラグ用のポートには、後から足す装置の分も予約する。直接起動では最初の番地も割り当てる。UEFI では、ファームウェアが割り当てなかった BAR を知らせる。</p>
         <ul class="keys"><li><code>BarId</code></li><li><code>BarsDoNotFit</code></li><li><code>BarsNotAssigned</code></li></ul>
-        <p class="fref">S-E3〜S-E6、S-F4、D-27・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-29">2026-12-29</a></p>
+        <p class="fref">S-E3〜S-E6、S-F4、D-27・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>I/O の完了待ち</h3>
@@ -347,9 +354,9 @@
       </article>
       <article class="feat">
         <h3>virtio-pci の共通部分</h3>
-        <p>状態の管理、キューの開始、ioeventfd による通知、リセット、故障の扱いを全装置で共有する。キューは、装置ごとに 1 つのスレッドで処理する。</p>
+        <p>状態の管理、キューの開始、ioeventfd による通知、リセット、故障の扱いを全装置で共有する。キューは、装置ごとに 1 つのスレッドで処理する。処理の中の誤りは、どのスレッドで起きても、その装置だけの故障にする。</p>
         <ul class="keys"><li><code>VirtioPci</code></li><li><code>DeviceThread</code></li></ul>
-        <p class="fref">S-Q1〜S-Q5、D-35・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-29">2026-12-29</a></p>
+        <p class="fref">S-Q1〜S-Q5、D-35・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>virtio-rng</h3>
@@ -437,6 +444,12 @@
         <ul class="keys"><li><code>--memory-allocation</code></li><li><code>RamAllocation</code></li><li><code>RamStatus</code></li></ul>
         <p class="fref">S-M3、D-11・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a></p>
       </article>
+      <article class="feat">
+        <h3>予約済みのヒュージページ</h3>
+        <p>ホストの管理者が予約した 2 MiB か 1 GiB のページに、RAM を置く。全ページを確保してからゲストを動かし、足りなければほかの大きさで補わずにエラーで終わる。リセットでは、メモリが戻るのを待つことがある。</p>
+        <ul class="keys"><li><code>hugetlb-2m</code></li><li><code>hugetlb-1g</code></li></ul>
+        <p class="fref">D-11、D-52・<a data-day="2026-12-31">2026-12-31</a></p>
+      </article>
       <article class="feat partial">
         <h3>変更したページの記録<span class="badge">一部</span></h3>
         <p>VMM の中の装置が書いたページを、ビットマップに記録する。</p>
@@ -462,7 +475,7 @@
         <h3>VM の復元</h3>
         <p>保存データから、別のプロセスで VM を作り直して続きを動かす。0.1.0 以降に保存した VM は、次の系列のバージョンでも復元できると約束している。CPU の機能やディスクが合わなければ、ゲストを動かす前に拒否する。同じ保存データをまだ使えるかは、終了コードで分かる。</p>
         <ul class="keys"><li><code>tivisor restore</code></li><li><code>Machine::restore</code></li><li><code>SavedVm</code></li></ul>
-        <p class="fref">S-L2、S-L3、D-6・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-30">2026-12-30</a></p>
+        <p class="fref">S-L2、S-L3、D-6・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>状態のファイル</h3>
@@ -509,7 +522,7 @@
         <p>起動の順序などの UEFI 変数を、別のプロセスが検査して保存する。このプロセスが故障したら、VM を終える。この VM も保存して復元でき、変数も一緒に戻る。試験段階で、ソースからのビルドが必要。</p>
         <p class="rest">残り：署名の要る変数、リリース用のファイルへの追加。</p>
         <ul class="keys"><li><code>--variables-with</code></li><li><code>tivisor-variables</code></li><li><code>--for-restore</code></li></ul>
-        <p class="fref">UEFI 変数の処理の設計・<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a></p>
+        <p class="fref">UEFI 変数の処理の設計・<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>fw_cfg</h3>
