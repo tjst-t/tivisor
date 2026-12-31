@@ -875,7 +875,13 @@ fn a_start_that_the_record_refuses_changes_nothing() {
     process.wait_for_output("+");
     assert_eq!(vm.record().contents().saved_state, None);
     process.send(b"\x04");
-    assert_eq!(process.wait().0, 0);
+    let (code, _, errors, _) = process.wait();
+    assert_eq!(code, 0, "{errors}");
+    // The disks can be older ones, and TiVisor cannot see that.
+    assert!(
+        errors.contains("the VM gets a new VM Generation ID"),
+        "{errors}"
+    );
 }
 
 /// The usual answers, but another one to `Open`. A new generation comes after all others.

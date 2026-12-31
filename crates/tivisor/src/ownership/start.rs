@@ -79,8 +79,9 @@ pub enum Claim {
     RolledBack(Rollback),
     /// Nobody knows.
     Unknown,
-    /// It continues, but without what was in its memory: if the record has saved data with that, they
-    /// are given up. Only for a VM that keeps its UEFI variables. For the others, that is a rollback.
+    /// It starts from its disks, whatever moment they are from. If the record has saved data, they are
+    /// given up. The variables have to be the last ones, and this is only for a VM that keeps them. For
+    /// the others, that is a rollback.
     DiscardsSaved,
 }
 
@@ -536,8 +537,8 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
 
     // Of the claim, the record and the comparison, the most dangerous one counts (S-A7).
     let is_copy = request.restored.is_some_and(|r| !r.keeps_generation_id);
-    let is_same_vm = matches!(claim, Claim::Continues | Claim::DiscardsSaved);
-    let generation_id_changed = !is_same_vm || rollback.is_some() || mismatch || is_copy;
+    let generation_id_changed =
+        claim != Claim::Continues || rollback.is_some() || mismatch || is_copy;
     Ok(Start {
         contents: Contents {
             owner: owner.clone(),

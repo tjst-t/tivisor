@@ -393,6 +393,9 @@ impl<S: Store> World<S> {
         if self.is_record_last {
             self.check_start(&source, from, prepared.start());
         }
+        // Whoever does not say that the VM continues can have set its disks back (6.5).
+        let is_new = prepared.start().generation_id_changed;
+        assert!(is_new || claim == Claim::Continues, "{claim:?}: {self:?}");
         let used = match prepared.start().variables {
             VariablesAtStart::AsFound => new.files.prepare(&self.record, None),
             VariablesAtStart::New => new.files.prepare(&self.record, Some(content)),
@@ -1062,11 +1065,14 @@ impl<S: Store> Situation<'_, S> {
             let world = world.choose(directory, &first);
             let claim = match world.disk == self.real.disk {
                 true => Claim::Continues,
-                false => EVERYTHING,
+                false => Claim::DiscardsSaved,
             };
             // Nothing is older than what the user has given up on purpose.
             let start = world.start(directory, claim, Source::Store, End::KilledEarly);
-            return start.map_or(Line::Nothing, |_| Line::NewStore);
+            return start.map_or(Line::Nothing, |allowed| {
+                self.check_generation_id(&allowed.start);
+                Line::NewStore
+            });
         }
         self.last_command(directory, Source::Store, Line::FromDisks)
     }
@@ -1081,21 +1087,30 @@ impl<S: Store> Situation<'_, S> {
                 return line;
             }
         }
-        match self
-            .used
-            .start(directory, EVERYTHING, from, End::KilledEarly)
-        {
-            Ok(allowed) => {
+        // Without a restore, the claim that still protects the variables comes before the other one.
+        let claims = match from {
+            Source::Store => &[Claim::DiscardsSaved, EVERYTHING][..],
+            _ => &[EVERYTHING],
+        };
+        for &claim in claims {
+            if let Ok(allowed) = self.used.start(directory, claim, from, End::KilledEarly) {
                 self.check(&allowed, from);
-                line
+                return line;
             }
-            Err(_) => Line::Nothing,
         }
+        Line::Nothing
+    }
+
+    /// The guest has to notice that its disks are older.
+    fn check_generation_id(&self, start: &Start) {
+        let is_new = start.generation_id_changed;
+        assert!(is_new || !self.is_set_back(), "{self:?}");
     }
 
     /// What must never happen to whoever has answered correctly.
     fn check(&self, allowed: &Allowed<S>, from: Source) {
         let Allowed { after, start } = allowed;
+        self.check_generation_id(start);
         let saved = self.used.saved.as_ref();
         if from != Source::Store {
             // An old memory never gets newer disks, and the reverse.
@@ -1179,11 +1194,11 @@ impl<S: Store> World<S> {
             }
         }
         lines.extend(self.go_on_with_new_record(directory));
+        lines.extend(self.start_with_new_record(directory));
         lines
     }
 
-    /// No record of the VM is left, and the disks are from the moment of its saved data. Without these, the
-    /// document has no steps.
+    /// No record of the VM is left, and the disks are from the moment of its saved data.
     fn go_on_with_new_record(&self, directory: &Path) -> Option<Line> {
         let saved = self.saved.as_ref()?;
         let new = Self {
@@ -1199,6 +1214,31 @@ impl<S: Store> World<S> {
         let after = start(EVERYTHING).unwrap().after;
         assert_eq!(after.content, saved.variables.hash[1]);
         assert_eq!(after.disk, saved.disk);
+        Some(Line::NewRecord)
+    }
+
+    /// No record is left, and the VM starts from its disks, with the newest variables of its store. The
+    /// first start is refused, and shows them.
+    fn start_with_new_record(&self, directory: &Path) -> Option<Line> {
+        let new = Self {
+            record: Contents::of_new_vm(this_host(), ID, None),
+            is_record_last: false,
+            ..self.clone()
+        };
+        let claim = Claim::DiscardsSaved;
+        let start = |world: &Self| world.start(directory, claim, Source::Store, End::KilledEarly);
+        let request = match start(&new) {
+            Ok(_) => panic!("the record knows no variables: {new:?}"),
+            // Nothing is there, or it has the number of a later owner.
+            Err(Refused::Store(_)) => return None,
+            Err(Refused::Record(refused)) => refused.1,
+        };
+        let store = request.variables.as_ref().unwrap();
+        let shown = request.found.variables.as_ref().or(store.newest())?;
+        let chosen = new.choose(directory, shown);
+        let Allowed { after, start } = start(&chosen).unwrap();
+        assert!(start.generation_id_changed);
+        assert_eq!(after.content, shown.hash[1]);
         Some(Line::NewRecord)
     }
 }

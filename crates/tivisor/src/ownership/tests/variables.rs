@@ -517,7 +517,7 @@ impl Case<'_> {
         };
         assert_eq!(reasons, [], "{self:?}");
         // 4.3 in the document about the record, and 6.5.
-        let is_new_id = matches!(self.claim, Some(Claim::RolledBack(_) | Claim::Unknown))
+        let is_new_id = !matches!(self.claim, None | Some(Claim::Continues))
             || self.registered.is_some()
             || problems.mismatch
             || self.restored.is_some();

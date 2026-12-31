@@ -27,6 +27,10 @@ NEW_STORE = "tivisor-variables create"
 SHOW_RECORD = "ownership show"
 CHOOSE_STORE = "ownership set-variables"
 TWO_NAMES = "tivisor saved show"
+SET_ASIDE = "/vm1/old-saved"
+SET_BACK = "disk.raw.new"
+OLD_STORE = "/variables.new"
+NEW_RECORD = "/ownership.new"
 OTHER_KINDS = [UNITS / f"tivisor{part}@vm1.service.d" for part in ("", "-restore")]
 PRIVILEGES = 1 << 6 | 1 << 7 | 1 << 21  # CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN
 NOT_RUN = "the guest has not run this time"
@@ -784,6 +788,145 @@ def old_store():
     time.sleep(8)
 
 
+def go_back():
+    """"Go back to a backup, or replace a lost record" in docs/systemd.md."""
+    def stop_all():
+        code, text = Shell(HOME).run(documented(STOP))
+        check("stop", code == 0 and vm.has_no_process(), text, vm.why())
+        code, text = Shell(HOME).run(documented(LEAVE))
+        check("disable", code == 0, text)
+        code, text = Shell(HOME).run(documented(LEFT))
+        check("no process is left", code == 0 and text.split() == [str(vm.directory)], text)
+        for number in range(2):
+            code, text = follow(vm, SET_ASIDE)
+            check(f"the saved data are put aside, {number + 1}", code == 0
+                  and not [name for name in places(vm) if "saved" in name and name != "old-saved"
+                           or name == "restored"], text, places(vm))
+
+    def runs(what, expected):
+        """The next start, and the one after a crash: only the first has a new ID."""
+        vm.log.write_text("")
+        code, text = follow(vm, FROM_DISK)
+        said = base.record(vm.unit)
+        check(f"{what}: it starts", code == 0 and "It is running" in text and base.NEW_ID in said, text, said)
+        check(f"{what}: the claim is gone", not Path("/run/tivisor-vm/vm1.from-disk").exists())
+        check(f"{what}: with the right variables", wait(lambda: vm.boots() == [expected], 400), vm.boots(),
+              vm.why())
+        time.sleep(8)
+        for pid, name in vm.processes(vm.unit).items():
+            if name == "tivisor":
+                os.kill(pid, signal.SIGKILL)
+        check(f"{what}: it is killed", wait_end(vm.unit) and vm.has_no_process(), vm.why())
+        must("systemctl", "start", vm.unit)
+        check(f"{what}: the next start is a usual one", wait(lambda: vm.boots() == [expected, expected + 1], 400)
+              and base.NEW_ID not in base.record(vm.unit), vm.boots(), base.record(vm.unit))
+        time.sleep(8)
+
+    def generations(text):
+        """What the refused start shows: that of the record, and that of the store."""
+        for line in re.findall(r"(?m)(?:ownership record|store|warning): .*", text):
+            say("     " + line)
+        found = [re.search(rf"{word}: variables ([0-9a-f]+):([0-9a-f]+-[0-9a-f]+):([0-9a-f]+)", text)
+                 for word in ("ownership record", "store")]
+        return [one and one.groups() for one in found]
+
+    def choose(generation):
+        code, text = Shell(HOME).run(documented(SHOW_RECORD))
+        for line in text.splitlines():
+            say("     " + line)
+        revision = re.search(r"(?m)^Revision: +(\S+)", text)
+        code, text = Shell(HOME).run(documented(CHOOSE_STORE).replace("REVISION", revision[1])
+                                     .replace("GENERATION", ":".join(generation)))
+        check("the choice", code == 0, text)
+
+    say("== the disk is set back")
+    code, text = Shell(HOME).run(documented(STOP))
+    check("stop", code == 0 and vm.has_no_process(), text, vm.why())
+    # The disk of the host is too small for a third copy.
+    other = Path("/mnt")
+    must("mkfs.ext4", "-q", "-F", base.BLOCK)
+    must("mount", base.BLOCK, str(other))
+    backup = other / "backup.raw"
+    must("cp", "--sparse=always", str(vm.disk), str(backup))
+    vm.log.write_text("")
+    must("systemctl", "start", vm.unit)
+    check("the guest runs after the backup", wait(lambda: len(vm.boots()) == 1, 400), vm.why())
+    last = vm.boots()[0]
+    time.sleep(8)
+    must("systemctl", "enable", vm.unit)
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    stop_all()
+    check("it does not start with the host", run("systemctl", "is-enabled", vm.unit).returncode != 0)
+    before = vm.disk.stat()
+    code, text = follow(vm, SET_BACK, lambda block: block.replace("BACKUP", str(backup)))
+    new = vm.disk.stat()
+    old = vm.disk.with_name("disk.raw.~1~")
+    check("the disk is the one of the backup", code == 0 and run("cmp", str(vm.disk), str(backup)).returncode == 0
+          and (new.st_uid, new.st_gid, new.st_mode) == (before.st_uid, before.st_gid, before.st_mode)
+          and old.stat().st_ino == before.st_ino and new.st_ino != before.st_ino
+          and not (vm.directory / "disk.raw.new").exists(), text)
+    old.unlink()
+    must("umount", str(other))
+    is_refused("the saved data and the older disk", text="nothing was changed")
+    unchanged = vm.everything()
+    start(vm.unit)
+    check("no usual start", wait_end(vm.unit) and show(vm.unit, "ExecMainStatus") == "1"
+          and vm.everything() == unchanged and vm.has_no_process(), vm.why())
+    runs("the older disk", last + 1)
+    base.delete_old(vm)
+
+    say("== only an older copy of the variables is left")
+    code, text = Shell(HOME).run(documented(STOP))
+    check("stop", code == 0 and vm.has_no_process(), text, vm.why())
+    copy = STATE / "variables-copy"
+    must("cp", "-R", str(vm.store), str(copy))
+    copied = vm.boots()[-1]
+    vm.log.write_text("")
+    must("systemctl", "start", vm.unit)
+    check("the guest changes them", wait(lambda: vm.boots() == [copied + 1], 400), vm.boots(), vm.why())
+    time.sleep(8)
+    stop_all()
+    [aside] = re.findall(r"`(sudo mv -nT [^`]*/old-variables)`", (SOURCE / "systemd.md").read_text())
+    must("sh", "-c", aside.replace("sudo ", ""))
+    code, text = follow(vm, OLD_STORE, lambda block: block.replace("COPY", str(copy)))
+    check("the older copy", code == 0 and vm.store.owner() == vm.keeper and vm.store.stat().st_mode & 0o777 == 0o700
+          and not (vm.directory / "variables.new").exists(), text)
+    code, text = follow(vm, FROM_DISK)
+    recorded, found = generations(text)
+    check("it is refused, and shows both", code == 1 and "are older than those of the ownership record" in text
+          and recorded and found and recorded[0] == found[0] and recorded[1] > found[1], text)
+    choose(found)
+    runs("the older variables", copied + 1)
+    base.delete_old(vm)
+    shutil.rmtree(copy)
+
+    say("== the ownership record is lost")
+    last = vm.boots()[-1]
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    stop_all()
+    [aside] = [block for block in base.commands() if base.OLD_RECORD in block]
+    must("sh", "-c", aside.replace("sudo ", ""))
+    code, text = follow(vm, NEW_RECORD)
+    record = vm.directory / "ownership"
+    check("the new record", code == 0 and {path.owner() for path in (record, *record.iterdir())} == {vm.vmm}
+          and record.stat().st_mode & 0o777 == 0o700 and not (vm.directory / "ownership.new").exists(), text)
+    code, text = follow(vm, FROM_DISK)
+    recorded, found = generations(text)
+    check("it is refused, and shows the store", code == 1 and "ownership record: no variables" in text
+          and not recorded and found, text)
+    command = "sudo tivisor ownership show DIR"
+    assert f"`{command}`" in (SOURCE / "systemd.md").read_text()
+    code, text = Shell(HOME).run(command.replace("DIR", str(vm.directory / "old-ownership")))
+    old = re.search(r"(?m)^Variables: +([0-9a-f]+):([0-9a-f]+-[0-9a-f]+):", text)
+    check("the older record can be compared", code == 0 and old and old[1] == found[0] and old[2] <= found[1],
+          text, found)
+    choose(found)
+    runs("the new record", last + 1)
+    base.delete_old(vm)
+
+
 def process_left():
     """systemd gives up waiting for the last process, as for one that hangs in the kernel."""
     say("== a service that has failed while a process is left")
@@ -878,5 +1021,5 @@ def removal():
 PHASES = [
     [set_up, missing_lines, start_again, save_and_continue, restores_that_fail, ran_and_killed],
     [after_the_power_failure, conditions, killed_after_the_guest_has_run, other_versions, old_store,
-     two_names, new_store, process_left, removal],
+     two_names, new_store, go_back, process_left, removal],
 ]

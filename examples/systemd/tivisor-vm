@@ -616,7 +616,8 @@ claim_rollback() {
     # Without it, TiVisor would refuse the start, and the saved VM would already have another name.
     need_record
     claim="TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back"
-    # This gives up the saved VM too, but does not accept an older copy of the variables.
+    # This gives up the saved VM too, and the guest gets to know that its disks can be older. But it does
+    # not accept an older copy of the variables.
     [ "$keeps_variables" = no ] || claim=TIVISOR_CLAIM=discards-saved
     echo "$claim" >"$once" ||
         fail "$once could not be written, so nothing was changed. Correct the reason, and try it again"

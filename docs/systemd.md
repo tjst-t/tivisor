@@ -426,7 +426,7 @@ If `ownership` still exists after this, there was an older `old-ownership`: use 
 
 - **There are no steps yet for the keys of Secure Boot**, so it does not protect the VM.
 - The programs are not in the archive of a release. Build them from the source.
-- **There are no steps yet to set the disks back to a backup,** or to go on after the ownership record is lost. Do not use this service for a VM that needs them: `start-from-disk` is not made for older disks, see [below](#if-such-a-vm-does-not-start-or-continue). You can only create a new VM from a copy of the disk. Its UEFI variables are new.
+- **A saved VM cannot continue with older disks,** and not after its variables or its ownership record are lost: [the VM then starts from its disks](#go-back-to-a-backup-or-replace-a-lost-record), without what was in its memory.
 - A VM of `tivisor@.service` cannot become one of these. Create a new one from its disk.
 
 Set up everything [as above](#set-up-a-vm) first. Then build the firmware that keeps variables, and install the other programs, as a normal user in the directory of the source:
@@ -495,10 +495,11 @@ Read the messages in the journal first: `sudo journalctl -u tivisor-launch@vm1 -
 | Use the right store or the right record | Mount its file system, or give the right directory the name `variables` or `ownership`. Its [owner](uefi-variables.md#if-the-owner-or-the-permissions-of-the-store-are-wrong) must stay `tivars-vm1`, or `tivisor-vm1` for the record |
 | `tivisor run` with `continues` | `sudo systemctl start tivisor-launch@vm1` |
 | `tivisor restore` with `continues` | `sudo tivisor-vm continue vm1` |
-| `tivisor run` with `discards-saved` | `sudo tivisor-vm start-from-disk vm1` |
-| `tivisor run` or `tivisor restore` with `rolled-back`, for example **after you have set the disks back to an earlier moment** | **There are no steps for a service yet.** Do not use `start-from-disk` for this: TiVisor would treat it as a power failure, and the guest could not notice that its disks are older. It could then use random numbers and identifiers again that it has already used |
+| `tivisor run` with `discards-saved`, also **after you have set the disks back to an earlier moment** | `sudo tivisor-vm start-from-disk vm1`. For older disks, first follow [the steps below](#go-back-to-a-backup-or-replace-a-lost-record): otherwise `continue` could still use the saved VM with them |
+| `tivisor run` with `rolled-back`, for an older copy of the store | [The steps below](#only-an-older-copy-of-the-variables-is-left). `start-from-disk` never accepts an older copy by itself |
+| `tivisor restore` with `rolled-back` or `--new-store` | **Not possible with these services.** They would have to believe that all disks are from the moment of the save, and a mistake destroys the file systems of the guest. Start the VM from its disks |
 | `tivisor ownership show …` and `set-variables …` | With `sudo -u tivisor-vm1` in front of it, and `/var/lib/tivisor/vm1/ownership` as `DIR` |
-| `tivisor ownership create …`, for a new record | There are no steps for a service yet, because the VM needs `rolled-back` after that |
+| `tivisor ownership create …`, for a new record | [The steps below](#the-ownership-record-is-lost) |
 | Give the VM a new store | See below |
 | `tivisor saved show …` | With `sudo -u tiop-vm1` in front of it |
 
@@ -523,6 +524,114 @@ sudo -u tivisor-vm1 tivisor ownership set-variables /var/lib/tivisor/vm1/ownersh
 If the disks are the newest ones, `sudo systemctl start tivisor-launch@vm1` starts the VM.
 
 **If the VM is saved,** `set-variables` and `systemctl start` refuse. The saved data contain the UEFI variables too, so perhaps you do not need a new store. **First make sure that you can give up what was in the memory of the guest:** the saved VM can never continue after this. Then add `--discard-saved` at the end of the command with `set-variables`, and start the VM with `sudo tivisor-vm start-from-disk vm1` instead.
+
+### Go back to a backup, or replace a lost record
+
+These are the steps if you set the disks back to an earlier moment, for example with a backup, if only an older copy of the variables is left, or if the ownership record is lost. The VM then always starts from its disks, as after a power failure. **What the guest had in its memory at a save is lost,** and saved data from before can never be used again.
+
+**Always do these two things first,** before you change anything:
+
+1. Stop the VM, disable its service, and make sure that no process is left: steps 1 and 2 of [If a process is left](#if-a-process-is-left). Without `disable`, the VM could start with the host while only a part of it is replaced.
+2. Put the saved data aside, whatever their name is. **Otherwise, `continue` could still use them with the older disks, and destroy the file systems of the guest.** TiVisor does not always notice that. If there are none, this changes nothing, and you can run it again after an interruption:
+
+   ```sh
+   sudo mkdir -p -m 700 /var/lib/tivisor/vm1/old-saved &&
+       sudo find /var/lib/tivisor/vm1 -mindepth 1 -maxdepth 1 \( -name saved -o -name restored -o -name 'discarding-*' \) \
+           -exec mv -v --backup=numbered -t /var/lib/tivisor/vm1/old-saved {} + &&
+       sudo sync /var/lib/tivisor/vm1
+   ```
+
+   If you change your mind before you have replaced a disk, `mv` gives them their names again. After that, never.
+
+Then do what applies of the three parts below. **If more than one does, first replace everything, and only then run `start-from-disk` for the first time.** Until this command has succeeded, never use `systemctl start`, because the guest could not notice then that its disks are older. `start-from-disk` gives the VM a new VM Generation ID for that, which [does not help every guest](running.md#identity-of-the-vm). It only counts for this one start. When the VM works, enable the service again if it was enabled, and delete `old-saved` and the old disks.
+
+#### Set the disks back
+
+**Leave the variables and the ownership record as they are, also if your backup has older ones.** They have the last keys. This replaces `disk.raw` by the file `BACKUP`. It keeps the old disk as `disk.raw.~1~`, so it needs the space for both:
+
+```sh
+sudo install -m 600 /dev/null /var/lib/tivisor/vm1/disk.raw.new &&
+    sudo cp --sparse=always BACKUP /var/lib/tivisor/vm1/disk.raw.new &&
+    sudo chown tivisor-vm1: /var/lib/tivisor/vm1/disk.raw.new &&
+    sudo sync /var/lib/tivisor/vm1/disk.raw.new &&
+    sudo mv --backup=numbered -T /var/lib/tivisor/vm1/disk.raw.new /var/lib/tivisor/vm1/disks/disk.raw &&
+    sudo sync /var/lib/tivisor/vm1/disks
+```
+
+Do this for **all** disks that the VM can write to, with copies from the same moment. For a block device, use the `dd` command of [this section](#if-the-record-refuses-a-saved-vm). After an error, correct the reason, and repeat it for this disk. **If the VM can have started before all disks were replaced, stop it, and replace all of them again.** With old and new disks together, it damages all of them.
+
+Then run `sudo tivisor-vm start-from-disk vm1`. If it refuses, correct the reason, and use this command again.
+
+#### Only an older copy of the variables is left
+
+Read [what you lose with an older copy](uefi-variables.md#start-from-the-disks) first. Then use the newest copy that you have, and only one that nobody but root can have changed. If there is still something with the name `variables`, give it another name as for a new store above. This puts the directory `COPY` in its place:
+
+```sh
+sudo install -d -m 0700 /var/lib/tivisor/vm1/variables.new &&
+    sudo cp -RPT --no-preserve=mode,ownership COPY /var/lib/tivisor/vm1/variables.new &&
+    sudo chown -hR tivars-vm1: /var/lib/tivisor/vm1/variables.new &&
+    sudo sync -f /var/lib/tivisor/vm1 &&
+    sudo mv -T /var/lib/tivisor/vm1/variables.new /var/lib/tivisor/vm1/variables &&
+    sudo sync /var/lib/tivisor/vm1
+```
+
+After an error or an interruption, delete `variables.new`, and begin again.
+
+Now run `sudo tivisor-vm start-from-disk vm1`. **It refuses the older copy, and shows what you have to compare.** The numbers are shortened here:
+
+```
+the UEFI variables in the store are older than those of the ownership record
+ownership record: variables d2a4…d8d8:0000000000000001-0000000000000009:0182…50de; the VM was stopped; no saved data
+store: variables d2a4…d8d8:0000000000000001-0000000000000005:01c7…9a41
+```
+
+- **The first 32 digits must be the same in both lines.** If they are not, this store belongs to another VM, or was replaced by a new one later: do not use it.
+- **The numbers after them, up to the next colon, tell which one is newer.** They are hexadecimal: the digits `a` to `f` are larger than `9`. Here, the record knows the change 9, and the copy only has the 5. If you have several copies, use the one with the largest number.
+- If it says something else than `are older than`, or if the line `store:` also has `not used yet:`, go through [If TiVisor refuses to start a VM](uefi-variables.md#if-tivisor-refuses-to-start-a-vm) first.
+
+If you are sure, tell the record that the next start uses this copy: use the command with `set-variables` [above](#if-such-a-vm-does-not-start-or-continue), with everything after `store: variables ` as `GENERATION`, and the line `Revision` of the command before it. Add `--discard-saved` if it refuses because of a saved VM. Then run `sudo tivisor-vm start-from-disk vm1` again. **After that, delete the other copies of this store, or keep them where nothing starts a VM.** TiVisor cannot always tell them apart from the one that you have chosen.
+
+#### The ownership record is lost
+
+**Two VMs with the same disks destroy them, and only the record prevents that.** So first make sure that it is really lost, and not only its file system that is not mounted. Then make sure that no other host that has ever run this VM can start it again. It is not enough that you cannot reach a host: turn it off, or take the disks away from it. If you have an older copy of the record, do not use it, but keep it to compare.
+
+If there is still something with the name `ownership`, give it another name that begins with `old-ownership`, with the `mv` command of [A new record](#a-new-record). Then create a new record. **If the output has an error, do not go on:**
+
+```sh
+sudo tivisor ownership create /var/lib/tivisor/vm1/ownership.new &&
+    sudo chown -R tivisor-vm1: /var/lib/tivisor/vm1/ownership.new &&
+    sudo sync -f /var/lib/tivisor/vm1 &&
+    sudo mv -T /var/lib/tivisor/vm1/ownership.new /var/lib/tivisor/vm1/ownership &&
+    sudo sync /var/lib/tivisor/vm1
+```
+
+After an error or an interruption, delete `ownership.new`, and begin again.
+
+Now run `sudo tivisor-vm start-from-disk vm1`. **It refuses, because the new record knows no variables, and shows those of the store:**
+
+```
+it is not certain which UEFI variables are right
+ownership record: no variables; the VM was stopped; no saved data
+store: variables d2a4…d8d8:0000000000000001-0000000000000009:0182…50de
+```
+
+Compare them with an older copy of the record, if you have one. `sudo tivisor ownership show DIR` shows it, with its directory as `DIR`:
+
+```
+Revision:       95e6041d6f61f6d4ee766522375c3405
+Usage:          stopped
+Host:           this
+Owner number:   1
+Last saved VM:  none
+Variables:      d2a4…d8d8:0000000000000001-0000000000000007:01f3…6c12
+```
+
+- **The first 32 digits after `store: variables` and after `Variables:` must be the same.** Otherwise, it is the wrong store, or the wrong copy.
+- **The store must have the same number (hexadecimal, as above), or a larger one,** like here the 9 and the 7. A smaller one means that this store is an older copy: look for a newer one.
+- Without an older copy of the record, you have to know yourself that the store is the last one of this VM.
+- Do not use `Last saved VM` of the older copy for anything: the VM can have run since then.
+
+Then use the commands with `ownership show` and `set-variables` [above](#if-such-a-vm-does-not-start-or-continue), with everything after `store: variables ` as `GENERATION`, and run `sudo tivisor-vm start-from-disk vm1` again.
 
 ### If saved data have two names
 
@@ -577,9 +686,10 @@ LogNamespace=tivisor-%i
 - a start from the disk that was interrupted, or killed after the guest has run: no command uses the old saved data after that
 - a restore that fails before TiVisor starts, while the variables are loaded, or because of a signal: no process is left, and nothing else starts the VM meanwhile
 - a guest that has run after a restore, and then TiVisor or the other process is killed, or the host has a power failure: `continue` refuses, and the disk, the variables and the saved data stay the same
+- [going back to a backup](#go-back-to-a-backup-or-replace-a-lost-record): older disks, an older copy of the variables, and a lost record, one after the other. Each time, the first start has a new VM Generation ID, and the one after a crash is a usual start again
 - a service that has failed while a process of any of the three users is left
 
-Not tested for these VMs: block devices, a storage of the host that does not answer, and a VM that starts or ends together with the host.
+Not tested for these VMs: going back with several disks or with more than one of the three parts at once, block devices, a storage of the host that does not answer, and a VM that starts or ends together with the host.
 
 On Ubuntu 24.04 (systemd 255, Linux 7.0), only `systemd-analyze verify` and services of a normal user were used, mostly for the measurements of memory. How long a stop takes when the storage does not answer was only measured once for each service, with `TimeoutStopSec=10`. Not tested:
 

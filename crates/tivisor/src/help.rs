@@ -295,8 +295,8 @@ Arguments:
                       The last two give the VM a new VM Generation ID. If the VM was saved
                       when it ended last, use restore. run refuses then, except with rolled-back,
                       which gives up the memory of the guest and this saved VM for ever.
-                      discards-saved, only with --variables-with, gives up the same, but the disks
-                      are as they were when the VM has ended.
+                      discards-saved, only with --variables-with, does the same as rolled-back, but
+                      refuses UEFI variables that are older than those of the record.
 
 ",
             STREAMS,
