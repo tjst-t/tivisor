@@ -126,6 +126,28 @@ fn each_signal_wakes_the_thread_only_once() {
     }
 }
 
+/// The guest may have sent its only signal while neither of the two threads could work.
+#[test]
+fn the_next_thread_looks_at_the_device_when_it_starts() {
+    let (signal, device) = (
+        Signal::new().unwrap(),
+        Arc::new(Counts(AtomicUsize::new(0))),
+    );
+    let first = DeviceThread::start(Arc::clone(&device) as _, signal.clone(), None, None).unwrap();
+    let next = first.without_tap().unwrap();
+    drop(first);
+    let turns = device.0.load(Ordering::SeqCst);
+    signal.send();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(device.0.load(Ordering::SeqCst), turns);
+    next.starter().send();
+    let start = Instant::now();
+    while device.0.load(Ordering::SeqCst) == turns {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Otherwise another file could get a number that the thread may use.
 #[test]
 fn the_files_stay_open_until_the_thread_has_ended() {

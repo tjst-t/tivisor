@@ -79,6 +79,26 @@ fn a_detached_interface_does_not_use_its_tap() {
     test.machine.end();
 }
 
+/// Somebody who still has the interface changes its link. The cable of the guest stays out, and nobody hears
+/// that the tap is closed before that is true.
+#[test]
+fn a_detached_interface_does_not_follow_the_link() {
+    let (nic, tap) = nic();
+    let test = Test::new(build(&nic));
+    let device = test.machine.first();
+    let mut driver = Driver::new(&test.machine, &tap, FEATURES);
+    let result = test.detach();
+    wait_until("the decision", || !link(device));
+    for is_up in [false, true] {
+        nic.set_link(is_up);
+        assert!(!link(device));
+    }
+    test.is_not_over(&result);
+    drop(nic);
+    test.check_detached(&result, &Flushed::NotNeeded, 0, 0);
+    check_without_tap(&mut driver);
+}
+
 /// The two threads never work at the same time, and the tap is open until the old one has ended. Until
 /// then, nobody hears that it is closed. No vCPU waits for the thread, also not one that resets the
 /// device.

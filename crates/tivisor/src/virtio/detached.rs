@@ -8,9 +8,11 @@
 use std::io;
 use std::sync::Arc;
 
-use super::{Backend, BackendState, Fault, QueueLimits, Queues, RegistersState, Turn, blk, net};
+use super::{
+    Backend, BackendState, Fault, QueueLimits, Queues, RegistersState, Turn, blk, net, take_all,
+};
 use crate::pci::{DeviceNotRestored, FlushCompletion, SlowOperations};
-use crate::virtqueue::{Batch, Completion, DataBudget, Request, Taken, Written};
+use crate::virtqueue::{Batch, Completion, DataBudget, Request, Written};
 
 /// What kind of device it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,20 +76,11 @@ impl Backend for Detached {
             let Some(queue) = queues.get(index) else {
                 continue;
             };
-            loop {
-                queue.pause_notifications();
-                loop {
-                    let request = match queue.take(batch)? {
-                        Taken::Request(request) | Taken::TooLong(request) => request,
-                        Taken::Empty => break,
-                        Taken::BatchLimit => return Ok(Turn::Again),
-                        Taken::DataLimit | Taken::Stopped => return Ok(Turn::Finished),
-                    };
-                    queue.complete([self.refuse(index, request)?])?;
-                }
-                if !queue.resume_notifications()? {
-                    break;
-                }
+            let turn = take_all(queue, batch, |queue, request, _| {
+                Ok(queue.complete([self.refuse(index, request)?])?)
+            })?;
+            if turn != Turn::Finished {
+                return Ok(turn);
             }
         }
         Ok(Turn::Finished)

@@ -662,6 +662,64 @@ fn a_disk_that_has_stopped_for_the_host_begins_nothing() {
     }
 }
 
+/// The host gets the file only from a disk that has stopped for that and has no I/O. Until then, nothing
+/// changes, whoever asks.
+#[test]
+fn the_file_stays_until_the_disk_has_stopped() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let file = disk.file_for_test();
+    let test = Test::with_disk(&disk);
+    drop(disk);
+    let _unblock = unblock_at_the_end(&host);
+    let mut driver = Driver::new(test.machine.first(), FLUSH_FEATURE);
+    let function = &test.machine.functions[0];
+    let stays = || {
+        let left = function.detach(&mut SlowOperations::default());
+        assert!(left.is_none());
+        assert!(function.detached_since().is_none());
+        assert_ne!(file.strong_count(), 0);
+    };
+    stays();
+    host.block();
+    driver.send(0, WRITE, 0, &[1; 512]);
+    wait_until("the I/O", || host.lock().blocked == 1);
+    let (stopped, io) = UnfinishedIo::begin(HOTPLUG_SLOT);
+    function.begin_detach(stopped).unwrap();
+    stays();
+    host.unblock();
+    assert_eq!(driver.result(), (OK, 1));
+    wait_until("the disk stops", || io.is_done());
+    function.cancel_detach(&mut SlowOperations::default());
+    stays();
+    driver.send(0, WRITE, 0, &[2; 512]);
+    assert_eq!(driver.result(), (OK, 1));
+    assert_eq!(host.content()[..512], [2; 512]);
+}
+
+/// Somebody who still has the disk changes its size. The guest does not hear of space that it cannot use.
+#[test]
+fn a_detached_disk_does_not_grow() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let test = Test::with_disk(&disk);
+    let device = test.machine.first();
+    let _driver = Driver::new(device, FLUSH_FEATURE);
+    let capacity = || u64::from(device.read32(pci::CONFIG)) * 512;
+    // Before that, it does.
+    disk.set_size_for_test(disk.size() * 2);
+    let before = disk.size();
+    assert_eq!(capacity(), before);
+    let result = test.detach();
+    let function = &test.machine.functions[0];
+    wait_until("the decision", || function.detached_since().is_some());
+    disk.set_size_for_test(disk.size() * 2);
+    assert_eq!(capacity(), before);
+    test.is_not_over(&result);
+    drop(disk);
+    test.check_detached(&result, &Flushed::Done, 0, 0);
+}
+
 /// The guest has broken the queue while I/O was in flight. It needs a reset, but the host gets its file.
 #[test]
 fn a_disk_that_needs_a_reset_can_be_detached() {

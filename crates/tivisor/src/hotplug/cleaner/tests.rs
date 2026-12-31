@@ -597,6 +597,15 @@ fn a_device_that_was_never_there_only_goes() {
         }),
         ..Options::default()
     };
+    // So the thread may not flush it either.
+    for is_discarded in [false, true] {
+        let mut device = test.device(5, Options::default(), Instant::now());
+        device.in_use.is_discarded = is_discarded;
+        let mut cleaning = Cleaning::new(device, channel().0);
+        cleaning.find_files();
+        assert_eq!(cleaning.file_to_flush().is_none(), is_discarded);
+    }
+
     let result = discard(6, fails());
     result.recv_timeout(TIMEOUT).unwrap();
     let expected = [Step::Find, Step::Drop, Step::Close, Step::Discarded];

@@ -509,6 +509,45 @@ mod tests {
         }
     }
 
+    /// The guest gives a device back whose file the host has just taken. The port is free only when both
+    /// parts are complete, in whatever order, and the next device starts from the beginning.
+    #[test]
+    fn a_port_is_free_after_both_parts() {
+        let mut changes = Changes::default();
+        for value in 0..2 {
+            changes.request(6, value).unwrap();
+            assert_eq!(changes.begin(false), [(6, value)]);
+            assert!(matches!(changes.begin_removal_by_guest(6), Err(HasBegun)));
+            changes.detached(6);
+            assert!(matches!(changes.begin_removal_by_guest(6), Ok(None)));
+            // The guest can do this only once.
+            assert!(matches!(changes.begin_removal_by_guest(6), Err(HasBegun)));
+            changes.end(6);
+            assert_eq!(changes.running().count(), 1);
+            changes.end(6);
+            assert_eq!(changes.running().count(), 0);
+        }
+    }
+
+    /// The change can end before the control thread sees that somebody wants to take it back. The next
+    /// change of the port must not be taken back for that.
+    #[test]
+    fn a_cancellation_ends_with_its_change() {
+        let mut changes = Changes::default();
+        assert!(!changes.cancel_running(6));
+        for port in [6, 7] {
+            changes.request(port, ()).unwrap();
+        }
+        changes.begin(false);
+        assert!(changes.cancel_running(6));
+        assert!(changes.cancel_running(7));
+        changes.end(6);
+        changes.request(6, ()).unwrap();
+        changes.begin(false);
+        assert_eq!(changes.take_canceled(), BTreeSet::from([7]));
+        assert!(changes.take_canceled().is_empty());
+    }
+
     /// What 6.1 of `07-hotplug.md` calls the state of the devices, for one other port and for the port
     /// of the change.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
