@@ -63,11 +63,16 @@ enum Stop {
 
 impl From<Fault> for Stop {
     fn from(fault: Fault) -> Self {
-        Self::Fault(format!("the connection to the VMM has ended: {fault}"))
+        Self::Fault(connection_ended(fault))
     }
 }
 
-/// Uses the store for one VM, until the connection ends.
+fn connection_ended(fault: Fault) -> String {
+    format!("the connection to the VMM has ended: {fault}")
+}
+
+/// Uses the store for one VM, until the connection ends. Whoever calls this writes the reason in the
+/// result before `server` is dropped. If the VMM gets it, it is written already.
 /// `rate` limits how often the guest can store something.
 pub(crate) fn serve(server: &mut Server, store: Store, rate: Rate, log: &mut Log) -> End {
     serve_with(server, |recorded| open(store, recorded), rate, log)
@@ -104,7 +109,7 @@ fn run<F: Files>(
     log: &mut Log,
     has_begun: &mut bool,
 ) -> Result<Infallible, Stop> {
-    server.greet()?;
+    server.greet_or(|fault| log.reason(connection_ended(fault)))?;
     let Request::Open(recorded) = server.receive_request()? else {
         return Err(unexpected());
     };
@@ -114,13 +119,13 @@ fn run<F: Files>(
     };
     let opened = match open(recorded) {
         Ok(opened) => opened,
-        Err(why) => return Err(refuse(server, Outcome::Unchanged, why)),
+        Err(why) => return Err(refuse(server, Outcome::Unchanged, why, log)),
     };
     if let Some(candidate) = opened.candidate()
         && let Err(text) = check_content(&candidate.content)
     {
         let text = format!("the UEFI variables cannot be used: {text}");
-        return Err(refuse(server, Outcome::Unchanged, text.into()));
+        return Err(refuse(server, Outcome::Unchanged, text.into(), log));
     }
     let reply = describe(&opened, log);
     server.reply(Reply::Opened(Box::new(reply)))?;
@@ -130,7 +135,7 @@ fn run<F: Files>(
     if let Request::Load(saved) = request {
         let found = match load(&opened, &saved) {
             Ok(found) => found,
-            Err(why) => return Err(refuse(server, Outcome::Unchanged, why)),
+            Err(why) => return Err(refuse(server, Outcome::Unchanged, why, log)),
         };
         let candidate = opened.candidate().map(|c| &c.generation);
         let is_candidate = candidate == Some(&found.generation);
@@ -145,7 +150,7 @@ fn run<F: Files>(
     };
     let (prepared, mut running) = match prepare(opened, loaded, creates, rate) {
         Ok(prepared) => prepared,
-        Err(why) => return Err(refuse(server, Outcome::Unchanged, why)),
+        Err(why) => return Err(refuse(server, Outcome::Unchanged, why, log)),
     };
     let note = removed(&prepared, log);
     server.reply(Reply::Prepared {
@@ -180,7 +185,7 @@ fn run<F: Files>(
                 ActivateError::Unknown(_) => Outcome::Unknown,
             };
             *has_begun = outcome == Outcome::Unknown;
-            return Err(refuse(server, outcome, e.to_string().into()));
+            return Err(refuse(server, outcome, e.to_string().into(), log));
         }
     };
     let note = not_renamed(&active, log);
@@ -236,11 +241,16 @@ impl From<String> for Why {
     }
 }
 
-fn refuse(server: &mut Server, outcome: Outcome, why: Why) -> Stop {
+fn refuse(server: &mut Server, outcome: Outcome, why: Why, log: &mut Log) -> Stop {
+    // The VMM may end this process as soon as it has the answer.
+    log.reason(&why.log);
     let note = Note::new(&why.note);
     match server.reply(Reply::Refused(Refusal { outcome, note })) {
         Ok(()) => Stop::Refused(why.log),
-        Err(fault) => Stop::Fault(format!("{} ({fault})", why.log)),
+        Err(fault) => {
+            log.write(format_args!("the VMM did not get this reason: {fault}"));
+            Stop::Fault(format!("{} ({fault})", why.log))
+        }
     }
 }
 

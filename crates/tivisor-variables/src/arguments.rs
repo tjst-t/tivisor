@@ -58,8 +58,9 @@ Exit codes of serve:
   3  The VM may have run, and the VMM has not finished. The last change of the variables may be
      stored or not.
 
-Those of keep are the same. After 0 and 1, no process that it has started is left. After 3, a
-message says if there could be one.
+Those of keep are the same. After 0 and 1, no process that it has started is left. After 3 or a
+signal, there may be one. It writes a message if it knows that, but a missing message does not prove
+that there is none.
 ";
 
 /// Where the VMM is.

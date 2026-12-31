@@ -808,6 +808,7 @@ fn a_second_request_has_to_wait_for_the_reply() {
         server.greet(),
         Err(invalid("a message comes at the wrong time"))
     );
+    drop(server);
     raw.wait_for_end();
 }
 
@@ -1683,6 +1684,7 @@ fn a_wrong_answer_is_not_sent() {
     server.receive_request().unwrap();
     let fault = server.reply(Reply::Reset);
     assert_eq!(fault, Err(invalid("this is no reply to the last request")));
+    drop(server);
     assert_eq!(raw.receive(), None);
 
     type Answer = fn(&mut Server) -> Result<(), Fault>;

@@ -84,6 +84,7 @@ pub fn main() -> ExitCode {
 }
 
 fn end_of(store: &Path, run: impl FnOnce(&mut Log) -> End, log: &mut Log) -> ExitCode {
+    *log = Log::for_store(store);
     let end = catch_unwind(AssertUnwindSafe(|| run(log)));
     // After a panic nobody knows how far it has come.
     let end = end.unwrap_or(End::Lost(DEFECT.into()));
@@ -91,7 +92,7 @@ fn end_of(store: &Path, run: impl FnOnce(&mut Log) -> End, log: &mut Log) -> Exi
         // Without a text, a child has written it.
         End::NotActivated(text) | End::Lost(text) if !text.is_empty() => {
             // The most frequent reason is a wrong path, or a file system that is not mounted.
-            log.write(format_args!("the store {store:?}: {text}"));
+            log.reason(text);
         }
         _ => {}
     }

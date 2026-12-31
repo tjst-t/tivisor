@@ -433,15 +433,15 @@ fn restarts_wait_for_their_turn() {
         ..USUAL
     };
     let (process, _socket, mut control) = start(&test.0, slow);
-    let mut times = Vec::new();
+    // Two of the four wait. A slow start takes time from the waits, but not from the sum.
+    let begin = Instant::now();
     for _ in 0..4 {
-        let begin = Instant::now();
         control.ask().unwrap();
         let answer = control.wait(Instant::now() + LIMIT).unwrap();
         assert!(matches!(answer.result, Restart::Started(_)));
-        times.push(begin.elapsed());
     }
-    assert!(times[3] >= Duration::from_millis(600), "{times:?}");
+    let time = begin.elapsed();
+    assert!(time >= Duration::from_millis(2 * 700), "{time:?}");
     drop(control);
     assert_eq!(process.end().0, Some(3));
 
@@ -522,9 +522,90 @@ fn only_the_first_process_accepts_saved_variables() {
     drop(control);
     let (code, text) = process.end();
     assert_eq!(code, Some(3));
-    // The first of them can be killed before it writes this.
-    let count = text.matches("at the wrong time").count();
-    assert!((1..=2).contains(&count), "{text}");
+    assert_eq!(text.matches("at the wrong time").count(), 2, "{text}");
+}
+
+/// The VMM asks for another process as soon as the last one has failed, and that ends it at once. So the
+/// reason has to be there before the VMM can notice anything.
+#[test]
+fn every_reason_is_written_before_the_vmm_hears_of_the_failure() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Failure {
+        Version,
+        Record,
+        Packet,
+        Device,
+        Restrictions,
+    }
+    const ALL: [(Failure, &str); 5] = [
+        (Failure::Version, "the versions do not fit"),
+        (
+            Failure::Record,
+            "the owner in the ownership record has a smaller number",
+        ),
+        (Failure::Packet, "a message is not correct: "),
+        (Failure::Device, "a request that its device has to refuse"),
+        (
+            Failure::Restrictions,
+            "cannot restrict the files (Landlock)",
+        ),
+    ];
+    for (failure, expected) in ALL {
+        let (test, first) = new_store();
+        let (own, connection) = pair();
+        let (own_control, control) = pair();
+        let command = command(&test.0, USUAL, [&connection, &control]);
+        let mut control_client = RestartClient::new(own_control).unwrap();
+        // The first process needs a long time for each message, so nothing depends on luck.
+        let trace = thread::spawn(move || {
+            trace::run_slowly(command, [connection, control], |number| {
+                if number == libc::SYS_write {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                let fails =
+                    failure == Failure::Restrictions && number == libc::SYS_landlock_create_ruleset;
+                fails.then_some(trace::Change::Error(libc::ENOSYS))
+            })
+        });
+
+        let mut raw = None;
+        if failure == Failure::Packet {
+            // SAFETY: the bytes are valid for the call.
+            let sent = unsafe { libc::send(own.as_raw_fd(), [7_u8; 40].as_ptr().cast(), 40, 0) };
+            assert_eq!(sent, 40);
+            let mut byte = 0_u8;
+            // SAFETY: the byte is valid for the call, which waits for the end of the connection.
+            let got = unsafe { libc::recv(own.as_raw_fd(), (&raw mut byte).cast(), 1, 0) };
+            assert!(got <= 0, "{got}");
+            raw = Some(own);
+        } else {
+            let mut vmm = Vmm::new(own).unwrap();
+            let result = match failure {
+                Failure::Version => {
+                    let mut hello = Hello::new(Image::Variables);
+                    hello.versions = [1_000; 2];
+                    vmm.ask(Request::Hello(hello)).map(|_| ())
+                }
+                Failure::Record => {
+                    let mut later = first.clone();
+                    later.number.owner = 2;
+                    vmm.open(&later)
+                }
+                _ => {
+                    let mut known = Known::new(&first);
+                    vmm.begin(&mut known)
+                        .and_then(|()| vmm.guest(vec![0; 24]).map(|_| ()))
+                }
+            };
+            assert!(result.is_err(), "{failure:?}");
+        }
+        control_client.ask().unwrap();
+        let answer = control_client.wait(Instant::now() + LIMIT).unwrap();
+        assert!(matches!(answer.result, Restart::Started(_)), "{answer:?}");
+        drop((answer, control_client, raw));
+        let errors = trace.join().unwrap().errors();
+        assert_eq!(errors.matches(expected).count(), 1, "{failure:?}: {errors}");
+    }
 }
 
 /// A restart gives nothing that `Reset` does not give (6.3).
@@ -562,6 +643,28 @@ fn a_new_process_is_as_after_a_reset() {
     assert_eq!(after_restart, after_reset);
     vmm.finish().unwrap();
     assert_eq!(process.end().0, Some(0));
+}
+
+/// Without it, only the files of its own user would be safe from `keep`. A child restricts itself, so the
+/// attacks of a child do not show this.
+#[test]
+fn the_parent_restricts_its_files_before_the_first_child() {
+    let (test, first) = new_store();
+    let (own, connection) = pair();
+    let (own_control, control) = pair();
+    let command = command(&test.0, USUAL, [&connection, &control]);
+    let trace = thread::spawn(move || {
+        trace::run(command, [connection, control], trace::Target::Keep, None)
+    });
+    let mut vmm = Vmm::new(own).unwrap();
+    vmm.begin(&mut Known::new(&first)).unwrap();
+    vmm.finish().unwrap();
+    drop(own_control);
+    let traced = trace.join().unwrap();
+    assert_eq!(traced.code, Some(0));
+    let place = |number| traced.calls.iter().position(|call| *call == number);
+    let restricted = place(libc::SYS_landlock_restrict_self).expect("Landlock is not used");
+    assert!(Some(restricted) < place(libc::SYS_clone));
 }
 
 /// Every system call of `keep`, and of one of its children, is changed once.

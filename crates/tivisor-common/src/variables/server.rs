@@ -18,11 +18,14 @@ const TRANSFER: Duration = Duration::from_secs(30);
 
 /// The connection of the process with the variables. It handles one request at a time, and waits.
 ///
-/// After the first [`Fault`], the socket is closed and everything returns the same one again. The
-/// process has to end then. [`Fault::Closed`] is the usual end.
+/// After the first [`Fault`], the socket is not used any more and everything returns the same one again.
+/// The process has to end then. [`Fault::Closed`] is the usual end. **The VMM notices a fault only when
+/// this is dropped.** It may end the process at once then, so whoever has this writes the reason before.
 #[derive(Debug)]
 pub struct Server {
     socket: Result<Socket, Fault>,
+    /// The socket after a fault.
+    unused: Option<Socket>,
     order: Order,
     /// The request without an answer.
     asked: Option<Asked>,
@@ -39,6 +42,7 @@ impl Server {
     pub fn new(socket: OwnedFd, is_for_restore: bool) -> io::Result<Self> {
         Ok(Self {
             socket: Ok(Socket::new(socket)?),
+            unused: None,
             order: Order::new(is_for_restore),
             asked: None,
             is_saving: false,
@@ -56,6 +60,12 @@ impl Server {
     /// Waits for the first request, compares the versions and answers. If they do not fit, the VMM
     /// gets the reason, and this fails with it.
     pub fn greet(&mut self) -> Result<Hello, Fault> {
+        self.greet_or(|_| {})
+    }
+
+    /// As [`Self::greet`], but calls `before_refusal` with the error before the VMM gets the reason. The
+    /// VMM may end the process as soon as it has that.
+    pub fn greet_or(&mut self, before_refusal: impl FnOnce(Fault)) -> Result<Hello, Fault> {
         let message = self.guard(Self::receive)?;
         if message.kind != Kind::Hello.number() {
             return self.guard(|_, _| Err("a request comes at the wrong time".into()));
@@ -70,11 +80,12 @@ impl Server {
                 Ok(hello)
             }
             Err(text) => {
+                let fault = "the versions do not fit".into();
+                before_refusal(fault);
                 self.reply(Reply::Refused(Refusal {
                     outcome: Outcome::Unchanged,
                     note: Note::new(&text),
                 }))?;
-                let fault = "the versions do not fit".into();
                 self.socket = Err(fault);
                 Err(fault)
             }
@@ -180,7 +191,7 @@ impl Server {
         Ok(())
     }
 
-    /// Closes the connection after a fault.
+    /// Ends the use of the connection after a fault.
     fn guard<T>(
         &mut self,
         f: impl FnOnce(&mut Self, &mut Socket) -> Result<T, Fault>,
@@ -196,7 +207,10 @@ impl Server {
         let result = f(self, &mut socket);
         self.socket = match &result {
             Ok(_) => Ok(socket),
-            Err(fault) => Err(*fault),
+            Err(fault) => {
+                self.unused = Some(socket);
+                Err(*fault)
+            }
         };
         result
     }

@@ -194,22 +194,17 @@ fn store_for(directory: Directory, start: Start) -> Result<Store, String> {
     }
 }
 
-/// The rest of the start for a child of `keep`, which has everything open already. The list of its parent
-/// has to allow all of this.
-pub(crate) fn begin(
+/// The restrictions for `serve`, which nobody has applied yet, and its store.
+pub(crate) fn restricted_store(
     directory: Directory,
-    socket: OwnedFd,
     start: Start,
-) -> Result<(Server, Store), String> {
+) -> Result<(Restrictions, Store), String> {
     let calls = allowed_to_serve(&directory);
     let restrictions = Restrictions::new(&directory, calls)?;
-    let store = store_for(directory, start)?;
-    let server = server(socket, start)?;
-    restrictions.apply()?;
-    Ok((server, store))
+    Ok((restrictions, store_for(directory, start)?))
 }
 
-fn server(socket: OwnedFd, start: Start) -> Result<Server, String> {
+pub(crate) fn server(socket: OwnedFd, start: Start) -> Result<Server, String> {
     Server::new(socket, start != Start::Usual)
         .map_err(|e| format!("cannot use the connection to the VMM: {e}"))
 }
@@ -231,9 +226,7 @@ fn connect(
     let signals = Signals::block().map_err(|e| format!("cannot block signals: {e}"))?;
 
     let directory = open_directory(path, start)?;
-    let calls = allowed_to_serve(&directory);
-    let restrictions = Restrictions::new(&directory, calls)?;
-    let store = store_for(directory, start)?;
+    let (restrictions, store) = restricted_store(directory, start)?;
 
     let deadline = (start != Start::Usual).then(|| Instant::now() + CONNECT_TIMEOUT);
     let mut wait = |listener: &OwnedFd, user| {

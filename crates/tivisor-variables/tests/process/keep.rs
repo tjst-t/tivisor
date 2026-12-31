@@ -383,7 +383,7 @@ fn a_restart_gives_no_more_changes() {
     vmm.open(&first);
     let last = vmm.activate(false);
     let mut value = 0_u8;
-    let mut was_delayed = |vmm: &mut Vmm| {
+    let mut change = |vmm: &mut Vmm| {
         // The same one again would not be stored.
         value += 1;
         let request = GuestRequest::new(set("a", 7, &[value])).unwrap();
@@ -401,11 +401,17 @@ fn a_restart_gives_no_more_changes() {
             }
         }
     };
-    assert!((0..8).all(|_| !was_delayed(&mut vmm)));
+    assert!((0..8).all(|_| !change(&mut vmm)));
+    let begin = Instant::now();
     vmm = keeper.restart();
     vmm.open(&last);
     vmm.activate(true);
-    assert!(was_delayed(&mut vmm));
+    // One in 250 milliseconds since the start. A slow one takes time from the waits, but not from the sum.
+    for _ in 0..8 {
+        change(&mut vmm);
+    }
+    let time = begin.elapsed();
+    assert!(time >= Duration::from_millis(8 * 250), "{time:?}");
     vmm.finish();
     assert_eq!(keeper.end().0, 0);
 }
@@ -451,7 +457,8 @@ fn the_exit_code_tells_what_can_have_happened() {
     let (code, text) = keeper.end();
     assert_eq!(code, 3, "{text}");
 
-    // Something that no VMM sends. The variables still work until the VMM ends.
+    // Something that no VMM sends. The variables still work, but not longer than
+    // 30 seconds.
     let (own, other) = pair();
     let (own_control, control) = pair();
     let mut command = keep(&place.store(), &other, &control, &[]);

@@ -1,5 +1,8 @@
 //! What a child can do to `keep` if somebody has taken it over. Both have the same user.
 
+use std::ffi::CString;
+use std::os::unix::ffi::OsStringExt;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
 use tivisor_common::variables::Fault;
@@ -16,6 +19,7 @@ enum Attack {
     ReadMemory,
     WriteMemory,
     OpenProcess,
+    OpenFile,
     ProcessDescriptor,
     ShowMemory,
     Fork,
@@ -25,7 +29,7 @@ enum Attack {
     ListDescriptors,
 }
 
-const ALL: [Attack; 14] = [
+const ALL: [Attack; 15] = [
     Attack::Kill,
     Attack::Abort,
     Attack::Interrupt,
@@ -33,6 +37,7 @@ const ALL: [Attack; 14] = [
     Attack::ReadMemory,
     Attack::WriteMemory,
     Attack::OpenProcess,
+    Attack::OpenFile,
     Attack::ProcessDescriptor,
     Attack::ShowMemory,
     Attack::Fork,
@@ -44,9 +49,16 @@ const ALL: [Attack; 14] = [
 
 /// The number of `keep`. The first child gets it with the memory.
 static PARENT: AtomicU32 = AtomicU32::new(0);
+/// A file that this user can read, and that has nothing to do with the store.
+static OTHER_FILE: OnceLock<CString> = OnceLock::new();
 
 pub(super) fn remember_parent() {
     PARENT.store(std::process::id(), Ordering::Relaxed);
+    let program = std::env::current_exe().unwrap();
+    // This finds out whether it can be read.
+    drop(fs::File::open(&program).unwrap());
+    let program = CString::new(program.into_os_string().into_vec()).unwrap();
+    OTHER_FILE.set(program).unwrap();
 }
 
 /// Does what the first request says, with all restrictions of a child.
@@ -91,9 +103,16 @@ pub(super) fn attack(server: &mut Server, store: Store, _: Rate, log: &mut Log) 
                 libc::syscall(libc::SYS_process_vm_writev, parent, own, 1, other, 1, 0)
             }
             Attack::OpenProcess => {
-                // The filter allows this descriptor, so only Landlock is left.
+                // The filter allows this descriptor. Landlock refuses the file, and so does the kernel
+                // without it, because the memory is protected.
                 let from = directory.descriptor();
                 libc::syscall(libc::SYS_openat, from, path.as_ptr(), libc::O_RDWR)
+            }
+            Attack::OpenFile => {
+                // Only Landlock refuses this one.
+                let from = directory.descriptor();
+                let file = OTHER_FILE.get().unwrap().as_ptr();
+                libc::syscall(libc::SYS_openat, from, file, libc::O_RDONLY)
             }
             Attack::ProcessDescriptor => libc::syscall(libc::SYS_pidfd_open, parent, 0),
             Attack::ShowMemory => libc::syscall(libc::SYS_prctl, libc::PR_SET_DUMPABLE, 1, 0, 0, 0),
@@ -176,12 +195,12 @@ fn a_child_cannot_do_anything_to_its_parent() {
     drop(control);
     let (code, text) = process.end();
     assert_eq!(code, Some(3), "{text}");
-    // Landlock refuses to open the file, the list is no attack, and the filter ends all others.
+    // The two files cannot be opened, the list is no attack, and the filter ends all others.
     let denied = format!("result -1, error Some({})", libc::EACCES);
-    assert_eq!(text.matches(&denied).count(), 1, "{text}");
-    assert_eq!(text.matches("the attack is over").count(), 1, "{text}");
+    assert_eq!(text.matches(&denied).count(), 2, "{text}");
+    assert_eq!(text.matches("the attack is over").count(), 2, "{text}");
     let killed = format!("because of the signal {}\n", libc::SIGSYS);
-    assert_eq!(text.matches(&killed).count(), ALL.len() - 2, "{text}");
+    assert_eq!(text.matches(&killed).count(), ALL.len() - 3, "{text}");
     let list = "open 5 [0, 1, 2], directory true, sockets 1";
     assert_eq!(text.matches(list).count(), 1, "{text}");
 }

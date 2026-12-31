@@ -146,6 +146,15 @@ pub(super) fn run_all(
     })
 }
 
+/// `choose` sees each call of the first child before it happens. It can wait, or change the call.
+pub(super) fn run_slowly(
+    command: Command,
+    given: [OwnedFd; 2],
+    choose: impl Fn(i64) -> Option<Change>,
+) -> Traced {
+    run_with(command, given, Target::Child(1), |_, number| choose(number))
+}
+
 /// Lets `keep` make its first `kill` only when `may_go` says so.
 pub(super) fn run_until_kill(
     command: Command,

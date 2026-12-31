@@ -110,7 +110,7 @@ pub(crate) fn allowed_to_keep(
     children: &OwnedFd,
 ) -> Allowed {
     let mut allowed = allowed_to_serve(directory);
-    // Two files to wait for, or one if the VMM has closed the connection.
+    // `wait` always has two entries. Without a connection to the VMM, one of them is empty.
     allowed.add(libc::SYS_poll, [Argument::LongIs(1, 2)]);
     allowed.add_for_file(libc::SYS_read, children.as_raw_fd());
     if let Some(control) = control.descriptor() {
@@ -280,7 +280,7 @@ impl<'a> Keeper<'a> {
         match self.last {
             // The VMM has the last answer already, and needs no other child.
             Some(Ended::Code(0)) => Err(Stop::Finished),
-            // After an exit code, it has written the reason itself.
+            // Before an exit code, it has written the reason itself.
             Some(Ended::Signal(signal)) => {
                 log.write(format_args!(
                     "the process with the UEFI variables has ended because of the signal {signal}"
@@ -364,24 +364,32 @@ impl<'a> Keeper<'a> {
 
     /// The child has copies of everything here. It never drops them, because it ends without that.
     fn become_child(&mut self, connection: OwnedFd, beginning: Beginning) -> ! {
-        let mut log = Log::default();
-        let (path, body, directory) = (self.path, self.body, self.directory.take());
-        let run = || -> End {
+        let mut log = Log::for_store(self.path);
+        let (body, directory) = (self.body, self.directory.take());
+        // Both stay here, also after a failure: the VMM may ask for another process as soon as it notices
+        // the end of the connection. That ends this one, so the reason has to be written before.
+        let mut connection = Some(connection);
+        let mut server = None;
+        let run = || -> Result<End, String> {
             let directory = directory.expect("the parent keeps it");
             // There was no `exec`. If the child kept another end of a connection, nobody would notice
             // the end of the process that has it.
-            let kept = [directory.descriptor(), connection.as_raw_fd()];
-            let begun = close_descriptors_except(&kept)
-                .map_err(|e| format!("cannot close the files of the parent: {e}"))
-                .and_then(|()| process::begin(directory, connection, beginning.start));
-            match begun {
-                Ok((mut server, store)) => body(&mut server, store, beginning.rate, &mut log),
-                Err(text) => End::NotActivated(text),
-            }
+            let number = connection.as_ref().expect("nobody has it yet").as_raw_fd();
+            close_descriptors_except(&[directory.descriptor(), number])
+                .map_err(|e| format!("cannot close the files of the parent: {e}"))?;
+            // The list of the parent has to allow all of this.
+            let (restrictions, store) = process::restricted_store(directory, beginning.start)?;
+            let socket = connection.take().expect("nobody has it yet");
+            let server = server.insert(process::server(socket, beginning.start)?);
+            restrictions.apply()?;
+            Ok(body(server, store, beginning.rate, &mut log))
         };
-        let end = catch_unwind(AssertUnwindSafe(run)).unwrap_or(End::Lost(DEFECT.into()));
+        let end = match catch_unwind(AssertUnwindSafe(run)) {
+            Ok(end) => end.unwrap_or_else(End::NotActivated),
+            Err(_) => End::Lost(DEFECT.into()),
+        };
         if let End::NotActivated(text) | End::Lost(text) = &end {
-            log.write(format_args!("the store {path:?}: {text}"));
+            log.reason(text);
         }
         // SAFETY: the call has no memory operand.
         unsafe { libc::_exit(exit_code(&end).into()) }

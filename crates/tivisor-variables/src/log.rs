@@ -1,6 +1,7 @@
 //! Messages on the standard error, which must never make the guest wait.
 
 use std::fmt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// A pipe has room for so much whenever `poll` says that it has room at all (`PIPE_BUF`).
@@ -16,9 +17,30 @@ const PERIOD: Duration = Duration::from_secs(60);
 #[derive(Debug, Default)]
 pub(crate) struct Log {
     dropped: u64,
+    /// What the reason for the end of the process begins with.
+    store: String,
+    has_reason: bool,
 }
 
 impl Log {
+    pub(crate) fn for_store(path: &Path) -> Self {
+        Self {
+            store: format!("the store {path:?}: "),
+            ..Self::default()
+        }
+    }
+
+    /// Why the process ends. Only the first one is written, so this can come as soon as the reason is
+    /// known: **before the VMM hears of it.** A VMM that asks `keep` for another process ends this one at
+    /// once.
+    pub(crate) fn reason(&mut self, text: impl fmt::Display) {
+        if !self.has_reason {
+            self.has_reason = true;
+            let store = std::mem::take(&mut self.store);
+            self.write(format_args!("{store}{text}"));
+        }
+    }
+
     pub(crate) fn write(&mut self, text: impl fmt::Display) {
         if self.dropped > 0 {
             let line = format!(
