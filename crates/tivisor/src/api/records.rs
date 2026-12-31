@@ -3,14 +3,18 @@
 
 use std::time::{Duration, Instant};
 
+use super::device_jobs;
 use super::request::Question;
 
-/// How many are kept.
+/// How many are kept, without the changes of devices.
 const MOST: usize = 64;
 /// How many of them only [`Question::Resume`] can use. Otherwise a pause could take the last room, and
 /// nobody could resume the VM until a request is forgotten. One would be enough for that: a resume
 /// is only kept if the VM was paused, and no pause is possible any more.
 const KEPT_FOR_RESUME: usize = 8;
+/// How many are kept besides these, for the changes of devices. A client can make so many of them
+/// that they would otherwise prevent the pauses and saves of the others for minutes.
+const MOST_CHANGES: usize = device_jobs::MAX_KEPT;
 /// How long each is kept after its end.
 pub(super) const KEPT: Duration = Duration::from_secs(600);
 
@@ -74,11 +78,14 @@ impl Records {
                 None => Found::InProgress,
             };
         }
+        let changes_devices = question.changes_devices();
         let most = match question {
+            _ if changes_devices => MOST_CHANGES,
             Question::Resume { .. } => MOST,
             _ => MOST - KEPT_FOR_RESUME,
         };
-        if self.0.len() >= most {
+        let same = |record: &&Record| record.question.changes_devices() == changes_devices;
+        if self.0.iter().filter(same).count() >= most {
             return Found::Full;
         }
         self.0.push(Record {
@@ -97,12 +104,13 @@ impl Records {
     }
 
     /// Keeps the reply for whoever repeats the request. Without one, the request had no effect and
-    /// is forgotten.
+    /// is forgotten. A request that has begun a job stays as it is, because the job has its result.
     pub(super) fn finish(&mut self, id: &str, reply: Option<Vec<u8>>, now: Instant) {
         let Some(index) = self.0.iter().position(|record| record.id == id) else {
             return;
         };
         match reply {
+            _ if matches!(self.0[index].done, Some(Done::Job(_))) => {}
             Some(reply) => self.0[index].done = Some(Done::Reply(reply, now)),
             None => drop(self.0.swap_remove(index)),
         }

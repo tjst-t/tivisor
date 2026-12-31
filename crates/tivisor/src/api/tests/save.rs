@@ -62,12 +62,12 @@ fn sent_to(files: &[&File], closer: &Closer) -> Vec<Descriptor> {
     }
 }
 
-fn two_files() -> Vec<Descriptor> {
+pub(super) fn two_files() -> Vec<Descriptor> {
     let [state, ram] = [0; 2].map(|_| memfd());
     sent(&[&state, &ram])
 }
 
-fn with_two(question: Question, id: &str) -> Asked {
+pub(super) fn with_two(question: Question, id: &str) -> Asked {
     Asked {
         descriptors: 2,
         ..with_id(question, id)
@@ -75,7 +75,7 @@ fn with_two(question: Question, id: &str) -> Asked {
 }
 
 /// The reply to a save, which also ends on this thread.
-fn save(answering: &Answering, asked: &Asked, files: Vec<Descriptor>) -> Vec<u8> {
+pub(super) fn save(answering: &Answering, asked: &Asked, files: Vec<Descriptor>) -> Vec<u8> {
     let before = match answering.answer(asked) {
         Next::Reply(Reply::Send(reply)) => return reply,
         Next::Reply(_) => panic!("{asked:?}: there is no reply"),
@@ -132,7 +132,7 @@ fn describe(reply: &Value) -> String {
 }
 
 /// The kind, the code and the job of all events.
-fn events(model: &Model) -> Vec<String> {
+pub(super) fn events(model: &Model) -> Vec<String> {
     let message = model.events.after(0).write().unwrap().message;
     let (_, parameters) = read(&message);
     let Some(Value::Array(events)) = at(&parameters, "events") else {
@@ -148,7 +148,7 @@ fn events(model: &Model) -> Vec<String> {
     events.iter().map(of_event).collect()
 }
 
-fn running_vm() -> (Arc<Model>, Answering) {
+pub(super) fn running_vm() -> (Arc<Model>, Answering) {
     let mut now = machine(VmState::Running, None);
     now.names.push((2.into(), "disks/disk0".into()));
     let model = Arc::new(Model::new(now));
@@ -156,7 +156,11 @@ fn running_vm() -> (Arc<Model>, Answering) {
     (model, answering)
 }
 
-fn error(answering: &Answering, asked: &Asked, files: Vec<Descriptor>) -> Option<String> {
+pub(super) fn error(
+    answering: &Answering,
+    asked: &Asked,
+    files: Vec<Descriptor>,
+) -> Option<String> {
     error_of(asked.question, &save(answering, asked, files))
 }
 

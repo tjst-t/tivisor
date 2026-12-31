@@ -101,6 +101,12 @@ One test uses the management API with `varlinkctl` (systemd 255 or newer), which
 scripts/varlink-tests.sh
 ```
 
+To see whether the commands of an older release work with this version, also while there are jobs of a kind that the release does not know, name its program. Without that, the test says `NOT TESTED`:
+
+```sh
+TIVISOR_OLD_CLIENT=PROGRAM cargo test -p tivisor --lib -- --ignored --nocapture an_older_client
+```
+
 Another one compares the definitions of VFIO and iommufd in the source with the headers of Linux. `cargo test` only compares them with fixed values:
 
 ```sh

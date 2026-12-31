@@ -1,13 +1,19 @@
-//! What goes on after the reply to its request: so far only `Save` (6.5 in
-//! `docs/spec/02-management-api/02-vmm-socket.md`).
+//! What goes on after the reply to its request (6.5 in `docs/spec/02-management-api/02-vmm-socket.md`):
+//! a save, of which only one can run, and the changes of devices ([`super::device_jobs`]).
 //!
-//! How a job has ended is decided once, in [`Jobs::finish`] or [`Jobs::end`], and never changes
+//! The two kinds only share the lock and the numbers. The limits, the last success and the data that
+//! can be lost are about the saves alone, whatever happens to the devices.
+//!
+//! How a save has ended is decided once, in [`Jobs::finish`] or [`Jobs::end`], and never changes
 //! after that. If the VM was saved before the end of the process was decided, it is always a success.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::device_jobs::{
+    self, DeviceJob, DeviceJobs, NewChange, NoChange, Phase, RunningChange, Written,
+};
 use super::events::Events;
 use super::records::KEPT;
 use super::request::Retry;
@@ -20,7 +26,7 @@ use crate::pci::PciSlot;
 use crate::save::{Progress, SavedMoment, Success};
 use crate::saved::SavedId;
 
-/// How many there can be, with those that have ended in the last minutes ([`KEPT`]).
+/// How many saves there can be, with those that have ended in the last minutes ([`KEPT`]).
 pub(super) const MAX_JOBS: usize = 16;
 
 /// The longest message of an error, in bytes of the reply. All of the jobs fit into one.
@@ -51,6 +57,19 @@ pub(super) struct JobError {
 }
 
 impl JobError {
+    /// Forgets what nobody can read, so that the memory for the jobs has a limit.
+    pub(super) fn shorten(&mut self) {
+        // Enough to see later that it is too long.
+        let end = self.message.floor_char_boundary(MESSAGE + 4);
+        self.message.truncate(end);
+        self.message.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn memory(&self) -> usize {
+        self.message.capacity() + size_of_val(&self.blockers[..])
+    }
+
     pub(super) fn new(code: &'static str, retry: Retry, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -117,9 +136,9 @@ impl Ended {
     }
 }
 
-/// A job, as the API shows it.
+/// A save, as the API shows it.
 #[derive(Debug, Clone)]
-pub(super) struct Job {
+pub(super) struct SaveJob {
     number: u64,
     request_id: String,
     /// Of all RAM.
@@ -138,9 +157,9 @@ pub(super) struct Job {
     names: Vec<(PciSlot, DeviceId)>,
 }
 
-impl Job {
+impl SaveJob {
     /// What was saved, after a success.
-    pub(super) fn moment(&self) -> Option<SavedMoment> {
+    fn moment(&self) -> Option<SavedMoment> {
         match self.ended {
             Some((Ended::Succeeded { moment, .. }, ..)) => Some(moment),
             _ => None,
@@ -156,71 +175,175 @@ impl Job {
         }
     }
 
+    /// What all kinds of jobs have.
+    fn shown(&self) -> Shown<'_> {
+        let ended = self.ended.as_ref();
+        Shown {
+            number: self.number,
+            kind: "save",
+            request_id: &self.request_id,
+            state: ended.map_or("running", |(ended, ..)| ended.state()),
+            is_cancelable: ended.is_none(),
+            done: self.progress.done(),
+            total: self.total,
+            started: self.started,
+            ended: ended.map(|(_, time, _)| *time),
+            error: ended.and_then(|(ended, ..)| ended.error()),
+        }
+    }
+
+    /// The disks that the result warns about.
+    fn disks(&self) -> (&[PciSlot], &[PartlyRecorded]) {
+        match &self.ended {
+            Some((
+                Ended::Succeeded {
+                    disks_not_flushed,
+                    disks_partly_recorded,
+                    ..
+                },
+                ..,
+            )) => (disks_not_flushed, disks_partly_recorded),
+            _ => (&[], &[]),
+        }
+    }
+
+    #[cfg(test)]
+    fn memory(&self) -> usize {
+        let error = self.ended.as_ref().and_then(|(ended, ..)| ended.error());
+        let (not_flushed, partly_recorded) = self.disks();
+        let names = self.names.iter().map(|(_, device)| device.id.capacity());
+        let names = names.sum::<usize>() + size_of_val(&self.names[..]);
+        size_of::<Self>()
+            + size_of::<Progress>()
+            // There is a copy in the progress, and the lists of the success are there too.
+            + 2 * (names + size_of_val(not_flushed) + size_of_val(partly_recorded))
+            + self.request_id.capacity()
+            + error.map_or(0, JobError::memory)
+    }
+}
+
+/// The members of the type `Job` that all kinds have.
+pub(super) struct Shown<'a> {
+    pub(super) number: u64,
+    pub(super) kind: &'static str,
+    pub(super) request_id: &'a str,
+    pub(super) state: &'static str,
+    pub(super) is_cancelable: bool,
+    pub(super) done: u64,
+    pub(super) total: u64,
+    pub(super) started: u64,
+    pub(super) ended: Option<u64>,
+    pub(super) error: Option<&'a JobError>,
+}
+
+/// How much of a job is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Detail {
+    All,
+    /// Without the blockers of an error.
+    List,
+    /// Also with only some disks.
+    ShortList,
+}
+
+/// How many disks each list of a job has in a [`Detail::ShortList`].
+const SHORT: usize = 8;
+
+/// A job of any kind.
+#[derive(Debug, Clone)]
+pub(super) enum Job {
+    Save(SaveJob),
+    Device(DeviceJob),
+}
+
+impl Job {
+    pub(super) fn number(&self) -> u64 {
+        match self {
+            Self::Save(job) => job.number,
+            Self::Device(job) => job.number,
+        }
+    }
+
+    /// What was saved, after a success.
+    pub(super) fn moment(&self) -> Option<SavedMoment> {
+        match self {
+            Self::Save(job) => job.moment(),
+            Self::Device(_) => None,
+        }
+    }
+
     /// Writes the type `Job` of the definition. `is_unchanged` tells whether the VM has not continued
     /// since then.
     pub(super) fn write(
         &self,
         is_unchanged: &dyn Fn(SavedMoment) -> bool,
-        with_blockers: bool,
+        detail: Detail,
         to: ValueWriter<'_>,
     ) {
-        let ended = self.ended.as_ref();
+        let (shown, save, device) = match self {
+            Self::Save(save) => (save.shown(), Some(save), None),
+            Self::Device(device) => (device.shown(), None, Some(device)),
+        };
         to.object(|job| {
-            job.member("id").string(&name(self.number));
-            job.member("kind").string("save");
-            job.member("request_id").string(&self.request_id);
-            let state = ended.map_or("running", |(ended, ..)| ended.state());
-            job.member("state").string(state);
-            job.member("cancelable").boolean(ended.is_none());
-            job.member("done_bytes").integer(self.progress.done());
-            job.member("total_bytes").integer(self.total);
-            job.member("started_ms").integer(self.started);
-            if let Some((_, time, _)) = ended {
-                job.member("ended_ms").integer(*time);
+            job.member("id").string(&name(shown.number));
+            job.member("kind").string(shown.kind);
+            job.member("request_id").string(shown.request_id);
+            job.member("state").string(shown.state);
+            job.member("cancelable").boolean(shown.is_cancelable);
+            job.member("done_bytes").integer(shown.done);
+            job.member("total_bytes").integer(shown.total);
+            job.member("started_ms").integer(shown.started);
+            if let Some(time) = shown.ended {
+                job.member("ended_ms").integer(time);
             }
-            if let Some(moment) = self.moment() {
-                job.member("boot").integer(self.boot);
+            if let Some((save, moment)) = save.and_then(|save| Some((save, save.moment()?))) {
+                job.member("boot").integer(save.boot);
                 job.member("vm_unchanged").boolean(is_unchanged(moment));
             }
-            let (not_flushed, partly_recorded) = match ended {
-                Some((
-                    Ended::Succeeded {
-                        disks_not_flushed,
-                        disks_partly_recorded,
-                        ..
-                    },
-                    ..,
-                )) => (&disks_not_flushed[..], &disks_partly_recorded[..]),
-                _ => (&[][..], &[][..]),
+            let (not_flushed, partly_recorded) = save.map_or((&[][..], &[][..]), SaveJob::disks);
+            let name_of = |slot| save.map_or_else(String::new, |save| save.name_of(slot));
+            let most = match detail {
+                Detail::ShortList => SHORT,
+                Detail::All | Detail::List => usize::MAX,
             };
             job.member("disks_not_flushed").array(|disks| {
-                for slot in not_flushed {
-                    disks.element().string(&self.name_of(*slot));
+                for slot in not_flushed.iter().take(most) {
+                    disks.element().string(&name_of(*slot));
                 }
             });
             job.member("disks_partly_recorded").array(|disks| {
-                for PartlyRecorded { slot, content } in partly_recorded {
+                for PartlyRecorded { slot, content } in partly_recorded.iter().take(most) {
                     disks.element().object(|to| {
-                        to.member("disk").string(&self.name_of(*slot));
+                        to.member("disk").string(&name_of(*slot));
                         to.member("recorded").integer(content.recorded as u64);
                         to.member("chosen").integer(content.chosen as u64);
                     });
                 }
             });
-            if let Some(error) = ended.and_then(|(ended, ..)| ended.error()) {
+            let left_out =
+                [not_flushed.len(), partly_recorded.len()].map(|n| n.saturating_sub(most));
+            let left_out: usize = left_out.iter().sum();
+            if left_out > 0 {
+                job.member("disks_left_out").integer(left_out as u64);
+            }
+            if let Some(error) = shown.error {
                 job.member("error").object(|to| {
                     to.member("code").string(error.code);
                     to.member("retry").string(error.retry.name());
                     to.member("message").shortened(&error.message, MESSAGE);
                     if let Some(slot) = error.slot {
-                        to.member("device").string(&self.name_of(slot));
+                        to.member("device").string(&name_of(slot));
                     }
-                    let blockers = match with_blockers {
-                        true => &error.blockers[..],
-                        false => &[],
+                    let blockers = match detail {
+                        Detail::All => &error.blockers[..],
+                        Detail::List | Detail::ShortList => &[],
                     };
-                    write_blockers(blockers, &self.names, None, to.member("blockers"));
+                    let names = save.map_or(&[][..], |save| &save.names);
+                    write_blockers(blockers, names, None, to.member("blockers"));
                 });
+            }
+            if let Some(device) = device {
+                job.member("change").object(|to| device.write_change(to));
             }
         });
     }
@@ -253,24 +376,33 @@ struct Loss {
 #[derive(Debug, Default)]
 struct State {
     /// The oldest one is the first.
-    jobs: Vec<Job>,
-    /// How many there were.
+    saves: Vec<SaveJob>,
+    devices: DeviceJobs,
+    /// How many there were, of both kinds.
     count: u64,
     loss: Option<Loss>,
     is_over: bool,
 }
 
 impl State {
-    fn running(&mut self) -> Option<&mut Job> {
-        self.jobs.iter_mut().find(|job| job.ended.is_none())
+    fn get(&self, number: u64) -> Option<Job> {
+        let save = self.saves.iter().find(|job| job.number == number);
+        let device = || self.devices.get(number).cloned().map(Job::Device);
+        save.cloned().map(Job::Save).or_else(device)
     }
 
-    /// The last success stays. Somebody can still copy the disks of that VM, and then ask whether it
-    /// has continued.
+    /// The save that has not ended.
+    fn running(&mut self) -> Option<&mut SaveJob> {
+        self.saves.iter_mut().find(|job| job.ended.is_none())
+    }
+
+    /// The last save that has succeeded stays. Somebody can still copy the disks of that VM, and then
+    /// ask whether it has continued.
     fn forget(&mut self, now: Instant) {
-        let successes = self.jobs.iter().filter(|job| job.moment().is_some());
+        let successes = self.saves.iter().filter(|job| job.moment().is_some());
         let last = successes.map(|job| job.number).max();
-        self.jobs.retain(|job| {
+        self.devices.forget(now);
+        self.saves.retain(|job| {
             let ended = job.ended.as_ref();
             Some(job.number) == last
                 || ended.is_none_or(|(.., end)| now.saturating_duration_since(*end) < KEPT)
@@ -294,6 +426,15 @@ struct Shared {
 pub struct Jobs(Arc<Shared>);
 
 impl Jobs {
+    /// About how much memory all of this needs now.
+    #[cfg(test)]
+    pub(super) fn memory(&self) -> usize {
+        let state = self.lock();
+        let saves = state.saves.iter().map(SaveJob::memory).sum::<usize>();
+        let devices = state.devices.all().iter().map(DeviceJob::memory);
+        saves + devices.sum::<usize>()
+    }
+
     /// Each start and each end of a job is one of `events`.
     pub fn new(events: Events) -> Self {
         Self(Arc::new(Shared {
@@ -306,15 +447,15 @@ impl Jobs {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether [`Self::begin`] can succeed.
+    /// Whether [`Self::begin`] can succeed. This also forgets the old ones of both kinds.
     pub(super) fn has_room(&self, now: Instant) -> bool {
         let mut state = self.lock();
         state.forget(now);
-        state.jobs.len() < MAX_JOBS
+        state.saves.len() < MAX_JOBS
     }
 
-    /// There must not be another one that runs. `boot` is the number of the VM, and `names` are those
-    /// of its devices.
+    /// Begins a save. There must not be another one that runs. `boot` is the number of the VM, and
+    /// `names` are those of its devices.
     pub(super) fn begin(
         &self,
         request_id: &str,
@@ -328,11 +469,11 @@ impl Jobs {
         if state.is_over {
             return Err(NoJob::Over);
         }
-        if state.jobs.len() >= MAX_JOBS {
+        if state.saves.len() >= MAX_JOBS {
             return Err(NoJob::Full);
         }
         state.count += 1;
-        let job = Job {
+        let job = SaveJob {
             number: state.count,
             request_id: request_id.into(),
             total,
@@ -348,14 +489,14 @@ impl Jobs {
             progress: Arc::clone(&job.progress),
             cancel: Arc::clone(&job.cancel),
         };
-        state.jobs.push(job);
+        state.saves.push(job);
         // With the lock, so that the end of the job cannot come before it.
         let events = &self.0.events;
-        events.add_job(boot, name(running.number), "running", None);
+        events.add_job(boot, name(running.number), "running", None, None);
         Ok(running)
     }
 
-    /// Ends a job, unless that was decided before. `boot` is the number of the VM now. After a
+    /// Ends a save, unless that was decided before. `boot` is the number of the VM now. After a
     /// success, the number of the one that was saved counts.
     pub(super) fn finish(&self, number: u64, ended: Ended, boot: u64, now: Instant) {
         let mut state = self.lock();
@@ -364,7 +505,7 @@ impl Jobs {
         }
     }
 
-    fn end_running(&self, state: &mut State, ended: Ended, boot: u64, now: Instant) {
+    fn end_running(&self, state: &mut State, mut ended: Ended, boot: u64, now: Instant) {
         let Some(job) = state.running() else {
             return;
         };
@@ -386,45 +527,77 @@ impl Jobs {
             // This is what somebody wanted, and an earlier failure still counts.
             Ended::Canceled(_) => None,
         };
+        if let Ended::Failed(error) | Ended::Canceled(error) = &mut ended {
+            error.shorten();
+        }
         job.ended = Some((ended, unix_ms(), now));
         job.boot = boot;
         job.names = job.progress.names();
         if let Some(loss) = loss {
             state.loss = loss.map(|text| Loss { boot, text });
         }
-        self.0.events.add_job(boot, name(number), code, text);
+        self.0.events.add_job(boot, name(number), code, None, text);
         self.0.changed.notify_all();
+    }
+
+    /// Whether there is room for the result of another request that changes a device, or how long until
+    /// then.
+    pub(super) fn time_until_room(&self, now: Instant) -> Duration {
+        self.lock().devices.time_until_room(now)
+    }
+
+    /// Adds the event about the start or the end of a change. With the lock, so that the end cannot
+    /// come before the start.
+    fn tell_about_device(&self, state: &State, number: u64, boot: u64) {
+        let Some(job) = state.devices.get(number) else {
+            return;
+        };
+        let shown = job.shown();
+        let message = shown.error.map(|error| error.message.clone());
+        let device = Some(job.device().id.clone());
+        let events = &self.0.events;
+        events.add_job(boot, name(number), shown.state, device, message);
     }
 
     /// Asks a job to end. It can still succeed. Returns the job, if there is one.
     pub(super) fn cancel(&self, number: u64) -> Option<Job> {
-        let job = self.get(number)?;
-        if job.ended.is_none() {
-            job.cancel.store(true, Ordering::Relaxed);
+        // With the lock, so that a change cannot come to its last phase meanwhile.
+        let state = self.lock();
+        let job = state.get(number)?;
+        match &job {
+            Job::Save(job) if job.ended.is_none() => job.cancel.store(true, Ordering::Relaxed),
+            Job::Save(_) => {}
+            Job::Device(job) => job.cancel(),
         }
         Some(job)
     }
 
     pub(super) fn get(&self, number: u64) -> Option<Job> {
-        let state = self.lock();
-        state.jobs.iter().find(|job| job.number == number).cloned()
+        self.lock().get(number)
     }
 
-    /// The oldest one is the first.
+    /// Those for the list. The oldest one is the first.
     pub(super) fn all(&self) -> Vec<Job> {
-        self.lock().jobs.clone()
+        let state = self.lock();
+        let devices = state.devices.all().iter().filter(|job| job.is_listed());
+        let devices = devices.cloned().map(Job::Device);
+        let mut jobs: Vec<_> = devices
+            .chain(state.saves.iter().cloned().map(Job::Save))
+            .collect();
+        jobs.sort_by_key(Job::number);
+        jobs
     }
 
     /// The save that has succeeded last, and the ID of its data. It is never forgotten.
     pub fn last_success(&self) -> Option<(SavedMoment, SavedId)> {
         let state = self.lock();
-        state.jobs.iter().rev().find_map(|job| match &job.ended {
+        state.saves.iter().rev().find_map(|job| match &job.ended {
             Some((Ended::Succeeded { moment, id, .. }, ..)) => Some((*moment, *id)),
             _ => None,
         })
     }
 
-    /// The number of the one that is not finished.
+    /// The number of the save that is not finished.
     pub fn running(&self) -> Option<u64> {
         self.lock().running().map(|job| job.number)
     }
@@ -434,7 +607,8 @@ impl Jobs {
         self.lock().loss = None;
     }
 
-    /// Waits until no job runs, but not longer than this.
+    /// Waits until no save runs, but not longer than this. Nobody waits for the changes of devices:
+    /// their files are only free when the process has ended.
     pub fn wait(&self, timeout: Duration) {
         let is_running = |state: &mut State| state.running().is_some();
         let changed = &self.0.changed;
@@ -442,7 +616,7 @@ impl Jobs {
         drop(result.unwrap_or_else(PoisonError::into_inner));
     }
 
-    /// It is decided how the process ends. A job that still runs is canceled, whatever its thread
+    /// It is decided how the process ends. Every job that still runs is canceled, whatever its thread
     /// does after that, and there is no other one. But if the VM is saved already, and only the
     /// thread has not told it yet, the job has succeeded: its files can be the only data of the
     /// guest. `boot` is the number of the VM.
@@ -457,6 +631,9 @@ impl Jobs {
             };
             self.end_running(&mut state, ended, boot, Instant::now());
         }
+        for number in state.devices.end(Instant::now()) {
+            self.tell_about_device(&state, number, boot);
+        }
     }
 
     /// Why the end of the VM with this number can lose data: the last save has not succeeded, and
@@ -468,7 +645,56 @@ impl Jobs {
     }
 }
 
-fn unix_ms() -> u64 {
+/// The changes of devices.
+#[cfg_attr(not(test), expect(dead_code, reason = "#385 begins these jobs"))]
+impl Jobs {
+    /// Begins to add or remove a device. `boot` is the number of the VM.
+    pub(super) fn begin_change(
+        &self,
+        new: NewChange<'_>,
+        boot: u64,
+        now: Instant,
+    ) -> Result<RunningChange, NoChange> {
+        let mut state = self.lock();
+        state.forget(now);
+        if state.is_over {
+            return Err(NoChange::Over);
+        }
+        let number = state.count + 1;
+        let running = state.devices.begin(number, new, now)?;
+        state.count = number;
+        self.tell_about_device(&state, number, boot);
+        Ok(running)
+    }
+
+    /// A change of a device goes on with this phase. If this returns false, somebody has canceled it, or
+    /// it has ended, and its thread must not wait any longer. After [`Phase::Destroying`], nobody can
+    /// cancel it.
+    pub(super) fn advance(&self, number: u64, phase: Phase) -> bool {
+        self.lock().devices.advance(number, phase)
+    }
+
+    /// What is known by now about the data of a device that is removed.
+    pub(super) fn set_written(&self, number: u64, written: Written) {
+        self.lock().devices.set_written(number, written);
+    }
+
+    /// Ends a change of a device, unless that was decided before. `boot` is the number of the VM now.
+    pub(super) fn finish_change(
+        &self,
+        number: u64,
+        ended: device_jobs::Ended,
+        boot: u64,
+        now: Instant,
+    ) {
+        let mut state = self.lock();
+        if state.devices.finish(number, ended, now).is_some() {
+            self.tell_about_device(&state, number, boot);
+        }
+    }
+}
+
+pub(super) fn unix_ms() -> u64 {
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     time.map_or(0, |time| time.as_millis() as u64)
 }

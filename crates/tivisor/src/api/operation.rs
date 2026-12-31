@@ -1,6 +1,9 @@
 //! Which operations the state of the VM allows, and why one of them has failed (6.2 and 6.4 in
 //! `docs/spec/02-management-api/02-vmm-socket.md`). This only knows values.
 
+use std::time::Duration;
+
+use super::device_jobs::Change;
 use super::request::Question;
 use super::save::{self, Rejection};
 use super::status::Summary;
@@ -56,6 +59,15 @@ pub(super) enum Failure {
     RequestInProgress,
     RequestIdReused,
     TooManyRequests,
+    /// Too many changes of devices can still be repeated. There is room for another one after this
+    /// time. Nothing else is refused because of them.
+    TooManyChanges(Duration),
+    /// Too many changes of devices are not finished.
+    #[cfg_attr(not(test), expect(dead_code, reason = "#385 begins these jobs"))]
+    TooManyRunningChanges,
+    /// This job already changes the device in the port.
+    #[cfg_attr(not(test), expect(dead_code, reason = "#385 begins these jobs"))]
+    PortInUse(u64, Change),
     /// This process has a defect.
     Internal,
 }
@@ -83,6 +95,15 @@ pub(super) fn refusal(
     use Failure::{Busy, Ending, GuestNotReady, NotAllowed};
     if !question.depends_on_state() {
         return None;
+    }
+    if question.changes_devices() {
+        // The jobs wait until the VM continues, so a pause or a save prevents nothing.
+        return match (now.state, now.activity) {
+            ("ended", _) => Some(NotAllowed),
+            (_, Some("ending" | "shutting_down")) => Some(Ending),
+            ("creating" | "prepared" | "failed", _) => Some(NotAllowed),
+            _ => None,
+        };
     }
     let is_pause_or_resume = matches!(question, Question::Pause { .. } | Question::Resume { .. });
     let is_power_button = question == Question::PressPowerButton;

@@ -14,12 +14,15 @@ use std::time::{Duration, Instant};
 
 use super::console::{Grant, Unavailable};
 use super::descriptors::Descriptor;
+use super::device_jobs::{NewChange, NoChange};
 use super::jobs::{Job, NoJob, Running};
 use super::operation::{self, Failure, Operation};
 use super::records::{Found, Records};
 use super::request::{self, Asked, Question};
 use super::save;
 use super::status::{Operator, Status, Summary};
+#[cfg(test)]
+use crate::device_names::DeviceId;
 use crate::json::TooLong;
 use crate::machine::{ChangedSinceSave, OperationError, PowerButtonError};
 use crate::save::SaveFiles;
@@ -287,6 +290,9 @@ impl Answering {
                 Found::Job(number) => return self.show(jobs.get(number)),
                 Found::InProgress => Some(Failure::RequestInProgress),
                 Found::Other => Some(Failure::RequestIdReused),
+                Found::Full if question.changes_devices() => {
+                    Some(Failure::TooManyChanges(jobs.time_until_room(now)))
+                }
                 Found::Full => Some(Failure::TooManyRequests),
             };
             if let Some(failure) = failure {
@@ -348,6 +354,24 @@ impl Answering {
         }
         if asked.descriptors > 0 {
             return refusal(request::NotAsked::ExtraDescriptors);
+        }
+        #[cfg(test)]
+        if let Question::ChangeDevice {
+            change,
+            device,
+            port,
+        } = question
+        {
+            let new = NewChange {
+                request_id: asked.request_id.as_deref(),
+                change,
+                device: DeviceId {
+                    id: format!("disks/disk{device}"),
+                    number: 100 + u64::from(device),
+                },
+                port,
+            };
+            return self.begin_change(new, before.as_ref().map_or(0, |before| before.boot));
         }
         let jobs = self.operator.jobs();
         match question {
@@ -415,6 +439,30 @@ impl Answering {
             }
         };
         refused(failure, &now)
+    }
+
+    /// Begins the job of a request that adds or removes a device, which is checked already. The reply
+    /// is the job.
+    #[cfg_attr(not(test), expect(dead_code, reason = "#385 begins these jobs"))]
+    fn begin_change(&self, new: NewChange<'_>, boot: u64) -> Result<Decision, TooLong> {
+        let jobs = self.operator.jobs();
+        let request_id = new.request_id;
+        let failure = match jobs.begin_change(new, boot, Instant::now()) {
+            Ok(running) => {
+                // Before the reply, and whatever becomes of that: whoever repeats the request must find
+                // the job.
+                if let Some(id) = request_id {
+                    self.shared().records.begins_job(id, running.number);
+                }
+                return self.show(jobs.get(running.number));
+            }
+            Err(NoChange::Full) => Failure::TooManyRunningChanges,
+            Err(NoChange::FullOfResults(time)) => Failure::TooManyChanges(time),
+            Err(NoChange::PortInUse(job, change)) => Failure::PortInUse(job, change),
+            Err(NoChange::Over) => Failure::Ending,
+        };
+        let reply = request::write_failure(&failure, &self.status().1)?;
+        Ok(Decision::Done(reply, false))
     }
 
     /// The state of a job.

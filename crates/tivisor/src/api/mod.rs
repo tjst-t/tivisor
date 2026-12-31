@@ -16,6 +16,7 @@
 //! - `operation`: which operations the state of the VM allows
 //! - `records`: the requests that a client can repeat
 //! - `jobs`: what goes on after the reply
+//! - `device_jobs`: those that add or remove a device
 //! - `save`: the files and the result of a save
 //! - `status`: what the VM is doing, and how that is written
 //! - `events`: what has happened to the VM, for those that subscribe to it
@@ -30,6 +31,8 @@ mod connection;
 mod console;
 pub(crate) mod control;
 mod descriptors;
+#[cfg_attr(not(test), expect(dead_code, reason = "#385 begins these jobs"))]
+mod device_jobs;
 mod events;
 mod jobs;
 mod operation;

@@ -38,7 +38,8 @@ fn name(question: Question) -> &'static str {
         Question::Resume { .. } => "Resume",
         BUTTON => "PressPowerButton",
         RESET => "Reset",
-        Question::Save { .. } => "Save",
+        // The reply is a job too.
+        Question::Save { .. } | Question::ChangeDevice { .. } => "Save",
         Question::GetJob { .. } => "GetJob",
         Question::CancelJob { .. } => "CancelJob",
         Question::ListJobs => "ListJobs",

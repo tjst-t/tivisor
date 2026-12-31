@@ -91,6 +91,16 @@ type Status (
 # DiskNotFlushed: a disk of the VM can lack data that the guest believes to be written, see
 # disks_not_flushed
 # Canceled, Reset, Ending: a client or the reset or the end of the VM has canceled the job
+# For add_device and remove_device also one of these:
+# GuestNotStarted: the operating system of the guest did not use the port in time
+# GuestDidNotRespond: the guest did not do its part in time. It can still do it later.
+# RemovedByGuest: the guest has given up the device before it was ready
+# DeviceNotCreated: the host refused something that the device needs
+# DeviceInUse: this VM or another process uses the file already
+# IoNotFinished: the I/O of the device did not end in time, so it was not removed
+# VmFailed: the VM has failed
+# After Canceled or Ending, TiVisor can still use the files of the device. Only the end of its process
+# is certain. With an ownership record, its rules decide who may use the disks after that.
 # device: the device that is the reason
 type JobError (
   code: string,
@@ -109,14 +119,40 @@ type PartlyRecorded (
   chosen: int
 )
 
-# kind: one of save
+# What a job does with a device.
+# device, number: which one. The number is never used again in this process, but another device can get the
+# same name later.
+# phase: how far the job is, or was when it ended: one of
+# checking: TiVisor examines the file, and the VM does not know the device
+# waiting_for_os: the operating system of the guest does not use the port yet
+# waiting_for_guest: the guest has to do its part
+# waiting_for_io: the I/O of the device has to end
+# waiting_for_resume: the VM is paused, and nothing changes until it continues
+# destroying: the device is gone for the guest, and TiVisor still has its files
+# flush: whether the host has written everything to the disk before it was given up: one of flushed, failed,
+# not_needed. Null if that is not known, or not yet.
+# writes_lost: how many writes have failed and were given up. The guest has not learned that.
+# writes_unknown: the same for writes of which nobody knows whether they have failed
+type DeviceChange (
+  device: string,
+  number: int,
+  port: int,
+  phase: string,
+  flush: ?string,
+  writes_lost: ?int,
+  writes_unknown: ?int
+)
+
+# kind: one of save, add_device, remove_device. Others can follow, so ignore the jobs with a kind that you
+# do not know. No method of this version begins the last two.
 # state: only running, succeeded, failed, canceled
-# request_id: the one of the method that began the job
+# request_id: the one of the method that began the job, or empty if it had none
+# cancelable: whether CancelJob can still have an effect
 # done_bytes: how much of the RAM is copied, or needs no copy. After all of total_bytes, the job can
-# still wait for the disk.
-# boot: the number of the VM that was saved. Not null if the job has succeeded. It can be another one
+# still wait for the disk. For the other kinds, both are 0.
+# boot: the number of the VM that was saved. Not null if a save has succeeded. It can be another one
 # than at the start of the job, because a reset can come before the VM is paused.
-# vm_unchanged: not null if the job has succeeded. Whether the saved VM has done nothing since then. If
+# vm_unchanged: not null if a save has succeeded. Whether the saved VM has done nothing since then. If
 # false, it has continued, was reset or has failed, and the saved data do not fit to its disks any more. This
 # stays false if it is paused again. See chapter 6.5 of 02-vmm-socket.md.
 # disks_not_flushed: the job has succeeded, but the host could not flush these disks of the VM before.
@@ -124,7 +160,10 @@ type PartlyRecorded (
 # disks_partly_recorded: the job has succeeded, but the saved VM has less of the content of these disks than
 # planned. A restore then finds a wrong or changed disk less often. If recorded is 0, it does not compare the
 # content of the disk. See chapter 6.5 of 02-vmm-socket.md.
+# disks_left_out: not null if the reply of ListJobs would be too long with all disks. Then the two lists before
+# have only their first ones, and this is how many entries are missing. GetJob returns all of them.
 # error: not null if the job has failed or was canceled
+# change: not null if the kind is add_device or remove_device
 type Job (
   id: string,
   kind: string,
@@ -139,7 +178,9 @@ type Job (
   vm_unchanged: ?bool,
   disks_not_flushed: []string,
   disks_partly_recorded: []PartlyRecorded,
-  error: ?JobError
+  disks_left_out: ?int,
+  error: ?JobError,
+  change: ?DeviceChange
 )
 
 # kind: see chapter 7 of 02-vmm-socket.md
@@ -235,10 +276,14 @@ method Save(
 
 method GetJob(id: string, instance: ?string) -> (job: Job)
 
-# The jobs that have ended are kept for 10 minutes, and the last success until the next one. The blockers in the errors are left out. GetJob returns them.
+# The saves that have ended are kept for 10 minutes, and the last success until the next one. The blockers in
+# the errors are left out. GetJob returns them. Of the jobs that add or remove a device, this only returns
+# the last 8. GetJob returns the others for 10 minutes after their end if they had a request_id, but the
+# message of their error is lost.
 method ListJobs() -> (jobs: []Job)
 
-# Asks the job to stop. It can still succeed, so call GetJob after that. The method changes nothing if
+# Asks the job to stop. It can still succeed, so call GetJob after that. If it adds or removes a device, only
+# the wait may end: the device can still come or go later. The method changes nothing if
 # the job has ended.
 method CancelJob(id: string, instance: ?string) -> (job: Job)
 
@@ -250,7 +295,8 @@ method CancelJob(id: string, instance: ?string) -> (job: Job)
 # The state does not allow this. Nothing was changed.
 error NotAllowed (summary: Summary, retry: string, message: string)
 
-# Another operation is not finished. Nothing was changed. operation: one of pause, resume, save
+# Another operation is not finished. Nothing was changed. operation: one of pause, resume, save,
+# add_device, remove_device
 error Busy (summary: Summary, retry: string, message: string, operation: string, job: ?string)
 
 # The VM ends, and no other one follows. Nothing was changed.
@@ -296,7 +342,8 @@ error RequestInProgress (summary: Summary, retry: string, message: string)
 # The ID was used for something else. Nothing was changed.
 error RequestIdReused (summary: Summary, retry: string, message: string)
 
-# Too many request IDs or jobs of the last minutes are kept. Nothing was changed.
+# Too many request IDs or jobs of the last minutes are kept. Nothing was changed. The requests that add or
+# remove a device have their own limits, which prevent no other request.
 error TooManyRequests (summary: Summary, retry: string, message: string)
 
 # There are already 12 connections for Subscribe and the console. This one can still be used for

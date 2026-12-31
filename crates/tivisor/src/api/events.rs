@@ -56,6 +56,8 @@ struct Content {
     code: Option<&'static str>,
     /// The PCI slot of the device that it is about.
     slot: Option<PciSlot>,
+    /// Its name, if there is no slot for it.
+    device: Option<String>,
     /// The ID of the job that it is about.
     job: Option<String>,
     /// All of them after the event, if it changes them.
@@ -361,18 +363,21 @@ impl Events {
         self.push(boot, content, &[], false);
     }
 
-    /// A job is in this state now. The text tells why it has not succeeded.
+    /// A job is in this state now. `device` is the one that it changes. The text tells why it has not
+    /// succeeded.
     pub(super) fn add_job(
         &self,
         boot: u64,
         job: String,
         state: &'static str,
+        device: Option<String>,
         message: Option<String>,
     ) {
         let content = Content {
             kind: "job",
             code: Some(state),
             job: Some(job),
+            device,
             message,
             ..Content::default()
         };
@@ -407,10 +412,11 @@ impl Events {
             message.shrink_to_fit();
             message
         });
-        let device = content.slot.and_then(|slot| {
+        let of_slot = content.slot.and_then(|slot| {
             let (_, name) = names.iter().find(|(s, _)| *s == slot)?;
             Some(name.id.clone())
         });
+        let device = content.device.or(of_slot);
         let subscribers = {
             let mut buffer = self.lock();
             if buffer.is_over {

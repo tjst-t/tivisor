@@ -27,6 +27,7 @@ mod client;
 mod console;
 #[path = "../../tests/common/descriptors.rs"]
 mod descriptors;
+mod device_jobs;
 mod events;
 mod operations;
 mod save;
@@ -786,6 +787,21 @@ impl Running {
         operator: impl Operator + Send + Sync + 'static,
         closer: Closer,
     ) -> Self {
+        Self::with_all(user_offset, limits, answer, Arc::new(operator), closer)
+    }
+
+    /// The test also uses the VM.
+    fn with_shared(operator: Arc<dyn Operator + Send + Sync>) -> Self {
+        Self::with_all(0, Limits::DEFAULT, answer, operator, Closer::new().unwrap())
+    }
+
+    fn with_all(
+        user_offset: u32,
+        limits: Limits,
+        answer: fn(&[u8], usize) -> Answer,
+        operator: Arc<dyn Operator + Send + Sync>,
+        closer: Closer,
+    ) -> Self {
         let directory = Directory::for_sockets();
         let path = directory.0.join("api");
         let listener = UnixListener::bind(&path).unwrap();
@@ -794,7 +810,6 @@ impl Running {
         let users = Users { this, other: None };
         let (sender, failure) = mpsc::channel();
         let on_failure = move || sender.send(()).unwrap();
-        let operator = Arc::new(operator);
         let server = Server::start_with(
             listener, users, limits, answer, operator, closer, on_failure,
         )

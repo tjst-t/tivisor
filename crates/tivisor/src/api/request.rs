@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use super::console::KEPT;
-use super::jobs::{self, Job};
+use super::device_jobs::{MAX_KEPT, MAX_LISTED};
+use super::jobs::{self, Detail, Job};
 use super::operation::{Failure, NotReady, Operation};
 use super::save;
 use super::server::MAX_LASTING;
@@ -168,6 +169,14 @@ pub(super) enum Question {
     CancelJob {
         number: u64,
     },
+    /// Begins a job that does nothing by itself, for the tests. No method means this.
+    #[cfg(test)]
+    ChangeDevice {
+        change: super::device_jobs::Change,
+        /// The end of its name.
+        device: u8,
+        port: u8,
+    },
 }
 
 /// The parameters that more than one method has.
@@ -194,7 +203,19 @@ impl Question {
             | Self::Terminate { .. }
             | Self::Save { .. }
             | Self::CancelJob { .. } => true,
+            #[cfg(test)]
+            Self::ChangeDevice { .. } => true,
         }
+    }
+
+    /// Whether it begins a job that adds or removes a device. These have their own limits, so that
+    /// they cannot prevent anything else.
+    pub(super) fn changes_devices(self) -> bool {
+        #[cfg(test)]
+        if let Self::ChangeDevice { .. } = self {
+            return true;
+        }
+        false
     }
 
     /// Whether it means one process, so that the wrong one must not answer.
@@ -256,6 +277,8 @@ impl Question {
             Self::GetJob { number } | Self::CancelJob { number } => {
                 *number = jobs::number(&parameters.required::<String>("id")?);
             }
+            #[cfg(test)]
+            Self::ChangeDevice { .. } => unreachable!("no method means this"),
         }
         const ID: &str = "request_id";
         Ok(Common {
@@ -557,6 +580,8 @@ pub(super) fn answer_question(
         | Question::GetJob { .. }
         | Question::ListJobs
         | Question::CancelJob { .. } => write_failure(&Failure::Internal, &status.summary()),
+        #[cfg(test)]
+        Question::ChangeDevice { .. } => write_failure(&Failure::Internal, &status.summary()),
         Question::Pause { .. }
         | Question::Resume { .. }
         | Question::PressPowerButton
@@ -580,21 +605,24 @@ pub(super) fn answer_job(
     job: &Job,
     is_unchanged: &dyn Fn(SavedMoment) -> bool,
 ) -> Result<Vec<u8>, TooLong> {
-    write_reply(|parameters| job.write(is_unchanged, true, parameters.member("job")))
+    write_reply(|parameters| job.write(is_unchanged, Detail::All, parameters.member("job")))
 }
 
-/// The reply with all jobs.
+/// The reply with all jobs. If it is too long, each job only tells some of its disks.
 pub(super) fn answer_jobs(
     jobs: &[Job],
     is_unchanged: &dyn Fn(SavedMoment) -> bool,
 ) -> Result<Vec<u8>, TooLong> {
-    write_reply(|parameters| {
-        parameters.member("jobs").array(|to| {
-            for job in jobs {
-                job.write(is_unchanged, false, to.element());
-            }
-        });
-    })
+    let write = |detail| {
+        write_reply(|parameters| {
+            parameters.member("jobs").array(|to| {
+                for job in jobs {
+                    job.write(is_unchanged, detail, to.element());
+                }
+            });
+        })
+    };
+    write(Detail::List).or_else(|TooLong| write(Detail::ShortList))
 }
 
 /// The reply before the connection belongs to the serial port.
@@ -787,6 +815,35 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
             Retry::AfterChange,
             "there were too many requests with a request_id, or too many jobs, in the last 10 \
              minutes; wait some minutes and try again",
+        ),
+        Failure::TooManyChanges(time) => write(
+            "TooManyRequests",
+            Retry::AfterChange,
+            &format!(
+                "{MAX_KEPT} requests to add or remove a device were made with a request_id, and their \
+                 results are kept for 10 minutes. The next one is possible in about {} seconds. All \
+                 other requests, such as those to pause, resume or save the VM, are still possible",
+                // Rounded up, so that it is not too early.
+                time.as_secs() + 1
+            ),
+        ),
+        Failure::TooManyRunningChanges => write(
+            "TooManyRequests",
+            Retry::AfterChange,
+            &format!(
+                "{MAX_LISTED} other devices are being added or removed. The next one is possible when \
+                 one of these jobs has ended"
+            ),
+        ),
+        Failure::PortInUse(job, change) => write_vm_error(
+            "Busy",
+            summary,
+            Retry::AfterChange,
+            "another job already adds or removes the device in this port",
+            |parameters| {
+                parameters.member("operation").string(change.name());
+                parameters.member("job").string(&jobs::name(*job));
+            },
         ),
         Failure::Internal => write(
             "Internal",
