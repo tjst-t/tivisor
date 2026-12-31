@@ -18,7 +18,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
 | `scripts/uapi-tests.sh` | The definitions for device assignment, which no VM uses yet | 1 minute | A C compiler, and the headers of Linux (package `linux-libc-dev`) |
 | `scripts/console-tests.py` | Ubuntu at the serial console | 7 minutes | tmux |
-| `scripts/systemd-tests.sh` | The examples for systemd, and the commands of their page | 25 minutes | Nested virtualization, QEMU |
+| `scripts/systemd-tests.sh` | The examples for systemd, and the commands of their page | 50 minutes | Nested virtualization, QEMU |
 | `scripts/test-on-kernel.sh 6.12` and `6.18` | The normal tests on older kernels | 30 minutes to 1 hour each | Nested virtualization, QEMU |
 | `TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12` | `--api-user` | 5 minutes | The same |
 | `TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` | That `tivisor` gives up the privileges of root | 5 minutes | The same |
@@ -120,11 +120,14 @@ Another script uses Ubuntu only through the serial console: the boot menu, the l
 scripts/console-tests.py       # needs tmux, python3, and what scripts/try-ubuntu.sh needs, but no sudo
 ```
 
-The [units for systemd](systemd.md) are tested in a VM with Debian 13, so the host does not change. This takes about 25 minutes, and downloads 420 MB the first time:
+The [units for systemd](systemd.md) are tested in a VM with Debian 13, so the host does not change. This takes about 50 minutes, and downloads 420 MB the first time:
 
 ```sh
-scripts/systemd-tests.sh       # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB in .tmp/
+scripts/build-firmware.sh variables   # only once, for the VMs that keep their UEFI variables
+scripts/systemd-tests.sh              # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB in .tmp/
 ```
+
+`scripts/systemd-tests.sh plain` tests only the VMs of `tivisor@.service`, and `scripts/systemd-tests.sh variables` only those of `tivisor-launch@.service`. After changes to `tivisor-launch`, to `tivisor-variables`, or to the order of a start or a restore with variables, run the second one.
 
 To run the tests with the KVM of another version of Linux, in a VM on this host:
 

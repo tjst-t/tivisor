@@ -3,10 +3,12 @@
 **This is experimental.** Without the argument `--variables-with`, a VM does not keep its UEFI variables: each start begins with those of the firmware image. With it, another process, `tivisor-variables`, keeps them in a directory, the *store* of the VM. What is missing:
 
 - **There is no Secure Boot.** No command can set its keys yet, and the guest cannot enroll any.
-- `tivisor-variables` is not in the archive of a release, and the examples for systemd do not use it.
+- `tivisor-variables` is not in the archive of a release. Build it from the source.
 - Only Linux guests were tested.
 
 ## Start a VM that keeps its variables
+
+With systemd, [the examples](systemd.md#a-vm-that-keeps-its-uefi-variables) do all of this for you. This section is for a VM that you start yourself.
 
 Both programs have to come from the same version of the source. Build them and the image of the firmware, which is another one than for other VMs:
 

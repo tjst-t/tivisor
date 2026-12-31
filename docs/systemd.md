@@ -8,6 +8,7 @@
 | `tivisor-restore@.service` | Continues a [saved VM](#save-and-restore), once |
 | `vm.conf` | The settings of one VM for both: arguments, disks, limits |
 | `tivisor-vm` | The command that creates, saves, continues and removes these VMs |
+| `tivisor-launch@.service`, `tivisor-launch-restore@.service`, `vm-variables.conf` | The same for [a VM that keeps its UEFI variables](#a-vm-that-keeps-its-uefi-variables), which is experimental |
 
 ## What this protects
 
@@ -125,14 +126,15 @@ This names both services, because a [restored](#save-and-restore) VM runs in the
 1. Stop the VM as above, or save it. Then make sure that it does not start again with this host:
 
    ```sh
-   sudo systemctl disable tivisor@vm1
+   sudo systemctl disable tivisor@vm1 tivisor-launch@vm1
    ```
 
 2. Check whether a process is left:
 
    ```sh
    sudo ls -d /var/lib/tivisor/vm1 &&
-       systemctl show -P ControlGroup tivisor@vm1 tivisor-restore@vm1
+       systemctl show -P ControlGroup tivisor@vm1 tivisor-restore@vm1 \
+           tivisor-launch@vm1 tivisor-launch-restore@vm1
    ```
 
    If this succeeds, and prints only empty lines after the directory, no process is left. **If the directory is not there, you have checked nothing:** the name or the host is wrong, and `systemctl` would print empty lines for that too. If there is another path, a process of the VM is left. Correct the problem of the storage: the process then ends, and the path disappears.
@@ -210,11 +212,12 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
    ```sh
    old=/usr/local/lib/tivisor-before-update
-   sudo mkdir -m 755 $old.part &&
-       sudo cp -p /usr/local/bin/tivisor /usr/local/sbin/tivisor-vm \
-           /etc/systemd/system/tivisor@.service /etc/systemd/system/tivisor-restore@.service \
-           $old.part/ &&
-       sudo sync $old.part/* $old.part &&
+   sudo mkdir -m 755 $old.part $old.part/bin $old.part/units &&
+       sudo cp -p /usr/local/bin/tivisor* $old.part/bin/ &&
+       sudo cp -p /usr/local/sbin/tivisor-vm $old.part/ &&
+       sudo cp -p /etc/systemd/system/tivisor@.service \
+           /etc/systemd/system/tivisor-*@.service $old.part/units/ &&
+       sudo sync $old.part/*/* $old.part/* $old.part &&
        sudo mv -T $old.part $old && sudo sync /usr/local/lib &&
        echo "the old version is in $old"
    ```
@@ -225,9 +228,9 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
    ```sh
    old=/usr/local/lib/tivisor-before-update
-   sudo install -m 755 $old/tivisor /usr/local/bin/tivisor &&
+   sudo install -m 755 $old/bin/* /usr/local/bin/ &&
        sudo install -m 755 $old/tivisor-vm /usr/local/sbin/tivisor-vm &&
-       sudo install -m 644 $old/tivisor@.service $old/tivisor-restore@.service /etc/systemd/system/ &&
+       sudo install -m 644 $old/units/* /etc/systemd/system/ &&
        sudo systemctl daemon-reload
    ```
 
@@ -415,6 +418,85 @@ sudo mv -nT /var/lib/tivisor/vm1/ownership /var/lib/tivisor/vm1/old-ownership
 
 If `ownership` still exists after this, there was an older `old-ownership`: use another name for this one that also begins with `old-ownership`, for example `old-ownership-2`. Then create the record as [above](#ownership-record), with the two lines in `vm.conf` and `daemon-reload`.
 
+## A VM that keeps its UEFI variables
+
+**This is experimental**, and its settings can change in any version. The VMs above forget the [UEFI variables](uefi-variables.md), such as the boot order that the guest has set, when their process ends. A VM of `tivisor-launch@.service` keeps them. What is missing:
+
+- **There are no steps yet for the keys of Secure Boot**, so it does not protect the VM.
+- The programs are not in the archive of a release. Build them from the source.
+- A VM of `tivisor@.service` cannot become one of these. Create a new one from its disk.
+
+Set up everything [as above](#set-up-a-vm) first. Then build the firmware that keeps variables, and install the other programs, as a normal user in the directory of the source:
+
+```sh
+scripts/build-firmware.sh variables
+sudo install -m 755 target/release/tivisor-launch target/release/tivisor-variables /usr/local/bin/
+sudo install -D -m 644 -t /usr/local/share/tivisor .tmp/firmware/OVMF-variables.fd \
+    .tmp/firmware/OVMF-variables.fd.info examples/systemd/vm-variables.conf
+```
+
+Create a VM, and start it. The names of these VMs and those above must be different:
+
+```sh
+sudo tivisor-vm create vm1 disk.raw --variables
+sudo systemctl start tivisor-launch@vm1
+sudo tivisor-vm status vm1
+```
+
+**All commands of `tivisor-vm` are the same.** They find out by the settings which kind of VM it is. For everything else on this page, use the names in the right column:
+
+| Above | A VM that keeps its variables |
+|---|---|
+| `tivisor@vm1` | `tivisor-launch@vm1` |
+| `tivisor-restore@vm1` | `tivisor-launch-restore@vm1` |
+| `/etc/systemd/system/tivisor@vm1.service.d/vm.conf` | `/etc/systemd/system/tivisor-launch@vm1.service.d/vm.conf` |
+| `/var/lib/tivisor/vm1/disk.raw` | `/var/lib/tivisor/vm1/disks/disk.raw` |
+| `MemoryMax=`: RAM, 1/64 of it, and 256 MiB | The same, and 64 MiB more for the process that keeps the variables: `2400M` for 2048 MiB |
+| `sudo -u tivisor-vm1 tivisor …`, for commands with `--api` | `sudo -u tiop-vm1 tivisor …` |
+| `TimeoutStopSec=240` | `TimeoutStopSec=300`. The rule for longer times is the same, but add 60 seconds more |
+
+```sh
+sudo systemctl stop tivisor-launch@vm1 tivisor-launch-restore@vm1
+```
+
+What is different:
+
+- **Three users for each VM:** `tivisor-vm1` for TiVisor, `tivars-vm1` for the process that keeps the variables, and `tiop-vm1` for the commands that control the VM. So a guest that has taken over TiVisor cannot read or write the files with the variables or a saved VM. **Nothing else may run as one of these users,** and none of their numbers may be used elsewhere, also not in a container: the VM does not start as long as there is such a process.
+- **The service starts as root.** `tivisor-launch` needs that to change to the users, and becomes TiVisor in the first seconds. [This page](launcher.md) explains what it does. After that, nothing in the service is root, or has a privilege. A list of the service (`CapabilityBoundingSet=`) still names three, but no process can get them.
+- **The ownership record is always there**, in `/var/lib/tivisor/vm1/ownership`. Do not add `TIVISOR_OWNERSHIP`. If you need a new one, do not use the steps [above](#a-new-record), but [these](#if-such-a-vm-does-not-start-or-continue).
+- **If the process that keeps the variables ends, the VM ends too,** as after a power failure, and the service has failed with exit code 3. Nothing starts it again by itself. Start it again with the usual command. No change that the guest was told to be stored is lost.
+- **`continue` can be tried again, also if the guest has perhaps run.** The record decides it: if the guest has run with the saved data, TiVisor refuses them, and nothing changes. Then use `start-from-disk`. Do not let anything run `continue` automatically.
+- **`start-from-disk` does not accept an older copy of the variables,** and changes nothing then: a saved VM keeps its name.
+- **Always use `tivisor-vm` after a failure.** It refuses to go on as long as a process of the last start is left. `systemctl start` also refuses that, but then systemd kills what is left, before you can see it.
+- **A start while the VM is ending waits for its end,** also after the guest has turned its power off itself. There is one exception: while a VM that was restored is ending, `systemctl start tivisor-launch@vm1` can say `Assertion failed`. Nothing has changed then. Run it again when the VM has ended.
+- **A network interface** needs all of these lines in `vm.conf`. The first one replaces the one with `TIVISOR_BOTH`. `lan` is only a name that connects them, `vm1` is [the tap](#other-disks-and-the-network), and `MAC` its address in the guest:
+
+  ```
+  Environment="TIVISOR_BOTH=--disk /var/lib/tivisor/%i/disks/disk.raw --nic-with mac=MAC,mtu=@lan,fd=@lan"
+  Environment="TIVISOR_DEVICES=--tap lan=vm1"
+  DeviceAllow=/dev/net/tun rw
+  ```
+
+- **A block device** works as [above](#other-disks-and-the-network), with `DeviceAllow=`. Another disk file belongs in `/var/lib/tivisor/vm1/disks`, or needs a line with `ReadWritePaths=`.
+- **If a line is missing**, TiVisor or `tivisor-launch` says so in the journal, and nothing has changed. `cannot open … Operation not permitted` means that `DeviceAllow=` is missing, and `Read-only file system` that `ReadWritePaths=` is.
+
+### If such a VM does not start or continue
+
+Read the messages in the journal first: `sudo journalctl -u tivisor-launch@vm1 -u tivisor-launch-restore@vm1`. After `the guest has not run`, everything is as before.
+
+**If the message is about the ownership record, the UEFI variables or the store,** the parts of the VM do not fit to each other. Do not copy anything back before you know which one is wrong. Go through [If TiVisor refuses to start a VM](uefi-variables.md#if-tivisor-refuses-to-start-a-vm), which finds that out. The parts are in `/var/lib/tivisor/vm1`: the disks in `disks`, the store in `variables`, the record in `ownership`, and the saved VM in `saved`. Where that page starts or restores the VM with its own commands, use these instead:
+
+| That page says | Here |
+|---|---|
+| Use the right store or the right record | Mount its file system, or give the right directory the name `variables` or `ownership`. Its [owner](uefi-variables.md#if-the-owner-or-the-permissions-of-the-store-are-wrong) must stay `tivars-vm1`, or `tivisor-vm1` for the record |
+| `tivisor run` with `continues` | `sudo systemctl start tivisor-launch@vm1` |
+| `tivisor restore` with `continues` | `sudo tivisor-vm continue vm1` |
+| `tivisor run` with `discards-saved` | `sudo tivisor-vm start-from-disk vm1` |
+| `tivisor run` or `tivisor restore` with `rolled-back` | The services do not offer this. After you have set all disks back to an earlier moment, leave the store and the record as they are, and use `start-from-disk`. If only an older store is left, or if you want to continue a saved VM whose disks you have set back, there are no steps for a service yet |
+| `tivisor ownership …` | With `sudo -u tivisor-vm1` in front of it |
+| `tivisor-variables create …` | With `sudo -u tivars-vm1` in front of it. The new directory belongs to this user, with `0700` |
+| `tivisor saved show …` | With `sudo -u tiop-vm1` in front of it |
+
 ## The output of the guest
 
 The units discard what the guest prints at its serial port, because it could fill the journal of the host. `tivisor console` shows it from the moment you connect. To keep it, give the VM a journal of its own, with limits of its own, for example `SystemMaxUse=` in `/etc/systemd/journald@tivisor-vm1.conf` ([journald.conf](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html)). In `vm.conf`:
@@ -443,6 +525,17 @@ LogNamespace=tivisor-%i
 - a block device, with its copy and the way back, a network interface, and a journal for each VM, also for a restore that fails
 
 `cargo test` runs `tivisor-vm` with programs that only imitate systemd and `tivisor`. It kills it before and after each step, and tries it in all states of the VM and its data.
+
+**A VM that keeps its UEFI variables** has its own tests in the same script, and `cargo test` uses the same tests of `tivisor-vm` for both kinds:
+
+- the commands of [its section](#a-vm-that-keeps-its-uefi-variables), users, files and privileges, and that a variable is still there after a new start and in a VM that continues
+- starting it again at once, several times: after `restart`, after the guest has turned its power off, after TiVisor or both processes were killed
+- a save, a restore, a start from the disk, and an older copy of the store, which is refused
+- a restore that fails before TiVisor starts, while the variables are loaded, or because of a signal: no process is left, and nothing else starts the VM meanwhile
+- a guest that has run after a restore, and then TiVisor or the other process is killed, or the host has a power failure: `continue` refuses, and the disk, the variables and the saved data stay the same
+- a service that has failed while a process of any of the three users is left
+
+Not tested for these VMs: block devices, a storage of the host that does not answer, and a VM that starts or ends together with the host.
 
 On Ubuntu 24.04 (systemd 255, Linux 7.0), only `systemd-analyze verify` and services of a normal user were used, mostly for the measurements of memory. How long a stop takes when the storage does not answer was only measured once for each service, with `TimeoutStopSec=10`. Not tested:
 

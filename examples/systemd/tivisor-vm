@@ -1,5 +1,6 @@
 #!/bin/sh
-# Creates, saves, continues and removes the VMs of tivisor@.service and tivisor-restore@.service.
+# Creates, saves, continues and removes the VMs of tivisor@.service and tivisor-restore@.service, and
+# those that keep their UEFI variables, of tivisor-launch@.service and tivisor-launch-restore@.service.
 # docs/systemd.md explains how to use this. It needs root, systemd, coreutils and util-linux.
 #
 # The rules for changes:
@@ -21,11 +22,16 @@ cgroups=/sys/fs/cgroup
 units=/etc/systemd/system
 tivisor=/usr/local/bin/tivisor
 template=/usr/local/share/tivisor/vm.conf
+launch=/usr/local/bin/tivisor-launch
+variables=/usr/local/bin/tivisor-variables
+variables_template=/usr/local/share/tivisor/vm-variables.conf
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 usage="usage: tivisor-vm COMMAND NAME
 
-  create NAME DISK      create the VM NAME, with a copy of the raw disk DISK
+  create NAME DISK [--variables]
+                        create the VM NAME, with a copy of the raw disk DISK. With
+                        --variables, it keeps its UEFI variables, which is experimental
   save NAME             save the VM, and end it
   continue NAME         continue the saved VM
   start-from-disk NAME  put everything aside that was saved, and start the VM from its disk
@@ -59,10 +65,49 @@ lock() {
     flock -n 9 || fail "another tivisor-vm works on the VM $name just now, so nothing was changed"
     # From a start_from_disk() that was killed.
     rm -f "$locks/$name.from-disk"
+    find_kind
 }
 
 exists() {
     [ -e "$1" ] || [ -L "$1" ]
+}
+
+# A VM that keeps its UEFI variables has other services, and three users: one for TiVisor, one for whoever
+# controls the VM, and one for the process that keeps the variables. It always has a record. In
+# its directory, which belongs to root, `disks`, `ownership` and `variables` belong to the first or the
+# last one, and `saved` to the second.
+set_kind() {
+    keeps_variables=$1
+    if [ "$1" = yes ]; then
+        normal=tivisor-launch@$name
+        restore=tivisor-launch-restore@$name
+        operator=tiop-$name
+        keeper=tivars-$name
+        users="$user $operator $keeper"
+        about_lost_record='"If such a VM does not start or continue" in docs/systemd.md'
+    else
+        normal=tivisor@$name
+        restore=tivisor-restore@$name
+        operator=$user
+        users=$user
+        about_lost_record='"If the record refuses a saved VM" in docs/systemd.md'
+    fi
+}
+
+# The settings tell it. They are the first thing that `create` makes, and only root can change them.
+# `remove` moves them last, except for the files.
+find_kind() {
+    others=
+    for one in "$units/tivisor@$name.service.d" "$units/tivisor-restore@$name.service.d"; do
+        ! exists "$one" || others=$one
+    done
+    set_kind no
+    for one in "$units/tivisor-launch@$name.service.d" "$units/tivisor-launch-restore@$name.service.d"; do
+        exists "$one" || continue
+        [ -z "$others" ] ||
+            fail "$one and $others are for two kinds of VMs with the same name, so nothing was changed. Put those aside that do not belong to $name"
+        set_kind yes
+    done
 }
 
 # Sets `value`. Without an answer, nobody may take it for another state. Not for use in `$()`, which
@@ -79,11 +124,11 @@ is_active() {
     esac
 }
 
-# Runs a command of tivisor as the user of the VM. In contrast to runuser, setpriv becomes this
+# Runs a command of tivisor as the user who controls the VM. In contrast to runuser, setpriv becomes this
 # command, so its exit code is always the right one, and all signals reach it.
 exec=
 with_lock() {
-    $exec setpriv --reuid "$user" --regid "$user" --init-groups -- "$tivisor" "$@"
+    $exec setpriv --reuid "$operator" --regid "$operator" --init-groups -- "$tivisor" "$@"
 }
 as_user() {
     with_lock "$@" 9<&-
@@ -92,6 +137,8 @@ as_user() {
 # Sets `record` to `yes`, `no`, or `unused`: the VM has one that its settings do not use, or an old one
 # that was put aside and not replaced.
 look_for_record() {
+    record=yes
+    [ "$keeps_variables" = no ] || return 0
     record=no
     show "$normal" Environment
     case $value in
@@ -224,64 +271,110 @@ put_aside() {
     done
     rename "$1" "$old"
     sync .
+    put_back="$1 $old $put_back"
     say "$files/$1 has the name $files/$old now. It uses as much space as before, perhaps as much as the RAM of the VM"
 }
 
 # Without the user, setpriv would only say that it does not understand the name.
 find_vm() {
     [ -d "$files" ] || fail "there is no VM $name"
-    id "$user" >/dev/null 2>&1 ||
-        fail "the VM $name is not complete: there is no user $user. This puts its files aside, and deletes none of them: sudo tivisor-vm remove $name"
+    for one in $users; do
+        id "$one" >/dev/null 2>&1 ||
+            fail "the VM $name is not complete: there is no user $one. This puts its files aside, and deletes none of them: sudo tivisor-vm remove $name"
+    done
 }
 
 enter() {
     find_vm
     cd "$files" 2>/dev/null || fail "$files cannot be used"
+    # From a save() that was killed before it could save anything. This only deletes an empty directory.
+    [ "$keeps_variables" = no ] || rmdir saved 2>/dev/null || true
+}
+
+# The files of a VM that keeps its variables. Each directory gets its owner last: as soon as it has one,
+# this user could put links into it.
+create_with_variables() {
+    mkdir -m 700 "$files/disks" "$files/variables"
+    cp --sparse=always -- "$disk" "$files/disks/disk.raw"
+    chmod 600 "$files/disks/disk.raw"
+    chown "$user:$user" "$files/disks/disk.raw"
+    chown "$user:$user" "$files/disks"
+    chown "$keeper:$keeper" "$files/variables"
+    # The process that keeps the variables cannot do this for the directory above its own.
+    sync "$files"
+    generation=$(setpriv --reuid "$keeper" --regid "$keeper" --init-groups -- \
+        "$variables" create "$files/variables" --template none 9<&-)
+    "$tivisor" ownership create "$files/ownership" --variables "$generation" 9<&-
+    # Nothing runs as this new user yet.
+    chown -R "$user:$user" "$files/ownership"
 }
 
 create() {
     disk=$1
-    settings=$units/$normal.service.d
-    restore_settings=$units/$restore.service.d
     case $name in saved | restored) fail "the name $name is not possible" ;; esac
     [ -f "$disk" ] || fail "there is no file $disk"
+    if [ $# -eq 2 ]; then
+        template=$variables_template
+        for one in "$tivisor" "$launch" "$variables"; do
+            [ -x "$one" ] || fail "there is no program $one, which a VM with --variables needs. \"A VM that keeps its UEFI variables\" in docs/systemd.md tells how to install it"
+        done
+    fi
     [ -f "$template" ] || fail "there is no file $template"
     # Two VMs must not have the same.
     grep -Eq '^Environment=.*--uuid UUID([" ]|$)' "$template" ||
         fail "$template does not have the argument --uuid UUID, which this replaces by a new one for each VM, so nothing was changed"
     lock
-    for path in "$files" "$settings" "$restore_settings"; do
+    for path in "$files" "$units/tivisor@$name.service.d" "$units/tivisor-restore@$name.service.d" \
+        "$units/tivisor-launch@$name.service.d" "$units/tivisor-launch-restore@$name.service.d"; do
         exists "$path" || continue
         [ -e "$files/vm" ] ||
             fail "$path exists, but not $files/vm, so nothing was changed. docs/systemd.md tells why"
         fail "the VM $name exists already, so nothing was changed. Use another name for another VM"
     done
 
-    # `remove` deletes the user, so it has to be one of this VM.
-    ! id "$user" >/dev/null 2>&1 || fail "the user $user exists already, so nothing was changed"
+    mode=700
+    if [ $# -eq 2 ]; then
+        set_kind yes
+        # It belongs to root, and each user only reaches its own directory in it.
+        mode=711
+    fi
+    settings=$units/$normal.service.d
+    restore_settings=$units/$restore.service.d
+
+    # `remove` deletes the users, so they have to be those of this VM.
+    for one in $users; do
+        ! id "$one" >/dev/null 2>&1 || fail "the user $one exists already, so nothing was changed"
+    done
 
     trap '[ -e "$files/vm" ] || ! exists "$files" || say "error: the VM $name is not complete. It has never run" >&2' EXIT
     trap 'exit 1' HUP INT TERM
     mkdir -p "$vms"
     # These fail if the directory exists, so nothing below can overwrite a file.
-    mkdir -m 700 "$files"
+    mkdir -m "$mode" "$files"
     mkdir "$settings" "$restore_settings"
-    useradd --system --user-group --no-create-home --home-dir /nonexistent \
-        --shell /usr/sbin/nologin "$user"
+    for one in $users; do
+        useradd --system --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin "$one"
+    done
     ln -s "../$normal.service.d/vm.conf" "$restore_settings/vm.conf"
     uuid=$(cat /proc/sys/kernel/random/uuid)
     sed "s/--uuid UUID/--uuid $uuid/" "$template" >"$settings/vm.conf"
-    cp --sparse=always -- "$disk" "$files/disk.raw"
-    chmod 600 "$files/disk.raw"
-    chown -R "$user:$user" "$files"
+    if [ "$keeps_variables" = yes ]; then
+        create_with_variables
+    else
+        cp --sparse=always -- "$disk" "$files/disk.raw"
+        chmod 600 "$files/disk.raw"
+        chown -R "$user:$user" "$files"
+    fi
     systemctl daemon-reload
     # The VM does not start without this file, so everything else has to be on the disk before.
     sync
-    # The directory belongs to the user of the VM now, so this must not follow a link to another file.
+    # The directory can belong to the user of the VM now, so this must not follow a link to another file.
     (set -C && : >"$files/vm")
     sync "$files"
     trap - EXIT
     say "the VM $name is ready"
+    [ "$keeps_variables" = no ] || say "this starts it: sudo systemctl start $normal"
 }
 
 save() {
@@ -298,6 +391,12 @@ save() {
         # An earlier save was interrupted. As long as there is the VM, it has the newest state.
         is_up || fail "$files/saved exists already, so nothing was saved now. To use it: sudo tivisor-vm continue $name"
         put_aside saved
+    fi
+    if [ "$keeps_variables" = yes ]; then
+        # The user who saves the VM cannot create it here.
+        mkdir -m 700 saved
+        chown "$operator:$operator" saved
+        sync .
     fi
     # After Ctrl-C, or if the terminal is gone, only `tivisor save` ends, and the rest still happens.
     trap : HUP INT TERM PIPE
@@ -331,16 +430,22 @@ save() {
 # Whether the last start of the service has failed before the guest could run. An error of a command
 # before or after `tivisor` has the same result, so the service must not have others than it has now.
 has_not_run() {
-    show "$restore" ActiveState
+    show "$1" ActiveState
     [ "$value" = failed ] || return 1
-    show "$restore" Result
+    show "$1" Result
     [ "$value" = exit-code ] || return 1
-    show "$restore" ExecMainStatus
+    show "$1" ExecMainStatus
     case $value in
     # Not started, TiVisor has refused it, or systemd could not start TiVisor.
     0 | 1 | 2 | 2[0-3][0-9] | 24[0-3]) ;;
     *) return 1 ;;
     esac
+}
+
+# TiVisor refuses a link, and everything else that is no file.
+need_record() {
+    { [ -f "$files/ownership/record" ] && [ ! -L "$files/ownership/record" ]; } ||
+        fail "there is no ownership record in $files/ownership, or it is not a regular file, so nothing was changed. First check whether its file system is mounted. If the record is really lost, $about_lost_record tells how to go on"
 }
 
 start_restore() {
@@ -350,7 +455,14 @@ start_restore() {
     elif [ -e saved/state.partial ] || [ -e saved/ram.partial ]; then
         fail "a save was interrupted, so nothing was changed. Its files in $files/saved are perhaps complete, and then only they have the memory of the guest. \"Saving a VM\" in docs/save-restore.md tells when you can use files with the name .partial, and how. To give them up, $give_up"
     elif ! exists saved && [ -e restored/state ]; then
-        has_not_run || fail "the guest has perhaps run already, so nothing was changed. But $give_up"
+        # The record of a VM that keeps its variables only accepts these data if the guest has not run
+        # with them, so TiVisor can decide it. The user has asked for this with `continue`: nothing
+        # does it by itself. Without the record, nobody would notice if the guest has run.
+        if [ "$keeps_variables" = yes ] && [ "$has_waited" = no ]; then
+            need_record
+        else
+            has_not_run "$restore" || fail "the guest has perhaps run already, so nothing was changed. $if_perhaps_run"
+        fi
         rename restored saved
         sync .
     else
@@ -372,7 +484,10 @@ continue_vm() {
     enter
     look_for_record
     give_up="this starts the VM from its disk: sudo tivisor-vm start-from-disk $name"
+    if_perhaps_run="But $give_up"
+    [ "$keeps_variables" = no ] || if_perhaps_run="Correct the reason, and run the same command again: the ownership record then decides whether the saved VM can still continue"
     has_started=no
+    has_waited=no
     seconds=0
     while :; do
         service=
@@ -393,6 +508,7 @@ continue_vm() {
             failed) fail "the VM has failed. sudo tivisor-vm status $name tells more" ;;
             esac
             wait_more "$service"
+            has_waited=yes
         elif [ $has_started = no ]; then
             refuse_left
             start_restore
@@ -404,18 +520,24 @@ continue_vm() {
 
     show "$restore" InvocationID
     id=$value
-    result="the guest has perhaps run already. But $give_up"
+    result="the guest has perhaps run already. $if_perhaps_run"
     wait_for_processes
     if [ -n "$left" ]; then
         result=$about_left
-    elif has_not_run; then
+    elif has_not_run "$restore"; then
         # Now, because systemd forgets the result when the host restarts.
         ! exists restored || rename restored saved
         sync .
+        guest="the guest has not run"
         other=Correct
         # First, because users would lose data that still fit to the disk.
         [ "$record" != yes ] || other='If the reason is the ownership record, first check whether its file system is mounted, and read "If the record refuses a saved VM" in docs/systemd.md. Otherwise, correct'
-        result="the guest has not run, and $files/saved is as before. $other the reason, and try it again. If you have installed another version of TiVisor since the save, first use the version that \"saved by\" shows, or a later one: \"Updating TiVisor\" in docs/systemd.md. If that is not possible, $give_up"
+        if [ "$keeps_variables" = yes ]; then
+            # An earlier try can have run it, see start_restore().
+            guest="the guest has not run this time"
+            other='If the reason is the ownership record or the UEFI variables, first read "If such a VM does not start or continue" in docs/systemd.md. Otherwise, correct'
+        fi
+        result="$guest, and $files/saved is as before. $other the reason, and try it again. If you have installed another version of TiVisor since the save, first use the version that \"saved by\" shows, or a later one: \"Updating TiVisor\" in docs/systemd.md. If that is not possible, $give_up"
     fi
     show_journal "$id"
     fail "$result"
@@ -430,10 +552,11 @@ claim_rollback() {
     trap 'rm -f "$once"' EXIT
     [ "$record" = yes ] || return 0
     # Without it, TiVisor would refuse the start, and the saved VM would already have another name.
-    # TiVisor refuses a link, and everything else that is no file.
-    { [ -f "$files/ownership/record" ] && [ ! -L "$files/ownership/record" ]; } ||
-        fail "there is no ownership record in $files/ownership, or it is not a regular file, so nothing was changed. First check whether its file system is mounted. If the record is really lost, \"If the record refuses a saved VM\" in docs/systemd.md tells how to go on"
-    echo "TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back" >"$once" ||
+    need_record
+    claim="TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back"
+    # This gives up the saved VM too, but does not accept an older copy of the variables.
+    [ "$keeps_variables" = no ] || claim=TIVISOR_CLAIM=discards-saved
+    echo "$claim" >"$once" ||
         fail "$once could not be written, so nothing was changed. Correct the reason, and try it again"
 }
 
@@ -444,6 +567,26 @@ start_normal() {
     rm -f "$once"
     trap - EXIT HUP INT TERM PIPE
     return "$code"
+}
+
+# After a start of a VM that keeps its variables, which its store or its record has refused, or that has
+# failed in another way before the guest could run. The saved VM is then as good as before. With
+# `not-started`, systemd has not even started TiVisor, for example because a directory is missing.
+give_names_back() {
+    [ "$keeps_variables" = yes ] || return 0
+    if [ "$1" != not-started ]; then
+        # With 0, the VM has run, and only a command after it has failed.
+        { has_not_run "$normal" && [ "$value" -ne 0 ]; } || return 0
+    fi
+    # Names of this script, without spaces.
+    set -- $put_back
+    while [ $# -gt 0 ]; do
+        rename "$2" "$1"
+        say "$files/$1 has its name again"
+        shift 2
+    done
+    sync .
+    fail "the guest has not run. Correct the reason, and try it again. If it is the ownership record or the UEFI variables, first read \"If such a VM does not start or continue\" in docs/systemd.md"
 }
 
 start_from_disk() {
@@ -458,6 +601,7 @@ start_from_disk() {
     running | paused) ;;
     *) claim_rollback ;;
     esac
+    put_back=
     for data in saved restored; do
         ! exists "$data" || put_aside "$data"
     done
@@ -465,9 +609,18 @@ start_from_disk() {
     running) say "the VM $name runs already. It was not changed, and has not started again from its disk" ;;
     paused) say "the VM $name was not changed, and has not started again from its disk. It is paused$pause" ;;
     *)
-        start_normal || fail "systemd could not start the service $normal"
+        has_started=yes
+        start_normal || has_started=no
         show "$normal" InvocationID
         id=$value
+        if [ "$has_started" = no ]; then
+            wait_for_processes
+            [ -z "$left" ] || fail "systemd could not start the service $normal: $about_left"
+            [ "$keeps_variables" = no ] || show_journal "$id"
+            say "error: systemd could not start the service $normal" >&2
+            ! has_ended || give_names_back not-started
+            exit 1
+        fi
         seconds=0
         until is_up; do
             [ "$vm" != failed ] || fail "the VM has failed. sudo tivisor-vm status $name tells more"
@@ -475,6 +628,7 @@ start_from_disk() {
                 wait_for_processes
                 show_journal "$id"
                 [ -z "$left" ] || fail "the VM has ended again already: $about_left"
+                give_names_back ended
                 fail "the VM has ended again already. Correct the reason, and try it again"
             fi
             wait_more "$normal"
@@ -508,7 +662,9 @@ remove() {
     done
     mkdir -m 700 "$new"
     systemctl disable "$normal"
-    ! id "$user" >/dev/null 2>&1 || userdel "$user"
+    for one in $users; do
+        ! id "$one" >/dev/null 2>&1 || userdel "$one"
+    done
     for path in "$units/$normal.service.d" "$units/$restore.service.d"; do
         ! exists "$path" || rename "$path" "$new/${path##*/}"
     done
@@ -536,7 +692,10 @@ case ${2-} in
     ;;
 esac
 case $1 in
-create) [ $# -eq 3 ] || wrong "create needs a name and a disk" ;;
+create)
+    [ $# -eq 3 ] || { [ $# -eq 4 ] && [ "$4" = --variables ]; } ||
+        wrong "create needs a name and a disk, and only has the option --variables"
+    ;;
 save | continue | start-from-disk | remove) [ $# -eq 2 ] || wrong "$1 needs the name of a VM" ;;
 resume)
     [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --retry-disks ]; } ||
@@ -558,19 +717,20 @@ esac
 user=tivisor-$name
 files=$vms/$name
 run=$runs/$name
-normal=tivisor@$name
-restore=tivisor-restore@$name
+set_kind no
 left=
+put_back=
 waits_for_end=no
 
 case $command in
-create) create "$1" ;;
+create) create "$@" ;;
 save) save ;;
 continue) continue_vm ;;
 start-from-disk) start_from_disk ;;
 remove) remove ;;
 resume) resume "$@" ;;
 *)
+    find_kind
     find_vm
     # Not in the output of the command, and also without an answer from systemd.
     [ "$command" != status ] || (look_for_record 2>/dev/null && tell_missing_record) >&2 ||

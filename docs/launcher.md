@@ -2,10 +2,10 @@
 
 **This is experimental.** `tivisor-launch` starts `tivisor` with a user, a network namespace and open devices, so that a guest that has taken over `tivisor` can reach less of the host. Its arguments can change in any version. What is missing:
 
-- It is not in the archive of a release, and the examples for systemd do not use it. Build it from the source: `cargo build --release`.
+- It is not in the archive of a release. Build it from the source: `cargo build --release`.
 - If `tivisor-variables` ends while the VM runs, the VM ends too. It cannot be started again for the same VM.
 
-For most VMs, [the services for systemd](systemd.md) are easier, and need no program that runs as root.
+For most VMs, [the services for systemd](systemd.md) are easier, and need no program that runs as root. For a VM that keeps its UEFI variables, there are [services that use `tivisor-launch`](systemd.md#a-vm-that-keeps-its-uefi-variables), so you do not need the commands on this page.
 
 ## Install the programs
 

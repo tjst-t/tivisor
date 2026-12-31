@@ -3,15 +3,20 @@
 # end of a VM, and saving and restoring it, also across a restart of the host. Also runs the commands
 # of docs/systemd.md.
 #
-#   scripts/systemd-tests.sh
+#   scripts/systemd-tests.sh [plain|variables]
+#
+# "variables" are the VMs that keep their UEFI variables, and "plain" all others. Without an argument,
+# this runs both, one after the other, each in a new VM.
 #
 # The "host" is a VM with Debian 13 (Linux 6.12, systemd 257), so nothing changes on this host, and
 # this needs no privileges. TiVisor runs in that VM, which needs nested virtualization. The VM has
-# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 25 minutes, a download of 420 MB
-# the first time, scripts/fetch-test-kernel.sh, scripts/build-firmware.sh, and QEMU. The script does
-# not start if other tools are missing.
+# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 25 minutes for each kind, a
+# download of 420 MB the first time, scripts/fetch-test-kernel.sh, scripts/build-firmware.sh (for
+# "variables" also `scripts/build-firmware.sh variables`), and QEMU. The script does not start if other
+# tools are missing.
 #
-# scripts/systemd-tests-in-vm.py has the tests. The exit code is 0 only if all of them have
+# scripts/systemd-tests-in-vm.py has the tests, and scripts/systemd-variables-tests-in-vm.py those for
+# "variables". The exit code is 0 only if all of them have
 # succeeded. The logs stay in .tmp/systemd-tests/. Settings in the environment:
 #   QEMU        the program, by default qemu-system-x86_64
 #   TEST_LIMIT  seconds for everything, by default 3600
@@ -27,7 +32,16 @@ image=debian-13-generic-amd64-20261217-2695.qcow2
 url=https://cloud.debian.org/images/cloud/trixie/20261217-2695/$image
 checksum=9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96
 
-[ $# -eq 0 ] || fail "there are no arguments"
+if [ $# -eq 0 ]; then
+    code=0
+    for kind in plain variables; do
+        echo "== scripts/systemd-tests.sh $kind"
+        sh "$0" "$kind" || code=1
+    done
+    exit "$code"
+fi
+kind=$1
+case $#$kind in 1plain | 1variables) ;; *) fail "the only argument is plain or variables" ;; esac
 # The tests change the machine that they run on, so they only run on one with this serial number.
 mark=$(sed -n 's/^MARK = "\(.*\)"$/\1/p' "$(dirname "$0")/systemd-tests-in-vm.py")
 [ -n "$mark" ] || fail "there is no MARK in systemd-tests-in-vm.py"
@@ -40,12 +54,14 @@ for tool in "$qemu" qemu-img qemu-io curl genisoimage busybox cpio gzip sha512su
 done
 [ -f .tmp/test-kernel/vmlinuz ] || fail "run scripts/fetch-test-kernel.sh first"
 [ -f .tmp/firmware/OVMF.fd ] || fail "run scripts/build-firmware.sh first"
+[ "$kind" = plain ] || [ -f .tmp/firmware/OVMF-variables.fd ] ||
+    fail "run scripts/build-firmware.sh variables first"
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || fail "there is no access to /dev/kvm"
 cat /sys/module/kvm_*/parameters/nested 2>/dev/null | grep -qi '^[y1]' ||
     fail "KVM on this host does not offer nested virtualization"
 
 store=$root/.tmp/systemd-tests
-logs=$store/$(date +%Y%m%d-%H%M%S)-$$
+logs=$store/$(date +%Y%m%d-%H%M%S)-$kind-$$
 mkdir -p "$logs"
 work=$(mktemp -d "$store/work.XXXXXX")
 vm=
@@ -72,13 +88,17 @@ if ! matches "$store/$image"; then
     mv "$work/image" "$store/$image"
 fi
 
-cargo build --release -p tivisor
+cargo build --release -p tivisor -p tivisor-launch -p tivisor-variables
 
 # What the tests need, as a disk.
 files=$work/files
 mkdir "$files"
 cp target/release/tivisor .tmp/firmware/OVMF.fd .tmp/test-kernel/vmlinuz examples/systemd/* \
     docs/systemd.md scripts/systemd-tests-in-vm.py "$files/"
+if [ "$kind" = variables ]; then
+    cp target/release/tivisor-launch target/release/tivisor-variables .tmp/firmware/OVMF-variables.fd \
+        .tmp/firmware/OVMF-variables.fd.info scripts/systemd-variables-tests-in-vm.py "$files/"
+fi
 
 # A guest without a power button and with a known use of memory and CPU time.
 guest=$work/guest
@@ -152,6 +172,16 @@ runcmd:
   - [systemctl, enable, --now, count.service, slow.service]
   - [sync]
 EOF
+if [ "$kind" = variables ]; then
+    # Each boot adds 1 to a UEFI variable, and says the number. The first bytes are its attributes. `tail`
+    # cannot read such a file itself.
+    cat >"$work/variable" <<'EOF'
+      ExecStartPre=/bin/sh -c 'f=/sys/firmware/efi/efivars/Boots-6b1f0f52-7a3e-4c53-8f0e-3b1c5b0f7a11; n=$$(cat $$f 2>/dev/null | tail -c +5); chattr -i $$f 2>/dev/null; n=$$((n+1)); printf "\\007\\000\\000\\000$$n" >$$f; echo "GUEST boots $$n" >/dev/ttyS0'
+EOF
+    sed -i "/path: .*count.service/,/\[Service\]/{/\[Service\]/r $work/variable
+}" "$work/inner/user-data"
+    grep -q 'GUEST boots' "$work/inner/user-data" || fail "the guest does not have the variable"
+fi
 genisoimage -quiet -output "$files/seed.iso" -volid cidata -joliet -rock "$work/inner"
 
 echo 'instance-id: outer' >"$work/outer/meta-data"
@@ -187,7 +217,7 @@ qemu-img create -q -f qcow2 -b "$store/$image" -F qcow2 "$work/block" 3G
 qemu-img dd -f qcow2 -O raw bs=17408 count=1 "if=$store/$image" "of=$files/partitions"
 qemu-io -f qcow2 -c 'write -P 0 0 17408' "$work/block" >/dev/null
 
-truncate -s 64M "$work/files.img"
+truncate -s 96M "$work/files.img"
 mke2fs -q -F -t ext4 -L tests -d "$files" "$work/files.img"
 
 echo "logs: $logs"

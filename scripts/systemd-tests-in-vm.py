@@ -6,6 +6,7 @@ scripts/systemd-tests.sh gives to its VM.
 """
 
 import filecmp
+import importlib.util
 import os
 import pty
 import re
@@ -27,6 +28,8 @@ VMS = Path("/var/lib/tivisor")
 TIVISOR = "/usr/local/bin/tivisor"
 SCRIPT = "/usr/local/sbin/tivisor-vm"
 BLOCK = "/dev/disk/by-id/virtio-guest-disk"
+UNIT_FILES = ("tivisor@.service", "tivisor-restore@.service", "tivisor-launch@.service",
+              "tivisor-launch-restore@.service")
 MIB = 1 << 20
 # How a VM ends whose guest has turned the power off.
 GOOD = "success exited 0, no failure"
@@ -212,7 +215,7 @@ def install():
     say(f"== {must('uname', '-r').strip()}, {must('systemctl', '--version').splitlines()[0]}")
     must("install", "-m", "755", str(SOURCE / "tivisor"), TIVISOR)
     must("install", "-D", "-m", "644", str(SOURCE / "OVMF.fd"), "/usr/local/share/tivisor/OVMF.fd")
-    for unit in ("tivisor@.service", "tivisor-restore@.service"):
+    for unit in UNIT_FILES:
         must("install", "-m", "644", str(SOURCE / unit), str(UNITS / unit))
     must("install", "-m", "755", str(SOURCE / "tivisor-vm"), SCRIPT)
     must("install", "-d", "-m", "755", str(VMS))
@@ -596,15 +599,15 @@ def still_saved(what):
     check("because it was refused", "Assertion failed for tivisor@debian.service" in text, text)
 
 
-def commands():
-    """The blocks of commands in docs/systemd.md."""
-    text = (SOURCE / "systemd.md").read_text()
+def commands(text=None):
+    """The blocks of commands in docs/systemd.md, or in a part of it."""
+    text = text or (SOURCE / "systemd.md").read_text()
     return [textwrap.dedent(block) for _, block in
             re.findall(r"(?ms)^( *)```sh\n(.*?)^\1```", text)]
 
 
 # The words with which documented() finds the commands for each task.
-SETUP = "tivisor-vm create"
+SETUP = "tivisor-vm create vm1 disk.raw\n"
 REMOVE = "tivisor-vm remove"
 SAVE = "tivisor-vm save"
 OWNERSHIP = "tivisor ownership create"
@@ -620,10 +623,10 @@ NO_RECORD = "no ownership record protects the VM"
 FROM_DISK = "tivisor-vm start-from-disk"
 RETRY = "--retry-disks"
 UDEV = "udevadm trigger"
-KEEP_OLD = "sudo mkdir -m 755 $old.part"
+KEEP_OLD = "sudo mkdir -m 755 $old.part $old.part/bin"
 LEFT = "systemctl show -P ControlGroup"
 LEAVE = "sudo systemctl disable tivisor@vm1"
-OLD_BACK = "sudo install -m 755 $old/tivisor "
+OLD_BACK = "sudo install -m 755 $old/bin/"
 
 # The blocks that documented() has returned.
 used_blocks = STATE / "used"
@@ -722,8 +725,7 @@ def set_up_admin():
     rules.write_text(f"{ADMIN} ALL=(ALL:ALL) NOPASSWD: ALL\n")
     rules.chmod(0o440)
     for source, target in (("tivisor", "target/release"), ("OVMF.fd", ".tmp/firmware"),
-                           ("tivisor@.service", "examples/systemd"),
-                           ("tivisor-restore@.service", "examples/systemd"),
+                           *((unit, "examples/systemd") for unit in UNIT_FILES),
                            ("tivisor-vm", "examples/systemd"),
                            ("vm.conf", "examples/systemd")):
         (HOME / target).mkdir(parents=True, exist_ok=True)
@@ -843,7 +845,7 @@ def ownership():
     must("cp", "-a", str(small.directory / "saved"), str(copy))
     code, text = follow(small, CONTINUE)
     check("continue", code == 0 and runs(small.restore), text, small.why())
-    code, text = follow(small, "sudo systemctl stop")
+    code, text = follow(small, "sudo systemctl stop tivisor@vm1")
     check("stop", code == 0 and wait_end(small.restore), text)
     # Only the record can notice this.
     copy.rename(small.directory / "saved")
@@ -992,7 +994,7 @@ def continue_without_record(vm, what, reason):
           and NO_RECORD not in status.stdout, seen, status.stderr)
     check(f"{what}: from the saved data", "restored the saved VM" in record(vm.restore),
           record(vm.restore))
-    code, seen = follow(vm, "sudo systemctl stop")
+    code, seen = follow(vm, "sudo systemctl stop tivisor@vm1")
     check(f"{what}: it is stopped", code == 0 and wait_end(vm.restore), seen)
     # The way back, if the guest had found errors in its file systems.
     for path in disks:
@@ -1013,7 +1015,7 @@ def continue_without_record(vm, what, reason):
         # What a restart of the host would do.
         must("systemctl", "start", vm.unit)
         check(f"{what}: the VM starts with both", is_running(vm, vm.unit), vm.why())
-        code, seen = follow(vm, "sudo systemctl stop")
+        code, seen = follow(vm, "sudo systemctl stop tivisor@vm1")
         check(f"{what}: it is stopped again", code == 0 and wait_end(vm.unit), seen)
         must("dd", "if=/dev/urandom", f"of={disk}", "bs=4096", "count=1", "conv=notrunc", "status=none")
     # The user of the VM owns the directory, so root must not follow a link there.
@@ -1257,7 +1259,7 @@ def restore():
     check("again: nothing changes", code == 0 and "the saved VM is back" in text and debian.runs_on()
           and places(debian) == ["old-TIME-restored"] * 2, text)
     time.sleep(20)
-    code, text = follow(debian, "sudo systemctl stop")
+    code, text = follow(debian, "sudo systemctl stop tivisor@vm1")
     check("the documented stop turns the guest off", code == 0 and debian.end() == GOOD, debian.end(), text)
     check("nothing is restored twice", start(debian.restore).returncode != 0)
     code, text = follow(debian, CONTINUE)
@@ -1515,7 +1517,7 @@ def update(vm, shell, good):
     part = Path(f"{kept}.part")
     old = Path(TIVISOR).read_bytes()
     # One of the files cannot be copied.
-    unit, aside = UNITS / "tivisor-restore@.service", UNITS / "aside"
+    unit, aside = UNITS / "tivisor@.service", UNITS / "aside"
     unit.rename(aside)
     code, seen = shell.run(documented(KEEP_OLD))
     check("a copy that is not complete has another name", code != 0 and part.is_dir()
@@ -1527,9 +1529,10 @@ def update(vm, shell, good):
     code, seen = shell.run("sudo rm -r /usr/local/lib/tivisor-before-update.part")
     check("it can be deleted", code == 0 and not part.exists(), seen)
     good(KEEP_OLD, f"the old version is in {kept}")
-    check("the copy is complete", not part.exists() and (kept / "tivisor").read_bytes() == old
-          and sorted(path.name for path in kept.iterdir()) == [
-              "tivisor", "tivisor-restore@.service", "tivisor-vm", "tivisor@.service"])
+    files = [str(path.relative_to(kept)) for path in kept.rglob("*") if path.is_file()]
+    check("the copy is complete", not part.exists() and (kept / "bin/tivisor").read_bytes() == old
+          and sorted(files) == ["bin/tivisor", "tivisor-vm",
+                                *(f"units/{unit}" for unit in sorted(UNIT_FILES))], files)
     os.unlink(TIVISOR)
     Path(TIVISOR).write_text("#!/bin/sh\necho 'error: this version cannot use it' >&2\nexit 1\n")
     os.chmod(TIVISOR, 0o755)
@@ -1538,8 +1541,8 @@ def update(vm, shell, good):
           and "has not run" in seen and '"Updating TiVisor"' in seen and "saved" in places(vm), seen)
     code, seen = shell.run(documented(KEEP_OLD))
     check("the copy of the old version is not replaced", code != 0 and "not empty" in seen
-          and "the old version is in" not in seen and (kept / "tivisor").read_bytes() == old
-          and len(list(kept.iterdir())) == 4, seen)
+          and "the old version is in" not in seen and (kept / "bin/tivisor").read_bytes() == old
+          and len(list(kept.iterdir())) == 3, seen)
     shutil.rmtree(part)
     good(OLD_BACK)
     check("the old version is back", Path(TIVISOR).read_bytes() == old)
@@ -1556,7 +1559,7 @@ def guide():
     # Space for another disk.
     shutil.rmtree(debian.directory)
     must("fstrim", "/")
-    for unit in ("tivisor@.service", "tivisor-restore@.service"):
+    for unit in UNIT_FILES:
         (UNITS / unit).unlink()
     os.unlink(TIVISOR)
     os.unlink(SCRIPT)
@@ -1576,7 +1579,7 @@ def guide():
 
     # A strict administrator. This must not close the directories for the user of the VM.
     shell.run("umask 077")
-    good("sudo install -m 755 target/release/tivisor")
+    good("sudo install -m 755 target/release/tivisor /usr")
     without_name()
     good(SETUP, "the VM vm1 is ready")
     setup = documented(SETUP)
@@ -1635,7 +1638,7 @@ def guide():
     code, seen = shell.run(documented(SAVE))
     check("no save before a start", code == 1 and "tivisor save has ended with exit code 1" in seen
           and places(vm) == [], seen)
-    good("sudo systemctl start", "State:")
+    good("sudo systemctl start tivisor@vm1", "State:")
     check("the guest runs", wait(lambda: "login:" in vm.text(), 400), vm.text()[-1000:])
     good(SAVE, "the VM vm1 is saved, and its service has ended")
     # This guest has just written to its disk, in contrast to the one with the record.
@@ -1697,7 +1700,7 @@ def guide():
         documented(IS_UNCHANGED).splitlines()[0].replace("saved", newest.name))[1], 200))
     code, seen = console("vm1")
     check("the console", code == 0, seen)
-    good("sudo systemctl stop")
+    good("sudo systemctl stop tivisor@vm1")
     remove_vm("vm1")
     must("systemctl", "stop", "systemd-journald@tivisor-vm1.socket",
          "systemd-journald-varlink@tivisor-vm1.socket", "systemd-journald@tivisor-vm1.service")
@@ -1865,8 +1868,11 @@ def links():
     must("umount", str(VMS))
 
     used = set(used_blocks.read_text().split("\n")) - {""}
+    # scripts/systemd-variables-tests-in-vm.py uses all of these.
+    [part] = re.findall(r"(?ms)^## A VM that keeps its UEFI variables\n.*?^## ", (SOURCE / "systemd.md").read_text())
+    others = commands(part)
     never = [block for block in commands() if not any(words in block for words in used)
-             and "cargo build" not in block and "tivisor-vm console" not in block]
+             and block not in others and "cargo build" not in block and "tivisor-vm console" not in block]
     check("every block of commands was used, except for the build and the console", not never, *never)
 
 
@@ -1979,16 +1985,24 @@ def main():
     STATE.mkdir(exist_ok=True)
     phase_file = STATE / "phase"
     phase = int(phase_file.read_text()) if phase_file.exists() else 0
+    phases = PHASES
+    if (SOURCE / "systemd-variables-tests-in-vm.py").exists():
+        specification = importlib.util.spec_from_file_location(
+            "variables", SOURCE / "systemd-variables-tests-in-vm.py")
+        module = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(module)
+        phases = module.PHASES
     # Before the tests, so that a crash of the VM does not repeat them.
     phase_file.write_text(str(phase + 1))
+    os.sync()
     if not os.path.exists("/dev/kvm"):
         check("this VM can run VMs: there is no /dev/kvm, so nothing was tested", False)
         must("systemctl", "poweroff")
         return
-    if phase >= len(PHASES):
+    if phase >= len(phases):
         check("the VM only restarts when a test does it", False)
     else:
-        for part in PHASES[phase]:
+        for part in phases[phase]:
             try:
                 part()
             except Exception:
@@ -1997,7 +2011,7 @@ def main():
             used = shutil.disk_usage("/").used // 2**20
             say(f"     after {part.__name__}: {used} MiB of the disk are in use")
         os.sync()
-    if phase + 1 < len(PHASES):
+    if phase + 1 < len(phases):
         must("systemctl", "reboot")
     else:
         say(f"all tests have ended, {results()} failed")
