@@ -7,6 +7,7 @@
 //! are not in it: those of virtio-blk and virtio-net, and ext4. They are loaded in the order of their names.
 
 use std::fs::{self, File, OpenOptions};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
@@ -30,7 +31,7 @@ use crate::serial::SerialInput;
 use crate::uefi::{Running, firmware};
 use crate::virtio::tests::disk::{DIRECT, FakeHost};
 use crate::virtio::tests::net::{MAC, unused_nic};
-use crate::virtio::{Disk, DiskOptions, VirtioPci, WriteErrors};
+use crate::virtio::{Disk, DiskOptions, Nic, VirtioPci, WriteErrors};
 use crate::vmgenid::OnRestore;
 use crate::{boot, efi};
 
@@ -138,6 +139,7 @@ fn alone(test: &str, run: impl FnOnce()) {
 fn host(has_37_bits: bool, restore: bool) -> Host {
     let uses = Uses {
         disks: true,
+        nics: true,
         restore,
         ..Uses::default()
     };
@@ -150,8 +152,22 @@ fn host(has_37_bits: bool, restore: bool) -> Host {
     host
 }
 
+enum FirstDevice {
+    Disk(Disk),
+    Nic(Nic),
+}
+
+impl FirstDevice {
+    fn connect(&self, vm: &Vm) -> io::Result<Arc<VirtioPci>> {
+        match self {
+            Self::Disk(disk) => VirtioPci::disk_behind_port(vm, disk),
+            Self::Nic(nic) => VirtioPci::nic_behind_port(vm, nic),
+        }
+    }
+}
+
 /// What the devices behind the ports are at the start of each VM.
-type AtStart = Vec<(u8, Disk)>;
+type AtStart = Vec<(u8, FirstDevice)>;
 /// As long as a removed disk is there, its file is open and its port in use.
 type SharedAtStart = Arc<Mutex<AtStart>>;
 
@@ -236,9 +252,10 @@ impl Linux {
             }
             let at_start = at_start.lock().unwrap();
             for (port, _) in PORTS {
-                let disks = at_start.iter().filter(|(p, _)| *p == port);
-                let devices = disks.map(|(_, disk)| {
-                    VirtioPci::disk_behind_port(vm, disk).map(|d| d as Arc<dyn PciFunction>)
+                let first = at_start.iter().filter(|(p, _)| *p == port);
+                let devices = first.map(|(_, device)| {
+                    let device = device.connect(vm)?;
+                    Ok::<_, io::Error>(device as Arc<dyn PciFunction>)
                 });
                 root.add_hotplug_port(port, devices.collect::<Result<_, _>>()?)?;
             }
@@ -343,6 +360,18 @@ impl Linux {
         look(&source.vm, &root)
     }
 
+    /// What is behind the port now.
+    #[track_caller]
+    fn device(&self, port: u8) -> Weak<dyn PciFunction> {
+        let slot = PciSlot::behind_port(port, 0);
+        self.with_vm(|_, root| {
+            let list = root.list();
+            let mut functions = list.functions();
+            let (_, device) = functions.find(|(s, _)| *s == slot).expect("it is there");
+            Arc::downgrade(device)
+        })
+    }
+
     fn state(&self, port: u8) -> HotplugPortState {
         self.with_vm(|_, root| root.hotplug().port_state(port))
     }
@@ -368,6 +397,7 @@ impl Linux {
     /// nobody has the file any more, and Linux is asked for the device.
     #[track_caller]
     fn detach(&self, port: u8) {
+        self.at_start.lock().unwrap().retain(|(p, _)| *p != port);
         let handle = &self.running.handle;
         let boot = handle.status().boot;
         let result = handle.change_device(port, Wanted::Detach(TIMEOUT), boot);
@@ -391,6 +421,7 @@ impl Linux {
             name: name.into(),
             file,
             path,
+            opened: Mutex::default(),
         }
     }
 
@@ -424,7 +455,7 @@ impl Linux {
     }
 
     #[track_caller]
-    fn wait_until_gone(&self, port: u8, device: &Weak<VirtioPci>) {
+    fn wait_until_gone<T: ?Sized>(&self, port: u8, device: &Weak<T>) {
         wait_until("the guest has given the device back", || {
             device.strong_count() == 0
         });
@@ -467,11 +498,19 @@ struct TestDisk {
     name: String,
     file: File,
     path: std::path::PathBuf,
+    /// What was opened last.
+    opened: Mutex<Weak<OwnedFd>>,
 }
 
 impl TestDisk {
     fn open(&self) -> Disk {
-        open(&self.path)
+        let disk = open(&self.path);
+        *self.opened.lock().unwrap() = disk.file_for_test();
+        disk
+    }
+
+    fn first(&self) -> FirstDevice {
+        FirstDevice::Disk(self.open())
     }
 }
 
@@ -561,19 +600,59 @@ fn devices_come_and_go_with_37_address_bits() {
 }
 
 /// The operator does not wait until Linux has stopped to use a device. Linux gets errors, gives the device
-/// back, and uses the next one behind the same port.
+/// back, and uses the next one behind the same port. The first VM, the next one after a reset, and one that
+/// was restored are made in different ways, but this is the same in all of them. The last two have the
+/// devices from their beginning.
 fn devices_are_detached_while_linux_uses_them(is_uefi: bool) {
     let Some(linux) = Linux::new(is_uefi, false, Vec::new()) else {
         return;
     };
+    let [(nic_port, _), (disk_port, _)] = PORTS;
+    let nic = || {
+        let nic = unused_nic();
+        let tap = nic.file_for_test();
+        (nic, tap)
+    };
+    let add = |linux: &Linux, disk: &TestDisk, nic: Nic| {
+        linux.add_disk(disk_port, disk);
+        linux.add(nic_port, |vm| VirtioPci::nic_behind_port(vm, &nic).unwrap());
+    };
+    let first = |disk: &TestDisk, nic: Nic| {
+        vec![(nic_port, FirstDevice::Nic(nic)), (disk_port, disk.first())]
+    };
+    println!("a new VM");
+    let disk = linux.disk("new");
+    let (new, tap) = nic();
+    add(&linux, &disk, new);
+    detach_used_devices(&linux, &disk, &tap);
+
+    println!("after a reset");
+    let disk = linux.disk("reset");
+    let (new, tap) = nic();
+    *linux.at_start.lock().unwrap() = first(&disk, new);
+    linux.reset();
+    detach_used_devices(&linux, &disk, &tap);
+
+    println!("after a restore");
+    let disk = linux.disk("restored");
+    add(&linux, &disk, nic().0);
+    let (_, bus) = PORTS[1];
+    linux.use_disk(bus, &disk);
+    linux.run(&format!("wait_for {} net", PORTS[0].1));
+    let saved = linux.save();
+    let (new, tap) = nic();
+    let linux = linux.restore(saved, first(&disk, new));
+    detach_used_devices(&linux, &disk, &tap);
+    linux.end();
+}
+
+/// Behind the ports are an interface and this disk.
+fn detach_used_devices(linux: &Linux, disk: &TestDisk, tap: &Weak<OwnedFd>) {
+    linux.run("rm -f /ended /result");
     let (port, bus) = PORTS[1];
     // A program writes to a file system all the time.
-    let disk = linux.disk("mounted");
-    let opened = disk.open();
-    let file = opened.file_for_test();
-    let device = linux.add(port, |vm| VirtioPci::disk_behind_port(vm, &opened).unwrap());
-    drop(opened);
-    linux.use_disk(bus, &disk);
+    let device = linux.device(port);
+    linux.use_disk(bus, disk);
     let mounted = linux.run(
         "mke2fs $disk >/dev/null; mkdir -p /mnt; if mount $disk /mnt; then \
          { while echo text >/mnt/file && sync -d /mnt/file; do :; done 2>/dev/null; echo ENDED >/ended; } & \
@@ -581,29 +660,28 @@ fn devices_are_detached_while_linux_uses_them(is_uefi: bool) {
     );
     assert_eq!(mounted.trim(), "yes");
     linux.detach(port);
+    let file = disk.opened.lock().unwrap().clone();
     assert_eq!(file.strong_count(), 0, "the file is open");
     linux.wait_until_gone(port, &device);
     let ended = linux.run("until [ -e /ended ]; do usleep 5000; done; cat /ended");
     assert_eq!(ended.trim(), "ENDED");
     linux.run("umount -l /mnt");
-    let next = linux.disk("after-the-mounted-one");
+    let next = linux.disk(&format!("{}-next", disk.name));
     let device = linux.add_disk(port, &next);
     linux.use_disk(bus, &next);
     linux.ask_for_device(port);
     linux.wait_until_gone(port, &device);
 
     // An interface that is up.
-    let nic = unused_nic();
-    let file = nic.file_for_test();
-    let device = linux.add(port, |vm| VirtioPci::nic_behind_port(vm, &nic).unwrap());
-    drop(nic);
+    let (nic_port, nic_bus) = PORTS[0];
+    let device = linux.device(nic_port);
     linux.run(&format!(
-        "wait_for {bus} net; ip link set ${{found##*/}} up; ip addr add 192.0.2.1/24 dev ${{found##*/}}"
+        "wait_for {nic_bus} net; ip link set ${{found##*/}} up; ip addr add 192.0.2.1/24 dev ${{found##*/}}"
     ));
     linux.run("{ while ping -c 1 -W 1 192.0.2.2; do :; done >/dev/null 2>&1; } & true");
-    linux.detach(port);
-    assert_eq!(file.strong_count(), 0, "the tap is open");
-    linux.wait_until_gone(port, &device);
+    linux.detach(nic_port);
+    assert_eq!(tap.strong_count(), 0, "the tap is open");
+    linux.wait_until_gone(nic_port, &device);
 
     // The disk pauses the VM, because its writes fail. Nobody has to repair it before.
     let host = FakeHost::new(DIRECT);
@@ -636,10 +714,11 @@ fn devices_are_detached_while_linux_uses_them(is_uefi: bool) {
         handle.failed_writes().removed,
         [PciSlot::behind_port(port, 0)]
     );
-    let last = linux.disk("the-last-one");
-    linux.add_disk(port, &last);
+    let last = linux.disk(&format!("{}-last", disk.name));
+    let device = linux.add_disk(port, &last);
     linux.use_disk(bus, &last);
-    linux.end();
+    linux.ask_for_device(port);
+    linux.wait_until_gone(port, &device);
 }
 
 #[test]
@@ -692,7 +771,7 @@ fn a_request_survives_a_move(is_uefi: bool) {
     let general = saved.state.contents.power.general;
     assert_eq!((general.status, general.enable & 2), (2, 0));
 
-    let at_start = || vec![(first, disks[0].open()), (second, disks[1].open())];
+    let at_start = || vec![(first, disks[0].first()), (second, disks[1].first())];
     let mut linux = linux.restore(saved, at_start());
     assert_eq!(states(&linux), expected);
     linux.run(&format!("echo enable >{EVENT}"));
@@ -705,7 +784,7 @@ fn a_request_survives_a_move(is_uefi: bool) {
 
     // The device is still away after another move, and both are back after a reset.
     let saved = linux.save();
-    linux = linux.restore(saved, vec![(second, disks[1].open())]);
+    linux = linux.restore(saved, vec![(second, disks[1].first())]);
     linux.use_disk(second_bus, &disks[1]);
     let disk = linux.disk("third");
     linux.add_disk(first, &disk);

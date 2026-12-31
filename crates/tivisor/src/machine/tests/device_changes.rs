@@ -353,6 +353,8 @@ impl Saveable for Walker {
         }
     }
     fn set_state(&self, _: &DeviceState) -> Result<(), DeviceNotRestored> {
+        // It begins to work when the VM continues.
+        self.work.lock().unwrap().is_stopped = true;
         Ok(())
     }
 }
@@ -409,6 +411,16 @@ impl std::ops::Deref for TestMachine {
     }
 }
 
+/// The program makes these VMs in different ways, but the operator can do the same with all of them.
+#[derive(Debug, Clone, Copy)]
+enum Beginning {
+    New,
+    Reset,
+    Restored,
+}
+
+const BEGINNINGS: [Beginning; 3] = [Beginning::New, Beginning::Reset, Beginning::Restored];
+
 type Results = Receiver<ChangeEnd>;
 
 impl TestMachine {
@@ -423,13 +435,59 @@ impl TestMachine {
         )
     }
 
+    /// A VM that was made in this way, with the devices from its beginning.
+    fn begun(way: Beginning, failure_timeout: Duration) -> Self {
+        println!("{way:?}");
+        let first = Self::with_failure_timeout(failure_timeout);
+        match way {
+            Beginning::New => first,
+            Beginning::Reset => {
+                first.handle().reset().unwrap();
+                first.check(&PORTS);
+                first
+            }
+            Beginning::Restored => {
+                first.save().unwrap();
+                let Self { view, guest, files } = first;
+                guest.end();
+                view.check_mistakes();
+                let state = SavedState::read_from_file(&files.state).unwrap();
+                let restore = |config| {
+                    let saved = SavedVm {
+                        state,
+                        ram: &files.ram,
+                        generation_id: OnRestore::New,
+                        waits: false,
+                        time: GuestTime::Saved,
+                    };
+                    Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap()
+                };
+                let restored = Self::made_with(
+                    move |config| config.failure_timeout = failure_timeout,
+                    restore,
+                    super::pause::run,
+                );
+                restored.check(&PORTS);
+                restored
+            }
+        }
+    }
+
     fn with(
         change: impl FnOnce(&mut Config),
         run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
     ) -> Self {
+        Self::made_with(change, Guest::new_machine, run)
+    }
+
+    fn made_with(
+        change: impl FnOnce(&mut Config),
+        make: impl FnOnce(Config) -> Machine,
+        run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
+    ) -> Self {
         let wishes = Arc::<Wishes>::default();
         let for_devices = Arc::clone(&wishes);
-        let guest = Guest::with_config(
+        let guest = Guest::made_with(
             move |config| {
                 change(config);
                 let mut add =
@@ -443,6 +501,7 @@ impl TestMachine {
                     Ok(())
                 });
             },
+            make,
             run,
         );
         Self {
@@ -1065,148 +1124,157 @@ fn check_not_saved(result: Result<Saved, SaveError>, port: u8) {
 /// it back, or in the next VM, there is no reason any more.
 #[test]
 fn a_vm_with_a_detached_device_cannot_be_saved() {
-    let machine = TestMachine::new();
-    let handle = machine.handle();
-    for (is_paused, is_reset) in [(false, false), (true, false), (false, true)] {
-        check_detached(&machine.ask(6, Wanted::Detach(TIMEOUT)));
-        // Nothing else has changed.
-        machine.check(&PORTS);
-        let state = handle.blockers(crate::blockers::IO_LIMIT);
-        assert_eq!(state.len(), 1);
-        if is_paused {
-            handle.pause(TIMEOUT).unwrap();
-        }
-        check_not_saved(machine.save(), 6);
-        if is_paused {
+    for beginning in BEGINNINGS {
+        let machine = TestMachine::begun(beginning, Duration::ZERO);
+        let handle = machine.handle();
+        for (is_paused, is_reset) in [(false, false), (true, false), (false, true)] {
+            check_detached(&machine.ask(6, Wanted::Detach(TIMEOUT)));
+            // Nothing else has changed.
+            machine.check(&PORTS);
+            let state = handle.blockers(crate::blockers::IO_LIMIT);
+            assert_eq!(state.len(), 1);
+            if is_paused {
+                handle.pause(TIMEOUT).unwrap();
+            }
+            check_not_saved(machine.save(), 6);
+            if is_paused {
+                handle.resume(TIMEOUT).unwrap();
+            }
+            machine.check(&PORTS);
+            // It has nothing left that somebody could take.
+            let end = machine
+                .ask(6, Wanted::Detach(TIMEOUT))
+                .recv_timeout(TIMEOUT);
+            assert!(
+                matches!(
+                    end,
+                    Ok(ChangeEnd::NotMade(
+                        NotMade::Refused(NotChanged::NoFile),
+                        Wanted::Detach(_)
+                    ))
+                ),
+                "{end:?}"
+            );
+            // Another device goes on.
+            machine.change(7, false);
+            machine.change(7, true);
+            if is_reset {
+                handle.reset().unwrap();
+                machine.guest.assert_works();
+            } else {
+                machine.change(6, false);
+                machine.check(&[7]);
+                machine.change(6, true);
+            }
+            assert_eq!(handle.blockers(crate::blockers::IO_LIMIT), []);
+            let saved = machine.save().unwrap();
+            machine.check_files(&saved, &PORTS);
             handle.resume(TIMEOUT).unwrap();
+            machine.check(&PORTS);
         }
-        machine.check(&PORTS);
-        // It has nothing left that somebody could take.
-        let end = machine
-            .ask(6, Wanted::Detach(TIMEOUT))
-            .recv_timeout(TIMEOUT);
-        assert!(
-            matches!(
-                end,
-                Ok(ChangeEnd::NotMade(
-                    NotMade::Refused(NotChanged::NoFile),
-                    Wanted::Detach(_)
-                ))
-            ),
-            "{end:?}"
-        );
-        // Another device goes on.
-        machine.change(7, false);
-        machine.change(7, true);
-        if is_reset {
-            handle.reset().unwrap();
-            machine.guest.assert_works();
-        } else {
-            machine.change(6, false);
-            machine.check(&[7]);
-            machine.change(6, true);
-        }
-        assert_eq!(handle.blockers(crate::blockers::IO_LIMIT), []);
-        let saved = machine.save().unwrap();
-        machine.check_files(&saved, &PORTS);
-        handle.resume(TIMEOUT).unwrap();
-        machine.check(&PORTS);
+        machine.end();
     }
-    machine.end();
 }
 
 /// A save waits until it is known how the change ends. If the host gets the file, the save fails; if
 /// somebody takes the change back meanwhile, it does not.
 #[test]
 fn a_save_waits_for_a_device_that_is_detached() {
-    let machine = TestMachine::new();
-    let handle = machine.handle();
-    for is_canceled in [true, false] {
-        let (result, io) = begin_detach(&machine, 6);
-        machine.wishes.must_not_stop.store(true, SeqCst);
-        let (for_act, wishes) = (handle.clone(), Arc::clone(&machine.wishes));
-        hook::set(Point::WaitsForChanges, move || {
-            thread::spawn(move || {
-                thread::sleep(WATCH);
-                wishes.must_not_stop.store(false, SeqCst);
-                if is_canceled {
-                    assert!(for_act.cancel_device_change(6));
-                } else {
-                    io.complete();
-                }
+    for beginning in BEGINNINGS {
+        let machine = TestMachine::begun(beginning, Duration::ZERO);
+        let handle = machine.handle();
+        for is_canceled in [true, false] {
+            let (result, io) = begin_detach(&machine, 6);
+            machine.wishes.must_not_stop.store(true, SeqCst);
+            let (for_act, wishes) = (handle.clone(), Arc::clone(&machine.wishes));
+            hook::set(Point::WaitsForChanges, move || {
+                thread::spawn(move || {
+                    thread::sleep(WATCH);
+                    wishes.must_not_stop.store(false, SeqCst);
+                    if is_canceled {
+                        assert!(for_act.cancel_device_change(6));
+                    } else {
+                        io.complete();
+                    }
+                });
             });
-        });
-        let saved = machine.save();
-        if is_canceled {
-            check_given_back(&result, false, NotMade::Canceled);
-            machine.check_files(&saved.unwrap(), &PORTS);
-            handle.resume(TIMEOUT).unwrap();
-        } else {
-            check_detached(&result);
-            check_not_saved(saved, 6);
+            let saved = machine.save();
+            if is_canceled {
+                check_given_back(&result, false, NotMade::Canceled);
+                machine.check_files(&saved.unwrap(), &PORTS);
+                handle.resume(TIMEOUT).unwrap();
+            } else {
+                check_detached(&result);
+                check_not_saved(saved, 6);
+            }
+            machine.check(&PORTS);
         }
-        machine.check(&PORTS);
+        machine.end();
     }
-    machine.end();
 }
 
 /// While the operator pauses the VM, a change that comes waits. One that has begun goes on: the devices
 /// are not stopped.
 #[test]
 fn a_pause_holds_only_a_detach_that_has_not_begun() {
-    let machine = TestMachine::new();
-    let handle = machine.handle();
-    let (first, io) = begin_detach(&machine, 6);
-    handle.pause(TIMEOUT).unwrap();
-    let second = machine.ask(7, Wanted::Detach(TIMEOUT));
-    io.complete();
-    check_detached(&first);
-    thread::sleep(WATCH);
-    assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
-    // The guest does not run, but its device is still there.
-    assert_eq!(machine.devices(), PORTS);
-    handle.resume(TIMEOUT).unwrap();
-    check_detached(&second);
-    machine.check(&PORTS);
-    machine.end();
+    for beginning in BEGINNINGS {
+        let machine = TestMachine::begun(beginning, Duration::ZERO);
+        let handle = machine.handle();
+        let (first, io) = begin_detach(&machine, 6);
+        handle.pause(TIMEOUT).unwrap();
+        let second = machine.ask(7, Wanted::Detach(TIMEOUT));
+        io.complete();
+        check_detached(&first);
+        thread::sleep(WATCH);
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+        // The guest does not run, but its device is still there.
+        assert_eq!(machine.devices(), PORTS);
+        handle.resume(TIMEOUT).unwrap();
+        check_detached(&second);
+        machine.check(&PORTS);
+        machine.end();
+    }
 }
 
 /// The operator wants to take the disk away whose writes fail. That works while it pauses the VM, and the
 /// guest runs again when no disk is left that waits for anything.
 #[test]
 fn a_disk_that_pauses_the_vm_can_be_detached() {
-    let machine = TestMachine::new();
-    let handle = machine.handle();
-    let disks = PORTS.map(|port| machine.add_disk(port));
-    disks.iter().for_each(|disk| disk.fail());
-    wait_until("the disks pause the VM", || {
-        handle.status().pause_reasons == PauseReasons::DISK_ERROR
-            && vm_is_paused(&handle.0.lock())
-            && handle.failed_writes().waiting.len() == 2
-    });
-    check_detached(&machine.ask(6, Wanted::Detach(TIMEOUT)));
-    thread::sleep(WATCH);
-    assert_eq!(handle.status().pause_reasons, PauseReasons::DISK_ERROR);
-    assert!(vm_is_paused(&handle.0.lock()));
-    check_detached(&machine.ask(7, Wanted::Detach(TIMEOUT)));
-    wait_until("nothing pauses the VM", || {
-        handle.status().pause_reasons.is_empty()
-    });
-    machine.check(&PORTS);
-    // The operator still learns at the end that writes are lost.
-    let failed = handle.failed_writes();
-    assert_eq!(failed.waiting, []);
-    let slots = PORTS.map(|port| PciSlot::behind_port(port, 0));
-    assert_eq!(failed.removed, slots);
-    machine.end();
+    for beginning in BEGINNINGS {
+        let machine = TestMachine::begun(beginning, Duration::ZERO);
+        let handle = machine.handle();
+        let disks = PORTS.map(|port| machine.add_disk(port));
+        disks.iter().for_each(|disk| disk.fail());
+        wait_until("the disks pause the VM", || {
+            handle.status().pause_reasons == PauseReasons::DISK_ERROR
+                && vm_is_paused(&handle.0.lock())
+                && handle.failed_writes().waiting.len() == 2
+        });
+        check_detached(&machine.ask(6, Wanted::Detach(TIMEOUT)));
+        thread::sleep(WATCH);
+        assert_eq!(handle.status().pause_reasons, PauseReasons::DISK_ERROR);
+        assert!(vm_is_paused(&handle.0.lock()));
+        check_detached(&machine.ask(7, Wanted::Detach(TIMEOUT)));
+        wait_until("nothing pauses the VM", || {
+            handle.status().pause_reasons.is_empty()
+        });
+        machine.check(&PORTS);
+        // The operator still learns at the end that writes are lost.
+        let failed = handle.failed_writes();
+        assert_eq!(failed.waiting, []);
+        let slots = PORTS.map(|port| PciSlot::behind_port(port, 0));
+        assert_eq!(failed.removed, slots);
+        machine.end();
+    }
 }
 
 /// The VM is reset, ends or fails while the I/O has not ended. The device goes as one that is removed. The
 /// next VM waits for the I/O, and has its own device there.
 #[test]
 fn the_vm_ends_while_a_device_is_detached() {
-    for way in [Way::IsReset, Way::Ends, Way::Fails] {
-        let machine = TestMachine::with_failure_timeout(Duration::MAX);
+    let ways = [Way::IsReset, Way::Ends, Way::Fails];
+    for (beginning, way) in BEGINNINGS.iter().flat_map(|b| ways.map(|way| (*b, way))) {
+        let machine = TestMachine::begun(beginning, Duration::MAX);
         let handle = machine.handle().clone();
         let (result, io) = begin_detach(&machine, 6);
         // The same I/O delays the end of the VM.

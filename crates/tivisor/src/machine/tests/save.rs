@@ -294,14 +294,21 @@ impl Guest {
         guest
     }
 
-    /// Its VMs have more devices.
-    pub(super) fn with_config(
+    /// Its VMs have more devices, and the machine for this configuration can be a restored one.
+    pub(super) fn made_with(
         change: impl FnOnce(&mut Config),
+        make: impl FnOnce(Config) -> Machine,
         run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
     ) -> Self {
-        let guest = Self::start_with(change, |_| {}, run);
+        let guest = Self::start_with(change, make, run);
         guest.assert_works();
         guest
+    }
+
+    pub(super) fn new_machine(config: Config) -> Machine {
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        machine.plan.identity = identity();
+        machine
     }
 
     /// Its vCPUs may be paused from the beginning.
@@ -309,12 +316,17 @@ impl Guest {
         change: impl FnOnce(&mut Machine),
         run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
     ) -> Self {
-        Self::start_with(|_| {}, change, run)
+        let make = |config| {
+            let mut machine = Self::new_machine(config);
+            change(&mut machine);
+            machine
+        };
+        Self::start_with(|_| {}, make, run)
     }
 
     fn start_with(
         change_config: impl FnOnce(&mut Config),
-        change: impl FnOnce(&mut Machine),
+        make: impl FnOnce(Config) -> Machine,
         run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
     ) -> Self {
         let wishes = Arc::<Wishes>::default();
@@ -323,9 +335,7 @@ impl Guest {
         let choice = Choice::new(false);
         let (mut config, ram, events) = busy_config(&choice, create);
         change_config(&mut config);
-        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
-        machine.plan.identity = identity();
-        change(&mut machine);
+        let machine = make(config);
         let _ = wishes.machine.set(machine.handle());
         let guest = Self {
             handle: machine.handle(),
