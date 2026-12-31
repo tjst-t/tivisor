@@ -211,6 +211,7 @@ impl Machine {
             features: state.contents.vcpus.iter().map(features).collect(),
             tsc_khz: state.contents.clocks.tsc_khz,
         };
+        let hotplug_ports = state.contents.configuration.hotplug_ports();
         let limits = Limits::new(config.on_event);
         let mut plan = Plan {
             host,
@@ -240,6 +241,9 @@ impl Machine {
             add_devices: &mut plan.add_devices,
         };
         let vm = PreparedVm::new(&plan.host, state, restore, canceled)?;
+        // `Plan::build` does this only for the next VMs.
+        plan.prepare_cleaner(&hotplug_ports)
+            .map_err(|e| VmNotRestored::AddDevice(e.into()))?;
         let ram = vm.vm().ram_status().clone();
         let (generation_id, is_new) = vm.generation_id();
         let id = MachineId {

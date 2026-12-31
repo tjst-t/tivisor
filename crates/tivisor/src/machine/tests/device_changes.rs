@@ -12,9 +12,11 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use super::hook::{self, Point};
 use super::pause::{Ram, busy_machine_with, vm_is_paused, wait_until};
+use super::restore::{Text, letters_config};
 use super::save::{Files, Guest, STEPS, TIMEOUT, never};
 use super::*;
 use crate::bus::{ConfigChange, Device as _};
+use crate::clock::GuestTime;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, ExpressKind, Identity};
 use crate::devices::NotStopped;
 use crate::host_work::WaitCause;
@@ -28,8 +30,9 @@ use crate::pci::{
     PciFunction, Saveable, SlowOperations, StopCompletion,
 };
 use crate::save::{SaveError, SaveFiles, Saved};
-use crate::saved::DeviceKind;
+use crate::saved::{DeviceKind, SavedState};
 use crate::virtqueue::Random;
+use crate::vmgenid::OnRestore;
 
 /// Both have a device from the start of each VM.
 const PORTS: [u8; 2] = [6, 7];
@@ -1967,6 +1970,79 @@ fn a_refused_device_that_nobody_wants_delays_nothing() {
         gate.store(false, SeqCst);
         ended.wait_until_unused(TIMEOUT).unwrap();
         assert_eq!(with_files(), []);
+    }
+}
+
+/// The first VM after a restore is made in another way than the others, but it has the same ports.
+#[test]
+fn a_restored_vm_does_not_wait_for_a_removed_device() {
+    let config = |ram: &Ram| {
+        let text = Text::default();
+        let (mut config, newest) = (letters_config(&text), Arc::clone(ram));
+        config.add_devices = Box::new(move |vm, root, _| {
+            *newest.lock().unwrap() = Arc::downgrade(&vm.ram());
+            root.add_hotplug_port(6, vec![])?;
+            Ok(())
+        });
+        (config, text)
+    };
+    let (ram, files) = (Ram::default(), Files::new());
+    let (new, text) = config(&ram);
+    let machine = Machine::new(Host::open().unwrap(), new).unwrap();
+    let handle = machine.handle();
+    let result = super::pause::run(machine);
+    wait_until("the guest runs", || text.len() > 10);
+    handle.save(&files.borrow(), TIMEOUT, &never).unwrap();
+    assert!(handle.end());
+    super::pause::assert_requested(&result);
+
+    let saved = SavedVm {
+        state: SavedState::read_from_file(&files.state).unwrap(),
+        ram: &files.ram,
+        generation_id: OnRestore::New,
+        waits: false,
+        time: GuestTime::Saved,
+    };
+    let machine =
+        Machine::restore(Host::open().unwrap(), config(&ram).0, saved, &|| false).unwrap();
+    let handle = machine.handle();
+    let result = super::pause::run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    let wait_for_control = || {
+        let vcpus = handle.0.lock().announced_vcpus().cloned();
+        vcpus
+            .unwrap()
+            .wait_for_control(Some(Instant::now() + TIMEOUT))
+            .unwrap();
+    };
+    let gate = Arc::new(AtomicBool::new(false));
+    let _open = OpenAtTheEnd(Arc::clone(&gate));
+    let memory = ram.lock().unwrap().upgrade().expect("there is a VM");
+    let mut walker = Walker::without_ram(&memory, 6, &Arc::default());
+    drop(memory);
+    walker.hangs = Some(Arc::clone(&gate));
+    let is_there = Arc::new(walker);
+    let device = Arc::downgrade(&is_there);
+    let added = handle.change_device(6, Wanted::Add(vec![is_there]), 0);
+    check_made(added.unwrap(), true);
+    // Only now, so that a refused one does not hang here.
+    gate.store(true, SeqCst);
+    let removed = handle.change_device(6, Wanted::Remove, 0).unwrap();
+    wait_until("the device goes", || device.strong_count() == 0);
+    wait_for_control();
+    assert!(matches!(removed.try_recv(), Err(TryRecvError::Empty)));
+    gate.store(false, SeqCst);
+    check_made(removed, false);
+    assert!(handle.end());
+    super::pause::assert_requested(&result);
+}
+
+/// Lets a device go on whose drop hangs.
+struct OpenAtTheEnd(Arc<AtomicBool>);
+
+impl Drop for OpenAtTheEnd {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
     }
 }
 

@@ -121,12 +121,20 @@ impl DeviceChanges for OfMachine {
     }
 
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
+        debug_assert!(
+            self.cleaner.is_some(),
+            "a device without a port for hotplug"
+        );
         if let Some(cleaner) = &self.cleaner {
             cleaner.clean(device, reply);
         }
     }
 
     fn discard(&mut self, port: u8, functions: Vec<Arc<dyn PciFunction>>) {
+        debug_assert!(
+            self.cleaner.is_some(),
+            "a device without a port for hotplug"
+        );
         if let (Some(shared), Some(cleaner)) = (self.shared.upgrade(), &self.cleaner) {
             shared.discard(port, functions, cleaner);
         }

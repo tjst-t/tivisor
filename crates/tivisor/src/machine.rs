@@ -2531,6 +2531,14 @@ struct Plan {
 }
 
 impl Plan {
+    /// Creates the thread that every VM with these ports needs, unless there is one.
+    fn prepare_cleaner(&mut self, hotplug_ports: &[u8]) -> io::Result<()> {
+        if !hotplug_ports.is_empty() && self.cleaner.is_none() {
+            self.cleaner = Some(Arc::new(Cleaner::new()?));
+        }
+        Ok(())
+    }
+
     /// Builds a VM up to the point where only its vCPUs have to start. If this fails, the
     /// next stage is returned too. It also fails if `canceled` returns true while the RAM is
     /// prepared. With `is_after_vm`, it waits for the RAM of the previous VM.
@@ -2603,10 +2611,7 @@ impl Plan {
         self.boot.add_devices(&mut root);
         (self.add_devices)(vm, &mut root, &mut editor)?;
         let ports = root.hotplug_ports();
-        if !ports.is_empty() && self.cleaner.is_none() {
-            let cleaner = Cleaner::new().map_err(DeviceError::from)?;
-            self.cleaner = Some(Arc::new(cleaner));
-        }
+        self.prepare_cleaner(&ports).map_err(DeviceError::from)?;
         let firmware = self
             .boot
             .attach(&self.identity, vm, &vcpus, &root, &mut editor)?;
