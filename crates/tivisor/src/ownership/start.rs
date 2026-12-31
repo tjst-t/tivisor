@@ -886,6 +886,24 @@ impl Started {
     pub fn problems(&self) -> &Problems {
         &self.problems
     }
+
+    /// Whether [`undo`] is still right for a VM that was restored from the saved data `id`, after the
+    /// process that keeps its UEFI variables was asked to use them. The caller has to be certain that no
+    /// device and no vCPU of the VM has done anything, and that this process has ended its work.
+    ///
+    /// `saved` is the generation in the saved data, and `last` the one that the store has now. If the
+    /// record named the same one before and after the start, nobody has made a new one. That process can
+    /// then only have made valid what the record names already, and the record as it was before accepts
+    /// the same saved data again. This compares all three parts, and does not rely on what that process
+    /// says that it has changed.
+    pub fn accepts_again(&self, id: SavedId, saved: &Generation, last: &Generation) -> bool {
+        let before = &self.before;
+        let used = &self.record.contents().generations.variables;
+        before.saved_state == Some(id)
+            && before.generations.variables.as_ref() == Some(saved)
+            && used.as_ref() == Some(saved)
+            && last == saved
+    }
 }
 
 /// A VM that may start, although the record does not say so yet. It has the lock of the VM.
@@ -1050,7 +1068,8 @@ pub fn begin(
 /// Writes again what the record said before [`Prepared::begin`], and then gives the lock back. The
 /// guest has not executed any instruction, and nothing on the host has changed because of the VM.
 /// Whoever is not certain of that must not call this, because the same saved data could then be used
-/// a second time.
+/// a second time. If the process that keeps the UEFI variables was asked to use them,
+/// [`Started::accepts_again`] has to be true.
 ///
 /// If somebody changed the record in the meantime, this changes nothing: the VM then looks like one
 /// that was not stopped. The same is true if this process ends before the record is written.

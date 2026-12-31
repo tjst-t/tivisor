@@ -716,7 +716,7 @@ impl Ready {
             is_from_restore: _,
             set_back,
             prepared,
-            request: _,
+            request,
             record: _,
             source: _,
         } = self;
@@ -727,6 +727,7 @@ impl Ready {
                 is_restore,
                 if_not_run,
                 set_back,
+                saved_variables: request.variables.and_then(|store| store.saved().cloned()),
                 started,
             }),
             Err(e) => Err(Box::new(NotBegun::new(path, e, if_not_run, set_back))),
@@ -839,6 +840,8 @@ pub(super) enum End {
     /// The VM was restored from these data, and then only the process that keeps its UEFI variables was
     /// asked to use them.
     NothingRan(SavedId),
+    /// The same, but with an error that is not about that process.
+    FailedBeforeRun(SavedId),
     /// With an error. `Some` if the disks still fit to these saved data.
     Failed(Option<LastState>),
 }
@@ -864,7 +867,7 @@ impl End {
             Self::NotRun => is_restore.then_some(LastState::Given),
             Self::OnlySaved(id) | Self::FailedAfterSave(id) => Some(LastState::Saved(id)),
             Self::Stopped(saved) => saved.map(LastState::Saved),
-            Self::NothingRan(id) => Some(LastState::NothingRan(id)),
+            Self::NothingRan(id) | Self::FailedBeforeRun(id) => Some(LastState::NothingRan(id)),
             Self::Failed(last_state) => last_state,
             Self::Incomplete => None,
         };
@@ -874,6 +877,7 @@ impl End {
             | Self::OnlySaved(_)
             | Self::FailedAfterSave(_)
             | Self::NothingRan(_)
+            | Self::FailedBeforeRun(_)
             | Self::Failed(Some(LastState::NothingRan(_))) => if_not_run.and_then(IfNotRun::others),
             Self::Stopped(_) | Self::Incomplete | Self::Failed(_) => None,
         };
@@ -888,10 +892,24 @@ pub(super) struct InUse {
     is_restore: bool,
     if_not_run: Option<IfNotRun>,
     set_back: Option<SetBack>,
+    /// The generation of the UEFI variables in the saved data with which the VM continues.
+    saved_variables: Option<Generation>,
     started: Started,
 }
 
 impl InUse {
+    /// Whether the record can become as before although the process that keeps the UEFI variables was
+    /// asked to use them: the same saved data can then be restored again. `last` is the generation that
+    /// it has told at the end, so it has ended its work.
+    fn goes_back(&self, end: End, last: Option<&Generation>) -> bool {
+        match (end, &self.saved_variables, last) {
+            (End::NothingRan(id) | End::FailedBeforeRun(id), Some(saved), Some(last)) => {
+                self.started.accepts_again(id, saved, last)
+            }
+            _ => false,
+        }
+    }
+
     /// Writes how the VM has ended, and lets the lock go. If that is not possible, this returns the
     /// lock. `variables` are the last ones, if the VM keeps them. `is_told` is [`Shared::is_told`].
     fn end(
@@ -902,12 +920,14 @@ impl InUse {
         is_told: &Mutex<bool>,
         messages: &Output,
     ) -> Option<Started> {
+        let goes_back = self.goes_back(end, variables.as_ref());
         let Self {
             path,
             store,
             is_restore,
             if_not_run,
             set_back,
+            saved_variables: _,
             started,
         } = self;
         let store = store.with_deadline(deadline);
@@ -915,9 +935,11 @@ impl InUse {
             End::NotRun | End::FailedAfterSave(_) | End::NothingRan(_) => None,
             End::OnlySaved(id) => Some(id),
             End::Stopped(saved) => saved,
-            End::Incomplete | End::Failed(_) => return Some(started),
+            End::FailedBeforeRun(_) if goes_back => None,
+            End::Incomplete | End::Failed(_) | End::FailedBeforeRun(_) => return Some(started),
         };
         let result = match end {
+            _ if goes_back => ownership::undo(&store, started),
             End::NotRun | End::FailedAfterSave(_) => ownership::undo(&store, started),
             _ => {
                 let mut generations = started.record().contents().generations.clone();
@@ -933,6 +955,8 @@ impl InUse {
         let data = end.data_for_disks(is_restore, if_not_run);
         let Err(e) = result else {
             match (was_told, end) {
+                // Also without a warning before: the exit code looks as if the guest had run.
+                _ if goes_back => messages.message(STILL_USABLE),
                 // The user knows which saved data fit or not, but not that the record could be written
                 // after the warning.
                 (true, End::NotRun | End::FailedAfterSave(_)) => messages.message(STILL_USABLE),
@@ -1161,13 +1185,21 @@ impl Ownership {
         };
         let deadline = Instant::now() + patience();
         let end = end();
+        const HAS_FAILED: &str = "the VM has ended with an error";
         let last = match end {
-            End::Failed(_) => Err("the VM has ended with an error".into()),
+            End::Failed(_) => Err(HAS_FAILED.into()),
             End::Incomplete => Err(
                 "the guest has turned the power off, but a part of the VM did not \
                                     end in time"
                     .into(),
             ),
+            // Only if the record can become as before. Otherwise, this is as every other error.
+            End::FailedBeforeRun(_) => wait(end, deadline).and_then(|last| {
+                let stage = self.lock();
+                let goes_back = matches!(&*stage, Stage::Ending(Some(in_use))
+                    if in_use.goes_back(end, last.as_ref()));
+                goes_back.then_some(last).ok_or(HAS_FAILED.into())
+            }),
             _ => wait(end, deadline),
         };
         let variables = match last {
@@ -1417,6 +1449,34 @@ mod tests {
             saved_state: Option<SavedId>,
             given: Option<SavedId>,
         ) -> (Self, Ready, io::PipeReader) {
+            Self::prepared_from(name, usage, claim, saved_state, given, None)
+        }
+
+        /// The same for one that keeps its UEFI variables. The record, the store and the saved data have
+        /// the generation 7, and a restore with another claim creates 8.
+        fn restored_with_variables(name: &str, claim: Claim) -> (Self, Ready, io::PipeReader) {
+            let SetBack { prepared, before } = set_back();
+            let before = before.unwrap();
+            let id = Some(SavedId::random().unwrap());
+            let usage = Usage::Stopped;
+            let variables = Some(before.clone());
+            let (vm, mut ready, reader) =
+                Self::prepared_from(name, usage, claim, id, id, variables);
+            let creates = ready.creates_variables().unwrap();
+            assert_eq!(creates, claim != Claim::Continues);
+            let used = if creates { prepared } else { before };
+            ready.set_variables(used).unwrap();
+            (vm, ready, reader)
+        }
+
+        fn prepared_from(
+            name: &str,
+            usage: Usage,
+            claim: Claim,
+            saved_state: Option<SavedId>,
+            given: Option<SavedId>,
+            variables: Option<Generation>,
+        ) -> (Self, Ready, io::PipeReader) {
             let name = format!("tivisor-ownership-{}-{name}", std::process::id());
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
@@ -1425,7 +1485,10 @@ mod tests {
                     host: HostId::of_this_host().unwrap(),
                     number: 1,
                 },
-                generations: Generations::default(),
+                generations: Generations {
+                    variables: variables.clone(),
+                    tpm: None,
+                },
                 variables_chosen: false,
                 usage,
                 generation_id: [7; 16],
@@ -1439,10 +1502,16 @@ mod tests {
             let (reader, writer) = io::pipe().unwrap();
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
             let arguments = Arguments {
-                keeps_variables: false,
+                keeps_variables: variables.is_some(),
                 directory: path.clone(),
                 claim,
             };
+            let found = variables.map(|variables| FoundVariables {
+                candidate: Some(variables.clone()),
+                is_from_restore: false,
+                store: VariableStore::default().with_saved(variables),
+                source: String::new(),
+            });
             let restored = given.map(|id| RestoredFrom {
                 id,
                 keeps_generation_id: false,
@@ -1452,7 +1521,7 @@ mod tests {
                 .unwrap()
                 .read()
                 .unwrap()
-                .prepare(restored, None)
+                .prepare(restored, found)
                 .unwrap();
             let _ = ready.warn(&messages);
             (Self(path, Ownership::default(), messages), ready, reader)
@@ -2001,6 +2070,7 @@ mod tests {
             (End::Stopped(None), None),
             (End::Incomplete, None),
             (End::NothingRan(id), Some(LastState::NothingRan(id))),
+            (End::FailedBeforeRun(id), Some(LastState::NothingRan(id))),
             (End::Failed(None), None),
             (
                 End::Failed(Some(LastState::Saved(id))),
@@ -2424,6 +2494,68 @@ mod tests {
                 assert!(is_advised(&text, expected, has_others), "{text}");
                 let count = text.matches(&if_set_back(last, true)).count();
                 assert_eq!(count, usize::from(has_others), "{text}");
+            }
+        }
+    }
+
+    /// The other process was asked to use the variables, and nothing has run. The record becomes as before
+    /// if they are those of the saved data. After an error, it otherwise stays in use.
+    #[test]
+    fn the_same_saved_data_can_be_restored_if_only_their_variables_have_begun() {
+        let before = set_back().before.unwrap();
+        let after = set_back().prepared;
+        let everything = Claim::RolledBack(Rollback::ALL);
+        for (n, (claim, last, goes_back)) in [
+            (Claim::Continues, Some(&before), true),
+            // The process says that somebody has changed them.
+            (Claim::Continues, Some(&after), false),
+            (Claim::Continues, None, false),
+            (everything, Some(&after), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (has_failed, is_late, is_blocked) in
+                (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0))
+            {
+                let name = format!("again-{n}-{has_failed}-{is_late}-{is_blocked}");
+                let (vm, ready, reader) = Vm::restored_with_variables(&name, claim);
+                let contents = vm.contents();
+                let id = contents.saved_state.unwrap();
+                vm.begin(ready);
+                let end = match has_failed {
+                    true => End::FailedBeforeRun(id),
+                    false => End::NothingRan(id),
+                };
+                let last_state = Some(LastState::NothingRan(id));
+                assert_eq!(end.data_for_disks(true, None), (last_state, None));
+                if is_late {
+                    vm.1.warn_in_use(last_state, None, &vm.2);
+                }
+                if is_blocked {
+                    vm.block();
+                }
+                vm.1.end(|_, _| Ok(last.cloned()), || end, &vm.2);
+                vm.2.message("the end");
+                let text = vm.messages(reader);
+                let is_same = goes_back && !is_blocked;
+                assert_eq!(vm.contents() == contents, is_same, "{name}: {text}");
+                assert_eq!(text.contains(STILL_USABLE), is_same, "{name}: {text}");
+                let is_stopped = is_same || !has_failed && !is_blocked;
+                let usage = if is_stopped {
+                    Usage::Stopped
+                } else {
+                    Usage::InUse
+                };
+                vm.is(usage, !is_stopped);
+                let expected = last_state.filter(|_| is_late || !is_same);
+                assert!(is_advised(&text, expected, false), "{name}: {text}");
+                let is_warned = is_late || !is_stopped;
+                assert_eq!(
+                    text.matches(IN_USE).count(),
+                    usize::from(is_warned),
+                    "{text}"
+                );
             }
         }
     }

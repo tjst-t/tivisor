@@ -898,6 +898,63 @@ mod with_files {
         }
     }
 
+    /// After the other process was asked to use the variables, the record only becomes as before if that
+    /// can have changed nothing.
+    #[test]
+    fn only_a_start_with_the_saved_variables_can_be_undone_after_they_were_used() {
+        let id = SavedId([9; 16]);
+        let saved = sha256(1, 5, 50);
+        let others = [
+            Generation {
+                store: OTHER_STORE,
+                ..saved.clone()
+            },
+            sha256(1, 6, 50),
+            sha256(1, 5, 51),
+        ];
+        // The generation of the record, that of the saved data, and the one that is used.
+        let start = |recorded: &Generation, saved: &Generation, used: &Generation, claim| {
+            let vm = Vm::new(recorded.clone(), true);
+            let store = vm.directory.store();
+            let last = vm.record();
+            let mut contents = last.contents().clone();
+            contents.saved_state = Some(id);
+            let record = Record::new(contents).unwrap();
+            store.replace(Some(last.revision()), &record).unwrap();
+            let variables = VariableStore::default().with_saved(saved.clone());
+            let mut request = request(claim, Some(recorded.clone()), Some(variables));
+            request.restored = Some(RestoredFrom {
+                id,
+                keeps_generation_id: false,
+            });
+            let current = read(&store, store.lock().unwrap()).unwrap();
+            let mut prepared = current.prepare(&request).unwrap();
+            prepared.set_variables(used.clone()).unwrap();
+            (prepared.begin(&store).unwrap(), vm)
+        };
+        let (started, vm) = start(&saved, &saved, &saved, Claim::Continues);
+        assert!(started.accepts_again(id, &saved, &saved));
+        assert!(!started.accepts_again(SavedId([8; 16]), &saved, &saved));
+        for other in &others {
+            assert!(!started.accepts_again(id, other, &saved), "{other}");
+            assert!(!started.accepts_again(id, &saved, other), "{other}");
+            assert!(!started.accepts_again(id, other, other), "{other}");
+        }
+        drop((started, vm));
+
+        // A new generation, whatever the other process then says.
+        let everything = Claim::RolledBack(Rollback::ALL);
+        let new = &others[1];
+        let (started, vm) = start(&saved, &saved, new, everything);
+        for last in [&saved, new] {
+            assert!(!started.accepts_again(id, &saved, last));
+        }
+        drop((started, vm));
+        // The record is an older copy, so the new generation is the same as that of the saved data.
+        let (started, _vm) = start(&saved, new, new, everything);
+        assert!(!started.accepts_again(id, new, new));
+    }
+
     /// Somebody changes the keys while the VM is stopped, and copies the store before the VM runs again.
     /// After the copy was restored, the change must not vanish without a message.
     #[test]

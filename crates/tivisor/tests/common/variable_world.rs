@@ -251,6 +251,8 @@ enum End {
     Undone,
     /// It is killed after the record was written, before anything runs.
     KilledEarly,
+    /// The other process uses the generation, and then the VM ends before anything of it runs.
+    OnlyVariables,
     /// The guest changes a variable, and is killed.
     Killed,
     /// The guest changes a variable, and stops.
@@ -264,9 +266,10 @@ enum End {
     SavedEarly,
 }
 
-const ENDS: [End; 8] = [
+const ENDS: [End; 9] = [
     End::Undone,
     End::KilledEarly,
+    End::OnlyVariables,
     End::Killed,
     End::Stopped,
     End::KilledUnchanged,
@@ -355,6 +358,7 @@ impl<S: Store> World<S> {
             }
             (_, None) => panic!("there are no saved data"),
         };
+        let request_restored = restored;
         let request = StartRequest {
             host: this_host(),
             number: None,
@@ -411,6 +415,24 @@ impl<S: Store> World<S> {
                 return Ok(Allowed { after: new, start });
             }
             End::KilledEarly | End::SavedEarly => used,
+            End::OnlyVariables => {
+                new.files.activate(&used);
+                if let (Some(restored), Some(saved)) = (request_restored, &self.saved) {
+                    let goes_back = started.accepts_again(restored.id, &saved.variables, &used);
+                    // A new generation is never the one of the saved data.
+                    let is_same = claim == Claim::Continues && used == saved.variables;
+                    assert_eq!(goes_back, is_same, "{self:?}");
+                    if goes_back {
+                        undo(&store, started).unwrap();
+                        assert_eq!(store.contents(), self.record);
+                        // The same command works again, also if the process is killed then.
+                        let again = new.start(directory, claim, from, End::KilledEarly);
+                        assert_eq!(again.unwrap().after.recorded(), &used);
+                        return Ok(Allowed { after: new, start });
+                    }
+                }
+                used
+            }
             End::Saved => {
                 new.files.activate(&used);
                 used
@@ -437,7 +459,12 @@ impl<S: Store> World<S> {
                 disk: new.disk,
             });
         }
-        if is_saved || matches!(end, End::Stopped | End::StoppedUnchanged) {
+        if is_saved
+            || matches!(
+                end,
+                End::Stopped | End::StoppedUnchanged | End::OnlyVariables
+            )
+        {
             let last = Generations {
                 variables: Some(last),
                 tpm: None,

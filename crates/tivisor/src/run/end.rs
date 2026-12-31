@@ -439,22 +439,24 @@ impl Interruption {
                 None => ownership::End::NotRun,
             };
         }
+        let only_begun = self.only_variables_have_begun(machine);
+        if !machine.variables_have_failed() {
+            return match only_begun {
+                Some(id) => ownership::End::FailedBeforeRun(id),
+                None => ownership::End::Failed(None),
+            };
+        }
         // The reason is outside the VM, so its last state is as good as before. The save has succeeded,
-        // and nothing has happened since.
-        let saved = match machine.variables_have_failed() {
-            true => self.last_state(machine).map(LastState::Saved),
-            false => None,
-        };
-        let nothing_ran = || {
-            let id = self.only_variables_have_begun(machine)?;
-            Some(LastState::NothingRan(id))
-        };
-        ownership::End::Failed(saved.or_else(nothing_ran))
+        // and nothing has happened since. Nobody knows what the other process still does, so the record
+        // stays in use.
+        let saved = self.last_state(machine).map(LastState::Saved);
+        ownership::End::Failed(saved.or(only_begun.map(LastState::NothingRan)))
     }
 
     /// The ID of the saved data of this VM if it was restored, but nothing of it has continued except
-    /// that the other process was asked to use its UEFI variables. The record does not accept these data
-    /// as the last ones any more, but the disks are still as they were.
+    /// that the other process was asked to use its UEFI variables. The disks are still as they were, and
+    /// the record accepts these data again if [`Started::accepts_again`](
+    /// tivisor::ownership::Started::accepts_again).
     fn only_variables_have_begun(&self, machine: &MachineHandle) -> Option<SavedId> {
         self.given.filter(|_| machine.has_only_begun_variables())
     }

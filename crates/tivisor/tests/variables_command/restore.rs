@@ -5,6 +5,9 @@ use super::*;
 /// How the messages of a restore end that has changed nothing.
 const NOTHING_CHANGED: &str = "this attempt has not run the guest, and has changed nothing in the saved \
                                data and on the disks";
+/// The record is as before the attempt.
+const STILL_USABLE: &str = "this attempt has not run the guest, and has left the ownership record as it was, so \
+                            it has not made saved data of the VM unusable\n";
 const DO_NOT_REPEAT: &str = "do not restore the same saved data again";
 
 /// A VM that was saved while its guest printed dots.
@@ -102,17 +105,20 @@ const CONTINUES: &[Case] = &[
     case(USUAL, (Paused, INT), 130, Same),
     case(USUAL, (Paused, Terminate), 0, Same),
     case(("Load", Fault::None), (Paused, Nobody), 1, Same),
-    // From here on, the record does not accept the saved data any more.
+    // Nobody knows what the other process still does, so the record stays in use.
     case(("Activate", Refuses), (AtRequest, Nobody), 3, InUse),
     case(("Activate", Ends), (AtRequest, Nobody), 3, InUse),
     case(("Activate", Waits), (AtRequest, Nobody), 3, InUse),
     case(("Activate", Refuses), (Resumed, Nobody), 3, InUse),
     case(("Activate", Ends), (Resumed, Nobody), 3, InUse),
-    case(("Activate", Waits), (AtRequest, TERM), 143, Stopped(1)),
-    case(("Activate", Waits), (AtRequest, INT), 130, Stopped(1)),
-    case(("Activate", Waits), (AtRequest, Terminate), 0, Stopped(1)),
-    case(("Activate", Waits), (Resumed, TERM), 143, Stopped(1)),
-    case(("Activate", Waits), (Resumed, Terminate), 0, Stopped(1)),
+    // It uses the generation that the record had before, so the same saved data can be restored again.
+    case(("Activate", Waits), (AtRequest, TERM), 143, Same),
+    case(("Activate", Waits), (AtRequest, INT), 130, Same),
+    case(("Activate", Waits), (AtRequest, Terminate), 0, Same),
+    case(("Activate", Waits), (Resumed, TERM), 143, Same),
+    case(("Activate", Waits), (Resumed, Terminate), 0, Same),
+    // The same, but it goes away after the end was asked for.
+    case(("Activate", EndsLater), (AtRequest, TERM), 143, InUse),
     // The guest runs.
     case(USUAL, (Runs, PowerOff), 0, Stopped(1)),
     case(USUAL, (Runs, Terminate), 0, Stopped(1)),
@@ -217,9 +223,15 @@ fn check(claim: &str, case: &Case) {
         "{all}"
     );
     let has_only_asked = was_asked && !has_run;
+    let is_same = case.after == Same;
     assert_eq!(
         count(&saved.is_not_lost()),
-        usize::from(has_only_asked),
+        usize::from(has_only_asked && !is_same),
+        "{all}"
+    );
+    assert_eq!(
+        count(STILL_USABLE),
+        usize::from(has_only_asked && is_same),
         "{all}"
     );
     assert_eq!(
@@ -255,15 +267,19 @@ fn check(claim: &str, case: &Case) {
 
     // The messages are right about the saved data.
     let (again, refused) = match (case.after, has_run) {
-        (Same, _) => ("continues", None),
-        (_, false) => ("rolled-back", Some("continues")),
-        (_, true) => return,
+        (Same, _) => (Some("continues"), None),
+        (_, false) => (Some("rolled-back"), Some("continues")),
+        // The disks have changed since the save.
+        (_, true) => (None, Some("continues")),
     };
     if let Some(refused) = refused {
         let (code, _, errors, _) = saved.start(refused).wait();
         assert_eq!(code, 1, "{errors}");
         assert_eq!(vm.record(), record);
     }
+    let Some(again) = again else {
+        return;
+    };
     let mut process = saved.start(again);
     wait_until("the guest runs after another attempt", || {
         let ended = process.child.try_wait().unwrap();
@@ -294,6 +310,52 @@ impl Saved {
         let mut process = Process::start(&mut command, self.vm.path("api"));
         process.service = Some(service);
         process
+    }
+}
+
+/// The VM is reset before anything of it has run, and the host cannot create the next one. This is no fault
+/// of the other process, so the record becomes as before, although the exit code is that of a failure.
+#[test]
+fn a_failure_that_is_not_about_the_variables_does_not_lose_the_saved_data() {
+    for claim in ["continues", "rolled-back"] {
+        let saved = Saved::new();
+        let before = saved.vm.record().contents().clone();
+        let (script, go_on, moments) = script("Activate", Waits);
+        let mut process = saved.start_with(claim, script, &[]);
+        while moments.recv_timeout(TIMEOUT).unwrap() != "Activate" {}
+        process.wait_for_api();
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let id = process.child.id() as libc::pid_t;
+        // The next VM needs threads for its devices, and root would get them nevertheless.
+        // SAFETY: the limit is valid during the call, and nobody wants the old one.
+        let result = unsafe { libc::prlimit(id, libc::RLIMIT_NPROC, &limit, std::ptr::null_mut()) };
+        assert_eq!(result, 0);
+        // From now on, only the next VM would run.
+        assert_eq!(process.ask("reset"), (0, String::new()));
+        go_on.send(()).unwrap();
+        process.wait_for_end();
+        let (code, output, errors, requests) = process.wait();
+        let requests: Vec<_> = requests.iter().map(name).collect();
+        println!("{requests:?}: {errors}");
+        assert_eq!((code, output.as_str()), (3, ""), "{errors}");
+        assert!(errors.contains("cannot create the thread `"), "{errors}");
+        assert!(!errors.contains(DO_NOT_REPEAT), "{errors}");
+        let after = saved.vm.record().contents().clone();
+        if claim == "continues" {
+            assert_eq!(after, before, "{errors}");
+            assert_eq!(errors.matches(STILL_USABLE).count(), 1, "{errors}");
+            assert!(!errors.contains("The disks still fit to"), "{errors}");
+        } else {
+            assert_eq!(after.usage, Usage::InUse, "{errors}");
+            assert!(errors.contains(&saved.is_not_lost()), "{errors}");
+        }
+        let process = saved.start(claim);
+        wait_until("the restored guest runs", || {
+            process.output.text().contains('.')
+        });
     }
 }
 

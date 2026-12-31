@@ -302,6 +302,7 @@ fn the_wait_for_the_answer_can_end() {
             guest.assert_nothing_ran();
             assert!(guest.handle.has_continued());
             assert!(!guest.handle.was_not_restored());
+            assert!(guest.handle.has_only_begun_variables());
             if let Ends::Operator | Ends::Signal = ends {
                 assert_eq!(result.unwrap(), End::Requested);
             } else {
@@ -312,6 +313,32 @@ fn the_wait_for_the_answer_can_end() {
             guest.end();
         }
     }
+}
+
+/// The devices of the restored VM go on, and it ends before its vCPUs do. The devices can have changed
+/// a disk, so the saved data are used up.
+#[test]
+fn devices_that_go_on_use_up_the_saved_data() {
+    let (at_point, is_there) = channel();
+    let (go, wait) = channel::<()>();
+    let guest = restored(saved()).start_with(|mut machine, result| {
+        thread::spawn(move || {
+            hook::set(Point::Restored, move || {
+                at_point.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            result.send(machine.run())
+        });
+    });
+    is_there.recv_timeout(TIMEOUT).unwrap();
+    assert!(guest.handle.end());
+    go.send(()).unwrap();
+    assert_requested(&guest.result);
+    let counts = [&guest.orders.reads, &guest.orders.resumes].map(|n| n.load(SeqCst));
+    assert_eq!(counts, [0, 1]);
+    assert!(guest.handle.has_continued());
+    assert!(!guest.handle.has_only_begun_variables());
+    guest.end();
 }
 
 /// The answer comes when somebody relies on the guest not running.
@@ -358,6 +385,8 @@ fn a_reset_during_the_wait_starts_the_next_vm() {
     guest.assert_works();
     // The new VM has no devices that continue.
     assert_eq!(guest.orders.resumes.load(SeqCst), 0);
+    // But its guest has run with the disks of the saved one.
+    assert!(!guest.handle.has_only_begun_variables());
     assert_eq!(resets(&guest.assert_ended_by_operator()), 1);
 }
 
