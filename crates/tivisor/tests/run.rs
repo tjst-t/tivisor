@@ -1083,21 +1083,32 @@ fn most_memory(process: &Process) -> u64 {
     usage.ru_maxrss as u64
 }
 
+/// The shared memory that a process uses, in KiB. This number is not exact. It is the RAM, and also
+/// the program if that is on a tmpfs, so compare it with [`used_when_ready`] of a VM that does not
+/// prepare its RAM. `/proc/PID/smaps` tells them apart, but the process forbids to read it before it
+/// has RAM.
+fn shared_memory(process: &Process) -> Option<u64> {
+    kib(&format!("/proc/{}/status", process.0.id()), "RssShmem:")
+}
+
+/// [`shared_memory`] when the guest runs.
+fn used_when_ready(mut command: Command) -> u64 {
+    let mut process = Process::start(&mut command);
+    let output = wait_until_ready(&mut process, 1);
+    let used = shared_memory(&process).unwrap();
+    process.signal(libc::SIGTERM);
+    assert_eq!(process.finish().0, Some(143));
+    join(output);
+    used
+}
+
 #[test]
 fn prepared_ram_is_in_use_from_the_beginning() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
-    for (mut command, all) in [(prepared(&kernel, 64), true), (run(&kernel, 1), false)] {
-        let mut process = Process::start(&mut command);
-        let output = wait_until_ready(&mut process, 1);
-        let status = format!("/proc/{}/status", process.0.id());
-        let used = kib(&status, "RssShmem:").unwrap();
-        // This number is not exact.
-        assert_eq!(used > 32 << 10, all, "{used} KiB");
-        process.signal(libc::SIGTERM);
-        assert_eq!(process.finish().0, Some(143));
-        join(output);
-    }
+    let all = used_when_ready(prepared(&kernel, 64));
+    let least = used_when_ready(run(&kernel, 1));
+    assert!(all > least + (32 << 10), "{all} and {least} KiB");
 }
 
 /// The process is still allocating, so there is no VM yet.
@@ -1110,6 +1121,8 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
     const MAX_LATE: usize = 2;
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
+    // More than this is RAM that the process prepares. Before that, it is not ready for a signal.
+    let least = used_when_ready(run(&kernel, 1));
     let mut late = Vec::new();
     for (signal, code, message) in SIGNALS {
         let mut checks = 0;
@@ -1119,7 +1132,7 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
             assert!(attempts <= 100, "this test always looked too late");
             let process = Process::start(&mut prepared(&kernel, RAM_MIB));
             let status = format!("/proc/{}/status", process.0.id());
-            let used = || kib(&status, "RssShmem:").unwrap_or(0);
+            let used = || shared_memory(&process).unwrap_or(0).saturating_sub(least);
             wait_until("the process uses its RAM", || used() > 0);
             // Nothing changes between this look and the signal.
             process.signal(libc::SIGSTOP);

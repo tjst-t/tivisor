@@ -51,6 +51,18 @@ The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` 
 
 Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.
 
+If the disk has little space but the host has much free memory, the results of the builds can be on a tmpfs. Only replace these two directories, and only when nothing is built or tested, because `target/tmp` has the disks of some tests and has to stay on the disk. Use another directory for each working tree:
+
+```sh
+cargo clean
+mkdir -p -m 700 /dev/shm/tivisor-build-NAME
+mkdir -p /dev/shm/tivisor-build-NAME/debug /dev/shm/tivisor-build-NAME/release target
+ln -s /dev/shm/tivisor-build-NAME/debug target/debug
+ln -s /dev/shm/tivisor-build-NAME/release target/release
+```
+
+At the end, run `cargo clean` and also delete `/dev/shm/tivisor-build-NAME`: `cargo clean` only removes the links, and the files would keep their memory. The unit tests of the disks (`disk_file.rs`, `virtio/tests/disk*.rs` and others) create their disks next to the test program, so with these links they test a tmpfs. After a change to the disks, also run them with a normal `target` directory.
+
 The tests that compare large PCI BARs with the firmware need a CPU with at least 46 physical address bits, and support for 1 GiB pages. With less, they test only what is possible, and say `NOT TESTED`, which `cargo test` hides. After changes to `bars.rs` or to the firmware, run them on such a host, also with many more random VMs than usual. This takes about 40 minutes:
 
 ```sh

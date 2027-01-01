@@ -86,7 +86,8 @@ struct Usage {
     allocated: usize,
     /// Private memory in KiB.
     private: usize,
-    /// Shared memory in KiB, which is the RAM of guests.
+    /// Shared memory in KiB, which is the RAM of guests. If this program is on a tmpfs, its own
+    /// pages count too, but resets do not add any.
     shared: usize,
 }
 
