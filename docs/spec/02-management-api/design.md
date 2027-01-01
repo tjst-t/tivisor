@@ -264,7 +264,7 @@ TiVisor で VM を作り、動かし、調べ、移すための API を、既存
 
 **管理デーモンなしで使う場合：** VMM の API で、その VM の `blockers` を同じ形式で読める。実行権の記録を除き、判定は VMM が行い、管理デーモンは集めるだけなので、結果は変わらない。記録を読めるかは、記録を扱う外側のプロセスが確かめる。
 
-**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。移行のために足す理由（`ownership_record_required`、`variables_not_movable`、`rollback_registered`）は、[ライブマイグレーションの設計](../07-migration/01-design.md)の 2 章に提案した。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown`、`uefi_vars_fault`、`device_detached` の 9 つである。ほかは、原因になる装置や機能を作るときに足す。
+**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。移行のために足す理由（`ownership_record_required`、`uuid_required`、`disk_flush_failed`、`variables_not_movable`、`rollback_registered`）は、[ライブマイグレーションの設計](../07-migration/01-design.md)の 2 章に提案した。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown`、`uefi_vars_fault`、`device_detached` の 9 つである。ほかは、原因になる装置や機能を作るときに足す。
 
 ## 7. ストレージを助ける機能
 
