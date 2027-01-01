@@ -744,7 +744,7 @@ struct DiskState {
     held: AtomicBool,
     waiting: Mutex<Vec<(usize, Request)>>,
     /// What the requests use.
-    file: Mutex<Weak<OwnedFd>>,
+    file: Mutex<Weak<DeviceFile>>,
     /// Features of the last start.
     features: Mutex<Option<u64>>,
     refuse_start: AtomicBool,
@@ -821,7 +821,7 @@ struct Disk {
     state: Arc<DiskState>,
     budget: Arc<DataBudget>,
     io: IoTracker,
-    file: Arc<OwnedFd>,
+    file: Arc<DeviceFile>,
 }
 
 impl Disk {

@@ -1,7 +1,7 @@
 //! Files and block devices of the host as disks (S-J1, S-J3, S-J4).
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 use tivisor_common::open_file;
 
@@ -184,26 +184,20 @@ pub(super) struct Checked {
 }
 
 /// Checks whether a file can be a disk with these options.
-pub(super) fn examine(file: &OwnedFd, options: &DiskOptions) -> Result<Checked, DiskError> {
-    let file = file.as_fd();
+pub(super) fn examine(file: BorrowedFd<'_>, options: &DiskOptions) -> Result<Checked, DiskError> {
     let flags = received::flags(file)?;
     if flags & libc::O_DIRECT == 0 {
         return Err(DiskError::NotDirect);
     }
     check_flags(flags, options.read_only)?;
-    let status = status(file)?;
-    let is_block_device = is_block_device(&status)?;
+    let is_block_device = is_block_device(file)?;
     let size = size(file)?;
     // A size of 0 would make the tests below meaningless.
     super::sectors(size, options.logical_block)?;
     let storage = HostFile { is_block_device };
-    let alignment = if status.stx_mask & libc::STATX_DIOALIGN != 0 {
-        Alignment {
-            memory: status.stx_dio_mem_align,
-            offset: status.stx_dio_offset_align,
-        }
-    } else {
-        find_alignment(&storage, file, size)?
+    let alignment = match known_alignment(file)? {
+        Some(alignment) => alignment,
+        None => find_alignment(&storage, file, size)?,
     };
     check_alignment(alignment, options.logical_block)?;
     Ok(Checked {
@@ -231,8 +225,8 @@ fn check_flags(flags: libc::c_int, read_only: bool) -> Result<(), DiskError> {
 }
 
 /// Whether this is a block device, and not a regular file. Nothing else can be a disk.
-fn is_block_device(status: &libc::statx) -> Result<bool, DiskError> {
-    match u32::from(status.stx_mode) & libc::S_IFMT {
+fn is_block_device(file: BorrowedFd<'_>) -> Result<bool, DiskError> {
+    match open_file::status(&file)?.st_mode & libc::S_IFMT {
         libc::S_IFREG => Ok(false),
         libc::S_IFBLK => Ok(true),
         _ => Err(DiskError::NotADisk),
@@ -242,17 +236,27 @@ fn is_block_device(status: &libc::statx) -> Result<bool, DiskError> {
 /// Does for a file that somebody else has opened what [`examine`] and all other VMs depend on:
 /// `O_DIRECT` and the lock. A file of the wrong kind stays as it is.
 pub(super) fn prepare(file: BorrowedFd<'_>, read_only: bool) -> Result<(), DiskError> {
-    let flags = received::flags(file)?;
-    if flags & libc::O_PATH != 0 {
-        return Err(DiskError::OnlyAName);
-    }
-    is_block_device(&status(file)?)?;
-    check_flags(flags, read_only)?;
+    let flags = check_received(file, read_only)?;
     received::add_flag(file, flags, libc::O_DIRECT).map_err(|e| match e.raw_os_error() {
         Some(libc::EINVAL) => DiskError::NoDirectIo,
         _ => DiskError::Host(e),
     })?;
     lock(file, read_only)
+}
+
+/// Checks the kind of a file that somebody else has opened, and how. Returns its flags. This changes
+/// nothing.
+pub(super) fn check_received(
+    file: BorrowedFd<'_>,
+    read_only: bool,
+) -> Result<libc::c_int, DiskError> {
+    let flags = received::flags(file)?;
+    if flags & libc::O_PATH != 0 {
+        return Err(DiskError::OnlyAName);
+    }
+    is_block_device(file)?;
+    check_flags(flags, read_only)?;
+    Ok(flags)
 }
 
 /// Locks the file for as long as it is open, also by I/O that is still in flight. Only
@@ -275,15 +279,29 @@ pub(super) fn lock(file: BorrowedFd<'_>, read_only: bool) -> Result<(), DiskErro
 }
 
 /// What two descriptors of the same file or block device have in common, however it was opened.
-pub(super) fn identity(file: BorrowedFd<'_>) -> io::Result<(bool, u64, u64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    is_block_device: bool,
+    /// The device itself, or the one with the file.
+    device: u64,
+    /// 0 for a block device.
+    inode: u64,
+}
+
+pub(super) fn identity(file: BorrowedFd<'_>) -> io::Result<FileIdentity> {
     let status = open_file::status(&file)?;
-    Ok(match status.st_mode & libc::S_IFMT {
+    let (is_block_device, device, inode) = match status.st_mode & libc::S_IFMT {
         // One device can have more than one name.
         libc::S_IFBLK => (true, status.st_rdev, 0),
         _ => {
             let (device, inode) = open_file::identity(&status);
             (false, device, inode)
         }
+    };
+    Ok(FileIdentity {
+        is_block_device,
+        device,
+        inode,
     })
 }
 
@@ -302,20 +320,34 @@ pub(super) fn check_alignment(alignment: Alignment, logical_block: u32) -> Resul
     Ok(())
 }
 
-fn status(file: BorrowedFd<'_>) -> io::Result<libc::statx> {
-    // SAFETY: all bytes of this structure can be zero.
-    let mut status: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: the path is an empty string, and the kernel writes only the structure.
-    check(unsafe {
-        libc::statx(
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_TYPE | libc::STATX_DIOALIGN,
-            &mut status,
-        )
-    })?;
-    Ok(status)
+/// What the host says about direct I/O with this file. `None` if it says nothing.
+fn known_alignment(file: BorrowedFd<'_>) -> io::Result<Option<Alignment>> {
+    let ask = |path: *const libc::c_char| {
+        // SAFETY: all bytes of this structure can be zero.
+        let mut status: libc::statx = unsafe { std::mem::zeroed() };
+        // SAFETY: the path is missing or an empty string, and the kernel writes only the structure.
+        let result = unsafe {
+            libc::statx(
+                file.as_raw_fd(),
+                path,
+                libc::AT_EMPTY_PATH,
+                libc::STATX_DIOALIGN,
+                &mut status,
+            )
+        };
+        check(result).map(|()| status)
+    };
+    // A path could name any file. So the thread `hotplug-check` may only call this without one. Before
+    // Linux 6.11, the host needs an empty path.
+    let status = match ask(std::ptr::null()) {
+        Err(e) if e.raw_os_error() == Some(libc::EFAULT) => ask(c"".as_ptr()),
+        result => result,
+    }?;
+    let is_known = status.stx_mask & libc::STATX_DIOALIGN != 0;
+    Ok(is_known.then_some(Alignment {
+        memory: status.stx_dio_mem_align,
+        offset: status.stx_dio_offset_align,
+    }))
 }
 
 /// Bytes of a file or block device.

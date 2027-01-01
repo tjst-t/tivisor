@@ -22,8 +22,19 @@ const WATCH: Duration = Duration::from_millis(20);
 
 #[test]
 fn the_lists_are_known() {
-    lists::check("hotplug", &allowed(true), &[]);
-    lists::check("hotplug without disks", &allowed(false), &[]);
+    let all = Tasks {
+        flush: true,
+        check_disks: true,
+        check_nics: true,
+    };
+    lists::check("hotplug", &allowed(all), &[]);
+    let only_flush = Tasks {
+        flush: true,
+        ..Tasks::default()
+    };
+    lists::check("hotplug without new devices", &allowed(only_flush), &[]);
+    let nothing = Tasks::default();
+    lists::check("hotplug without disks", &allowed(nothing), &[]);
     let file = File::open("/dev/null").unwrap();
     let known = [(file.as_raw_fd(), "DISK")];
     lists::check(
@@ -32,9 +43,9 @@ fn the_lists_are_known() {
         &known,
     );
     // The kernel ends the process if the thread needs more than the one that creates it.
-    let missing = allowed(true).missing(&cleanup::allowed(Some(file.as_raw_fd())));
+    let missing = allowed(only_flush).missing(&cleanup::allowed(Some(file.as_raw_fd())));
     assert_eq!(missing, [""; 0]);
-    let missing = allowed(false).missing(&cleanup::allowed(None));
+    let missing = allowed(nothing).missing(&cleanup::allowed(None));
     assert_eq!(missing, [""; 0]);
 }
 
@@ -513,7 +524,11 @@ fn the_thread_ends_after_the_last_job() {
     });
     let test = Test {
         world,
-        cleaner: Cleaner(orders),
+        cleaner: Cleaner {
+            orders,
+            tasks: Tasks::default(),
+            checks: Slots::default(),
+        },
     };
     test.world.lock().hangs.push((6, Step::Flush));
     let result = test.remove(6, Options::default());

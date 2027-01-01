@@ -195,7 +195,9 @@ fn an_unknown_alignment_is_found_with_reads() {
     assert!(matches!(error, DiskError::Host(_)), "{error}");
     // The answer for a real file is one that works.
     let file: OwnedFd = open(READ_WRITE, SIZE).into();
-    let told = examine(&file, &DiskOptions::default()).unwrap().alignment;
+    let told = examine(file.as_fd(), &DiskOptions::default())
+        .unwrap()
+        .alignment;
     let storage = HostFile {
         is_block_device: false,
     };

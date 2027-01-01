@@ -26,6 +26,7 @@ use super::{
     BATCH, Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues,
     RegistersState, Signal, Turn, VirtioPci, blk,
 };
+use crate::device_files::DeviceFile;
 use crate::hotplug::{FlushFailure, IsShared, LeftOpen, LostWrites, OpenFile, Reference};
 use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::received;
@@ -240,7 +241,7 @@ pub struct Nic(Arc<Inner>);
 
 struct Inner {
     /// Also in `tap`.
-    file: Arc<OwnedFd>,
+    file: Arc<DeviceFile>,
     tap: Arc<dyn Tap>,
     options: NicOptions,
     limit: OffloadLimit,
@@ -272,7 +273,7 @@ struct Setting {
 
 /// The interfaces that have a device in one VM.
 #[derive(Debug, Default)]
-pub(crate) struct Interfaces(Mutex<Vec<(Weak<OwnedFd>, OffloadLimit)>>);
+pub(crate) struct Interfaces(Mutex<Vec<(Weak<DeviceFile>, OffloadLimit)>>);
 
 impl Interfaces {
     /// Adds an interface. Fails if it is there already, because two devices would take the frames
@@ -315,7 +316,7 @@ impl Interfaces {
 /// left.
 struct OpenNic {
     nic: Reference<Inner>,
-    file: Option<Arc<OwnedFd>>,
+    file: Option<Arc<DeviceFile>>,
 }
 
 impl OpenFile for OpenNic {
@@ -379,6 +380,14 @@ impl Nic {
     ///
     /// The host has to keep the guest from using the addresses of others (S-N6).
     pub fn new(tap: OwnedFd, options: NicOptions, limit: OffloadLimit) -> Result<Self, NicError> {
+        Self::from_file(tap.into(), options, limit)
+    }
+
+    fn from_file(
+        tap: DeviceFile,
+        options: NicOptions,
+        limit: OffloadLimit,
+    ) -> Result<Self, NicError> {
         let file = Arc::new(tap);
         let tap = HostTap::new(Arc::clone(&file))?;
         let nic = Self::with_tap(file, Arc::new(tap), options, limit)?;
@@ -398,7 +407,7 @@ impl Nic {
         options: NicOptions,
         limit: OffloadLimit,
     ) -> Result<Self, NicError> {
-        let file = Arc::new(tap);
+        let file = Arc::new(DeviceFile::from(tap));
         let tap = HostTap::without_changes(Arc::clone(&file))?;
         Self::with_tap(file, Arc::new(tap), options, limit)
     }
@@ -421,6 +430,21 @@ impl Nic {
         }
     }
 
+    /// As [`Self::receive`] for a new VM, for a tap that can be registered already.
+    pub(crate) fn receive_file(
+        tap: DeviceFile,
+        options: NicOptions,
+        limit: OffloadLimit,
+    ) -> Result<Self, NicError> {
+        tap::prepare(tap.as_fd())?;
+        Self::from_file(tap, options, limit)
+    }
+
+    /// Checks a file that somebody else has opened. This changes nothing.
+    pub(crate) fn check_received(tap: BorrowedFd<'_>) -> Result<(), NicError> {
+        tap::check_received(tap).map(drop)
+    }
+
     /// Whether both have the same open tap: the descriptor of one is a duplicate of the other. The host
     /// can refuse to tell that.
     pub fn has_same_tap(&self, other: &Self) -> io::Result<bool> {
@@ -428,7 +452,7 @@ impl Nic {
     }
 
     pub(super) fn with_tap(
-        file: Arc<OwnedFd>,
+        file: Arc<DeviceFile>,
         tap: Arc<dyn Tap>,
         options: NicOptions,
         limit: OffloadLimit,
@@ -566,13 +590,16 @@ impl Nic {
         *lock(&self.0.before_change) = Some(Box::new(act));
     }
 
-    #[cfg(test)]
-    pub(super) fn file(&self) -> &Arc<OwnedFd> {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nobody can ask for a new device yet")
+    )]
+    pub(crate) fn file(&self) -> &Arc<DeviceFile> {
         &self.0.file
     }
 
     #[cfg(test)]
-    pub(crate) fn file_for_test(&self) -> Weak<OwnedFd> {
+    pub(crate) fn file_for_test(&self) -> Weak<DeviceFile> {
         Arc::downgrade(&self.0.file)
     }
 
@@ -673,7 +700,7 @@ impl Net {
 }
 
 impl Backend for Net {
-    fn tap(&self) -> Option<Arc<OwnedFd>> {
+    fn tap(&self) -> Option<Arc<DeviceFile>> {
         Some(Arc::clone(&self.nic.0.file))
     }
 

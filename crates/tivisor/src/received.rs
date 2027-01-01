@@ -7,6 +7,9 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
+/// Compares two open files, in `linux/kcmp.h`.
+pub(crate) const KCMP_FILE: libc::c_int = 0;
+
 /// Why a descriptor with `O_PATH` cannot be used.
 pub const ONLY_A_NAME: &str =
     "this descriptor only names a file (O_PATH), and gives no access to it";
@@ -57,15 +60,17 @@ pub(crate) fn add_flag(
     Ok(())
 }
 
+/// A signal for each change of the file. A thread with a list of system calls can only change the flags
+/// of a file without this one.
+pub(crate) const SIGNALS: libc::c_int = libc::O_ASYNC;
+
 /// Whether both are the same open file: one is a duplicate of the other. The host can refuse to tell
 /// that, for example in a container.
 pub(crate) fn are_same_open_file(one: impl AsFd, other: impl AsFd) -> io::Result<bool> {
-    /// `KCMP_FILE` in `linux/kcmp.h`.
-    const FILE: libc::c_int = 0;
     let process = std::process::id();
     let (one, other) = (one.as_fd().as_raw_fd(), other.as_fd().as_raw_fd());
     // SAFETY: the call has no memory operand.
-    match unsafe { libc::syscall(libc::SYS_kcmp, process, process, FILE, one, other) } {
+    match unsafe { libc::syscall(libc::SYS_kcmp, process, process, KCMP_FILE, one, other) } {
         0 => Ok(true),
         1.. => Ok(false),
         _ => Err(io::Error::last_os_error()),

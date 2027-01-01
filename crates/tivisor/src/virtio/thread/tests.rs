@@ -77,7 +77,8 @@ fn the_only_operation_of_the_vm_is_a_message() {
 
 /// Looks at the files of its thread while it still runs, although their owner is gone.
 struct Looks {
-    files: Vec<Weak<OwnedFd>>,
+    signal: Weak<OwnedFd>,
+    tap: Option<Weak<DeviceFile>>,
     /// Lets the first turn begin and then continue.
     began: std::sync::mpsc::Sender<()>,
     all_open: Arc<AtomicBool>,
@@ -88,8 +89,8 @@ impl Work for Looks {
         self.began.send(()).unwrap();
         // The owner does everything that it can without the end of this thread.
         std::thread::sleep(Duration::from_millis(200));
-        let is_open = |file: &Weak<OwnedFd>| file.strong_count() > 0;
-        let all_open = self.files.iter().all(is_open);
+        let has_tap = self.tap.as_ref().is_none_or(|tap| tap.strong_count() > 0);
+        let all_open = has_tap && self.signal.strong_count() > 0;
         self.all_open.store(all_open, Ordering::SeqCst);
         false
     }
@@ -154,13 +155,16 @@ fn the_files_stay_open_until_the_thread_has_ended() {
     for has_tap in [false, true] {
         let signal = Signal::new().unwrap();
         // Any file that `epoll` can wait for.
-        let tap = has_tap.then(|| Signal::new().unwrap().0);
-        let mut files = vec![Arc::downgrade(&signal.0)];
-        files.extend(tap.iter().map(Arc::downgrade));
+        let tap = has_tap.then(|| {
+            let file = Signal::new().unwrap().0.try_clone().unwrap();
+            Arc::new(DeviceFile::from(file))
+        });
+        let (for_signal, for_tap) = (Arc::downgrade(&signal.0), tap.as_ref().map(Arc::downgrade));
         let (began, begins) = std::sync::mpsc::channel();
         let all_open = Arc::new(AtomicBool::new(false));
         let device = Looks {
-            files: files.clone(),
+            signal: for_signal.clone(),
+            tap: for_tap.clone(),
             began,
             all_open: Arc::clone(&all_open),
         };
@@ -170,6 +174,7 @@ fn the_files_stay_open_until_the_thread_has_ended() {
         // This also waits for the thread.
         drop(thread);
         assert!(all_open.load(Ordering::SeqCst), "{has_tap}");
-        assert!(files.iter().all(|file| file.strong_count() == 0));
+        assert_eq!(for_signal.strong_count(), 0);
+        assert!(for_tap.is_none_or(|tap| tap.strong_count() == 0));
     }
 }

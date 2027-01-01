@@ -59,6 +59,11 @@ pub mod clock;
 pub mod config_space;
 pub mod control;
 mod cpuid;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no VM can add a device while it runs yet")
+)]
+mod device_files;
 pub mod device_names;
 pub mod device_state;
 pub mod devices;

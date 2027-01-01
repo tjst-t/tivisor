@@ -17,7 +17,7 @@ fn name(call: libc::c_long) -> String {
         SYS_accept4 SYS_brk SYS_clock_gettime SYS_clock_nanosleep SYS_clone SYS_clone3 SYS_close
         SYS_epoll_create1 SYS_epoll_ctl SYS_epoll_wait SYS_eventfd2 SYS_exit SYS_exit_group
         SYS_fallocate SYS_fcntl SYS_fdatasync SYS_flock SYS_fstat SYS_fsync SYS_ftruncate SYS_futex
-        SYS_getcwd SYS_getpid SYS_getrandom SYS_getsockopt SYS_gettid SYS_ioctl SYS_lseek SYS_lstat
+        SYS_getcwd SYS_getpid SYS_getrandom SYS_getsockopt SYS_gettid SYS_ioctl SYS_kcmp SYS_lseek SYS_lstat
         SYS_madvise SYS_memfd_create SYS_mmap SYS_mprotect SYS_mremap SYS_munmap SYS_openat
         SYS_pause SYS_poll SYS_prctl SYS_pread64 SYS_preadv SYS_preadv2 SYS_pwrite64 SYS_pwritev2
         SYS_read SYS_readlink SYS_readv SYS_recvmsg SYS_renameat SYS_restart_syscall SYS_rseq
@@ -35,6 +35,11 @@ fn describe(list: &Allowed, files: &[(i32, &str)]) -> Vec<String> {
         let condition = |condition: &Argument| match *condition {
             Argument::Is(0, value) if call == libc::SYS_tgkill && value == std::process::id() => {
                 "Is(0, THIS PROCESS)".into()
+            }
+            Argument::Is(index @ (0 | 1), value)
+                if call == libc::SYS_kcmp && value == std::process::id() =>
+            {
+                format!("Is({index}, THIS PROCESS)")
             }
             Argument::Is(index, value) => {
                 let named = files.iter().find(|(file, _)| *file as u32 == value);

@@ -26,6 +26,7 @@ use super::{
     Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues, RegistersState,
     Signal, Turn, VirtioPci,
 };
+use crate::device_files::DeviceFile;
 use crate::host_work::WaitCause;
 use crate::hotplug::{FlushFailure, IsShared, LeftOpen, LostWrites, OpenFile, Reference};
 use crate::pci::{
@@ -36,6 +37,7 @@ use crate::virtqueue::{Batch, Completion, DataBudget, Request, RequestId, Taken,
 use content::Writes;
 pub use content::{DiskContent, RecordedBlock, WrittenBlocks};
 pub(super) use host::Alignment;
+pub(crate) use host::FileIdentity;
 pub(super) use pool::Storage;
 use pool::{Buffer, End, Flush, Job, Pool, Work};
 pub use state::DiskState;
@@ -59,6 +61,11 @@ const MAX_ZERO_RANGES: u32 = 1;
 /// RAM, so even with little RAM a request can have almost 4 GiB. A stop and a reset must not
 /// wait for all of it.
 const MAX_STEP: u64 = 4 << 20;
+
+/// Most threads for the I/O of all disks of a VM together. 30 disks with the default need 240, so
+/// this refuses no VM that does not change [`DiskOptions::io_threads`]. What a stop has to wait for, the
+/// memory, and the number of threads then stay about what they can be without it (D-36).
+pub const MOST_IO_THREADS: usize = 256;
 
 /// How long a save waits for the content that recognizes a disk (S-J9). The guest is stopped then.
 /// A read that has begun can take longer.
@@ -328,7 +335,7 @@ pub struct Disk(Arc<Inner>);
 struct Inner {
     /// I/O that is in flight keeps it longer. A lock on the file therefore ends only after the
     /// last I/O.
-    file: Arc<OwnedFd>,
+    file: Arc<DeviceFile>,
     storage: Arc<dyn Storage>,
     options: DiskOptions,
     alignment: Alignment,
@@ -425,7 +432,7 @@ impl Disks {
 /// A disk whose device was removed. When nobody else has it any more, only the file is left.
 struct OpenDisk {
     disk: Reference<Inner>,
-    file: Option<Arc<OwnedFd>>,
+    file: Option<Arc<DeviceFile>>,
     lost: LostWrites,
 }
 
@@ -467,7 +474,7 @@ impl OpenFile for OpenDisk {
 }
 
 /// Closes the file if this is the last reference to it, and returns whether that is done.
-pub(super) fn close(file: &mut Option<Arc<OwnedFd>>) -> bool {
+pub(super) fn close(file: &mut Option<Arc<DeviceFile>>) -> bool {
     match file.take().map(Arc::try_unwrap) {
         None => true,
         Some(Ok(last)) => {
@@ -510,6 +517,10 @@ impl Disk {
     ///   file (`F_OFD_SETLK`), because I/O can last longer than the VM and this value.
     /// - Leave the flags of the descriptor as they are. They are only checked here.
     pub fn new(file: OwnedFd, options: DiskOptions) -> Result<Self, DiskError> {
+        Self::from_file(file.into(), options)
+    }
+
+    fn from_file(file: DeviceFile, options: DiskOptions) -> Result<Self, DiskError> {
         if !matches!(options.logical_block, 512 | 4096) {
             return Err(DiskError::Option("the logical block must be 512 or 4096"));
         }
@@ -534,7 +545,7 @@ impl Disk {
                 "the number of threads for I/O must be from 8 to 64",
             ));
         }
-        let checked = host::examine(&file, &options)?;
+        let checked = host::examine(file.as_fd(), &options)?;
         Self::with_storage(
             file,
             Arc::new(checked.storage),
@@ -549,8 +560,38 @@ impl Disk {
     /// descriptor of it, also after an error. It is not possible to find out whether a block device
     /// was opened with `O_EXCL`.
     pub fn receive(file: OwnedFd, options: DiskOptions) -> Result<Self, DiskError> {
+        Self::receive_file(file.into(), options)
+    }
+
+    /// As [`Self::receive`], for a file that can be registered already.
+    pub(crate) fn receive_file(file: DeviceFile, options: DiskOptions) -> Result<Self, DiskError> {
         host::prepare(file.as_fd(), options.read_only)?;
-        Self::new(file, options)
+        Self::from_file(file, options)
+    }
+
+    /// Identifies a file that somebody else has opened, if it can be a disk. This changes nothing.
+    pub(crate) fn identify(
+        file: BorrowedFd<'_>,
+        read_only: bool,
+    ) -> Result<FileIdentity, DiskError> {
+        host::check_received(file, read_only)?;
+        Ok(host::identity(file)?)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nobody can ask for a new device yet")
+    )]
+    pub(crate) fn file(&self) -> &DeviceFile {
+        &self.0.file
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nobody can ask for a new device yet")
+    )]
+    pub(crate) fn options(&self) -> &DiskOptions {
+        &self.0.options
     }
 
     /// Locks an open file so that no other VM uses it in a way that does not fit to this one.
@@ -565,7 +606,7 @@ impl Disk {
     }
 
     pub(super) fn with_storage(
-        file: OwnedFd,
+        file: DeviceFile,
         storage: Arc<dyn Storage>,
         size: u64,
         alignment: Alignment,
@@ -647,7 +688,7 @@ impl Disk {
 
     /// Tells whether anybody still has the file.
     #[cfg(test)]
-    pub(crate) fn file_for_test(&self) -> Weak<OwnedFd> {
+    pub(crate) fn file_for_test(&self) -> Weak<DeviceFile> {
         Arc::downgrade(&self.0.file)
     }
 

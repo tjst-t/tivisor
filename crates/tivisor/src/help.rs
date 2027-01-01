@@ -13,9 +13,8 @@ use std::fmt::Write;
 use tivisor::api::client::SAVE_TIMEOUT;
 use tivisor::clock::LONG_STOP;
 use tivisor::smbios::SerialNumber;
-use tivisor::virtio::DiskOptions;
+use tivisor::virtio::{DiskOptions, MOST_IO_THREADS};
 
-use crate::disk_file::MOST_IO_THREADS;
 use crate::run::{MAX_FAILURE_TIMEOUT, MAX_SHUTDOWN_TIMEOUT, SHUTDOWN_TIMEOUT};
 use crate::saved_files::{after_later_save, without_later_save};
 

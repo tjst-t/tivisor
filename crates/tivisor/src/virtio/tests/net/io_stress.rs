@@ -484,7 +484,7 @@ impl Link {
 struct Wire {
     link: Arc<Mutex<Link>>,
     /// The end for the guest.
-    file: Arc<OwnedFd>,
+    file: Arc<DeviceFile>,
     ends: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }

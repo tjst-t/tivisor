@@ -11,6 +11,7 @@ use std::sync::{
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use crate::device_files::DeviceFile;
 use crate::seccomp::{self, Allowed, Argument};
 use crate::vm::VmKeepAlive;
 
@@ -142,7 +143,7 @@ impl Events {
 struct Shared {
     /// Before the device, because fields are dropped in this order. Whoever waits for the end of
     /// the VM looks for the RAM, which the device keeps, and may then use the tap again (D-37).
-    tap: Option<Arc<OwnedFd>>,
+    tap: Option<Arc<DeviceFile>>,
     device: Arc<dyn Work>,
     events: Events,
     signal: Signal,
@@ -217,7 +218,7 @@ impl DeviceThread {
     pub(super) fn start(
         device: Arc<dyn Work>,
         signal: Signal,
-        tap: Option<Arc<OwnedFd>>,
+        tap: Option<Arc<DeviceFile>>,
         vm: Option<VmKeepAlive>,
     ) -> io::Result<Self> {
         Self::create(device, signal, tap, vm, true)
@@ -249,7 +250,7 @@ impl DeviceThread {
     fn create(
         device: Arc<dyn Work>,
         signal: Signal,
-        tap: Option<Arc<OwnedFd>>,
+        tap: Option<Arc<DeviceFile>>,
         vm: Option<VmKeepAlive>,
         has_started: bool,
     ) -> io::Result<Self> {

@@ -531,7 +531,7 @@ fn the_end_of_the_vm_completes_stops_whose_io_has_ended() {
 #[test]
 fn only_a_request_that_continues_counts_from_later() {
     let tracker = IoTracker::new(Signal::new().unwrap(), Arc::new(()));
-    let file: Arc<OwnedFd> = Arc::new(File::open("/dev/null").unwrap().into());
+    let file: Arc<DeviceFile> = Arc::new(File::open("/dev/null").unwrap().into());
     let begin = || {
         let disk = LoneDisk::started();
         disk.state.limited.store(true, Ordering::SeqCst);
@@ -656,7 +656,7 @@ fn io_ends_after_everything_it_used_is_released() {
     struct Vm {
         sender: mpsc::Sender<(bool, usize, bool)>,
         tracker: Arc<OnceLock<IoTracker>>,
-        file: Weak<OwnedFd>,
+        file: Weak<DeviceFile>,
     }
     impl Drop for Vm {
         fn drop(&mut self) {
@@ -668,7 +668,7 @@ fn io_ends_after_everything_it_used_is_released() {
         }
     }
     /// Looks at the file when the waits end.
-    struct Waiter(mpsc::Sender<bool>, Weak<OwnedFd>);
+    struct Waiter(mpsc::Sender<bool>, Weak<DeviceFile>);
     impl Wake for Waiter {
         fn wake(&self) {
             self.0.send(self.1.strong_count() == 0).unwrap();
@@ -685,7 +685,7 @@ fn io_ends_after_everything_it_used_is_released() {
     };
     let tracker = Arc::<OnceLock<_>>::default();
     let (has_io, had_io) = mpsc::channel();
-    let file: Arc<OwnedFd> = Arc::new(File::open("/dev/null").unwrap().into());
+    let file: Arc<DeviceFile> = Arc::new(File::open("/dev/null").unwrap().into());
     let vm = Arc::new(Vm {
         sender: has_io,
         tracker: Arc::clone(&tracker),

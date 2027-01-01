@@ -17,6 +17,8 @@ use crate::lists;
 const NOTHING: Parts = Parts {
     disks: false,
     nics: false,
+    new_disks: false,
+    new_nics: false,
     restore: false,
     variables: false,
     api: false,
@@ -26,6 +28,8 @@ const NOTHING: Parts = Parts {
 const EVERYTHING: Parts = Parts {
     disks: true,
     nics: true,
+    new_disks: false,
+    new_nics: false,
     restore: true,
     variables: true,
     api: true,
@@ -33,11 +37,40 @@ const EVERYTHING: Parts = Parts {
     ownership: None,
 };
 
+/// The VM can also get disks and network interfaces while it runs.
+const EVERYTHING_AND_NEW_DEVICES: Parts = Parts {
+    new_disks: true,
+    new_nics: true,
+    ..EVERYTHING
+};
+
 fn check(result: libc::c_int) -> io::Result<()> {
     match result {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// Runs a test of a module in a process of its own, because it restricts the whole process. For
+/// example, other tests could not look at the pages of their RAM any more.
+#[track_caller]
+pub(crate) fn alone(module: &str, test: &str, run: impl FnOnce()) {
+    const VARIABLE: &str = "TIVISOR_TEST_ALONE";
+    if std::env::var_os(VARIABLE).is_some() {
+        return run();
+    }
+    let (_, module) = module.split_once("::").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--include-ignored", "--exact", "--nocapture"])
+        .arg(format!("{module}::{test}"))
+        .env(VARIABLE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    println!("{text}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{}", output.status);
+    // With a wrong name, there would be no test.
+    assert!(text.contains("1 passed"));
 }
 
 /// The kernel uses the strictest list. So one of a thread that has more than the one of the
@@ -69,6 +102,19 @@ fn the_lists_of_the_process_are_known() {
     };
     let list = calls_of_the_process(everything);
     lists::check("process with everything", &list, &[(7, "RECORD")]);
+    for (title, new_disks, new_nics) in [
+        ("process with new disks", true, false),
+        ("process with new network interfaces", false, true),
+    ] {
+        let parts = Parts {
+            disks: new_disks,
+            nics: new_nics,
+            new_disks,
+            new_nics,
+            ..NOTHING
+        };
+        lists::check(title, &calls_of_the_process(parts), &[]);
+    }
 }
 
 /// No thread can get to another file, process or program, or to the network.
@@ -76,7 +122,7 @@ fn the_lists_of_the_process_are_known() {
 fn nothing_leads_out_of_the_process() {
     const KILLED: u32 = libc::SECCOMP_RET_KILL_PROCESS;
     const NO_ACCESS: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
-    for parts in [NOTHING, EVERYTHING] {
+    for parts in [NOTHING, EVERYTHING, EVERYTHING_AND_NEW_DEVICES] {
         let list = calls_of_the_process(parts);
         for call in [
             // Files
@@ -307,6 +353,48 @@ fn only_the_known_operations_are_permitted() {
         0x9401,
     ] {
         assert!(!permits(&everything, number), "{number:#x}");
+    }
+}
+
+/// What the check of a new device can do in addition, which other processes cannot.
+#[test]
+fn new_devices_need_no_access_to_other_files_or_processes() {
+    let all = calls_of_the_process(EVERYTHING_AND_NEW_DEVICES);
+    let before = calls_of_the_process(EVERYTHING);
+    let process = u64::from(std::process::id());
+    let is_allowed = |list: &Allowed, call, arguments: [u64; 5]| {
+        list.action_of(call, arguments) == libc::SECCOMP_RET_ALLOW
+    };
+    let open_file = libc::AT_EMPTY_PATH as u64;
+    let changed = (libc::O_RDWR | libc::O_DIRECT) as u64;
+    let [set, lock] = [libc::F_SETFL, libc::F_OFD_SETLK].map(|command| command as u64);
+    for (call, arguments, expected) in [
+        (libc::SYS_statx, [7, 0, open_file, 0, 0], true),
+        // A path, also if it is not relative to the file, and more or fewer flags.
+        (libc::SYS_statx, [7, 1, open_file, 0, 0], false),
+        (libc::SYS_statx, [7, 1 << 32, open_file, 0, 0], false),
+        (libc::SYS_statx, [7, 0, 0, 0, 0], false),
+        (libc::SYS_statx, [7, 0, open_file | 0x100, 0, 0], false),
+        (libc::SYS_fcntl, [7, lock, 1, 0, 0], true),
+        (libc::SYS_fcntl, [7, set, changed, 0, 0], true),
+        // Signals to others.
+        (
+            libc::SYS_fcntl,
+            [7, set, changed | libc::O_ASYNC as u64, 0, 0],
+            false,
+        ),
+        (libc::SYS_fcntl, [7, libc::F_SETOWN as u64, 1, 0, 0], false),
+        (libc::SYS_fcntl, [7, libc::F_SETLK as u64, 1, 0, 0], false),
+        (libc::SYS_kcmp, [process, process, 0, 7, 8], true),
+        // Other processes, and the order of addresses in the kernel (`KCMP_VM` and others).
+        (libc::SYS_kcmp, [process + 1, process, 0, 7, 8], false),
+        (libc::SYS_kcmp, [process, process + 1, 0, 7, 8], false),
+        (libc::SYS_kcmp, [process, process, 1, 7, 8], false),
+        (libc::SYS_kcmp, [process, process, 2, 7, 8], false),
+    ] {
+        let text = format!("{call} {arguments:x?}");
+        assert_eq!(is_allowed(&all, call, arguments), expected, "{text}");
+        assert!(!is_allowed(&before, call, arguments), "{text}");
     }
 }
 

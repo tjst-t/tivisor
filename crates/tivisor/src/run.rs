@@ -33,12 +33,12 @@ use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::stop::{self, SignalCheckError};
 use tivisor::topology::Topology;
-use tivisor::virtio::{OffloadLimit, VirtioPci, WriteErrors};
+use tivisor::virtio::{MOST_IO_THREADS, OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{
     HiddenFeatures, HugePageError, HugePageSize, RamAllocation, VmError, multiples_around,
 };
 
-use crate::disk_file::{self, DiskArgument, MOST_IO_THREADS};
+use crate::disk_file::{self, DiskArgument};
 use crate::nic::{self, NicArgument};
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
@@ -1482,6 +1482,9 @@ fn begin_isolation(
         socket,
         disks: !arguments.disks.is_empty(),
         nics: !arguments.nics.is_empty(),
+        // There are no arguments for it yet.
+        new_disks: false,
+        new_nics: false,
         restore: arguments.saved().is_some(),
         variables: arguments.variables.is_some(),
         ownership: ownership.map(ownership::Opened::store),

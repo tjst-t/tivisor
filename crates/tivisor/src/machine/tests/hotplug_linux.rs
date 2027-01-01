@@ -7,10 +7,8 @@
 //! are not in it: those of virtio-blk and virtio-net, and ext4. They are loaded in the order of their names.
 
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::process::Command;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
@@ -18,6 +16,7 @@ use super::pause::wait_until;
 use super::restore::memory_file;
 use super::*;
 use crate::clock::GuestTime;
+use crate::device_files::DeviceFile;
 use crate::directory::Directory;
 use crate::firmware::Firmware;
 use crate::hotplug::{End as ChangeEnd, Wanted};
@@ -113,26 +112,10 @@ fn with_37_bits(cpuid: &mut kvm_bindings::CpuId) {
     }
 }
 
-/// Runs a test of this module in a process of its own, because it restricts the whole process. For
-/// example, other tests could not look at the pages of their RAM any more.
+/// Runs a test of this module in a process of its own.
 #[track_caller]
 fn alone(test: &str, run: impl FnOnce()) {
-    const VARIABLE: &str = "TIVISOR_TEST_ALONE";
-    if std::env::var_os(VARIABLE).is_some() {
-        return run();
-    }
-    let (_, module) = module_path!().split_once("::").unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--include-ignored", "--exact", "--nocapture"])
-        .arg(format!("{module}::{test}"))
-        .env(VARIABLE, "1")
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&output.stdout);
-    println!("{text}{}", String::from_utf8_lossy(&output.stderr));
-    assert!(output.status.success(), "{}", output.status);
-    // With a wrong name, there would be no test.
-    assert!(text.contains("1 passed"));
+    crate::isolation::tests::alone(module_path!(), test, run);
 }
 
 /// The host as the commands use it, on the thread that will run the machine.
@@ -499,7 +482,7 @@ struct TestDisk {
     file: File,
     path: std::path::PathBuf,
     /// What was opened last.
-    opened: Mutex<Weak<OwnedFd>>,
+    opened: Mutex<Weak<DeviceFile>>,
 }
 
 impl TestDisk {
@@ -647,7 +630,7 @@ fn devices_are_detached_while_linux_uses_them(is_uefi: bool) {
 }
 
 /// Behind the ports are an interface and this disk.
-fn detach_used_devices(linux: &Linux, disk: &TestDisk, tap: &Weak<OwnedFd>) {
+fn detach_used_devices(linux: &Linux, disk: &TestDisk, tap: &Weak<DeviceFile>) {
     linux.run("rm -f /ended /result");
     let (port, bus) = PORTS[1];
     // A program writes to a file system all the time.

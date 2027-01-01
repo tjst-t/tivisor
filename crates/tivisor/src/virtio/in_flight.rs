@@ -4,11 +4,11 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
-use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use super::Signal;
+use crate::device_files::DeviceFile;
 use crate::pci::IoCompletion;
 use crate::virtqueue::{Completion, Request, Unprocessed, Written};
 
@@ -132,7 +132,7 @@ impl IoTracker {
 
     /// Call this before the kernel gets the request, in [`super::Backend::process`] or
     /// [`super::Backend::stop`]. `file` is what the I/O uses, such as the disk.
-    pub(crate) fn begin(&self, request: Request, file: &Arc<OwnedFd>) -> IoInFlight {
+    pub(crate) fn begin(&self, request: Request, file: &Arc<DeviceFile>) -> IoInFlight {
         let mut state = self.lock();
         let id = state.next_id;
         state.next_id += 1;
@@ -311,7 +311,7 @@ impl Drop for HostWork {
 
 struct Parts {
     request: Request,
-    file: Arc<OwnedFd>,
+    file: Arc<DeviceFile>,
     _vm: Option<KeepVm>,
 }
 
@@ -356,7 +356,7 @@ impl IoInFlight {
     /// the thread that learns the result: data from a buffer of the VMM, and a status byte.
     /// Until [`Self::finish`] or [`Self::put_back`], the I/O counts as in flight, so nobody uses
     /// the RAM for something else.
-    pub(crate) fn parts(&mut self) -> (&mut Request, &OwnedFd) {
+    pub(crate) fn parts(&mut self) -> (&mut Request, &DeviceFile) {
         let parts = self.parts.as_mut().expect("only the end takes them");
         (&mut parts.request, &parts.file)
     }

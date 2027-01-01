@@ -152,7 +152,7 @@ impl FakeHost {
 
     fn disk_with_file(self: &Arc<Self>, file: OwnedFd, options: DiskOptions) -> Disk {
         let storage = Arc::clone(self) as _;
-        Disk::with_storage(file, storage, SECTORS * 512, self.alignment, options).unwrap()
+        Disk::with_storage(file.into(), storage, SECTORS * 512, self.alignment, options).unwrap()
     }
 
     pub(crate) fn block(&self) {

@@ -28,6 +28,7 @@ use tivisor_common::seccomp::{check as check_seccomp, no_new_privileges};
 
 use crate::api::SocketFile;
 use crate::host::{CheckItem, Host};
+use crate::hotplug;
 use crate::ownership::FileStore;
 use crate::seccomp::{self, Allowed, Argument};
 
@@ -42,6 +43,10 @@ pub struct Uses<'a> {
     pub disks: bool,
     /// At least one network interface.
     pub nics: bool,
+    /// The VM can get disks while it runs. It needs what a disk needs then, also without one at the start.
+    pub new_disks: bool,
+    /// The same for network interfaces.
+    pub new_nics: bool,
     /// The VM comes from saved data.
     pub restore: bool,
     /// Another process keeps the UEFI variables ([`crate::uefi_variables`]).
@@ -56,6 +61,8 @@ pub struct Uses<'a> {
 struct Parts {
     disks: bool,
     nics: bool,
+    new_disks: bool,
+    new_nics: bool,
     restore: bool,
     variables: bool,
     api: bool,
@@ -228,8 +235,11 @@ impl Isolation {
             Err(e) => Err(e),
         };
         let parts = Parts {
-            disks: uses.disks,
-            nics: uses.nics,
+            // The list cannot get longer later.
+            disks: uses.disks || uses.new_disks,
+            nics: uses.nics || uses.new_nics,
+            new_disks: uses.new_disks,
+            new_nics: uses.new_nics,
             restore: uses.restore,
             variables: uses.variables,
             api: uses.api || uses.socket.is_some(),
@@ -465,6 +475,12 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
             allowed.add_operation(libc::TUNGETIFF);
             allowed.add_operation(libc::TUNSETVNETHDRSZ);
         }
+    }
+    if parts.new_disks {
+        hotplug::add_checks_of_disks(&mut allowed);
+    }
+    if parts.new_nics {
+        hotplug::add_checks_of_nics(&mut allowed);
     }
     if parts.restore {
         // The file with the RAM, and the file behind the RAM.

@@ -65,7 +65,7 @@ impl Tap for SocketTap {
     }
 }
 
-pub(super) fn pair() -> [Arc<OwnedFd>; 2] {
+pub(super) fn pair() -> [Arc<DeviceFile>; 2] {
     let mut files = [0; 2];
     // Unlike with datagrams, a full socket reports each time that there is room again.
     let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
@@ -73,10 +73,10 @@ pub(super) fn pair() -> [Arc<OwnedFd>; 2] {
     let result = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, files.as_mut_ptr()) };
     assert_eq!(result, 0);
     // SAFETY: both were just created and have no other owner.
-    files.map(|file| Arc::new(unsafe { OwnedFd::from_raw_fd(file) }))
+    files.map(|file| Arc::new(unsafe { OwnedFd::from_raw_fd(file) }.into()))
 }
 
-fn nic_of(file: Arc<OwnedFd>, last: u8) -> Nic {
+fn nic_of(file: Arc<DeviceFile>, last: u8) -> Nic {
     let mac = [0x52, 0x54, 0, 1, 2, last];
     let options = NicOptions { mac, mtu: MTU };
     let tap = Arc::new(SocketTap(HostTap::unchecked(Arc::clone(&file))));
@@ -267,7 +267,7 @@ fn frames_that_stay_in_the_tap_do_not_keep_the_thread_busy() {
 /// Whoever waits for the end of the VM looks for its RAM, which the devices keep.
 #[test]
 fn the_thread_closes_the_taps_before_it_drops_the_devices() {
-    struct Last(Weak<OwnedFd>, Arc<AtomicBool>);
+    struct Last(Weak<DeviceFile>, Arc<AtomicBool>);
 
     impl Work for Last {
         fn run(&self) -> bool {

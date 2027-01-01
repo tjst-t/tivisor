@@ -6,14 +6,19 @@
 
 use std::fs::OpenOptions;
 use std::net::TcpListener;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 
 use super::saved::{DriverQueues, Restored, save};
 use super::socket::net_guest::{self, CLIENT, Guest, Prepared};
 use super::socket::{Network, SavedGuest, add_nic};
 use super::*;
+use crate::device_files::{DeviceFiles, NotRegistered};
 use crate::host::Host;
+use crate::hotplug::{Cleaner, NewDevice, NotReady};
+use crate::isolation::tests::alone;
+use crate::isolation::{Isolation, Uses};
+use crate::received;
 use crate::virtio::net::HostTap;
 
 const LARGE_MTU: u16 = 9000;
@@ -77,7 +82,7 @@ fn connected() -> (Nic, Network) {
 
 fn connected_by([ours, theirs]: [&str; 2]) -> (Nic, Network) {
     let nic = Nic::new(open(ours, FLAGS), options(), OffloadLimit::new()).unwrap();
-    let tap = HostTap::new(Arc::new(open(theirs, FLAGS))).unwrap();
+    let tap = HostTap::new(Arc::new(open(theirs, FLAGS).into())).unwrap();
     (nic, Network(tap))
 }
 
@@ -433,7 +438,7 @@ fn a_restore_changes_the_tap_only_when_the_device_continues() {
     // The host still divides the segment, because no offload is set.
     let mut large = tcp_frame(LEN, 1000, 1);
     assert!(network.send(&mut large));
-    let reader = Network(HostTap::without_changes(Arc::new(copy())).unwrap());
+    let reader = Network(HostTap::without_changes(Arc::new(copy().into())).unwrap());
     let mut left = LEN;
     while left != 0 {
         let mut frame = None;
@@ -558,4 +563,60 @@ fn a_tap_with_the_wrong_flags_is_refused() {
     let file = options.open("/dev/net/tun").unwrap();
     assert!(matches!(new(file.into()), Some(NicError::NoInterface)));
     assert!(new(open("tap1", FLAGS)).is_none());
+}
+
+/// A network interface for a VM that runs already. The process has its restrictions, and the thread of
+/// the check its list.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_new_tap_is_checked_in_a_restricted_process() {
+    let test = "a_new_tap_is_checked_in_a_restricted_process";
+    alone(module_path!(), test, || {
+        // Somebody else may have opened it so that it blocks.
+        let tap = open("tap1", FLAGS);
+        // SAFETY: the call has no memory operand.
+        let result = unsafe { libc::fcntl(tap.as_raw_fd(), libc::F_SETFL, libc::O_RDWR) };
+        assert_eq!(result, 0);
+        let is_blocking = || received::flags(tap.as_fd()).unwrap() & libc::O_NONBLOCK == 0;
+        let [first, second, third] = [(); 3].map(|()| tap.try_clone().unwrap());
+        let other = open("tap2", FLAGS);
+        let uses = Uses {
+            new_nics: true,
+            ..Uses::default()
+        };
+        let isolation = Isolation::begin(&uses).unwrap();
+        isolation.restrict(&mut Host::open().unwrap()).unwrap();
+
+        let (cleaner, files) = (Cleaner::new().unwrap(), DeviceFiles::default());
+        let check = |tap| {
+            let (sender, results) = std::sync::mpsc::channel();
+            let receiver = move |result| {
+                sender.send(result).unwrap();
+                None
+            };
+            let device = NewDevice::Nic {
+                tap,
+                options: options(),
+                limit: OffloadLimit::new(),
+            };
+            cleaner.check(device, &files, Box::new(receiver)).unwrap();
+            results.recv_timeout(Duration::from_secs(60)).unwrap()
+        };
+        assert!(is_blocking());
+        let nic = check(first).unwrap();
+        assert!(!is_blocking());
+        let another = check(other).unwrap();
+        assert_eq!(files.len(), 2);
+
+        // The duplicate shares the flag, so a change would be seen here.
+        let error = check(second).unwrap_err();
+        assert!(
+            matches!(&error, NotReady::Registration(NotRegistered::SameTap)),
+            "{error}"
+        );
+        assert_eq!(files.len(), 2);
+        drop((nic, another));
+        assert_eq!(files.len(), 0);
+        drop(check(third).unwrap());
+    });
 }

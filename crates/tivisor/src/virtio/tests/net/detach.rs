@@ -8,7 +8,7 @@ use crate::virtio::tests::disk::removal::Test;
 const FEATURES: u64 = GUEST_CHECKSUM | CONTROL_QUEUE | 1 << 2 | 1 << 16;
 
 /// The interface is only in the machine.
-fn test() -> (Test, Arc<FakeTap>, Weak<OwnedFd>) {
+fn test() -> (Test, Arc<FakeTap>, Weak<DeviceFile>) {
     let (nic, tap) = nic();
     let file = nic.file_for_test();
     (Test::new(build(&nic)), tap, file)

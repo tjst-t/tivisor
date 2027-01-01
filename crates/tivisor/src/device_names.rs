@@ -39,15 +39,27 @@ impl DeviceNames {
 
     /// The slot has this device from now on, and no other one. Returns its name with the new number.
     pub fn add(&self, slot: PciSlot, id: impl Into<String>) -> DeviceId {
+        let device = self.reserve(id);
+        self.add_reserved(slot, device.clone());
+        device
+    }
+
+    /// Chooses the number of a device that the VM does not have yet. It is not among [`Self::all`] before
+    /// [`Self::add_reserved`]. The number is not used for another one, also if this one never comes.
+    pub fn reserve(&self, id: impl Into<String>) -> DeviceId {
         let mut names = self.lock();
         names.count += 1;
-        let device = DeviceId {
+        DeviceId {
             id: id.into(),
             number: names.count,
-        };
+        }
+    }
+
+    /// As [`Self::add`], for a device that [`Self::reserve`] has returned.
+    pub fn add_reserved(&self, slot: PciSlot, device: DeviceId) {
+        let mut names = self.lock();
         names.devices.retain(|(s, _)| *s != slot);
-        names.devices.push((slot, device.clone()));
-        device
+        names.devices.push((slot, device));
     }
 
     /// The device of this slot has gone.
@@ -92,5 +104,14 @@ mod tests {
         // Also without a removal, the slot has one device.
         let third = names.add(slot, "nics/nic0");
         assert_eq!(names.all()[1..], [(slot, third)]);
+
+        // One that comes later has its number before others.
+        let reserved = names.reserve("disks/disk1");
+        let abandoned = copy.reserve("disks/disk2");
+        assert_eq!(names.all().len(), 2);
+        let next = names.add(3.into(), "disks/disk3");
+        assert_eq!([reserved.number, abandoned.number, next.number], [5, 6, 7]);
+        names.add_reserved(slot, reserved.clone());
+        assert_eq!(names.all()[1..], [(3.into(), next), (slot, reserved)]);
     }
 }

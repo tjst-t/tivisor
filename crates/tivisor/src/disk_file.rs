@@ -14,11 +14,6 @@ use tivisor::virtio::{Disk, DiskError, DiskOptions, WriteErrors};
 
 use crate::preparation::{ArgumentFile, FoundFile, descriptor_of, is_refused};
 
-/// Most threads for the I/O of all disks of a VM together. 30 disks with the default need 240, so
-/// this refuses no VM without `io-threads`. What a stop has to wait for, the memory, and the number
-/// of threads then stay about what they can be without it (D-36).
-pub const MOST_IO_THREADS: usize = 256;
-
 /// A disk on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskArgument {

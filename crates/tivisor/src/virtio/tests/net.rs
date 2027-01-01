@@ -174,12 +174,12 @@ impl Tap for FakeTap {
 }
 
 /// A file that the device thread can wait for.
-fn event() -> Arc<OwnedFd> {
+fn event() -> Arc<DeviceFile> {
     // SAFETY: the call has no memory operand.
     let file = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     assert!(file >= 0);
     // SAFETY: `file` was just created and has no other owner.
-    Arc::new(unsafe { OwnedFd::from_raw_fd(file) })
+    Arc::new(unsafe { OwnedFd::from_raw_fd(file) }.into())
 }
 
 /// An interface for a machine, whose guest does not use it.

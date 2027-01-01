@@ -55,18 +55,19 @@ mod thread;
 
 use std::fmt;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
+use crate::device_files::DeviceFile;
 use crate::pci::{
     DeviceNotRestored, FailureReporter, FlushCompletion, RecordedContent, SlowOperations,
 };
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
-pub(crate) use blk::Disks;
 pub use blk::{
-    Disk, DiskContent, DiskError, DiskOptions, DiskState, RecordedBlock, WriteErrors, WrittenBlocks,
+    Disk, DiskContent, DiskError, DiskOptions, DiskState, MOST_IO_THREADS, RecordedBlock,
+    WriteErrors, WrittenBlocks,
 };
+pub(crate) use blk::{Disks, FileIdentity};
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
 pub(crate) use net::Interfaces;
@@ -197,7 +198,7 @@ pub(crate) trait Backend: Send {
     /// An open tap that the backend uses in [`Self::process`]. The device thread may read and write
     /// frames with it, and with no other file. It calls `process` also when there are new frames or
     /// there is room for them again. The answer must always be the same.
-    fn tap(&self) -> Option<Arc<OwnedFd>> {
+    fn tap(&self) -> Option<Arc<DeviceFile>> {
         None
     }
 

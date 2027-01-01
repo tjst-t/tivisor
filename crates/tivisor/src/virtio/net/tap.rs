@@ -1,12 +1,13 @@
 //! The tap device of the host (S-N2, D-39).
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::NicError;
 use super::header::{HEADER_LEN, Offloads};
+use crate::device_files::DeviceFile;
 use crate::received;
 
 /// The operations of a tap. The tests replace them. None of them waits for a frame or for room.
@@ -130,7 +131,7 @@ impl From<NotSet> for NicError {
 
 /// The real operations.
 pub(in super::super) struct HostTap {
-    pub(in super::super) file: Arc<OwnedFd>,
+    pub(in super::super) file: Arc<DeviceFile>,
     /// The tap has the length of the header. It never changes again, and the guest decides how
     /// often the offloads do, so this saves calls.
     has_header_len: AtomicBool,
@@ -138,7 +139,7 @@ pub(in super::super) struct HostTap {
 
 impl HostTap {
     /// Checks a descriptor, and prepares the tap.
-    pub(in super::super) fn new(file: Arc<OwnedFd>) -> Result<Self, NicError> {
+    pub(in super::super) fn new(file: Arc<DeviceFile>) -> Result<Self, NicError> {
         let tap = Self::without_changes(file)?;
         // The guest of every host sees the same features (S-N1). The device sets what the
         // driver has chosen when it starts.
@@ -149,7 +150,7 @@ impl HostTap {
     /// Only checks a descriptor. [`Tap::set_offloads`] prepares the tap later.
     ///
     /// The host has no way to ask for the offloads that it supports, except to set them.
-    pub(in super::super) fn without_changes(file: Arc<OwnedFd>) -> Result<Self, NicError> {
+    pub(in super::super) fn without_changes(file: Arc<DeviceFile>) -> Result<Self, NicError> {
         let flags = received::flags(file.as_fd())?;
         check_access(flags)?;
         if flags & libc::O_NONBLOCK == 0 {
@@ -161,7 +162,7 @@ impl HostTap {
     }
 
     /// The tests also use this for sockets.
-    pub(in super::super) fn unchecked(file: Arc<OwnedFd>) -> Self {
+    pub(in super::super) fn unchecked(file: Arc<DeviceFile>) -> Self {
         Self {
             file,
             has_header_len: AtomicBool::new(false),
@@ -194,14 +195,20 @@ fn check_access(flags: libc::c_int) -> Result<(), NicError> {
 /// Checks a tap that somebody else has opened, and adds `O_NONBLOCK`. That belongs to the open file, and
 /// not to the tap, so a restore can do this too. Another kind of file stays as it is.
 pub(in super::super) fn prepare(file: BorrowedFd<'_>) -> Result<(), NicError> {
+    let flags = check_received(file)?;
+    received::add_flag(file, flags, libc::O_NONBLOCK)?;
+    Ok(())
+}
+
+/// The checks of [`prepare`], which change nothing. Returns the flags of the file.
+pub(super) fn check_received(file: BorrowedFd<'_>) -> Result<libc::c_int, NicError> {
     let flags = received::flags(file)?;
     if flags & libc::O_PATH != 0 {
         return Err(NicError::OnlyAName);
     }
     check_mode(mode(file)?)?;
     check_access(flags)?;
-    received::add_flag(file, flags, libc::O_NONBLOCK)?;
-    Ok(())
+    Ok(flags)
 }
 
 fn check(result: libc::c_int) -> io::Result<()> {

@@ -9,8 +9,15 @@
 //! one lock protects it. The control thread takes the changes from there when it may begin them, and
 //! nobody ever waits with that lock.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "nobody can ask for a new device yet")
+)]
+mod check;
 mod cleaner;
 mod cleanup;
+#[expect(dead_code, reason = "nobody can ask for a new device yet")]
+mod ready;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -28,6 +35,9 @@ use self::cleanup::Cleaning;
 pub(crate) use self::cleanup::Flushed;
 pub use self::cleanup::LeftOpen;
 pub(crate) use self::cleanup::{FlushFailure, IsShared, LostWrites, OpenFile, Reference, Removed};
+#[cfg(test)]
+pub(crate) use self::ready::{NewDevice, NotReady};
+pub(crate) use self::ready::{add_checks_of_disks, add_checks_of_nics};
 
 /// What somebody wants to change behind a port.
 pub(crate) enum Wanted {
