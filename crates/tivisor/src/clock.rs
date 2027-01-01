@@ -149,8 +149,8 @@ impl fmt::Display for ClockError {
             ),
             Self::Impossible { host, guest } => write!(
                 f,
-                "a host with {host} kHz cannot have saved a TSC with {guest} kHz without \
-                 scaling it"
+                "a host with {host} kHz cannot have saved a TSC with {guest} kHz in this \
+                 way, for example without scaling it"
             ),
             Self::NoScaling { host, guest } => write!(
                 f,
@@ -535,7 +535,8 @@ record!(ClockState {
 });
 
 impl ClockState {
-    /// Returns kvmclock and the power management timer `advance` nanoseconds later. Fails if no
+    /// Returns what kvmclock and the power management timer show `advance` nanoseconds later, which
+    /// for kvmclock is not exactly as much more ([`Self::advance_on_page`]). Fails if no
     /// VM can reach them, or if the guest cannot have had its TSC frequency.
     fn check(&self, advance: u64) -> Result<(u64, u64), ClockError> {
         let &Self {
@@ -611,7 +612,8 @@ pub enum GuestTime {
     #[default]
     Saved,
     /// The time since the save has passed for the guest too. All clocks and timers go on by the
-    /// same time, and a timer that has ended in between sends one interrupt at once.
+    /// same time, and a timer that has ended in between sends one interrupt at once. kvmclock counts
+    /// this time as the guest has seen it before, which is not exact (S-T3).
     ///
     /// The time is the difference between the clocks of the two hosts, which must be synchronized.
     /// If the clock of this host is behind the one of the save, the guest continues with the time
@@ -637,7 +639,7 @@ impl GuestTime {
 /// By how much the clocks of a restored guest are advanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Advance {
-    /// The same for all clocks and timers.
+    /// The same for all clocks and timers. kvmclock converts it ([`ClockState::advance_on_page`]).
     pub(crate) time: Duration,
     /// How far the clock of this host is behind the one of the save. `None` if it is not, or if
     /// nobody has asked for the real time.
@@ -913,7 +915,7 @@ pub(crate) fn read(
     Ok((state, moment))
 }
 
-/// Sets all clocks to the saved values plus `advance`, before any vCPU has run (step 5 of
+/// Sets all clocks to the time `advance` after the saved values ([`ClockState::check`]), before any vCPU has run (step 5 of
 /// S-L2). They go on from here, although the vCPUs do not run yet.
 ///
 /// Returns whether the vCPUs will share one clock, a time at which the clocks already had the

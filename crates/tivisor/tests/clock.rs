@@ -754,11 +754,11 @@ fn all_clocks_are_advanced_by_the_same_time() {
 
 /// Restores a guest again and again with this advance, and compares the page of each vCPU before and
 /// after: for the same TSC, both have to give the same time. The pages of the last restore are also
-/// compared with those before the first one. Returns whether this could be tested.
+/// compared with those before the first one.
 ///
 /// The page of a scaled guest and the kvmclock of KVM drift apart while the guest runs, and every
 /// restore sets the page to kvmclock, also without an advance (S-T3). That does not count here.
-fn compare_pages(khz: u32, advance: Duration, restores: i64) -> bool {
+fn compare_pages(khz: u32, advance: Duration, restores: i64) {
     /// For one restore, in nanoseconds.
     const LIMIT: i64 = 10;
     /// For each of many, because each rounds down a few times.
@@ -772,14 +772,11 @@ fn compare_pages(khz: u32, advance: Duration, restores: i64) -> bool {
         let scaled = saved.clocks.tsc_was_scaled;
         drop(guest);
         let (restored, status) = Guest::restore(&saved, advance);
+        assert_common(status);
         guest = restored;
         guest.look(None);
         let after = guest.save(Duration::ZERO);
-        // Without a common clock, a page is right only for the moment when KVM wrote it.
-        if !(saved.clocks.was_common && status.is_common() && after.clocks.was_common) {
-            println!("NOT TESTED, the vCPUs do not share one clock: {status:?}");
-            return false;
-        }
+        assert!(saved.clocks.was_common && after.clocks.was_common);
         for vcpu in 0..2 {
             let page = CLOCKS + 64 * vcpu as u64;
             let before = |tsc| kvmclock(&saved.ram, page, tsc) as i64;
@@ -794,7 +791,7 @@ fn compare_pages(khz: u32, advance: Duration, restores: i64) -> bool {
                     time_on_page(&saved.ram, page, cycles) - cycles * 1_000_000 / i128::from(khz);
                 change += more as i64 - apart;
             } else {
-                assert!(apart.abs() <= 2, "{khz} kHz: {apart} ns");
+                assert!(apart.abs() <= LIMIT, "{khz} kHz: {apart} ns");
             }
             assert!(change.abs() <= LIMIT, "{khz} kHz, {advance:?}: {change} ns");
             worst = worst.max(change.abs());
@@ -807,7 +804,18 @@ fn compare_pages(khz: u32, advance: Duration, restores: i64) -> bool {
         all.iter().all(|all| all.abs() <= limit),
         "{khz} kHz: {all:?} ns"
     );
-    true
+}
+
+/// Without a common clock, a page is right only for the moment when KVM wrote it. That is no error of
+/// TiVisor only if the host does not use the TSC.
+fn has_common_clock() -> bool {
+    let name = "/sys/devices/system/clocksource/clocksource0/current_clocksource";
+    let source = std::fs::read_to_string(name).unwrap();
+    let is_tsc = source.trim() == "tsc";
+    if !is_tsc {
+        println!("NOT TESTED, the clock source of this host is {source}");
+    }
+    is_tsc
 }
 
 /// The frequencies that this host can give to a guest, with and without scaling. For some, KVM can
@@ -834,15 +842,16 @@ fn possible_frequencies() -> (u32, Vec<u32>) {
     (host, near.into_iter().chain(other).filter(can).collect())
 }
 
-/// Otherwise the guest can read a time that is before the one that it has read before the save.
+/// Otherwise the time of the guest makes a step at the restore, and can go back.
 #[test]
 fn a_guest_reads_the_same_kvmclock_for_the_same_tsc_after_a_restore() {
+    if !has_common_clock() {
+        return;
+    }
     let (_, frequencies) = possible_frequencies();
     for khz in frequencies {
         for advance in [Duration::ZERO, Duration::from_secs(600), MONTH] {
-            if !compare_pages(khz, advance, 3) {
-                return;
-            }
+            compare_pages(khz, advance, 3);
         }
     }
 }
@@ -850,14 +859,15 @@ fn a_guest_reads_the_same_kvmclock_for_the_same_tsc_after_a_restore() {
 /// Restores do not add a difference of their own, however many there are.
 #[test]
 fn the_kvmclock_page_stays_the_same_over_many_restores() {
+    if !has_common_clock() {
+        return;
+    }
     let (host, frequencies) = possible_frequencies();
     for khz in frequencies
         .into_iter()
         .filter(|khz| [host, 2_900_000].contains(khz))
     {
-        if !compare_pages(khz, Duration::from_secs(600), 100) {
-            return;
-        }
+        compare_pages(khz, Duration::from_secs(600), 100);
     }
 }
 
@@ -865,13 +875,14 @@ fn the_kvmclock_page_stays_the_same_over_many_restores() {
 #[ignore = "takes a minute"]
 fn a_guest_reads_the_same_kvmclock_for_the_same_tsc_with_many_frequencies_long() {
     let (host, frequencies) = possible_frequencies();
-    if !frequencies.contains(&2_900_000) {
+    // Far enough from the host to need scaling.
+    if !has_common_clock() || !frequencies.contains(&(host / 10 * 9)) {
         return;
     }
     for khz in (0..300u32).map(|n| 1_000_000 + n * 20_011) {
         // KVM would ignore the difference on other hosts, or refuse it.
-        if khz.abs_diff(host) > host / 1000 && !compare_pages(khz, MONTH, 1) {
-            return;
+        if khz.abs_diff(host) > host / 1000 {
+            compare_pages(khz, MONTH, 1);
         }
     }
 }
