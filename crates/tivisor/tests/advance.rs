@@ -897,6 +897,80 @@ fn the_clock_of_linux_never_goes_back_after_the_longest_usual_advance_long() {
     unless_the_clock_steps(|| check_steps(LIMIT, 250));
 }
 
+/// Lets Linux run as on a host with another TSC frequency, and restores it from many saves. The time on
+/// its kvmclock page is then ahead of the kvmclock of KVM, more the longer it has run (S-T3). A test
+/// that does not see it can have been lucky: with the kvmclock of KVM, a few of the restores went back.
+#[test]
+#[ignore = "takes minutes"]
+fn the_clock_of_linux_never_goes_back_with_another_tsc_frequency_long() {
+    const KHZ: u32 = 2_900_000;
+    const RUNS: Duration = Duration::from_secs(120);
+    let config = |output: &Output, seen: &Arc<Times>| {
+        let parameters = format!("{RCU_TASKS} clocksource=kvm-clock");
+        time_reader::config(LINUX_RAM, &parameters, output, seen)
+    };
+    let (output, seen) = (Output::default(), Arc::<Times>::default());
+    let first = Running::new(config(&output, &seen), |c| Machine::new(host(), c)).unwrap();
+    wait_until("the clock source", || {
+        text(&output, 0).contains("Switched to clocksource kvm-clock\r\n") && seen.have_gone_on(1)
+    });
+    let files = Files::in_memory();
+    let mut state = first.save(&files);
+    first.end();
+    let clocks = &mut state.contents.clocks;
+    if clocks.host_khz.abs_diff(KHZ) < clocks.host_khz / 1000 || !clocks.was_common {
+        println!("NOT TESTED, this host has nearly {KHZ} kHz or no common clock");
+        return;
+    }
+    // KVM writes the page for this frequency from now on. Linux only reads the page.
+    (clocks.tsc_khz, clocks.tsc_was_scaled) = (KHZ, true);
+
+    let (output, seen) = (Output::default(), Arc::<Times>::default());
+    let config_of_one = config(&output, &seen);
+    let running = Running::restore(config_of_one, state, &files.ram, false, GuestTime::Saved);
+    let running = match running {
+        Err(MachineError::NotRestored(VmNotRestored::Clocks(ClockError::NoScaling { .. }))) => {
+            println!("NOT TESTED, this host cannot scale the TSC");
+            return;
+        }
+        running => running.unwrap(),
+    };
+    running.restored();
+    thread::sleep(RUNS);
+    let goes_back = |seen: &Times| {
+        let steps = seen.seen().steps;
+        steps
+            .into_iter()
+            .filter(|s| s.length() < 0)
+            .collect::<Vec<_>>()
+    };
+    for (n, time) in [GuestTime::Saved, ANY]
+        .into_iter()
+        .cycle()
+        .take(40)
+        .enumerate()
+    {
+        let files = Files::in_memory();
+        let state = running.save(&files);
+        running.handle.resume(TIMEOUT).unwrap();
+        let (output, seen) = (Output::default(), Arc::<Times>::default());
+        let config = config(&output, &seen);
+        let restored = Running::restore(config, state, &files.ram, false, time).unwrap();
+        restored.restored();
+        wait_until("all processes read the clock", || seen.have_gone_on(6));
+        restored.end();
+        assert_eq!(
+            goes_back(&seen).len(),
+            0,
+            "{n}, {time:?}: {:?}",
+            goes_back(&seen)
+        );
+        assert_no_problems_but_parameters(&text(&output, 0));
+    }
+    assert_eq!(goes_back(&seen).len(), 0);
+    running.end();
+}
+
 /// Shows why the usual limit is so short, and that the tests above can find such an error. It is not
 /// sure how often it comes. Settings: `TIVISOR_MISSED` has the seconds, separated by commas, and
 /// `TIVISOR_TIMES` the number of restores. It comes more often if the vCPUs share fewer CPUs of the

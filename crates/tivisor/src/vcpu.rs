@@ -5,8 +5,9 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use kvm_bindings::{
-    KVM_MAX_CPUID_ENTRIES, KVM_RUN_X86_SMM, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs,
-    kvm_device_attr, kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
+    KVM_INTERNAL_ERROR_EMULATION, KVM_MAX_CPUID_ENTRIES, KVM_MP_STATE_RUNNABLE, KVM_RUN_X86_SMM,
+    KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs, kvm_device_attr, kvm_fpu, kvm_mp_state,
+    kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
@@ -48,6 +49,34 @@ pub enum Stop {
     /// The VM is ending, for example because of a reset. The vCPU must not run again.
     Terminated,
 }
+
+/// Why `Vcpu::run_nowhere` has failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstRunError {
+    /// The vCPU could not be prepared for it.
+    Prepare(String),
+    /// `KVM_RUN` has ended in another way than expected.
+    Unexpected(String),
+    /// It took too long.
+    Stopped,
+}
+
+impl fmt::Display for FirstRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prepare(e) => e.fmt(f),
+            Self::Unexpected(end) => {
+                write!(
+                    f,
+                    "its first run before the restore ended in an unexpected way: {end}"
+                )
+            }
+            Self::Stopped => write!(f, "its first run before the restore did not end"),
+        }
+    }
+}
+
+impl std::error::Error for FirstRunError {}
 
 /// An exit after which the vCPU cannot continue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +541,54 @@ impl Vcpu {
         // Without an error if the guest does not use the clock of KVM, because then nothing is
         // needed.
         self.pause_error = result.err().filter(|e| e.errno() != libc::EINVAL);
+    }
+
+    /// Lets a new vCPU enter KVM without executing anything, which `address` must make impossible: there
+    /// is nothing at this guest physical address below 4 GiB. The registers must still be as after a
+    /// reset, because others could lead to the memory of the guest. This changes some of them and the MP
+    /// state, so they have to be written later.
+    ///
+    /// Returns what else has happened as an error. No device gets an access. A signal does not matter,
+    /// but a [`StopHandle`] ends this.
+    pub(crate) fn run_nowhere(&mut self, address: u64) -> Result<(), FirstRunError> {
+        let prepared = self.prepare_run_nowhere(address);
+        prepared.map_err(|e| FirstRunError::Prepare(e.to_string()))?;
+        let stop = self.stop_handle();
+        let running = stop.enter();
+        while !running.stop_requested() {
+            // Not in `outside`, because this is not the guest.
+            let other = match self.fd.run() {
+                Ok(VcpuExit::InternalError) => match self.internal_error() {
+                    ExitReason::InternalError { suberror, .. }
+                        if suberror == KVM_INTERNAL_ERROR_EMULATION =>
+                    {
+                        return Ok(());
+                    }
+                    other => other.to_string(),
+                },
+                Ok(other) => format!("{other:?}"),
+                Err(e) if e.errno() == libc::EINTR => continue,
+                Err(e) => e.to_string(),
+            };
+            return Err(FirstRunError::Unexpected(other));
+        }
+        Err(FirstRunError::Stopped)
+    }
+
+    fn prepare_run_nowhere(&mut self, address: u64) -> Result<(), VmError> {
+        // In real mode, as after a reset, but with the segment there. Nothing can interrupt the vCPU,
+        // because its LAPIC and its flags are as after a reset too.
+        let mut registers = self.registers()?;
+        registers.special.cs.base = address;
+        registers.general.rip = 0;
+        self.set_registers(&registers)?;
+        // Otherwise, all but the first vCPU would wait for an INIT.
+        let runnable = kvm_mp_state {
+            mp_state: KVM_MP_STATE_RUNNABLE,
+        };
+        self.fd
+            .set_mp_state(runnable)
+            .map_err(kvm_error("write the MP state"))
     }
 
     /// Runs the guest until a stop is requested, the VM ends, or an error occurs.

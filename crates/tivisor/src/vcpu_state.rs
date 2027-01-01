@@ -57,13 +57,14 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, KvmNestedStateBuffer, VcpuFd};
 
-use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus, VcpuClock};
+use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus, GuestPages, VcpuClock};
 use crate::saved::ItemError;
 use crate::saved::format::record;
-use crate::vcpu::Vcpu;
+use crate::vcpu::{FirstRunError, Vcpu};
 use crate::vm::VmError;
 
 mod efer;
+mod first_run;
 mod lapic;
 mod msrs;
 
@@ -484,6 +485,17 @@ pub enum RestoreError {
         /// What failed.
         error: StateError,
     },
+    /// This vCPU could not run for the first time without the guest.
+    FirstRun {
+        /// ID of the vCPU.
+        id: u32,
+        /// What failed.
+        error: FirstRunError,
+    },
+    /// The thread that limits the time of these runs could not be created.
+    Watch(String),
+    /// These runs took longer than this.
+    TooSlow(Duration),
 }
 
 impl fmt::Display for RestoreError {
@@ -493,6 +505,13 @@ impl fmt::Display for RestoreError {
                 write!(f, "there are {states} states for {vcpus} vCPUs")
             }
             Self::Vcpu { id, error } => write!(f, "cannot restore vCPU {id}: {error}"),
+            Self::FirstRun { id, error } => write!(f, "cannot restore vCPU {id}: {error}"),
+            Self::Watch(e) => write!(f, "cannot limit the time for the vCPUs: {e}"),
+            Self::TooSlow(limit) => write!(
+                f,
+                "the vCPUs were not ready for their states after {} seconds",
+                limit.as_secs_f64()
+            ),
         }
     }
 }
@@ -500,8 +519,9 @@ impl fmt::Display for RestoreError {
 impl std::error::Error for RestoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Count { .. } => None,
+            Self::Count { .. } | Self::Watch(_) | Self::TooSlow(_) => None,
             Self::Vcpu { error, .. } => Some(error),
+            Self::FirstRun { error, .. } => Some(error),
         }
     }
 }
@@ -532,12 +552,22 @@ impl NewVcpus {
                 states: states.len(),
             });
         }
+        // Before KVM gets the MSRs, because it writes to these pages.
+        let first = vcpus.first();
+        let pages = first.map(|vcpu| GuestPages::read(vcpu.vm().ram(), &states));
+        let frequency = first.and_then(|vcpu| vcpu.vm().tsc_frequency());
+        let has_registers = !frequency.is_some_and(|frequency| frequency.is_scaled());
         let prepare = |(vcpu, state): (Vcpu, _)| {
             let id = vcpu.id();
-            prepare(vcpu, state).map_err(|error| RestoreError::Vcpu { id, error })
+            let prepared = prepare(vcpu, state, has_registers);
+            prepared.map_err(|error| RestoreError::Vcpu { id, error })
         };
         let vcpus = vcpus.into_iter().zip(states).map(prepare);
-        Ok(PreparedVcpus(vcpus.collect::<Result<_, _>>()?))
+        Ok(PreparedVcpus {
+            vcpus: vcpus.collect::<Result<_, _>>()?,
+            has_registers,
+            pages,
+        })
     }
 }
 
@@ -560,7 +590,13 @@ impl ClocksSet {
 
 /// All vCPUs of a VM, with a part of their states. They need the clocks of the VM next.
 #[derive(Debug)]
-pub struct PreparedVcpus(Vec<PreparedVcpu>);
+pub struct PreparedVcpus {
+    vcpus: Vec<PreparedVcpu>,
+    /// Whether the registers are written. If not, the vCPUs may have to run once before that.
+    has_registers: bool,
+    /// `None` if there are no vCPUs.
+    pages: Option<GuestPages>,
+}
 
 /// As [`PreparedVcpus`], but the clocks of the VM are set and go on.
 #[derive(Debug)]
@@ -568,6 +604,8 @@ pub struct TimedVcpus {
     /// The VM of all of them.
     vm: u64,
     vcpus: Vec<PreparedVcpu>,
+    /// As in [`PreparedVcpus`].
+    has_registers: bool,
     clocks: ClocksSet,
     clock_status: ClockStatus,
     clock_error: Duration,
@@ -610,6 +648,9 @@ impl PreparedVcpus {
     ///
     /// The clocks go on from here, so the guest should run soon.
     ///
+    /// If the guest had another TSC frequency than its host, kvmclock continues from the last time that
+    /// the guest could read, which is a little later than the saved one (S-T3).
+    ///
     /// [`TimedVcpus::finish`] shortens what is left of the LAPIC timers by the same time (S-T3).
     ///
     /// After an error, the VM is of no use.
@@ -618,18 +659,23 @@ impl PreparedVcpus {
         state: &ClockState,
         advance: Duration,
     ) -> Result<TimedVcpus, ClockError> {
-        let Self(prepared) = self;
+        let Self {
+            vcpus: prepared,
+            has_registers,
+            pages,
+        } = self;
         let vcpus: Vec<_> = prepared.iter().map(|p| &p.vcpu).collect();
-        let Some(first) = vcpus.first() else {
+        let (Some(first), Some(pages)) = (vcpus.first(), &pages) else {
             // No topology is without vCPUs.
             let values = state.tsc.len();
             return Err(VmError::VcpuCount { vcpus: 0, values }.into());
         };
         let vm = first.vm().id();
-        let (clock_status, since, error) = clock::set(first.vm(), &vcpus, state, advance)?;
+        let (clock_status, since, error) = clock::set(first.vm(), &vcpus, state, pages, advance)?;
         Ok(TimedVcpus {
             vm,
             vcpus: prepared,
+            has_registers,
             clocks: ClocksSet { since, advance },
             clock_status,
             clock_error: Duration::from_nanos(error),
@@ -656,8 +702,37 @@ impl TimedVcpus {
     /// Writes the rest of the states (steps 6 to 9 of S-L2), and checks that KVM has kept
     /// all of them. No vCPU can run before all of them are complete.
     ///
+    /// If the vCPUs share one clock and the CPU scales their TSC, each of them also runs once before
+    /// it gets its registers, without executing anything, so that kvmclock does not go back later
+    /// (S-T3).
+    ///
     /// After an error, the VM is of no use.
     pub fn finish(self) -> Result<RestoredVcpus, RestoreError> {
+        if !self.has_registers && self.clock_status.is_common() {
+            self.run_once(first_run::EMPTY, first_run::LIMIT)?
+                .finish_states()
+        } else {
+            self.finish_states()
+        }
+    }
+
+    /// Lets each vCPU run at `address`, where it finds nothing. Tests can use another `address`, and
+    /// another `limit`.
+    fn run_once(mut self, address: u64, limit: Duration) -> Result<Self, RestoreError> {
+        // Otherwise, the vCPU could find what the guest has in its memory.
+        assert!(!self.has_registers, "the vCPUs are as after a reset");
+        let stops = self.vcpus.iter().map(|p| p.vcpu.stop_handle()).collect();
+        first_run::with_limit(stops, limit, || {
+            self.vcpus.iter_mut().try_for_each(|prepared| {
+                let id = prepared.vcpu.id();
+                let result = prepared.vcpu.run_nowhere(address);
+                result.map_err(|error| RestoreError::FirstRun { id, error })
+            })
+        })?;
+        Ok(self)
+    }
+
+    fn finish_states(self) -> Result<RestoredVcpus, RestoreError> {
         let mut restored = RestoredVcpus {
             vcpus: Vec::with_capacity(self.vcpus.len()),
             timer_interrupts_added: Vec::new(),
@@ -674,6 +749,10 @@ impl TimedVcpus {
                 msrs_left_out,
             } = prepared;
             let id = vcpu.id();
+            if !self.has_registers {
+                let result = write_registers(&vcpu, &state);
+                result.map_err(|error| RestoreError::Vcpu { id, error })?;
+            }
             let with_id = |index| (id, index);
             let missing = missing_msrs.into_iter().map(with_id);
             restored.missing_msrs.extend(missing);
@@ -730,8 +809,12 @@ fn check_items(state: &VcpuState) -> Result<(), StateError> {
     Ok(())
 }
 
-/// Step 4 of S-L2.
-fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError> {
+/// Step 4 of S-L2. Without `writes_registers`, [`write_registers`] has to come later.
+fn prepare(
+    vcpu: Vcpu,
+    mut state: VcpuState,
+    writes_registers: bool,
+) -> Result<PreparedVcpu, StateError> {
     if state.id != vcpu.id() {
         return Err(StateError::WrongVcpu {
             vcpu: vcpu.id(),
@@ -745,6 +828,23 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
     vcpu.msrs().check_capabilities(&state.msrs)?;
     fit_xsave(&mut state.xsave, xsave_size(&vcpu)?)?;
 
+    if writes_registers {
+        write_registers(&vcpu, &state)?;
+    }
+    // All MSRs are written later. This finds out early whether the host has these (D-6). The feature
+    // MSRs have to be written before the vCPU runs for the first time in any case, because KVM can
+    // refuse another value of most of them after that. The same value can be written again.
+    msrs::write(vcpu.fd(), &vcpu.msrs().uncertain(&state.msrs))?;
+    Ok(PreparedVcpu {
+        vcpu,
+        state,
+        missing_msrs: sorted.missing,
+        msrs_left_out: sorted.left_out,
+    })
+}
+
+/// Writes the part of the state that depends neither on the clocks nor on the LAPIC.
+fn write_registers(vcpu: &Vcpu, state: &VcpuState) -> Result<(), StateError> {
     let fd = vcpu.fd();
     fd.set_regs(&state.general)
         .map_err(failed("write the general registers"))?;
@@ -755,18 +855,10 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
         mp_state: state.mp_state,
     })
     .map_err(failed("write the MP state"))?;
-    set_xsave(&vcpu, &state.xsave)?;
+    set_xsave(vcpu, &state.xsave)?;
     set_xcr0(fd, state.xcr0)?;
     fd.set_debug_regs(&state.debug)
-        .map_err(failed("write the debug registers"))?;
-    // All MSRs are written later. This finds out early whether the host has these (D-6).
-    msrs::write(fd, &vcpu.msrs().uncertain(&state.msrs))?;
-    Ok(PreparedVcpu {
-        vcpu,
-        state,
-        missing_msrs: sorted.missing,
-        msrs_left_out: sorted.left_out,
-    })
+        .map_err(failed("write the debug registers"))
 }
 
 /// Proof that the LAPIC of one vCPU is written.
@@ -1132,7 +1224,7 @@ mod tests {
 
     /// For tests in which the clocks do not matter.
     fn with_new_clocks(prepared: PreparedVcpus) -> TimedVcpus {
-        let state = read_clocks_of(&prepared.0[0].vcpu);
+        let state = read_clocks_of(&prepared.vcpus[0].vcpu);
         prepared.set_clocks(&state, Duration::ZERO).unwrap()
     }
 

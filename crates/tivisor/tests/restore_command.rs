@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tivisor::address_map::AddressMap;
 use tivisor::api::client::{self, ConsoleConnection, Format, Identity, Operation};
-use tivisor::clock::ClockState;
+use tivisor::clock::{ClockError, ClockState};
 use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
@@ -26,7 +26,7 @@ use tivisor::saved::{DeviceKind, DeviceSlot, FirmwareState, SavedState};
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
 use tivisor::virtio::{Disk, DiskOptions, VirtioPci};
-use tivisor::vm::{HugePageSize, RamAllocation};
+use tivisor::vm::{HugePageSize, RamAllocation, VmBuilder};
 
 #[macro_use]
 mod common;
@@ -1956,6 +1956,87 @@ impl Drop for Guard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A guest with a TSC frequency that this host has to scale. `None` if it cannot.
+fn with_another_frequency() -> Option<Saved> {
+    const KHZ: u32 = 2_900_000;
+    let host = Host::open().unwrap();
+    let bits = host.guest_address_bits().unwrap();
+    let map = AddressMap::direct_boot(RAM, bits).unwrap();
+    let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+    let frequency = vm.unwrap().set_tsc_khz(KHZ);
+    let can_scale = match frequency {
+        Ok(frequency) => frequency.host_khz().abs_diff(KHZ) > KHZ / 1000,
+        Err(ClockError::NoScaling { .. }) => false,
+        Err(e) => panic!("{e}"),
+    };
+    if !can_scale {
+        println!("NOT TESTED, this host cannot scale the TSC to {KHZ} kHz");
+        return None;
+    }
+    let saved = Saved::new(&[]);
+    saved.change_clocks(|clocks| (clocks.tsc_khz, clocks.tsc_was_scaled) = (KHZ, true));
+    Some(saved)
+}
+
+/// Its vCPUs run once before they get their state, which needs a thread and system calls after the
+/// restrictions.
+#[test]
+fn a_guest_with_another_tsc_frequency_continues() {
+    let Some(saved) = with_another_frequency() else {
+        return;
+    };
+    let restored = saved.restore(&[]);
+    assert!(restored.status().contains("seccomp: all"));
+    let console = restored.console();
+    console.send(b"b");
+    console.output.wait_for("bB");
+    console.send(RESTART);
+    console.output.wait_for("ready.\n");
+    console.send(b"c");
+    console.output.wait_for("cA");
+    let errors = restored.turn_off();
+    assert!(errors.contains("its TSC has 2900000 kHz"), "{errors}");
+}
+
+/// A signal can also come while the vCPUs run for the first time. The process always ends soon, and
+/// says what is left of the saved data.
+#[test]
+fn a_restore_can_be_ended_at_any_time() {
+    let Some(saved) = with_another_frequency() else {
+        return;
+    };
+    let mut codes = [0; 2];
+    for i in 0..60 {
+        let mut command = saved.command();
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut process = Guard(command.spawn().unwrap());
+        let errors = Bytes::default();
+        let reader = errors.collect(process.0.stderr.take().unwrap());
+        thread::sleep(Duration::from_millis(i));
+        let id = process.0.id() as libc::pid_t;
+        // The guest does not know the power button, so this also ends without it.
+        for _ in 0..2 {
+            // SAFETY: the process is a child that nobody has waited for.
+            assert_eq!(unsafe { libc::kill(id, libc::SIGTERM) }, 0);
+        }
+        wait_until("the end", || process.0.try_wait().unwrap().is_some());
+        reader.join().unwrap();
+        let status = process.0.wait().unwrap();
+        let errors = errors.text();
+        // Without a handler yet, the signal itself ends the process.
+        let was_early = status.signal() == Some(libc::SIGTERM);
+        assert!(
+            was_early || status.code() == Some(143),
+            "{status}: {errors}"
+        );
+        let was_restored = errors.contains("restored the saved VM ");
+        codes[usize::from(was_restored)] += 1;
+    }
+    println!("ended before and after the restore: {codes:?}");
+    assert!(codes[0] > 0);
 }
 
 /// The saved data do not have this time, so it is the one of this command.

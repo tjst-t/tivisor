@@ -11,6 +11,9 @@
 //!
 //! The TSC of the host connects them, because everything else can be read together with it. The
 //! real-time clock is not one of them. It shows the time of the host (D-7).
+//!
+//! A guest with another TSC frequency than the host calculates a slightly later time than the
+//! kvmclock of KVM. `GuestPages` finds out how much later, so that the time does not go back.
 
 use std::arch::x86_64::{__cpuid, _mm_lfence, _rdtsc};
 use std::fmt;
@@ -26,12 +29,13 @@ use kvm_ioctls::{Cap, VmFd};
 #[cfg(doc)]
 use crate::control::Event;
 use crate::host_files::{HostFile, KVM_TOLERANCE_PATH};
+use crate::memory::GuestMemory;
 #[cfg(doc)]
 use crate::pm_timer::PmTimer;
 use crate::saved::format::record;
 use crate::saved::{ItemError, MAX_VCPUS};
 use crate::vcpu::Vcpu;
-use crate::vcpu_state::{LapicState, StateAtClocks};
+use crate::vcpu_state::{LapicState, StateAtClocks, VcpuState};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
 /// The largest difference between the frequency that a guest expects and the one that it gets
@@ -49,6 +53,10 @@ const MAX_TIME: u64 = i64::MAX as u64 / 2;
 
 /// The flags of `KVM_GET_CLOCK` with which one call returns all clocks for one moment.
 const PAIR: u32 = KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME | KVM_CLOCK_HOST_TSC;
+
+/// With the address of the kvmclock page of a vCPU. With the older MSR, `0x12`, KVM has no common clock,
+/// so [`GuestPages`] does not need it.
+const MSR_KVMCLOCK: u32 = 0x4b56_4d01;
 
 // `_IO(KVMIO, 0xa2)` and `_IO(KVMIO, 0xa3)`. `VmFd` has no methods for these.
 const KVM_SET_TSC_KHZ: libc::Ioctl = 0xaea2;
@@ -310,6 +318,11 @@ impl TscFrequency {
         self.guest_khz
     }
 
+    /// Whether the CPU changes the frequency for the guest.
+    pub(crate) fn is_scaled(&self) -> bool {
+        self.ratio.is_some()
+    }
+
     /// Whether the guest gets the frequency that it expects.
     pub fn is_exact(&self) -> bool {
         self.ratio.is_some() || self.guest_khz == self.host_khz
@@ -395,13 +408,101 @@ impl PageRate {
         })
     }
 
-    /// The result has to fit into 64 bits.
-    fn nanoseconds(self, cycles: u128) -> u64 {
+    /// `None` if the result does not fit into 64 bits. `cycles` has less than 76.
+    fn nanoseconds(self, cycles: u128) -> Option<u64> {
         let shifted = match self.shift {
             0.. => cycles << self.shift,
             _ => cycles >> self.shift.unsigned_abs(),
         };
-        ((shifted * u128::from(self.multiplier)) >> 32) as u64
+        u64::try_from((shifted * u128::from(self.multiplier)) >> 32).ok()
+    }
+}
+
+/// How far two calculations of the same time can differ because they round, in nanoseconds.
+const ROUNDING: u64 = 10;
+
+/// A copy of the kvmclock page of one vCPU, `struct pvclock_vcpu_time_info`. The guest can have
+/// written anything there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestPage {
+    version: u32,
+    /// The TSC of the guest when the page was right.
+    tsc: u64,
+    /// The time at that moment.
+    time: u64,
+    rate: PageRate,
+    flags: u8,
+}
+
+impl GuestPage {
+    const LEN: usize = 32;
+    /// The time of all vCPUs belongs together.
+    const TSC_STABLE: u8 = 1 << 0;
+
+    fn new(bytes: &[u8; Self::LEN]) -> Self {
+        let [v0, v1, v2, v3, _, _, _, _, rest @ ..] = *bytes;
+        let [t0, t1, t2, t3, t4, t5, t6, t7, rest @ ..] = rest;
+        let [s0, s1, s2, s3, s4, s5, s6, s7, rest @ ..] = rest;
+        let [m0, m1, m2, m3, shift, flags, _, _] = rest;
+        Self {
+            version: u32::from_le_bytes([v0, v1, v2, v3]),
+            tsc: u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]),
+            time: u64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]),
+            rate: PageRate {
+                multiplier: u32::from_le_bytes([m0, m1, m2, m3]),
+                shift: shift.cast_signed(),
+            },
+            flags,
+        }
+    }
+
+    /// Where the guest has its page. `None` if it uses none, or if the page is where KVM or Linux
+    /// would not have it.
+    fn address(msr: u64) -> Option<u64> {
+        const ENABLED: u64 = 1 << 0;
+        const SMALLEST_PAGE: u64 = 4096;
+        let address = msr & !ENABLED;
+        // So it is also in one range of RAM, or in none.
+        let is_in_one_page = address % SMALLEST_PAGE <= SMALLEST_PAGE - Self::LEN as u64;
+        (msr & ENABLED != 0 && address.is_multiple_of(4) && is_in_one_page).then_some(address)
+    }
+
+    /// Reads the page once. `None` if it is not in RAM.
+    fn copy(ram: &GuestMemory, msr: u64) -> Option<Self> {
+        let mut bytes = [0; Self::LEN];
+        ram.read(Self::address(msr)?, &mut bytes)?;
+        Some(Self::new(&bytes))
+    }
+
+    /// Returns what the guest calculates from this page for this TSC. `None` if KVM has not written
+    /// the page like this for a guest with this rate.
+    fn time_at(&self, tsc: u64, rate: PageRate) -> Option<u64> {
+        let is_complete = self.version != 0 && self.version.is_multiple_of(2);
+        if !is_complete || self.flags & Self::TSC_STABLE == 0 || self.rate != rate {
+            return None;
+        }
+        let cycles = tsc.checked_sub(self.tsc)?;
+        self.time.checked_add(rate.nanoseconds(cycles.into())?)
+    }
+}
+
+/// The kvmclock pages of a guest that is being restored, in the order of its vCPUs. They were read
+/// once, and nothing else looks at what the guest has there.
+#[derive(Debug)]
+pub(crate) struct GuestPages(Vec<Option<GuestPage>>);
+
+impl GuestPages {
+    /// The RAM must have its content, and KVM must not know the addresses yet. It writes to the
+    /// pages.
+    ///
+    /// This never fails: a page that cannot be read is not used.
+    pub(crate) fn read(ram: &GuestMemory, states: &[VcpuState]) -> Self {
+        let read = |state: &VcpuState| {
+            let mut msrs = state.msrs.iter();
+            let msr = msrs.find(|msr| msr.index == MSR_KVMCLOCK)?;
+            GuestPage::copy(ram, msr.value)
+        };
+        Self(states.iter().map(read).collect())
     }
 }
 
@@ -504,7 +605,8 @@ pub struct ClockState {
     pub stopped: u64,
     /// The TSC offset of each vCPU. This is only for the log.
     pub tsc_offsets: Vec<u64>,
-    /// Whether the vCPUs shared one clock. This is only for the log.
+    /// Whether the vCPUs shared one clock. Only then does a restore use the kvmclock pages of the
+    /// guest (S-T3).
     pub was_common: bool,
     /// How far from the same moment the values can be, in nanoseconds. This is only for the
     /// log. It is not the error of the restored clocks: without a common clock, the vCPUs
@@ -570,11 +672,58 @@ impl ClockState {
     /// By how much kvmclock has to advance, so that the guest reads the same time for the same TSC
     /// as with the page that it had before the save (S-T3). `None` if the frequency is 0.
     ///
-    /// `advance` is at most [`MAX_TIME`], and the result at most twice as much.
+    /// `advance` is at most a little more than [`MAX_TIME`], and the result at most twice as much.
     fn advance_on_page(&self, advance: u64) -> Option<u64> {
         let rate = PageRate::new(page_khz(self.tsc_khz, self.host_khz, self.tsc_was_scaled)?)?;
         let khz = real_khz(self.tsc_khz, self.host_khz, self.tsc_was_scaled);
-        Some(rate.nanoseconds(cycles(advance, khz)))
+        rate.nanoseconds(cycles(advance, khz))
+    }
+
+    /// As [`Self::check`], but kvmclock goes on from the last time that the guest could read. What the
+    /// guest has on its pages is no reason to refuse it.
+    fn restored_values(&self, pages: &GuestPages, advance: u64) -> Result<(u64, u64), ClockError> {
+        let (kvmclock, pm_timer) = self.check(advance)?;
+        let ahead = kvmclock.checked_add(self.ahead_on(pages));
+        let ahead = ahead.filter(|sum| *sum <= MAX_TIME);
+        Ok((ahead.unwrap_or(kvmclock), pm_timer))
+    }
+
+    /// How much later the last time is that the guest could read than [`Self::kvmclock`], in
+    /// nanoseconds (S-T3). It is 0 if the guest does not use kvmclock, or if its pages are not as KVM
+    /// writes them.
+    ///
+    /// The result is at most [`Self::most_ahead`], whatever the guest has written.
+    fn ahead_on(&self, GuestPages(pages): &GuestPages) -> u64 {
+        // Without scaling, a page and KVM calculate in the same way. Without a common clock, KVM writes
+        // the pages again and again, and each is only right for its own vCPU.
+        if !self.tsc_was_scaled || !self.was_common {
+            return 0;
+        }
+        let khz = page_khz(self.tsc_khz, self.host_khz, self.tsc_was_scaled);
+        let (Some(rate), Some(most)) = (khz.and_then(PageRate::new), self.most_ahead()) else {
+            return 0;
+        };
+        let possible = self.kvmclock.saturating_sub(ROUNDING)..=self.kvmclock.saturating_add(most);
+        let times = pages.iter().zip(&self.tsc).filter_map(|(page, tsc)| {
+            let page = page.as_ref()?;
+            let time = page.time_at(*tsc, rate)?;
+            possible.contains(&time).then_some((page.tsc, time))
+        });
+        // A vCPU that has not run for long can have a page from before KVM has written the others
+        // again. So the newest page counts, and not the one with the latest time.
+        let newest = times.max();
+        newest.map_or(0, |(_, time)| time.saturating_sub(self.kvmclock))
+    }
+
+    /// The most by which the pages can be ahead of kvmclock, if KVM has never written them again. This
+    /// depends on nothing that the guest can choose. `None` only for clocks that [`Self::check`]
+    /// refuses.
+    fn most_ahead(&self) -> Option<u64> {
+        // The guest cannot have run for longer than kvmclock says. kvmclock itself can be too slow,
+        // because KVM rounds its multiplier down too, by less than 1 of 2^31.
+        let longest = self.kvmclock.checked_add(self.kvmclock >> 31)?;
+        let on_page = self.advance_on_page(longest)?.checked_add(ROUNDING)?;
+        on_page.checked_sub(self.kvmclock)
     }
 
     /// [`Self::real_time`] as text, such as `2000-02-29T23:59:59Z`. The clock of the host can have been
@@ -924,6 +1073,7 @@ pub(crate) fn set(
     vm: &VmKeepAlive,
     vcpus: &[&Vcpu],
     state: &ClockState,
+    pages: &GuestPages,
     advance: Duration,
 ) -> Result<(ClockStatus, Instant, u64), ClockError> {
     // Names all fields, so that none can be forgotten.
@@ -938,6 +1088,7 @@ pub(crate) fn set(
         real_time: _,
         stopped: _,
         tsc_offsets: _,
+        // `ahead_on` uses it.
         was_common: _,
         error: _,
     } = state;
@@ -953,7 +1104,7 @@ pub(crate) fn set(
         });
     }
     let advance = nanoseconds(advance);
-    let (kvmclock, pm_timer) = state.check(advance)?;
+    let (kvmclock, pm_timer) = state.restored_values(pages, advance)?;
 
     // KVM returns the TSC of the host only while all offsets are the same.
     write_first_offset(vcpus)?;

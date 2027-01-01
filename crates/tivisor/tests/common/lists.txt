@@ -392,6 +392,9 @@ ioctl(Is(1, 0x4008ae6a))
 
 [signal check]
 
+[first-run]
+tgkill(Is(0, THIS PROCESS), Is(2, 0xa))
+
 [ram]
 
 [variables]

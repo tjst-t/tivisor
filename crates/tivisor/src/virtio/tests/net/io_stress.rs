@@ -33,6 +33,7 @@ use crate::host::Host;
 use crate::linux::Kernel;
 use crate::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle, SavedVm};
 use crate::pci::DeviceState;
+use crate::restore::ram_file;
 use crate::save::{SaveError, SaveFiles};
 use crate::saved::SavedState;
 use crate::topology::Topology;
@@ -41,8 +42,6 @@ use crate::virtio::net::HostTap;
 use crate::virtio::{DiskOptions, WriteErrors};
 use crate::vmgenid::OnRestore;
 
-#[path = "../../../../tests/common/ram_file.rs"]
-mod ram_file;
 #[path = "../../../../tests/common/standstill.rs"]
 mod standstill;
 #[path = "../../../../tests/common/stress_guest.rs"]

@@ -1058,12 +1058,16 @@ impl CommittedVm {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/ram_file.rs"]
+pub(crate) mod ram_file;
+
+#[cfg(test)]
 mod tests {
     use std::io;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
     use std::sync::mpsc::channel;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use super::*;
     use crate::control::CLOCK_CHECK_DELAY;
@@ -1167,6 +1171,92 @@ mod tests {
             scope.spawn(|| control.run());
             vcpus.end(TIMEOUT).unwrap();
         });
+    }
+
+    /// A guest can write anything to its kvmclock page. What the VMM decides from the clocks may not
+    /// depend on it, and only kvmclock continues from another time.
+    #[test]
+    fn the_kvmclock_page_of_a_guest_changes_no_decision() {
+        const PAGE: u64 = 0x20_0000;
+        const KHZ: u32 = 2_900_000;
+        const DAY: u64 = 24 * 3600 * 1_000_000_000;
+        const AHEAD: u64 = DAY / 2_899_999;
+        const STOPPED: Duration = Duration::from_secs(100);
+        let (mut state, ram) = saved_vm(1);
+        let clocks = &mut state.contents.clocks;
+        let host = clocks.host_khz;
+        if host.abs_diff(KHZ) < host / 1000 {
+            eprintln!("NOT TESTED, this host has nearly {KHZ} kHz");
+            return;
+        }
+        (clocks.tsc_khz, clocks.tsc_was_scaled) = (KHZ, true);
+        clocks.kvmclock += DAY;
+        clocks.tsc[0] += DAY / 1_000_000 * u64::from(KHZ);
+        clocks.set_stopped(STOPPED);
+        let (kvmclock, tsc) = (clocks.kvmclock, clocks.tsc[0]);
+        if !clocks.was_common {
+            eprintln!("NOT TESTED, the vCPUs have no common clock on this host");
+            return;
+        }
+        let msrs = &mut state.contents.vcpus[0].msrs;
+        let msr = msrs.iter_mut().find(|msr| msr.index == 0x4b56_4d01);
+        msr.expect("KVM has kvmclock").value = PAGE | 1;
+
+        let real = |missed: Duration, max: Duration, time: u64| {
+            let mut page = [0; 32];
+            page[0] = 2;
+            page[8..16].copy_from_slice(&tsc.to_le_bytes());
+            page[16..24].copy_from_slice(&time.to_le_bytes());
+            // KVM writes these for 2,899,999 kHz.
+            page[24..28].copy_from_slice(&2_962_047_432u32.to_le_bytes());
+            page[28..30].copy_from_slice(&[0xff, 1]);
+            ram_file::write(&ram, PAGE, &page);
+            let mut state = state.clone();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            state.contents.clocks.real_time = (now - missed).as_nanos() as u64;
+            let config = RestoreConfig {
+                variables: None,
+                ram: &ram,
+                ram_allocation: RamAllocation::OnDemand,
+                max_ram: RAM,
+                generation_id: OnRestore::New,
+                time: GuestTime::Real { max },
+                serial: Box::new(io::sink()),
+                add_devices: &mut |_, _, _| Ok(()),
+            };
+            PreparedVm::new(&Host::open().unwrap(), state, config, &|| false)
+                .and_then(PreparedVm::commit)
+        };
+        let missed = Duration::from_secs(300);
+        // Much more than the restore needs, and much less than the time itself.
+        let spare = Duration::from_secs(100);
+        let max = STOPPED + missed + spare;
+        for (time, ahead) in [(0, 0), (kvmclock + AHEAD, AHEAD), (u64::MAX, 0)] {
+            let vm = match real(missed, max, time) {
+                Err(VmNotRestored::Clocks(ClockError::NoScaling { .. })) => {
+                    eprintln!("NOT TESTED, this host cannot scale the TSC");
+                    return;
+                }
+                vm => vm.unwrap(),
+            };
+            assert_eq!(vm.restored.stopped, STOPPED);
+            let advanced = vm.restored.advanced;
+            assert!((missed..missed + spare).contains(&advanced), "{advanced:?}");
+            let now = vm.contents().unwrap();
+            assert_eq!(now.rtc.offset, state.contents.rtc.offset);
+            let passed = now.clocks.pm_timer - state.contents.clocks.pm_timer;
+            let on_page = passed / 2_899_999;
+            let by_tsc = u128::from(now.clocks.tsc[0] - tsc) * 1_000_000 / u128::from(KHZ);
+            assert!(passed.abs_diff(by_tsc as u64) < 10_000, "{passed} {by_tsc}");
+            let more = now.clocks.kvmclock - kvmclock - passed;
+            assert!(more.abs_diff(ahead + on_page) < 10_000, "{time}: {more}");
+            // The limit counts the real time, which the guest cannot move.
+            let error = real(missed, STOPPED + missed, time).err().unwrap();
+            assert!(
+                matches!(error, VmNotRestored::Clocks(ClockError::TooLong { stopped, .. }) if stopped == STOPPED),
+                "{error}"
+            );
+        }
     }
 
     /// The RAM is small, and only the host seems to have less. If the check were missing, this

@@ -590,6 +590,10 @@ impl VmKeepAlive {
         &self.0.pm_timer
     }
 
+    pub(crate) fn ram(&self) -> &GuestMemory {
+        &self.0.ram
+    }
+
     /// Different for all VMs of this process, also for those that no longer exist.
     pub(crate) fn id(&self) -> u64 {
         self.0.id

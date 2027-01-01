@@ -5,8 +5,12 @@ use std::time::Duration;
 use super::*;
 use crate::address_map::AddressMap;
 use crate::host::Host;
+use crate::range_map::AddressRange;
 use crate::topology::Topology;
 use crate::vm::{Vm, VmBuilder};
+
+/// A guest that does not use kvmclock.
+const NO_PAGES: GuestPages = GuestPages(Vec::new());
 
 fn vm(vcpus: u32) -> Vm {
     let host = Host::open().unwrap();
@@ -357,7 +361,7 @@ fn a_vm_on_a_host_without_a_stable_tsc_works_but_has_no_clocks() {
     let result = vm.clocks(vcpu_clocks(&vcpus));
     assert!(matches!(result, Err(ClockError::UnknownFrequency)));
     let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
-    let result = set(&vm.keep_alive(), &vcpus, &first, Duration::ZERO);
+    let result = set(&vm.keep_alive(), &vcpus, &first, &NO_PAGES, Duration::ZERO);
     assert!(matches!(result, Err(ClockError::UnknownFrequency)));
 }
 
@@ -385,7 +389,7 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
             tsc_was_scaled,
             ..saved.clone()
         };
-        set(&vm.keep_alive(), &[&vcpus[0]], &state, HOUR).unwrap();
+        set(&vm.keep_alive(), &[&vcpus[0]], &state, &NO_PAGES, HOUR).unwrap();
         let now = clocks(&vm, &vcpus);
         // The clock went on after it was set, which does not count.
         let advance = HOUR.as_nanos() as u64;
@@ -401,7 +405,13 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
         host_khz: saved.tsc_khz / 2,
         ..saved
     };
-    let result = set(&vm.keep_alive(), &[&vcpus[0]], &state, Duration::ZERO);
+    let result = set(
+        &vm.keep_alive(),
+        &[&vcpus[0]],
+        &state,
+        &NO_PAGES,
+        Duration::ZERO,
+    );
     assert!(matches!(result, Err(ClockError::Impossible { .. })));
 }
 
@@ -472,7 +482,7 @@ fn a_restore_waits_until_the_host_is_less_busy() {
     let vcpus = vm.create_vcpus().unwrap();
     let saved = clocks(&vm, &vcpus);
     let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
-    let set = || set(&vm.keep_alive(), &vcpus, &saved, Duration::ZERO);
+    let set = || set(&vm.keep_alive(), &vcpus, &saved, &NO_PAGES, Duration::ZERO);
     // The other half is for the real host, which can be too busy as well.
     const SOME: usize = RETRIES / 2;
     for busy in [&BUSY_READINGS, &BUSY_CHECKS] {
@@ -557,7 +567,8 @@ fn clocks_are_not_set_if_kvm_scales_the_tsc_differently() {
         let vcpus = vm.create_vcpus().unwrap();
         let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
         let mut saved = clocks(&vm, vcpus.iter().copied());
-        let set = |saved: &ClockState| set(&vm.keep_alive(), &vcpus, saved, Duration::ZERO);
+        let set =
+            |saved: &ClockState| set(&vm.keep_alive(), &vcpus, saved, &NO_PAGES, Duration::ZERO);
         assert_common(set(&saved).unwrap().0);
         let right = vm.tsc_frequency().unwrap();
         vm.pretend_tsc_frequency(Some(TscFrequency { ratio, ..right }));
@@ -766,7 +777,7 @@ fn every_frequency_but_0_has_a_rate() {
             continue;
         };
         // For one second. Only the multiplier is rounded, by less than 1 of 2^31.
-        let second = rate.nanoseconds(u128::from(khz) * 1000);
+        let second = rate.nanoseconds(u128::from(khz) * 1000).unwrap();
         assert!(
             (999_999_998..=1_000_000_000).contains(&second),
             "{khz} kHz: {second}"
@@ -888,5 +899,352 @@ fn the_advance_does_not_depend_on_the_clocks_of_the_guest() {
         let on_page = (100 * SECOND + 34_482 - 47)..=(100 * SECOND + 34_483);
         assert!(on_page.contains(&(set - kvmclock)), "{}", set - kvmclock);
         assert_eq!(pm_timer, 100 * SECOND + 7);
+    }
+}
+
+const SECOND: u64 = 1_000_000_000;
+const DAY: u64 = 24 * 3600 * SECOND;
+const YEAR: u64 = 365 * DAY;
+const HOST_KHZ: u32 = 3_092_673;
+
+/// The clocks of a scaled guest whose page KVM wrote when kvmclock was `start`. It has run for `time`
+/// since then.
+fn scaled_guest(khz: u32, start: u64, time: u64) -> (ClockState, GuestPage) {
+    const TSC: u64 = 1_000_000;
+    let mut state = saved_clocks(start + time, 0, [khz, HOST_KHZ]);
+    state.tsc = vec![TSC + cycles(time, khz) as u64];
+    let rate = PageRate::new(page_khz(khz, HOST_KHZ, true).unwrap()).unwrap();
+    let page = GuestPage {
+        version: 2,
+        tsc: TSC,
+        time: start,
+        rate,
+        flags: GuestPage::TSC_STABLE,
+    };
+    (state, page)
+}
+
+fn ahead(state: &ClockState, pages: &[GuestPage]) -> u64 {
+    state.ahead_on(&GuestPages(pages.iter().copied().map(Some).collect()))
+}
+
+#[test]
+fn kvmclock_goes_on_from_the_last_time_on_the_page() {
+    for khz in [1_000_003, 2_900_000, 5_000_000] {
+        for start in [0, 5 * SECOND, YEAR] {
+            for time in [0, SECOND, 3600 * SECOND, DAY, YEAR, 10 * YEAR] {
+                let (state, page) = scaled_guest(khz, start, time);
+                let result = ahead(&state, &[page]);
+                // The page has 1 kHz less, and its multiplier is rounded down.
+                let most = time / u64::from(khz - 1);
+                let least = most.saturating_sub(time >> 31).saturating_sub(2);
+                assert!(
+                    (least..=most + 2).contains(&result),
+                    "{khz} kHz, {start}, {time}: {result}, not {least} to {most}"
+                );
+                let time_on_page = page.time_at(state.tsc[0], page.rate).unwrap();
+                assert!(state.kvmclock + result >= time_on_page);
+                // The limit is for a guest whose page is as old as its kvmclock.
+                let limit = state.most_ahead().unwrap();
+                assert!(result <= limit, "{result} {limit}");
+                assert!(
+                    limit <= state.kvmclock / u64::from(khz - 1) + state.kvmclock / (1 << 31) + 11
+                );
+            }
+        }
+    }
+    // An exact ratio has no difference, and neither has a guest without scaling.
+    let (state, page) = scaled_guest(2 * HOST_KHZ, 0, YEAR);
+    assert!(ahead(&state, &[page]) <= 2);
+    let (mut state, mut page) = scaled_guest(2_900_000, 0, DAY);
+    assert!(ahead(&state, &[page]) > SECOND / 100);
+    state.was_common = false;
+    assert_eq!(ahead(&state, &[page]), 0);
+    state.was_common = true;
+    state.tsc_was_scaled = false;
+    (state.tsc_khz, page.rate) = (HOST_KHZ, PageRate::new(HOST_KHZ).unwrap());
+    assert_eq!(ahead(&state, &[page]), 0);
+    (page.tsc, page.time) = (state.tsc[0], state.kvmclock + 20);
+    assert_eq!(ahead(&state, &[page]), 0);
+}
+
+/// The advance is added once, and the PM timer does not depend on the page. A clock that is too large only
+/// with the page is no error.
+#[test]
+fn a_page_changes_only_kvmclock_and_refuses_no_guest() {
+    let (mut state, page) = scaled_guest(2_900_000, 0, DAY);
+    state.pm_timer = 7;
+    let difference = ahead(&state, &[page]);
+    let (none, pages) = (NO_PAGES, GuestPages(vec![Some(page)]));
+    for advance in [0, 600 * SECOND, 30 * DAY] {
+        let (kvmclock, pm_timer) = state.restored_values(&none, advance).unwrap();
+        assert_eq!((kvmclock, pm_timer), state.check(advance).unwrap());
+        let with_page = state.restored_values(&pages, advance).unwrap();
+        assert_eq!(with_page, (kvmclock + difference, pm_timer));
+    }
+    let latest = GuestPage {
+        tsc: state.tsc[0],
+        time: MAX_TIME,
+        ..page
+    };
+    let pages = GuestPages(vec![Some(latest)]);
+    for (below, expected) in [(5, MAX_TIME), (0, MAX_TIME)] {
+        state.kvmclock = MAX_TIME - below;
+        assert_eq!(state.restored_values(&pages, 0).unwrap().0, expected);
+    }
+    let later = GuestPage {
+        time: MAX_TIME + 1,
+        ..latest
+    };
+    state.kvmclock = MAX_TIME - 5;
+    assert_eq!(state.ahead_on(&GuestPages(vec![Some(later)])), 6);
+    let values = state.restored_values(&GuestPages(vec![Some(later)]), 0);
+    assert_eq!(values.unwrap().0, MAX_TIME - 5);
+}
+
+/// Each restore begins at the time of the page, so what the limit allows grows in the same way as the
+/// difference.
+#[test]
+fn many_restores_never_reach_the_limit() {
+    for khz in [1_000_003, 2_900_000, 5_000_000] {
+        let (mut start, mut real) = (0, 0);
+        for n in 0..1_000u64 {
+            let time = [0, 1, SECOND, DAY, 30 * DAY][(n % 5) as usize];
+            real += time;
+            let (state, page) = scaled_guest(khz, start, time);
+            let on_page = page.time_at(state.tsc[0], page.rate).unwrap();
+            start = state.kvmclock + ahead(&state, &[page]);
+            assert!(start >= on_page, "{khz} kHz, {n}: {start} {on_page}");
+            assert!(start - on_page <= 2, "{khz} kHz, {n}: {start} {on_page}");
+        }
+        // As if it had run all the time.
+        let rate = scaled_guest(khz, 0, 0).1.rate;
+        let all = rate.nanoseconds(cycles(real, khz)).unwrap();
+        assert!(start.abs_diff(all) <= 2_000, "{khz} kHz: {start} {all}");
+    }
+}
+
+/// A guest can write anything to its pages. Only kvmclock depends on them, and only within the limit.
+#[test]
+fn pages_that_kvm_would_not_write_do_not_count() {
+    let (state, page) = scaled_guest(2_900_000, 0, DAY);
+    let right = ahead(&state, &[page]);
+    let most = state.most_ahead().unwrap();
+    assert!(right > 0 && most < SECOND / 30);
+    let rate = |change: fn(&mut PageRate)| {
+        let mut rate = page.rate;
+        change(&mut rate);
+        rate
+    };
+    let wrong = [
+        GuestPage { version: 0, ..page },
+        GuestPage { version: 3, ..page },
+        GuestPage { flags: 0, ..page },
+        GuestPage {
+            flags: !GuestPage::TSC_STABLE,
+            ..page
+        },
+        GuestPage {
+            rate: rate(|r| r.multiplier += 1),
+            ..page
+        },
+        GuestPage {
+            rate: rate(|r| r.multiplier = u32::MAX),
+            ..page
+        },
+        GuestPage {
+            rate: rate(|r| r.shift = i8::MIN),
+            ..page
+        },
+        GuestPage {
+            rate: rate(|r| r.shift = i8::MAX),
+            ..page
+        },
+        // After the save.
+        GuestPage {
+            tsc: state.tsc[0] + 1,
+            ..page
+        },
+        GuestPage {
+            tsc: u64::MAX,
+            ..page
+        },
+        // Too early or too late.
+        GuestPage {
+            time: most + 1_000,
+            ..page
+        },
+        GuestPage {
+            time: u64::MAX,
+            ..page
+        },
+        GuestPage {
+            time: u64::MAX - DAY,
+            ..page
+        },
+        GuestPage {
+            time: 0,
+            tsc: state.tsc[0],
+            ..page
+        },
+    ];
+    for wrong in wrong {
+        assert_eq!(ahead(&state, &[wrong]), 0, "{wrong:?}");
+    }
+    // Any number that the guest can choose.
+    for time in (0..64).map(|bit| 1u64 << bit) {
+        for tsc in [0, page.tsc, state.tsc[0]] {
+            for time in [time, state.kvmclock + time.min(DAY), state.kvmclock + most] {
+                let result = ahead(&state, &[GuestPage { time, tsc, ..page }]);
+                assert!(result <= most, "{time} {tsc}: {result}");
+            }
+        }
+    }
+    let highest = GuestPage {
+        time: state.kvmclock + most,
+        tsc: state.tsc[0],
+        ..page
+    };
+    assert_eq!(ahead(&state, &[highest]), most);
+
+    // The largest and the smallest values of the saved data.
+    for kvmclock in [0, 1, MAX_TIME, u64::MAX] {
+        for khz in [0, 1, 2, u32::MAX] {
+            for tsc in [0, u64::MAX] {
+                let mut state = saved_clocks(kvmclock, 0, [khz, HOST_KHZ]);
+                state.tsc = vec![tsc];
+                let Some(rate) = khz.checked_sub(1).and_then(PageRate::new) else {
+                    assert_eq!(ahead(&state, &[page]), 0);
+                    continue;
+                };
+                for time in [0, kvmclock, u64::MAX] {
+                    let result = ahead(
+                        &state,
+                        &[GuestPage {
+                            rate,
+                            tsc: 0,
+                            time,
+                            ..page
+                        }],
+                    );
+                    assert!(result <= state.most_ahead().unwrap_or(0));
+                }
+            }
+        }
+    }
+}
+
+/// The page of a vCPU that did not run is from before KVM has written the others again.
+#[test]
+fn the_newest_page_counts() {
+    let (mut state, old) = scaled_guest(2_900_000, 0, DAY);
+    // After half of the time, KVM has begun again at its own kvmclock.
+    let newer = GuestPage {
+        tsc: old.tsc + cycles(DAY / 2, 2_900_000) as u64,
+        time: DAY / 2,
+        ..old
+    };
+    let (by_old, by_newer) = (ahead(&state, &[old]), ahead(&state, &[newer]));
+    assert!(
+        by_newer > 0 && by_old > by_newer * 19 / 10,
+        "{by_old} {by_newer}"
+    );
+
+    state.tsc = vec![state.tsc[0]; 4];
+    let all = |pages: [Option<GuestPage>; 4]| state.ahead_on(&GuestPages(pages.to_vec()));
+    assert_eq!(all([Some(old), Some(newer), None, Some(old)]), by_newer);
+    assert_eq!(all([Some(newer), Some(old), Some(newer), None]), by_newer);
+    assert_eq!(all([None, None, Some(old), None]), by_old);
+    assert_eq!(all([None; 4]), 0);
+    // An even newer one that KVM did not write changes nothing.
+    let wrong = GuestPage {
+        tsc: newer.tsc + 1,
+        time: u64::MAX,
+        ..newer
+    };
+    assert_eq!(all([Some(wrong), Some(newer), Some(old), None]), by_newer);
+    let wrong = GuestPage { time: 0, ..wrong };
+    assert_eq!(all([Some(wrong), Some(newer), Some(old), None]), by_newer);
+    // The newest one can be exactly right.
+    let now = GuestPage {
+        tsc: state.tsc[0],
+        time: DAY,
+        ..old
+    };
+    assert_eq!(all([Some(now), Some(old), Some(newer), None]), 0);
+    let rounded = GuestPage {
+        time: DAY - 1,
+        ..now
+    };
+    assert_eq!(all([Some(rounded), Some(old), Some(newer), None]), 0);
+    // Each page counts up to the TSC of its own vCPU.
+    state.tsc[1] = old.tsc;
+    let pages = GuestPages(vec![None, Some(old), None, None]);
+    assert_eq!(state.ahead_on(&pages), 0);
+}
+
+#[test]
+fn a_page_is_only_read_from_one_page_of_ram() {
+    const MIB: u64 = 1 << 20;
+    let ranges = [(0, 0xa_0000), (MIB, 3 * MIB), (8 * MIB, MIB)];
+    let ranges = ranges.map(|(start, len)| AddressRange::new(start, len).unwrap());
+    let ram = GuestMemory::new(&ranges).unwrap();
+    let mut bytes = [0; GuestPage::LEN];
+    bytes[..4].copy_from_slice(&0x0403_0201u32.to_le_bytes());
+    bytes[4..8].fill(0xee);
+    bytes[8..16].copy_from_slice(&0x1817_1615_1413_1211u64.to_le_bytes());
+    bytes[16..24].copy_from_slice(&0x2827_2625_2423_2221u64.to_le_bytes());
+    bytes[24..28].copy_from_slice(&0x3433_3231u32.to_le_bytes());
+    bytes[28..].copy_from_slice(&[0xff, 1, 0xee, 0xee]);
+    let page = GuestPage {
+        version: 0x0403_0201,
+        tsc: 0x1817_1615_1413_1211,
+        time: 0x2827_2625_2423_2221,
+        rate: PageRate {
+            multiplier: 0x3433_3231,
+            shift: -1,
+        },
+        flags: 1,
+    };
+    for address in [
+        0,
+        4,
+        0x1000,
+        0x1fe0,
+        0xa_0000 - 32,
+        MIB,
+        4 * MIB - 32,
+        8 * MIB,
+        9 * MIB - 32,
+    ] {
+        ram.write(address, &bytes).unwrap();
+        // Several vCPUs can have the same one.
+        for _ in 0..2 {
+            assert_eq!(
+                GuestPage::copy(&ram, address | 1),
+                Some(page),
+                "{address:#x}"
+            );
+        }
+        assert_eq!(GuestPage::copy(&ram, address), None, "it is disabled");
+        assert_eq!(GuestPage::copy(&ram, address | 3), None, "{address:#x}");
+    }
+    for address in [
+        // From one page to the next one, and over the end of the RAM.
+        0x1fe4,
+        0xa_0000 - 28,
+        4 * MIB - 4,
+        9 * MIB - 28,
+        // No RAM: the hole, behind it, the LAPIC, the firmware, and addresses that do not exist.
+        0xa_0000,
+        4 * MIB,
+        9 * MIB,
+        0xfee0_0000,
+        0xffff_0000,
+        1 << 52,
+        u64::MAX - 31,
+        u64::MAX - 3,
+    ] {
+        assert_eq!(GuestPage::copy(&ram, address | 1), None, "{address:#x}");
     }
 }
