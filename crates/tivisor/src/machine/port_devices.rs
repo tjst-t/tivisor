@@ -927,6 +927,12 @@ impl HotplugState {
         self.ports.end_late()
     }
 
+    /// How long each job that waits for the guest has done that, and whether this goes on.
+    pub(super) fn waited_for_test(&mut self) -> (Vec<Duration>, bool) {
+        let waited = self.ports_of_now().waited_for_test();
+        (waited, self.clock.running_since.is_some())
+    }
+
     /// Whether nobody waits for the result of a check.
     pub(super) fn has_no_check(&self) -> bool {
         self.checks.is_empty()

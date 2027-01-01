@@ -1222,6 +1222,12 @@ impl<D, R: Clone> Ports<D, R> {
         self.waiting_jobs().next().is_some()
     }
 
+    /// How long the jobs have waited for the guest that now do.
+    #[cfg(test)]
+    pub(super) fn waited_for_test(&mut self) -> Vec<Duration> {
+        self.waiting_jobs().map(|job| job.waited).collect()
+    }
+
     /// The VM has run for this time since the last call. This ends nothing ([`Self::end_late`]).
     pub(super) fn vm_ran(&mut self, time: Duration) {
         for job in self.waiting_jobs() {

@@ -310,6 +310,21 @@ impl TestMachine {
         assert_eq!(names, expected);
     }
 
+    /// How long the jobs have waited for the guest, and whether this goes on.
+    fn waited(&self) -> (Vec<Duration>, bool) {
+        self.handle().0.lock().hotplug.waited_for_test()
+    }
+
+    /// The jobs wait for the guest again, which takes its time.
+    #[track_caller]
+    fn expect_more_than(&self, before: &[Duration]) {
+        wait_until("the time goes on", || {
+            let (waited, goes_on) = self.waited();
+            assert_eq!(waited.len(), before.len());
+            goes_on && waited.iter().zip(before).all(|(now, before)| now > before)
+        });
+    }
+
     /// The operator resets the VM, and the next one runs.
     #[track_caller]
     fn reset(&self) {
@@ -662,18 +677,18 @@ fn a_job_ends_when_the_guest_takes_too_long() {
 /// The time of a paused VM is not the time of its guest.
 #[test]
 fn a_pause_takes_no_time_from_the_guest() {
-    const SHORT: Duration = Duration::from_millis(300);
     let machine = TestMachine::new();
-    let (_file, added) = machine.add(SECOND, LONG);
-    let removed = machine.remove(FIRST, SHORT);
+    let removed = machine.remove(FIRST, LONG);
     removed.expect_phases(&[JobPhase::WaitingForGuest]);
     wait_until("the guest knows", || machine.state(FIRST).is_removing);
     machine.handle().pause(TIMEOUT).unwrap();
-    thread::sleep(SHORT * 3);
-    removed.expect_nothing();
+    let before = machine.waited();
+    assert!(!before.1);
+    assert_eq!(before.0.len(), 1);
+    thread::sleep(WATCH);
+    assert_eq!(machine.waited(), before);
     machine.handle().resume(TIMEOUT).unwrap();
-    removed.expect_end(Step::Failed(Failure::GuestDidNotRespond));
-    drop(added);
+    machine.expect_more_than(&before.0);
     machine.end();
 }
 
@@ -705,21 +720,19 @@ fn short_pauses_cannot_delay_the_deadline() {
 /// The host needs time to create the next VM, and the guest can do nothing in it.
 #[test]
 fn the_creation_of_a_vm_takes_no_time_from_the_guest() {
-    // The VM before the reset counts for a second at least.
-    const LIMIT: Duration = Duration::from_secs(3);
     let machine = TestMachine::new();
-    let (_file, added) = machine.add(SECOND, LIMIT);
+    let (_file, added) = machine.add(SECOND, LONG);
     added.expect_phases(&[JobPhase::WaitingForOs]);
     let creation = machine.guest.choice.creation.lock().unwrap();
     let boot = machine.handle().reset().unwrap();
-    thread::sleep(LIMIT + Duration::from_millis(500));
-    let steps: Vec<_> = added.0.try_iter().collect();
-    let has_ended = steps.iter().any(|step| !matches!(step, Step::Phase(_)));
-    assert!(!has_ended, "{steps:?}");
+    wait_until("the VM is over", || !machine.waited().1);
+    let before = machine.waited();
+    assert_eq!(before.0.len(), 1);
+    thread::sleep(WATCH);
+    assert_eq!(machine.waited(), before);
     drop(creation);
     machine.wait_for_boot(boot);
-    let failure = added.expect_failure();
-    assert_eq!(failure, Failure::GuestDidNotRespond);
+    machine.expect_more_than(&before.0);
     machine.end();
 }
 
