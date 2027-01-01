@@ -656,20 +656,24 @@ fn an_answer_to_the_last_vm_stays_there() {
         guest.orders.is_active.store(false, SeqCst);
         let done = guest.done();
         assert!(done <= u64::from(!ends_first));
+        let sent = guest.orders.sent.load(SeqCst);
         let (service, _) = guest.renew(3);
         thread::sleep(Duration::from_millis(50));
         assert_eq!(guest.done(), done);
         for count in 1..4 {
             guest.begin();
-            wait_until("the guest has its reply", || guest.done() == done + count);
+            wait_until("the guest has its reply", || guest.done() >= done + count);
         }
         guest.handle.end();
         assert_requested(&guest.result);
         assert_eq!(guest.orders.was_busy.load(SeqCst), 0);
+        let sent = guest.orders.sent.load(SeqCst) - sent;
         guest.end();
         let requests = service.end().1;
         let of_guest = requests.iter().filter(|r| matches!(r, Request::Guest(_)));
-        assert_eq!(of_guest.count(), 3);
+        // A vCPU can read an order twice, and then sends two requests.
+        assert!(sent >= 3);
+        assert_eq!(of_guest.count() as u64, sent);
     }
 }
 

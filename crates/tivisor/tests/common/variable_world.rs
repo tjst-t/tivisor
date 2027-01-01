@@ -264,6 +264,26 @@ enum End {
     Saved,
     /// The same, but it was only paused: nothing has run, and what was prepared stays that way.
     SavedEarly,
+    /// The other process fails while the guest runs, twice. Each time, the VM is reset, and a new process
+    /// opens the store. The second time, the VM only gets to this step. Not in [`ENDS`], because that
+    /// would be too many worlds.
+    Reset {
+        /// The guest changes a variable before each fault.
+        changes: bool,
+        step: ResetStep,
+    },
+}
+
+/// 7 in `docs/spec/05-isolation/03-launcher.md`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ResetStep {
+    /// The new process has prepared the variables, and the record still has the last ones. This is also
+    /// what is there if nobody knows whether the record was written, and it was not.
+    Prepared,
+    /// The record has the new ones, and nobody has told the new process yet.
+    Recorded,
+    /// The guest runs again, and stops.
+    Runs,
 }
 
 const ENDS: [End; 9] = [
@@ -404,7 +424,7 @@ impl<S: Store> World<S> {
         let used = used.expect("that process accepts it too");
         prepared.set_variables(used.clone()).unwrap();
         let start = prepared.start().clone();
-        let started = prepared.begin(&store).unwrap();
+        let mut started = prepared.begin(&store).unwrap();
         assert!(!started.record().contents().variables_chosen);
 
         let last = match end {
@@ -440,6 +460,34 @@ impl<S: Store> World<S> {
                 new.files.activate(&used);
                 used
             }
+            End::Reset { changes, step } => {
+                new.files.activate(&used);
+                let mut last = used;
+                for step in [ResetStep::Runs, step] {
+                    if changes {
+                        new.disk = new.name();
+                        last = new.files.change(&last, new.disk);
+                    }
+                    let record = started.record().contents().clone();
+                    let (found, variables) = new.files.open(&record).unwrap();
+                    assert_eq!(found.as_ref(), Some(&last));
+                    let reopened = started.reopen_variables(found, variables).unwrap();
+                    assert_eq!(reopened.is_new(), changes);
+                    let content = changes.then_some(last.hash[1]);
+                    last = new.files.prepare(&record, content).unwrap();
+                    if step == ResetStep::Prepared {
+                        break;
+                    }
+                    started
+                        .renew_variables(&store, reopened, last.clone())
+                        .unwrap();
+                    if step == ResetStep::Recorded {
+                        break;
+                    }
+                    new.files.activate(&last);
+                }
+                last
+            }
             End::KilledUnchanged | End::StoppedUnchanged => {
                 new.files.activate(&used);
                 new.disk = new.name();
@@ -465,7 +513,13 @@ impl<S: Store> World<S> {
         if is_saved
             || matches!(
                 end,
-                End::Stopped | End::StoppedUnchanged | End::OnlyVariables
+                End::Stopped
+                    | End::StoppedUnchanged
+                    | End::OnlyVariables
+                    | End::Reset {
+                        step: ResetStep::Runs,
+                        ..
+                    }
             )
         {
             let last = Generations {
@@ -878,6 +932,46 @@ impl<S: Store> World<S> {
         }
     }
 
+    /// The process that keeps the variables fails, and the VM is reset, whatever its start was. However far
+    /// that gets, the next start finds the last variables without any claim.
+    fn check_resets(&self, directory: &Path) {
+        for (claim, from) in [
+            (Claim::Continues, Source::Store),
+            (Claim::DiscardsSaved, Source::Store),
+            (EVERYTHING, Source::Store),
+            (Claim::Continues, Source::Saved),
+            (EVERYTHING, Source::Saved),
+            (EVERYTHING, Source::SavedWithNewStore),
+        ] {
+            if from != Source::Store && self.saved.is_none() {
+                continue;
+            }
+            for changes in [false, true] {
+                for step in [ResetStep::Prepared, ResetStep::Recorded, ResetStep::Runs] {
+                    let end = End::Reset { changes, step };
+                    let Ok(start) = self.start(directory, claim, from, end) else {
+                        continue;
+                    };
+                    let after = start.after;
+                    // What the guest has written last is there.
+                    assert_eq!(after.content > self.last_name, changes, "{after:?}");
+                    let start = |claim, end| after.start(directory, claim, Source::Store, end);
+                    let next = start(Claim::Continues, End::Stopped).unwrap();
+                    assert!(next.after.recorded().number > after.recorded().number);
+                    let next = start(Claim::Continues, End::KilledEarly).unwrap();
+                    assert_eq!(next.after.content, after.content, "{after:?}");
+                    assert!(!next.start.problems.mismatch, "{after:?}");
+                    // Saved data from before the reset do not have the last state any more.
+                    if after.saved.is_some() {
+                        let restored = Claim::Continues;
+                        let old = after.start(directory, restored, Source::Saved, End::KilledEarly);
+                        assert!(old.is_err(), "{after:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Whatever has happened, the user can go on, with the variables that they want.
     fn check_ways_out(&self, directory: &Path) {
         let claims = [
@@ -1261,6 +1355,7 @@ pub fn there_is_always_a_way_to_go_on_with_the_right_variables<S: Store>(
             world.check_old_record(directory);
             // This has many combinations for each world.
             if step < steps {
+                world.check_resets(directory);
                 lines.extend(world.check_document(directory));
                 next.extend(world.next(directory));
             }

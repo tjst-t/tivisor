@@ -39,7 +39,9 @@ pub use start::{
     Cause, Claim, OtherStore, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start,
     StartRequest, StoreKind, UnclearVariables, Unverified, decide, register_rollback,
 };
-pub use start::{Current, FinishError, Prepared, Started, begin, finish, prepare, read, undo};
+pub use start::{
+    Current, FinishError, Prepared, ReopenedVariables, Started, begin, finish, prepare, read, undo,
+};
 pub use steps::Step;
 pub use tivisor_common::generation::{Generation, GenerationNumber, StoreId, TextError};
 pub use variables::choose_variables;

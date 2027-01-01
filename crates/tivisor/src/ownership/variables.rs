@@ -16,7 +16,7 @@
 
 use super::start::{check_lock, replace};
 use super::{
-    Contents, Generation, HostId, Refusal, Revision, StartRequest, UnclearVariables, Usage,
+    Contents, Generation, HostId, Refusal, Revision, StartRequest, StoreId, UnclearVariables, Usage,
 };
 use super::{OwnershipError, Record, RecordStore, RunLock, StoreKind};
 
@@ -254,6 +254,37 @@ pub(super) fn at_start(
     match is_kept {
         true => VariablesAtStart::AsFound,
         false => VariablesAtStart::New,
+    }
+}
+
+/// Whether the VM may use `prepared`, which the other process has told after it was asked for `at_start`.
+/// See [`Prepared::set_variables`](super::Prepared::set_variables). `saved_store` is the one of the saved
+/// data with which the VM continues.
+pub(super) fn is_right(
+    at_start: VariablesAtStart,
+    found: Option<&Generation>,
+    recorded: Option<&Generation>,
+    saved_store: Option<StoreId>,
+    owner: u64,
+    prepared: &Generation,
+) -> bool {
+    match at_start {
+        VariablesAtStart::NotKept => false,
+        VariablesAtStart::AsFound => found == Some(prepared),
+        VariablesAtStart::New => {
+            let mut earlier = found.into_iter().chain(recorded);
+            let is_in_store = match found {
+                Some(found) => prepared.store == found.store,
+                // With the same identifier, copies of the old store would look like this one.
+                None => {
+                    recorded.is_none_or(|recorded| prepared.store != recorded.store)
+                        && saved_store != Some(prepared.store)
+                }
+            };
+            is_in_store
+                && prepared.number.owner == owner
+                && earlier.all(|earlier| earlier.number < prepared.number)
+        }
     }
 }
 

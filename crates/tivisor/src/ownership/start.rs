@@ -773,13 +773,13 @@ pub(super) fn replace(
 /// Changes the record that exists, also if others change it at the same time.
 fn update(
     store: &dyn RecordStore,
-    change: impl Fn(&mut Contents) -> Result<(), Refusal>,
+    change: impl Fn(&mut Contents) -> Result<(), OwnershipError>,
 ) -> Result<Record, OwnershipError> {
     for _ in 0..ATTEMPTS {
         let old = store.read()?;
         let old = old.ok_or(OwnershipError::Refused(Refusal::NoRecord))?;
         let mut contents = old.contents().clone();
-        change(&mut contents).map_err(OwnershipError::Refused)?;
+        change(&mut contents)?;
         let new = Record::new(contents)?;
         match replace(store, Some(old.revision()), &new) {
             Ok(()) => return Ok(new),
@@ -842,10 +842,109 @@ pub struct Started {
     problems: Problems,
     /// What the record said before, for [`undo`].
     before: Contents,
+    /// Whether [`Self::renew_variables`] has written other UEFI variables, or can have.
+    has_new_variables: bool,
     lock: RunLock,
 }
 
+/// Which UEFI variables a VM can go on with, after another process has opened their store. See
+/// [`Started::reopen_variables`].
+#[derive(Debug)]
+pub struct ReopenedVariables {
+    found: Option<Generation>,
+    at_start: VariablesAtStart,
+}
+
+impl ReopenedVariables {
+    /// Whether the other process has to write a new generation, with the content of the one that it has
+    /// found.
+    pub fn is_new(&self) -> bool {
+        self.at_start == VariablesAtStart::New
+    }
+}
+
 impl Started {
+    /// Decides whether the VM can go on after a reset, because the process that keeps its UEFI variables
+    /// has failed and another one has opened the store (7 in `docs/spec/05-isolation/03-launcher.md`).
+    /// `found` and `variables` are what that one has found, as in [`StartRequest`].
+    ///
+    /// The rules are those of a start that continues, whatever was claimed at the start of this VM: since
+    /// then, only this VM has used the store.
+    pub fn reopen_variables(
+        &self,
+        found: Option<Generation>,
+        variables: VariableStore,
+    ) -> Result<ReopenedVariables, Refusal> {
+        let contents = self.record.contents();
+        let request = StartRequest {
+            host: contents.owner.host.clone(),
+            number: Some(contents.owner.number),
+            cause: Cause::Requested {
+                claim: Claim::Continues,
+                accepted: None,
+            },
+            restored: None,
+            found: Generations {
+                variables: found.clone(),
+                tpm: contents.generations.tpm.clone(),
+            },
+            variables: Some(variables),
+            unverified: Unverified::Start,
+            new_generation_id: contents.generation_id,
+        };
+        let start = decide(Some(&self.record), &request)?;
+        Ok(ReopenedVariables {
+            found,
+            at_start: start.variables,
+        })
+    }
+
+    /// Writes which UEFI variables the VM uses from now on, after they are on the disk. The record still
+    /// says that the VM is in use. No vCPU may run before this succeeded, and the other process must not
+    /// be asked to use the variables before.
+    ///
+    /// Only if the record is still that of this VM: the same owner, in use, and with the variables that
+    /// this process has written last. Otherwise, somebody can have started the VM somewhere else, and the
+    /// error is [`OwnershipError::Conflict`]. What others have registered in the meantime stays. After
+    /// any error, the VM has to end.
+    pub fn renew_variables(
+        &mut self,
+        store: &dyn RecordStore,
+        reopened: ReopenedVariables,
+        prepared: Generation,
+    ) -> Result<(), OwnershipError> {
+        let expected = self.record.contents();
+        let ReopenedVariables { found, at_start } = reopened;
+        let recorded = expected.generations.variables.as_ref();
+        let owner = expected.owner.number;
+        if !variables::is_right(at_start, found.as_ref(), recorded, None, owner, &prepared) {
+            return Err(OwnershipError::Refused(Refusal::WrongVariables(prepared)));
+        }
+        check_lock(store, &self.lock)?;
+        self.has_new_variables |= recorded != Some(&prepared);
+        let renewed = update(store, |contents| {
+            // The new ones are there if the answer of an earlier attempt was lost.
+            let variables = &contents.generations.variables;
+            let is_known = variables.as_ref() == recorded || variables.as_ref() == Some(&prepared);
+            let is_same = contents.owner == expected.owner
+                && contents.usage == Usage::InUse
+                && !contents.variables_chosen;
+            if !is_same || !is_known {
+                return Err(OwnershipError::Conflict);
+            }
+            contents.generations.variables = Some(prepared.clone());
+            Ok(())
+        });
+        self.record = renewed.map_err(|e| removed_or(store, e))?;
+        Ok(())
+    }
+
+    /// Whether [`Self::renew_variables`] has given the VM other UEFI variables, or can have. Then the
+    /// record cannot become as before any more, and [`undo`] must not be called.
+    pub fn has_new_variables(&self) -> bool {
+        self.has_new_variables
+    }
+
     /// What the record says now.
     ///
     /// ```compile_fail,E0716
@@ -900,7 +999,8 @@ impl Started {
     pub fn accepts_again(&self, id: SavedId, saved: &Generation, last: &Generation) -> bool {
         let before = &self.before;
         let used = &self.record.contents().generations.variables;
-        before.saved_state == Some(id)
+        !self.has_new_variables
+            && before.saved_state == Some(id)
             && before.generations.variables.as_ref() == Some(saved)
             && used.as_ref() == Some(saved)
             && last == saved
@@ -939,27 +1039,16 @@ impl Prepared {
     /// and a store that was empty is another one than those of the record and of the saved data.
     pub fn set_variables(&mut self, prepared: Generation) -> Result<(), Refusal> {
         let contents = &mut self.start.contents;
-        let found = &contents.generations.variables;
         let recorded = self.old.as_ref();
         let recorded = recorded.and_then(|old| old.contents().generations.variables.as_ref());
-        let is_right = match self.start.variables {
-            VariablesAtStart::NotKept => false,
-            VariablesAtStart::AsFound => found.as_ref() == Some(&prepared),
-            VariablesAtStart::New => {
-                let mut earlier = found.iter().chain(recorded);
-                let is_in_store = match found {
-                    Some(found) => prepared.store == found.store,
-                    // With the same identifier, copies of the old store would look like this one.
-                    None => {
-                        recorded.is_none_or(|recorded| prepared.store != recorded.store)
-                            && self.saved_store != Some(prepared.store)
-                    }
-                };
-                is_in_store
-                    && prepared.number.owner == contents.owner.number
-                    && earlier.all(|earlier| earlier.number < prepared.number)
-            }
-        };
+        let is_right = variables::is_right(
+            self.start.variables,
+            contents.generations.variables.as_ref(),
+            recorded,
+            self.saved_store,
+            contents.owner.number,
+            &prepared,
+        );
         if !is_right || self.has_variables {
             return Err(Refusal::WrongVariables(prepared));
         }
@@ -1001,6 +1090,7 @@ impl Prepared {
             generation_id_changed: start.generation_id_changed,
             problems: start.problems,
             before,
+            has_new_variables: false,
             lock,
         })
     }
@@ -1071,6 +1161,7 @@ pub fn begin(
 /// Whoever is not certain of that must not call this, because the same saved data could then be used
 /// a second time. If the process that keeps the UEFI variables was asked to use them,
 /// [`Started::accepts_again`] has to be true.
+/// [`Started::has_new_variables`] has to be false.
 ///
 /// If somebody changed the record in the meantime, this changes nothing: the VM then looks like one
 /// that was not stopped. The same is true if this process ends before the record is written.
@@ -1145,7 +1236,7 @@ fn record_stop(
 ) -> Result<Record, OwnershipError> {
     check_lock(store, &started.lock)?;
     let owner = &started.record.contents().owner;
-    update(store, |contents| {
+    let stop = |contents: &mut Contents| {
         if contents.owner != *owner {
             return Err(Refusal::NotOwner(contents.owner.clone()));
         }
@@ -1168,6 +1259,9 @@ fn record_stop(
         contents.usage = Usage::Stopped;
         contents.saved_state = saved_state;
         Ok(())
+    };
+    update(store, |contents| {
+        stop(contents).map_err(OwnershipError::Refused)
     })
 }
 

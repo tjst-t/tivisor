@@ -190,7 +190,12 @@ impl Script {
         record.map(|record| record.contents().clone())
     }
 
-    fn change(&self, change: impl Fn(&mut Contents)) {
+    /// What happens next, instead of what is left.
+    pub(super) fn then(&self, events: &[Event]) {
+        *self.events.borrow_mut() = events.iter().rev().copied().collect();
+    }
+
+    pub(super) fn change(&self, change: impl Fn(&mut Contents)) {
         let old = self.store.read().unwrap().unwrap();
         let mut contents = old.contents().clone();
         change(&mut contents);

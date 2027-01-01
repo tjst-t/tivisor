@@ -1497,6 +1497,201 @@ mod with_files {
         ));
     }
 
+    /// A VM that runs, whose last variables are `recorded`, with a store that can fail.
+    fn running(directory: &TestDirectory, recorded: &Generation) -> (Script, Started) {
+        let contents = Contents::of_new_vm(host("here"), OLD_ID, Some(recorded.clone()));
+        let store = Script::new(Some(contents), &[]);
+        let variables = Some(VariableStore::default());
+        let request = request(Claim::Continues, Some(recorded.clone()), variables);
+        let lock = directory.store().lock().unwrap();
+        let mut prepared = prepare(&store, lock, &request).unwrap();
+        prepared.set_variables(recorded.clone()).unwrap();
+        let started = prepared.begin(&store).unwrap();
+        (store, started)
+    }
+
+    /// Whoever keeps the variables has failed, and another process has opened the store.
+    #[test]
+    fn a_reset_only_changes_the_variables_of_the_record() {
+        use Event::*;
+        let directory = TestDirectory::new();
+        let recorded = sha256(1, 1, 1);
+        let found = sha256(1, 4, 9);
+        let new = sha256(1, 5, 9);
+        for (events, error) in [
+            (&[][..], ""),
+            (&[UnknownBefore], ""),
+            (&[UnknownAfter], ""),
+            // That changes nothing for this VM, and stays.
+            (&[Registers], ""),
+            (&[UnknownThenRegisters], ""),
+            (&[Fails], "store"),
+            (&[UnknownBefore; 3], "unknown"),
+            (&[UnknownAfter; 3], "unknown"),
+            (&[GivesAway], "conflict"),
+            (&[ChangesHost], "conflict"),
+            (&[ChangesNumber], "conflict"),
+            (&[UnknownBefore, GivesAway], "conflict"),
+        ] {
+            let (store, mut started) = running(&directory, &recorded);
+            let before = store.contents().unwrap();
+            let variables = VariableStore::default();
+            let reopened = started.reopen_variables(Some(found.clone()), variables);
+            let reopened = reopened.unwrap();
+            assert!(reopened.is_new());
+            assert!(!started.has_new_variables());
+            store.then(events);
+            let result = started.renew_variables(&store, reopened, new.clone());
+            let name = match &result {
+                Ok(()) => "",
+                Err(OwnershipError::Store(_)) => "store",
+                Err(OwnershipError::Conflict) => "conflict",
+                Err(OwnershipError::Unknown(_)) => "unknown",
+                Err(OwnershipError::Refused(_) | OwnershipError::WrongLock) => "refused",
+            };
+            assert_eq!(name, error, "{events:?}");
+            // Also if nobody knows whether it was written.
+            assert!(started.has_new_variables());
+            let after = store.contents().unwrap();
+            if result.is_ok() {
+                let mut expected = before;
+                expected.generations.variables = Some(new.clone());
+                if events.contains(&Registers) || events.contains(&UnknownThenRegisters) {
+                    expected.rollback = after.rollback;
+                    assert!(after.rollback.is_some());
+                }
+                assert_eq!(after, expected, "{events:?}");
+                assert_eq!(started.record().contents(), &after);
+                // The end compares with these.
+                let end = |variables: &Generation| Generations {
+                    variables: Some(variables.clone()),
+                    tpm: None,
+                };
+                let refused = finish(&store, started, &end(&found), None).unwrap_err();
+                let is_older = matches!(
+                    refused.error,
+                    OwnershipError::Refused(Refusal::RolledBackAtEnd)
+                );
+                assert!(is_older, "{refused:?}");
+            }
+        }
+
+        // The same variables again.
+        let (store, mut started) = running(&directory, &recorded);
+        let before = store.contents();
+        let variables = VariableStore::default();
+        let reopened = started.reopen_variables(Some(recorded.clone()), variables);
+        let reopened = reopened.unwrap();
+        assert!(!reopened.is_new());
+        started.renew_variables(&store, reopened, recorded).unwrap();
+        assert!(!started.has_new_variables());
+        assert_eq!(store.contents(), before);
+        // It can still be undone.
+        undo(&store, started).unwrap();
+        assert_eq!(store.contents().unwrap().usage, Usage::Stopped);
+    }
+
+    /// After whatever shows that somebody else has used the VM or its record.
+    #[test]
+    fn a_reset_is_refused_if_the_record_is_not_the_one_of_this_vm() {
+        let directory = TestDirectory::new();
+        let recorded = sha256(1, 1, 1);
+        let new = sha256(1, 2, 1);
+        type Change = fn(&mut Contents);
+        let changes: [Change; 5] = [
+            |contents| contents.owner.host = host("elsewhere"),
+            |contents| contents.owner.number += 1,
+            |contents| contents.usage = Usage::Stopped,
+            |contents| contents.generations.variables = Some(sha256(1, 1, 2)),
+            |contents| contents.variables_chosen = true,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let (store, mut started) = running(&directory, &recorded);
+            store.change(change);
+            let before = store.contents();
+            // Also if the variables stay the same.
+            for (found, used) in [(&recorded, &recorded), (&new, &sha256(1, 3, 1))] {
+                let variables = VariableStore::default();
+                let reopened = started.reopen_variables(Some(found.clone()), variables);
+                let result = started.renew_variables(&store, reopened.unwrap(), used.clone());
+                assert!(matches!(result, Err(OwnershipError::Conflict)), "{index}");
+                assert_eq!(store.contents(), before, "{index}");
+            }
+        }
+
+        // It was removed.
+        let vm = Vm::new(recorded.clone(), true);
+        let store = vm.directory.store();
+        let variables = Some(VariableStore::default());
+        let request = request(Claim::Continues, Some(recorded.clone()), variables);
+        let mut prepared = prepare(&store, store.lock().unwrap(), &request).unwrap();
+        prepared.set_variables(recorded.clone()).unwrap();
+        let mut started = prepared.begin(&store).unwrap();
+        let found = Some(sha256(1, 2, 1));
+        let reopened = started.reopen_variables(found, VariableStore::default());
+        std::fs::remove_file(vm.directory.0.join("record")).unwrap();
+        let result = started.renew_variables(&store, reopened.unwrap(), sha256(1, 3, 1));
+        assert!(result.unwrap_err().is_removed());
+
+        // With the lock of another VM.
+        let other = TestDirectory::new();
+        let (_, mut started) = running(&other, &recorded);
+        let reopened = started.reopen_variables(Some(recorded.clone()), VariableStore::default());
+        let vm = Vm::new(recorded.clone(), true);
+        let store = vm.directory.store();
+        let result = started.renew_variables(&store, reopened.unwrap(), recorded);
+        assert!(matches!(result, Err(OwnershipError::WrongLock)));
+    }
+
+    /// Neither the store nor the other process can give the VM variables that are not its last ones.
+    #[test]
+    fn a_reset_only_accepts_the_last_variables() {
+        let directory = TestDirectory::new();
+        let recorded = sha256(3, 7, 1);
+        let elsewhere = |sequence| Generation {
+            store: OTHER_STORE,
+            ..sha256(3, sequence, 1)
+        };
+        let (store, mut started) = running(&directory, &recorded);
+        let before = store.contents();
+        for (found, reason) in [
+            (None, Reason::NoVariables),
+            (Some(sha256(3, 6, 1)), Reason::Problems),
+            (Some(sha256(3, 7, 2)), Reason::Problems),
+            (Some(sha256(4, 1, 1)), Reason::Foreign),
+            (Some(elsewhere(9)), Reason::OtherStore),
+        ] {
+            let refused = started.reopen_variables(found.clone(), VariableStore::default());
+            assert_eq!(super::reason(&refused.unwrap_err()), reason, "{found:?}");
+        }
+        for (found, wrong) in [
+            (recorded.clone(), vec![sha256(3, 8, 1), sha256(3, 7, 2)]),
+            (
+                sha256(3, 9, 1),
+                vec![
+                    sha256(3, 9, 1),
+                    sha256(3, 8, 1),
+                    sha256(4, 1, 1),
+                    sha256(2, 10, 1),
+                    elsewhere(10),
+                ],
+            ),
+        ] {
+            for wrong in wrong {
+                let variables = VariableStore::default();
+                let reopened = started.reopen_variables(Some(found.clone()), variables);
+                let result = started.renew_variables(&store, reopened.unwrap(), wrong.clone());
+                let is_wrong = matches!(
+                    &result,
+                    Err(OwnershipError::Refused(Refusal::WrongVariables(w))) if *w == wrong
+                );
+                assert!(is_wrong, "{wrong}: {result:?}");
+            }
+        }
+        assert_eq!(store.contents(), before);
+        assert!(!started.has_new_variables());
+    }
+
     #[test]
     fn a_choice_finds_out_whether_it_was_written() {
         use Event::*;
