@@ -163,7 +163,8 @@ impl Shared {
             self.lock()
         };
         loop {
-            // First: the process can have failed after its answer. After a cancellation, the answer never counts, and whoever has canceled it ends the machine.
+            // First: the process can have failed after its answer. And after a cancellation, the answer
+            // never counts, and whoever has canceled it ends the machine.
             if state.gives_up() {
                 return false;
             }

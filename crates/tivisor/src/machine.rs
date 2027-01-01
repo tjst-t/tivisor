@@ -3185,7 +3185,6 @@ impl Machine {
     fn reset_variables(&mut self) -> bool {
         // The new process has nothing of the last VM, as after a reset.
         if self.shared.lock().renews_variables() {
-            self.variables_were_used = false;
             return self.renew_variables();
         }
         let Some(variables) = self.plan.boot.variables() else {

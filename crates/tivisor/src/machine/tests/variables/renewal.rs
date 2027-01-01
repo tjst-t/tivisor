@@ -577,8 +577,16 @@ fn no_saved_data_belong_to_a_renewal() {
 fn the_fault_is_forgotten_after_a_renewal() {
     let guest = with_keep().start();
     guest.assert_works();
+    // One that the fault interrupts would never end.
+    guest.finish_requests();
     guest.fail(None);
     let (service, _) = guest.renew(3);
+    // A late notice about the last connection says nothing about this one.
+    guest.handle.0.note_variables(Notice::Failed {
+        fault: VariablesFault::Connection(Fault::Closed),
+        connection: 1,
+    });
+    assert!(!guest.handle.variables_have_failed());
     guest.assert_works();
     guest.finish_requests();
     let snapshot = Snapshot::new(&guest.handle);
