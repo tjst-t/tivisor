@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2027-01-01：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+</head>
+<body data-date="2027-01-01">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"/></marker>
+    <marker id="ah-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+    <marker id="ah-bug" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--bug)"/></marker>
+  </defs>
+</svg>
+<main class="page">
+
+  <header>
+    <div class="dayhead">
+      <div class="dayhead-date">1/1<small>2027 年・金曜日</small></div>
+      <div>
+        <h1>UEFI 変数の処理が故障しても、リセットで続けられるようにした</h1>
+        <div class="counts">main へのコミット 44、追加された機能 5、修正されたバグ 3、設計の決定 1</div>
+      </div>
+    </div>
+    <p class="lede">UEFI 変数を保存する VM（試験段階）で、変数の処理が故障したとき、<code>tivisor reset</code> で新しいプロセスにつなぎ直せるようになった。systemd のサービスも、故障の後 600 秒待つ。動作中に装置を足して外す機能は、強制の取り外しと、足す装置の検査まで進んだが、使う引数はまだない。時計を進める復元で、ゲストの <code>kvm-clock</code> が戻る不具合も直した。</p>
+    <div class="strata" aria-hidden="true"></div>
+    <nav class="toc" aria-label="この日の内容">
+      <div><h4>追加された機能</h4><ul>
+        <li><a href="#f-keep">変数の処理の起動し直し</a></li>
+        <li><a href="#f-renew">つなぎ直すリセット</a></li>
+        <li><a href="#f-service">サービスでの故障の待ち時間</a></li>
+        <li><a href="#f-detach">強制の取り外し</a></li>
+        <li><a href="#f-check">足す装置の検査</a></li>
+      </ul></div>
+      <div><h4>修正されたバグ</h4><ul>
+        <li><a href="#b-clock">復元の後に戻る kvmclock</a></li>
+        <li><a href="#b-clean">試験の一時ファイルが残る</a></li>
+        <li><a href="#b-tests">テストの誤った失敗</a></li>
+      </ul></div>
+      <div><h4>設計の決定</h4><ul>
+        <li><a href="#d-discards">ディスクを戻した後の申告</a></li>
+      </ul></div>
+    </nav>
+  </header>
+
+  <h2>追加された機能</h2>
+
+  <article class="entry c-fw" id="f-keep">
+    <h3>故障した変数の処理を起動し直す親プロセス</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">0b3925b</span>、<span class="hash">4b342e1</span></span><span>Backlog #393</span><span><code>crates/tivisor-variables/src/keep.rs</code></span><span><code>tivisor_common::variables::restart</code></span><span>起動用の部品の設計 6 章</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>UEFI 変数を保存するプロセス（<code>tivisor-variables serve</code>）が故障すると、VM を終えるしかなかった。VMM は、ほかのユーザーのプロセスを起動できない。</dd>
+      <dt>仕組み</dt><dd>親プロセス <code>tivisor-variables keep</code> が、<code>serve</code> を <code>fork</code> で起動する。VMM が制御用のソケットで頼むと、前の <code>serve</code> を終わらせ、次を起動して、新しい接続を VMM に渡す。</dd>
+      <dt>2 つを同時に動かさない</dt><dd>前の子の終わりを <code>waitid</code> で確かめたときだけ、次を起動する。シグナルを送れたことや、接続が閉じたことは、終わりの証拠にしない。保存先のロックは <code>keep</code> が持ち続ける。</dd>
+      <dt>権限</dt><dd><code>keep</code> は 1 スレッドで root の権限を持たず、変数の内容も読まない。VMM から受け取る要求は、24 バイトの決まった形だけである。</dd>
+      <dt>上限</dt><dd>続けて 8 回までは待たせず、その後は 10 秒に 1 回とする。全部で 100 回まで。</dd>
+      <dt>故障の理由</dt><dd><code>serve</code> は、理由を標準エラーに書いてから、接続を閉じるか、断る応答を送る。後から書くと、気付いた VMM がすぐに起動し直しを頼み、書く前に強制終了されることがある。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 236" role="img" aria-label="VMM が keep に起動し直しを頼み、keep は前の serve の終わりを確かめてから次を起動し、新しい接続を渡す">
+        <g class="vm"><rect class="tint" x="20" y="10" width="170" height="34" rx="4"/><text x="105.0" y="32.0" text-anchor="middle" class="t-b">tivisor</text></g>
+        <g class="fw"><rect class="tint" x="295" y="10" width="170" height="34" rx="4"/><text x="380.0" y="32.0" text-anchor="middle" class="t-b">keep</text></g>
+        <g class="fw"><rect class="tint" x="570" y="10" width="170" height="34" rx="4"/><text x="655.0" y="32.0" text-anchor="middle" class="t-b">serve</text></g>
+        <path class="ln-soft" d="M105,44 V224"/>
+        <path class="ln-soft" d="M380,44 V224"/>
+        <path class="ln-soft" d="M655,44 V112"/>
+        <path class="ln" d="M105,78 H376" marker-end="url(#ah)"/>
+        <text x="242" y="70" text-anchor="middle" class="t-s">起動し直しの要求</text>
+        <path class="ln" d="M380,104 H651" marker-end="url(#ah)"/>
+        <text x="517" y="96" text-anchor="middle" class="t-s">強制終了</text>
+        <text x="388" y="134" text-anchor="start" class="t-s">waitid で終わりを確かめる</text>
+        <g class="fw"><rect class="tint" x="570" y="144" width="170" height="34" rx="4"/><text x="655.0" y="166.0" text-anchor="middle" class="t-b">次の serve</text></g>
+        <path class="ln" d="M380,161 H566" marker-end="url(#ah)"/>
+        <text x="474" y="153" text-anchor="middle" class="t-s">fork</text>
+        <path class="ln-soft" d="M655,178 V224"/>
+        <path class="ln" d="M380,196 H109" marker-end="url(#ah)"/>
+        <text x="242" y="188" text-anchor="middle" class="t-s">新しい接続</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-fw" id="f-renew">
+    <h3>変数の処理が故障した VM を、<code>tivisor reset</code> で続けられる</h3>
+    <p class="refs"><span class="area-tag" data-area="fw"></span><span>commit <span class="hash">cd6a1c8</span>、<span class="hash">fa60166</span>、<span class="hash">6ea23eb</span>、<span class="hash">ff28051</span>、<span class="hash">348c90b</span>、<span class="hash">6e53516</span>、<span class="hash">2ba24c0</span></span><span>Backlog #394</span><span><code>crates/tivisor/src/machine/renewal.rs</code></span><span><code>docs/uefi-variables.md</code></span><span>起動用の部品の設計 7 章</span></p>
+    <dl class="why">
+      <dt>使い方</dt><dd><code>--variables-with renew-fd=M,fd=N</code> と <code>--failure-timeout</code> を付けた VM は、変数の処理が故障しても終わらずに待つ。<code>tivisor reset</code> で、新しい <code>serve</code> につなぎ直して動き出す。試験段階である。</dd>
+      <dt>ゲストへの影響</dt><dd>電源が切れたときと同じように再起動する。ディスクに書いていなかった内容は失われる。保存したと答えた変数の変更は残る。</dd>
+      <dt>順序</dt><dd>接続を受け取り、保存先を開いて世代を判定し、実行権の記録の変数の世代だけを書き換える。変数の処理が使い始めたと答えてから、ゲストを動かす。</dd>
+      <dt>故障の扱い</dt><dd>使い始めたと確かめるまで、故障の状態を消さない。途中で失敗したら、ゲストを動かさず、終了コード 3 で終わる。やり直しはできない。</dd>
+      <dt>動いたまま替えない理由</dt><dd>変数の処理だけを入れ替えると、ロックと、保存しない変数が消え、ゲストから見た動作が変わる。このため、リセットのときだけ替える。</dd>
+      <dt>状態の表示</dt><dd><code>GetStatus</code> に <code>can_restart</code> を足した。故障した VM では、<code>uefi_vars_fault</code> と <code>vm_failed</code> の両方を返す。<code>tivisor status</code> も、リセットで続けられるかを示す。</dd>
+      <dt>指定しない VM</dt><dd><code>renew-fd=</code> か <code>--failure-timeout</code> がなければ、これまでどおり、故障するとすぐに終わる。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 150" role="img" aria-label="故障、リセットの要求、新しい接続、記録の書き換え、使い始めの確認の順に進み、最後にゲストを動かす">
+        <g class="bugc"><rect class="tint" x="10" y="20" width="110" height="34" rx="4"/><text x="65.0" y="42.0" text-anchor="middle" class="t-b">故障</text></g>
+        <path class="ln" d="M120,37 H136" marker-end="url(#ah)"/>
+        <g class="api"><rect class="tint" x="140" y="20" width="130" height="34" rx="4"/><text x="205.0" y="42.0" text-anchor="middle" class="t-b">reset</text></g>
+        <path class="ln" d="M270,37 H286" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="290" y="20" width="140" height="34" rx="4"/><text x="360.0" y="42.0" text-anchor="middle" class="t-b">新しい接続</text></g>
+        <path class="ln" d="M430,37 H446" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="450" y="20" width="140" height="34" rx="4"/><text x="520.0" y="42.0" text-anchor="middle" class="t-b">記録の世代</text></g>
+        <path class="ln" d="M590,37 H606" marker-end="url(#ah)"/>
+        <g class="fw"><rect class="tint" x="610" y="20" width="140" height="34" rx="4"/><text x="680.0" y="42.0" text-anchor="middle" class="t-b">使い始める</text></g>
+        <path class="ln" d="M680,54 V92" marker-end="url(#ah)"/>
+        <g class="vcpu"><rect class="tint" x="610" y="96" width="140" height="34" rx="4"/><text x="680.0" y="118.0" text-anchor="middle" class="t-b">ゲストを動かす</text></g>
+        <path class="ln-soft" d="M10,113 H130"/>
+        <text x="140" y="110" text-anchor="start" class="t-s">この間に失敗したら、ゲストを動かさず</text>
+        <text x="140" y="128" text-anchor="start" class="t-s">終了コード 3 で終わる</text>
+        <path class="ln-soft" d="M400,113 H590"/>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-service">
+    <h3>起動用のプログラムとサービスも、起動し直しに対応した</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">208ee06</span>、<span class="hash">d39f558</span>、<span class="hash">bf44a5d</span></span><span>Backlog #395</span><span><code>crates/tivisor-launch/src/variables.rs</code></span><span><code>docs/systemd.md</code></span><span>起動用の部品の設計 9、10 章</span></p>
+    <dl class="why">
+      <dt>起動</dt><dd><code>tivisor-launch --variables</code> は、いつも <code>keep</code> を起動し、制御用のソケットを <code>tivisor</code> に渡す。起動の形を 1 つにして、終わり方の確認も 1 通りにした。</dd>
+      <dt>失敗したとき</dt><dd><code>keep</code> が <code>serve</code> の終わりを確かめ、終了コードで伝える。45 秒で確かめられなければ、<code>tivisor-launch</code> は、プロセスが残っているかもしれないことを示す終了コード 3 で終わる。</dd>
+      <dt>サービス</dt><dd>変数を保存する VM の 2 つのサービスは、故障の後、<code>tivisor reset</code> を 600 秒待つ。この間は <code>failed</code> にならない。時間は <code>vm.conf</code> の <code>TIVISOR_FAILURE_TIMEOUT</code> で変えられる。</dd>
+      <dt>待ち時間が過ぎたら</dt><dd>終了コード 3 だけでは、ゲストが動いたか分からない。先に <code>tivisor-vm continue</code> を使い、記録が断ったか、保存データがないときだけ <code>start-from-disk</code> を使う手順にした。まだ使える保存データをあきらめずに済む。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 178" role="img" aria-label="故障の後 600 秒待ち、その間は reset、過ぎたら continue、断られたら start-from-disk を使う">
+        <g class="bugc"><rect class="tint" x="10" y="20" width="130" height="34" rx="4"/><text x="75.0" y="42.0" text-anchor="middle" class="t-b">故障</text></g>
+        <path class="ln" d="M140,37 H176" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="180" y="20" width="200" height="34" rx="4"/><text x="280.0" y="42.0" text-anchor="middle" class="t-b">600 秒待つ</text></g>
+        <path class="ln" d="M380,37 H436" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="440" y="20" width="310" height="52" rx="4"/><text x="595.0" y="43.0" text-anchor="middle" class="t-b">tivisor reset</text><text x="595.0" y="60.0" text-anchor="middle" class="t-s">ゲストを起動し直す</text></g>
+        <path class="ln" d="M280,54 V114" marker-end="url(#ah)"/>
+        <text x="290" y="90" text-anchor="start" class="t-s">時間が過ぎた</text>
+        <g class="save"><rect class="tint" x="180" y="118" width="200" height="52" rx="4"/><text x="280.0" y="141.0" text-anchor="middle" class="t-b">continue</text><text x="280.0" y="158.0" text-anchor="middle" class="t-s">先に使う</text></g>
+        <path class="ln" d="M380,144 H436" marker-end="url(#ah)"/>
+        <g class="disk"><rect class="tint" x="440" y="118" width="310" height="52" rx="4"/><text x="595.0" y="141.0" text-anchor="middle" class="t-b">start-from-disk</text><text x="595.0" y="158.0" text-anchor="middle" class="t-s">断られたか、保存データがないとき</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-pci" id="f-detach">
+    <h3>ゲストが応じなくても、ディスクと tap を取り戻す</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">8a0e884</span>、<span class="hash">e9b6c14</span>、<span class="hash">6bce2f9</span>、<span class="hash">2a00644</span>、<span class="hash">935e368</span></span><span>Backlog #381</span><span><code>crates/tivisor/src/virtio/detached.rs</code></span><span>ホットプラグの設計 4.2〜4.4</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>内部の部品だけで、使う引数と管理側の操作はまだない。<a data-day="2026-12-31">前日</a>の設計を実装した。</dd>
+      <dt>課題</dt><dd>ゲストが取り外しに応じないと、ディスクのファイルも tap も、VM が終わるまでほかで使えない。</dd>
+      <dt>仕組み</dt><dd>装置はゲストに見せたまま、ホスト側だけを切り離す。処理中の I/O が終わるのを待ち、装置の処理を、エラーを返すものに替えてからファイルを閉じる。その後、通常の取り外しをゲストに頼む。</dd>
+      <dt>戻せる時点</dt><dd>I/O が期限までに終わらないか、取り消されたら、元に戻す。切り離した後は戻せない。切り離した装置が残る間は、保存を断る。</dd>
+      <dt>NIC</dt><dd>tap を使わないスレッドを先に作り、元のスレッドが終わってから tap を閉じる。2 つのスレッドが同時に装置を処理することはない。</dd>
+      <dt>結果の知らせ</dt><dd>切り離したディスクのエラーは、切り離しの結果より前に知らせる。最初は、1 分に 1 回の制限で遅れて、結果の後に届くことがあった。</dd>
+      <dt>前日の部品の誤り</dt><dd>復元した VM では、前日に作った片付け用のスレッドを作っていなかった。リセットの後、復元の直後を含む 3 通りの VM で、強制の取り外しをテストするようにした。</dd>
+      <dt>確認した範囲</dt><dd>Linux 6.8、6.12、6.18 で、書き込み中のディスク、通信中の NIC、書き込みエラーで VM を止めたディスクを切り離し、同じポートに足した別のディスクを使えた。NIC の相手は、テスト用のソケットである。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 216" role="img" aria-label="I/O の終わりを待ち、終われば切り離して閉じ、取り外しを頼む。期限が来たら元に戻す">
+        <g class="pci"><rect class="tint" x="10" y="20" width="190" height="34" rx="4"/><text x="105.0" y="42.0" text-anchor="middle" class="t-b">新しい I/O を止める</text></g>
+        <path class="ln" d="M200,37 H226" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="230" y="20" width="220" height="34" rx="4"/><text x="340.0" y="42.0" text-anchor="middle" class="t-b">処理中の I/O を待つ</text></g>
+        <path class="ln" d="M450,37 H486" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="490" y="20" width="260" height="34" rx="4"/><text x="620.0" y="42.0" text-anchor="middle" class="t-b">エラーを返す処理に替える</text></g>
+        <path class="ln" d="M340,54 V122" marker-end="url(#ah)"/>
+        <text x="330" y="92" text-anchor="end" class="t-s">期限か取り消し</text>
+        <g class="base"><rect class="tint" x="230" y="126" width="220" height="52" rx="4"/><text x="340.0" y="149.0" text-anchor="middle" class="t-b">元に戻す</text><text x="340.0" y="166.0" text-anchor="middle" class="t-s">何もなかったように続ける</text></g>
+        <path class="ln" d="M620,54 V84" marker-end="url(#ah)"/>
+        <g class="disk"><rect class="tint" x="490" y="88" width="260" height="34" rx="4"/><text x="620.0" y="110.0" text-anchor="middle" class="t-b">ファイルか tap を閉じる</text></g>
+        <path class="ln" d="M620,122 V152" marker-end="url(#ah)"/>
+        <g class="irq"><rect class="tint" x="490" y="156" width="260" height="52" rx="4"/><text x="620.0" y="179.0" text-anchor="middle" class="t-b">ゲストに取り外しを頼む</text><text x="620.0" y="196.0" text-anchor="middle" class="t-s">装置はまだ見えている</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-pci" id="f-check">
+    <h3>動いている VM に足すディスクと NIC を、先に検査してロックする</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">e38af8a</span>、<span class="hash">57d705c</span></span><span>Backlog #383</span><span><code>hotplug/check.rs</code>、<code>hotplug/ready.rs</code>、<code>device_files.rs</code></span><span>ホットプラグの設計 3.1、8.4</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>検査の処理だけで、まだどこからも呼ばれない。</dd>
+      <dt>止まらない検査</dt><dd>ストレージが応答しないと、検査は終わらない。装置ごとのスレッド <code>hotplug-check</code> で行い、30 秒を過ぎたら失敗とする。止まっているものを含めて 4 本まで。</dd>
+      <dt>ロックのない装置を作らない</dt><dd>検査とロックが成功したときだけ作れる型 <code>ReadyDevice</code> を、装置の材料にする。ファイルと登録も 1 つの型にまとめ、閉じ終えるまで、同じディスクの追加を断る。</dd>
+      <dt>失敗した後の変更</dt><dd>期限と取り消しは、ファイルか tap を変える直前に毎回調べる。調べた直後に取り消されたときは、その 1 つの変更だけは行われ得る。</dd>
+      <dt>システムコール</dt><dd>このスレッドは、ファイルを新しく開けない。<code>statx</code> はパスを渡さないとき、<code>kcmp</code> は自分のプロセスの開いたファイルを比べるときだけに限る。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 160" role="img" aria-label="検査、登録、ロックの順に進み、成功したときだけ ReadyDevice になる。30 秒で失敗にする">
+        <g class="pci"><rect class="tint" x="10" y="20" width="160" height="52" rx="4"/><text x="90.0" y="43.0" text-anchor="middle" class="t-b">種類と権限</text><text x="90.0" y="60.0" text-anchor="middle" class="t-s">何も変えない</text></g>
+        <path class="ln" d="M170,46 H196" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="200" y="20" width="160" height="52" rx="4"/><text x="280.0" y="43.0" text-anchor="middle" class="t-b">登録</text><text x="280.0" y="60.0" text-anchor="middle" class="t-s">同じ物を断る</text></g>
+        <path class="ln" d="M360,46 H386" marker-end="url(#ah)"/>
+        <g class="disk"><rect class="tint" x="390" y="20" width="160" height="52" rx="4"/><text x="470.0" y="43.0" text-anchor="middle" class="t-b">ロック</text><text x="470.0" y="60.0" text-anchor="middle" class="t-s">変える直前に確認</text></g>
+        <path class="ln" d="M550,46 H576" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="580" y="20" width="170" height="52" rx="4"/><text x="665.0" y="43.0" text-anchor="middle" class="t-b">ReadyDevice</text><text x="665.0" y="60.0" text-anchor="middle" class="t-s">装置の材料</text></g>
+        <path class="ln-soft" d="M10,98 H550"/>
+        <text x="280" y="124" text-anchor="middle" class="t-s">全体で 30 秒を過ぎたら、失敗と答える</text>
+        <text x="280" y="142" text-anchor="middle" class="t-s">ファイルは、検査のスレッドが終わるまで閉じない</text>
+      </svg>
+    </figure>
+  </article>
+
+  <h2>修正されたバグ</h2>
+
+  <article class="entry bug c-irq" id="b-clock">
+    <h3>時計を進める復元の後、<code>kvm-clock</code> がわずかに戻る</h3>
+    <p class="refs"><span class="area-tag" data-area="irq"></span><span>commit <span class="hash">5419ae5</span>、<span class="hash">23870ca</span>、<span class="hash">a343e6d</span>、<span class="hash">1974129</span></span><span>Backlog #249</span><span><code>ClockState::advance_on_page</code></span><span><code>docs/save-restore.md</code></span><span>S-T3</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd><code>tivisor restore --time real</code> の直後に、ゲストの <code>kvm-clock</code> が 1 µs 未満戻ることがあった。ゲストの TSC の周波数がホストと違うときは、もっと大きく戻り得た。</dd>
+      <dt>原因</dt><dd>TSC には、進める時間をサイクルに直して足し、kvmclock には、時間をそのまま足していた。ゲストは、TSC のサイクルをページの係数で時刻に直す。係数は丸めた値なので、2 つの進み方が合わなかった。</dd>
+      <dt>修正</dt><dd>TSC を進めるサイクルを、ページと同じ係数でナノ秒に直し、その量だけ kvmclock を進める。係数は保存データの周波数から計算する。保存データの形式は変わらない。</dd>
+      <dt>代わりに起きること</dt><dd>kvmclock は、進めた時間に比例して、実時刻からわずかにずれる。ホストと同じ周波数なら、10 分で 1 µs 未満である。</dd>
+      <dt>残る制限</dt><dd>TSC の周波数を変えたゲストでは、復元のたびに、別の理由で kvmclock が戻ることがある。時計を進めるかどうかによらない。</dd>
+      <dt>確認</dt><dd>1,080 秒と 1,800 秒を 60 回ずつ進めて、逆行は 12 回と 10 回から、どちらも 0 回になった。ページの係数は、0.5〜8 GHz で測った値と一致した。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 232" role="img" aria-label="修正前。TSC はサイクル、kvmclock は時間をそのまま足し、ページの時刻とずれる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="irq"><rect class="tint" x="90" y="30" width="180" height="34" rx="4"/><text x="180.0" y="52.0" text-anchor="middle" class="t-b">進める時間</text></g>
+        <path class="ln" d="M130,64 V98" marker-end="url(#ah)"/>
+        <path class="ln-bug" d="M230,64 V98" marker-end="url(#ah-bug)"/>
+        <g class="irq"><rect class="tint" x="10" y="102" width="150" height="52" rx="4"/><text x="85.0" y="125.0" text-anchor="middle" class="t-b">TSC</text><text x="85.0" y="142.0" text-anchor="middle" class="t-s">サイクルに直す</text></g>
+        <g class="bugc"><rect class="tint" x="200" y="102" width="150" height="52" rx="4"/><text x="275.0" y="125.0" text-anchor="middle" class="t-b">kvmclock</text><text x="275.0" y="142.0" text-anchor="middle" class="t-s">そのまま足す</text></g>
+        <path class="ln" d="M85,154 V182" marker-end="url(#ah)"/>
+        <path class="ln-bug" d="M275,154 V182" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="10" y="186" width="340" height="34" rx="4"/><text x="180.0" y="208.0" text-anchor="middle" class="t-b">ページが示す時刻とずれる</text></g>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 232" role="img" aria-label="修正後。TSC のサイクルをページの係数で直して kvmclock に足すので、時刻が合う">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="irq"><rect class="tint" x="10" y="30" width="150" height="34" rx="4"/><text x="85.0" y="52.0" text-anchor="middle" class="t-b">進める時間</text></g>
+        <path class="ln" d="M85,64 V98" marker-end="url(#ah)"/>
+        <g class="irq"><rect class="tint" x="10" y="102" width="150" height="52" rx="4"/><text x="85.0" y="125.0" text-anchor="middle" class="t-b">TSC</text><text x="85.0" y="142.0" text-anchor="middle" class="t-s">サイクルに直す</text></g>
+        <path class="ln" d="M160,128 H196" marker-end="url(#ah)"/>
+        <g class="irq"><rect class="tint" x="200" y="102" width="150" height="52" rx="4"/><text x="275.0" y="125.0" text-anchor="middle" class="t-b">kvmclock</text><text x="275.0" y="142.0" text-anchor="middle" class="t-s">ページの係数で直す</text></g>
+        <path class="ln" d="M85,154 V182" marker-end="url(#ah)"/>
+        <path class="ln" d="M275,154 V182" marker-end="url(#ah)"/>
+        <g class="irq"><rect class="tint" x="10" y="186" width="340" height="34" rx="4"/><text x="180.0" y="208.0" text-anchor="middle" class="t-b">ページが示す時刻と合う</text></g>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-base" id="b-clean">
+    <h3>試験を途中で止めると、一時ファイルが残る</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">24bf4fb</span>、<span class="hash">deb2741</span>、<span class="hash">27dad66</span></span><span>Backlog #414</span><span><code>scripts/test-on-kernel.sh</code>、<code>scripts/systemd-tests.sh</code></span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>使い捨ての VM で行う 2 つの試験を途中で止めると、数 GB の一時ファイルが残ることがあった。</dd>
+      <dt>原因</dt><dd><code>timeout</code> は、スクリプトとプロセスグループの両方にシグナルを送る。2 回目が、片付けの始まる前に処理されると、そこで終わっていた。<code>test-on-kernel.sh</code> は、端末が切れたときの <code>HUP</code> も処理していなかった。</dd>
+      <dt>修正</dt><dd>最初のシグナルを受けたら、以後の <code>HUP</code>、<code>INT</code>、<code>TERM</code> を無視してから片付ける。</dd>
+      <dt>保存先</dt><dd><code>TEST_DIRECTORY</code> で、一時ファイルの場所を選べるようにした。<code>/dev/shm</code> を指定すれば、ディスクの空きが少ないホストでも実行できる。メモリに置くので、残さずに片付けることがより重要になる。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 190" role="img" aria-label="修正前。2 回目のシグナルで、片付けの前に終わる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <path class="ln-soft" d="M180,34 V66"/>
+        <text x="172" y="48" text-anchor="end" class="t-s">1 回目</text>
+        <g class="base"><rect class="tint" x="90" y="70" width="180" height="34" rx="4"/><text x="180.0" y="92.0" text-anchor="middle" class="t-b">終わり始める</text></g>
+        <path class="ln-bug" d="M180,104 V140" marker-end="url(#ah-bug)"/>
+        <text x="190" y="126" text-anchor="start" class="t-s">2 回目</text>
+        <g class="bugc"><rect class="tint" x="40" y="144" width="280" height="34" rx="4"/><text x="180.0" y="166.0" text-anchor="middle" class="t-b">片付けずに終わる</text></g>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 190" role="img" aria-label="修正後。2 回目を無視して片付ける">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <path class="ln-soft" d="M180,34 V66"/>
+        <text x="172" y="48" text-anchor="end" class="t-s">1 回目</text>
+        <g class="base"><rect class="tint" x="70" y="70" width="220" height="34" rx="4"/><text x="180.0" y="92.0" text-anchor="middle" class="t-b">以後のシグナルを無視</text></g>
+        <path class="ln" d="M180,104 V140" marker-end="url(#ah)"/>
+        <text x="190" y="126" text-anchor="start" class="t-s">2 回目は無視する</text>
+        <g class="base"><rect class="tint" x="40" y="144" width="280" height="34" rx="4"/><text x="180.0" y="166.0" text-anchor="middle" class="t-b">一時ファイルを消して終わる</text></g>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-base" id="b-tests">
+    <h3>製品は正しいのに、テストが失敗する</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">3bdf32d</span>、<span class="hash">48cdd88</span>、<span class="hash">862023a</span>、<span class="hash">95bc58e</span>、<span class="hash">e46a14b</span>、<span class="hash">6a9041e</span>、<span class="hash">14dd76a</span></span><span>Backlog #383、#393、#394、#413、#415</span></p>
+    <dl class="why">
+      <dt>標準エラー</dt><dd><code>tivisor</code> の終わりだけを待ち、標準エラーを読むスレッドを待っていなかった。最後の数行が届く前に比べるので、全テストの 3 回に 1 回失敗した。読み終えてから比べる。</dd>
+      <dt>接続の終わり</dt><dd>クライアントのスレッドが先に終わると接続が閉じ、サーバー側の検査が失敗した。サーバーの検査が終わるまで、クライアントを残す。</dd>
+      <dt>待つ時間</dt><dd><code>tivisor-vm</code> のテストは、40 回の待ちに、合わせて 60 秒の期限を付けていた。1 回ごとの期限に替えた。</dd>
+      <dt>保存の時点</dt><dd>割り込みの処理中の保存が 10 % に届くまで、100 回を上限に続けるテストがあり、60 回に 1 回ほど届かなかった。上限を 300 回にした。条件は緩めていない。</dd>
+      <dt>ファイルの番号</dt><dd>ファイルを 1 つずつ作って閉じたため、2 つ目が 1 つ目と同じ inode 番号になり、同じディスクと判断された。2 つとも開いたまま調べる。</dd>
+      <dt>tmpfs</dt><dd>ビルドの出力を tmpfs に置くと、実行ファイルのページが、準備した RAM の量に数えられた。RAM を準備しない VM の値との差で判断する。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 186" role="img" aria-label="修正前はプロセスの終わりの直後に比べ、修正後は標準エラーを読み終えてから比べる">
+        <text x="10" y="38" text-anchor="start" class="t-b">tivisor</text>
+        <g class="vm"><rect class="tint" x="130" y="16" width="200" height="34" rx="4"/><text x="230.0" y="38.0" text-anchor="middle" class="t-b">最後の数行を書く</text></g>
+        <path class="ln-soft" d="M330,33 H560"/>
+        <text x="10" y="98" text-anchor="start" class="t-b">読むスレッド</text>
+        <g class="base"><rect class="tint" x="300" y="76" width="260" height="34" rx="4"/><text x="430.0" y="98.0" text-anchor="middle" class="t-b">パイプから読む</text></g>
+        <path class="ln" d="M230,50 V93 H296" marker-end="url(#ah)"/>
+        <path class="ln-soft" d="M340,40 V138"/>
+        <path class="ln-soft" d="M600,40 V138"/>
+        <text x="340" y="158" text-anchor="middle" class="t-s">修正前：終わった直後に比べる</text>
+        <text x="600" y="158" text-anchor="middle" class="t-s">修正後：読み終えて比べる</text>
+      </svg>
+      <figcaption>標準エラーの例。最後の数行がまだパイプにあると、修正前のテストは失敗した。</figcaption>
+    </figure>
+  </article>
+
+  <h2>設計の決定</h2>
+
+  <article class="entry c-save" id="d-discards">
+    <h3><code>discards-saved</code> で起動した VM には、いつも新しい VM Generation ID を渡す</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">7ddaed6</span>、<span class="hash">bcc48da</span></span><span>Backlog #411</span><span><code>crates/tivisor/src/ownership/start.rs</code></span><span><code>docs/systemd.md</code></span></p>
+    <dl class="why">
+      <dt>論点</dt><dd>変数を保存する VM のディスクを前の時点に戻した後、サービスから起動する手順がなかった。サービスが使う申告 <code>discards-saved</code> は、ディスクが最新であることを前提とし、ID を変えなかった。</dd>
+      <dt>決定</dt><dd><code>discards-saved</code> は、いつも新しい VM Generation ID を渡す。ディスクが最新でも、戻した後でも使える。古い変数を断ることは変えない。引数も、記録の形式も増やさない。</dd>
+      <dt>理由</dt><dd>ディスクがどの時点のものかは、TiVisor には分からない。利用者に申告を選び分けさせるより、どちらの場合も正しい動作にする。</dd>
+      <dt>0.1.0 との違い</dt><dd>0.1.0 の <code>tivisor run</code> では、この申告で ID が変わらなかった。変更の一覧に書いた。</dd>
+      <dt>加えた手順</dt><dd>ディスクを前の時点に戻す、変数の保存先の古いコピーしか残っていない、実行権の記録を失った、の 3 つを <code>docs/systemd.md</code> に書いた。どれも、最初に保存データを別のディレクトリへ移す。古いディスクと保存データを組み合わせると、ファイルシステムが壊れるためである。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 186" role="img" aria-label="discards-saved は、ディスクが最新でも戻した後でも新しい ID を渡し、変数は最新だけを受け入れる">
+        <g class="disk"><rect class="tint" x="10" y="20" width="200" height="34" rx="4"/><text x="110.0" y="42.0" text-anchor="middle" class="t-b">最新のディスク</text></g>
+        <g class="disk"><rect class="tint" x="10" y="84" width="200" height="34" rx="4"/><text x="110.0" y="106.0" text-anchor="middle" class="t-b">前の時点のディスク</text></g>
+        <path class="ln" d="M210,37 H286" marker-end="url(#ah)"/>
+        <path class="ln" d="M210,101 H270 V54 H286" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="290" y="20" width="200" height="52" rx="4"/><text x="390.0" y="43.0" text-anchor="middle" class="t-b">discards-saved</text><text x="390.0" y="60.0" text-anchor="middle" class="t-s">申告は 1 つ</text></g>
+        <path class="ln" d="M490,46 H536" marker-end="url(#ah)"/>
+        <g class="irq"><rect class="tint" x="540" y="20" width="210" height="34" rx="4"/><text x="645.0" y="42.0" text-anchor="middle" class="t-b">新しい ID で起動</text></g>
+        <path class="ln" d="M390,72 V134" marker-end="url(#ah)"/>
+        <text x="400" y="110" text-anchor="start" class="t-s">変数が記録より古い</text>
+        <g class="base"><rect class="tint" x="290" y="138" width="200" height="34" rx="4"/><text x="390.0" y="160.0" text-anchor="middle" class="t-b">断る</text></g>
+      </svg>
+    </figure>
+  </article>
+
+  <h2>この日のコミット</h2>
+  <details class="commits">
+    <summary>44 件の一覧（時刻は日本時間）</summary>
+    <ol>
+      <li><span class="hash">2c402cc</span><span class="time">00:01</span><span>開発の履歴を 12/31 の変更に合わせて更新（#20）</span></li>
+      <li><span class="hash">ec8d313</span><span class="time">00:35</span><span>装置のジョブについて、レビューの指摘を直す（#382）</span></li>
+      <li><span class="hash">8a0e884</span><span class="time">02:05</span><span>外した装置の片付けについて、レビューの指摘を直す（#381）</span></li>
+      <li><span class="hash">6bce2f9</span><span class="time">02:07</span><span>装置をホスト側だけ切り離せるようにする（#381）</span></li>
+      <li><span class="hash">2a00644</span><span class="time">02:28</span><span>付けられなかった装置を、外した装置と区別する（#381）</span></li>
+      <li><span class="hash">e9b6c14</span><span class="time">02:43</span><span>復元した VM でも、片付けのスレッドを作る（#381）</span></li>
+      <li><span class="hash">a295743</span><span class="time">04:19</span><span>強制の取り外しを、3 通りの VM でテストする（#381）</span></li>
+      <li><span class="hash">0b3925b</span><span class="time">05:04</span><span><code>serve</code> を起動し直す <code>keep</code> を作る（#393）</span></li>
+      <li><span class="hash">7ddaed6</span><span class="time">05:46</span><span>ディスクを戻した後も、サービスから起動できるようにする（#411）</span></li>
+      <li><span class="hash">59eb884</span><span class="time">06:13</span><span>強制の取り外しの、見逃していた誤りのテスト（#381）</span></li>
+      <li><span class="hash">1a25d13</span><span class="time">07:13</span><span>片付けの、見逃していた 2 つの誤りのテスト（#381）</span></li>
+      <li><span class="hash">4b342e1</span><span class="time">07:38</span><span>故障の理由を、VMM が気付く前に書く（#393）</span></li>
+      <li><span class="hash">935e368</span><span class="time">07:58</span><span>切り離したディスクのエラーを、結果より前に知らせる（#381）</span></li>
+      <li><span class="hash">3bdf32d</span><span class="time">09:42</span><span>tmpfs のビルドでもテストが通るようにする（#393）</span></li>
+      <li><span class="hash">bcc48da</span><span class="time">10:21</span><span>前の時点に戻す手順の、レビューの指摘を直す（#411）</span></li>
+      <li><span class="hash">cd6a1c8</span><span class="time">11:05</span><span>スレッド <code>variables</code> が、新しい接続を受け取れるようにする（#394）</span></li>
+      <li><span class="hash">fa60166</span><span class="time">11:34</span><span>リセットのときに、新しい変数の処理で動かす（#394）</span></li>
+      <li><span class="hash">6ea23eb</span><span class="time">11:47</span><span>記録の変数の世代だけを、起動の後に書き換える（#394）</span></li>
+      <li><span class="hash">ff28051</span><span class="time">12:08</span><span>リセットを頼んだ後の故障でも続けられるようにする（#394）</span></li>
+      <li><span class="hash">348c90b</span><span class="time">12:34</span><span><code>tivisor reset</code> でつなぎ直せるようにする（#394）</span></li>
+      <li><span class="hash">35a69e7</span><span class="time">12:34</span><span>つなぎ直すリセットの仕様と使い方を書く（#394）</span></li>
+      <li><span class="hash">3902529</span><span class="time">12:35</span><span>つなぎ直しの途中の状態を調べるテスト（#394）</span></li>
+      <li><span class="hash">5419ae5</span><span class="time">12:39</span><span>kvmclock を、ページの係数で進める（#249）</span></li>
+      <li><span class="hash">e38af8a</span><span class="time">12:45</span><span>足すディスクと NIC を検査してロックする（#383）</span></li>
+      <li><span class="hash">23870ca</span><span class="time">12:45</span><span>kvmclock の進め方の説明とテストを直す（#249）</span></li>
+      <li><span class="hash">95bc58e</span><span class="time">13:16</span><span>つなぎ直しのテストの読み急ぎを直す（#394）</span></li>
+      <li><span class="hash">48cdd88</span><span class="time">13:23</span><span><code>tivisor-vm</code> のテストの期限を、待つ 1 回ごとにする（#413）</span></li>
+      <li><span class="hash">862023a</span><span class="time">13:32</span><span>テストで、2 つのディスクの番号が同じになる誤りを直す（#383）</span></li>
+      <li><span class="hash">6e53516</span><span class="time">13:32</span><span>動く前の <code>can_restart</code> を偽にするなど、つなぎ直しを直す（#394）</span></li>
+      <li><span class="hash">2ba24c0</span><span class="time">13:41</span><span>つなぎ直しの状態の記録の誤りを直す（#394）</span></li>
+      <li><span class="hash">3d618ac</span><span class="time">14:25</span><span>前の接続からの遅れた知らせを無視するテスト（#394）</span></li>
+      <li><span class="hash">57d705c</span><span class="time">14:28</span><span>検査の期限や取り消しの後に、ファイルを変えないようにする（#383）</span></li>
+      <li><span class="hash">a343e6d</span><span class="time">14:33</span><span>周波数が 0 の保存データを断るテストを合わせる（#249）</span></li>
+      <li><span class="hash">27dad66</span><span class="time">15:51</span><span>6.12 の試験の一時ファイルの場所を選べるようにする（#414）</span></li>
+      <li><span class="hash">81e6632</span><span class="time">15:53</span><span>つなぎ直しの、見逃していた誤りのテスト（#394）</span></li>
+      <li><span class="hash">e46a14b</span><span class="time">16:22</span><span>起動し直しのテストで、クライアントを先に終わらせない（#393）</span></li>
+      <li><span class="hash">d39f558</span><span class="time">17:03</span><span>つなぎ直しの期限と、システムコールの許可のテスト（#395）</span></li>
+      <li><span class="hash">1974129</span><span class="time">17:25</span><span>kvmclock の説明を事実に合わせる（#249）</span></li>
+      <li><span class="hash">208ee06</span><span class="time">18:07</span><span>起動用のプログラムとサービスを、起動し直しに対応させる（#395）</span></li>
+      <li><span class="hash">24bf4fb</span><span class="time">18:08</span><span>systemd の試験の一時ファイルの場所と、片付けの修正（#414）</span></li>
+      <li><span class="hash">6a9041e</span><span class="time">20:29</span><span>保存の時点が足りないだけでは失敗しないようにする（#415）</span></li>
+      <li><span class="hash">14dd76a</span><span class="time">21:24</span><span>標準エラーを読み終えてから比べる（#394）</span></li>
+      <li><span class="hash">deb2741</span><span class="time">22:45</span><span>端末が切れたときも片付ける（#414）</span></li>
+      <li><span class="hash">bf44a5d</span><span class="time">22:45</span><span>故障の後の手順と、待ち時間のテストを直す（#395）</span></li>
+    </ol>
+  </details>
+
+  <nav class="pager" aria-label="前後の日"></nav>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/days.js"></script>
+<script src="../assets/page.js"></script>
+</body>
+</html>

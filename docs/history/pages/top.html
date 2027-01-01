@@ -154,7 +154,7 @@
     <h3>別のユーザーでの起動（試験段階）<small>D-69、D-70</small></h3>
     <ol>
       <li><code>tivisor-launch</code> が root で始まり、上限と、前のプロセスが残っていないことを確かめ、API のソケットを作る。</li>
-      <li>UEFI 変数を保存する VM なら、<code>tivisor-variables</code> を別のユーザーで起動する。</li>
+      <li>UEFI 変数を保存する VM なら、<code>tivisor-variables keep</code> を別のユーザーで起動する。これが、変数を扱う子プロセスを起動する。</li>
       <li>保存データ、tap、ブロックデバイスを開き、VMM のユーザーに替わって、<code>execve</code> で <code>tivisor</code> に置き換わる。</li>
     </ol>
 
@@ -163,7 +163,7 @@
       <li><code>tivisor run --firmware</code> がファームウェアのイメージを読み、読み取り専用のメモリとして登録する。vCPU はリセットベクターから始める。</li>
       <li>ファームウェアが <code>fw_cfg</code> から構成を読み、ACPI の表を RAM に置き、BAR を割り当てる。</li>
       <li>指定した順にディスクのブートローダーを探して起動する。ブートローダーがディスクのカーネルを選ぶ。</li>
-      <li><code>--variables-with</code> を付けたときは、UEFI 変数の読み書きを、スレッド <code>variables</code> が <code>tivisor-variables</code> に頼む。相手が故障したら VM を終える。</li>
+      <li><code>--variables-with</code> を付けたときは、UEFI 変数の読み書きを、スレッド <code>variables</code> が <code>tivisor-variables</code> に頼む。相手が故障したら VM を止める。<code>renew-fd=</code> と <code>--failure-timeout</code> があれば、リセットを待ち、新しいプロセスにつなぎ直す。</li>
     </ol>
 
     <h3>管理 API による操作<small>VMM のソケットの設計 4 章</small></h3>
@@ -203,7 +203,7 @@
       <li>リセットなら、前の VM の I/O と参照がなくなるまで待ち、同じ手順で新しい VM を作る。電源断なら、<code>tivisor run</code> は終了コード 0 で終わる。</li>
       <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、<code>--shutdown-timeout</code> の時間（既定は 30 秒）まで待つ。一時停止中なら、頼まずに終わる。</li>
     </ol>
-    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a> のページにある。</p>
+    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a>、<a data-day="2027-01-01">2027-01-01</a> のページにある。</p>
   </div>
 
   <h2>コンポーネント</h2>
@@ -237,6 +237,8 @@
       <tr class="c-pci"><td><i></i>pci.rs、config_space.rs</td><td>PCI のルートと設定空間</td></tr>
       <tr class="c-pci"><td><i></i>pci_slot.rs、root_port.rs</td><td>装置の場所と、固定とホットプラグ用のルートポート（引数はまだない）</td></tr>
       <tr class="c-pci"><td><i></i>pci_list.rs、hotplug.rs、machine/device_changes.rs</td><td>動作中に差し替える装置の一覧と、停止や保存との排他</td></tr>
+      <tr class="c-pci"><td><i></i>hotplug/、virtio/detached.rs</td><td>外した装置の片付け、足す装置の検査、ホスト側だけの切り離し（引数はまだない）</td></tr>
+      <tr class="c-pci"><td><i></i>device_files.rs、device_names.rs</td><td>使っているディスクと tap の登録、装置の名前と番号</td></tr>
       <tr class="c-pci"><td><i></i>bars.rs、pci_layout.rs</td><td>BAR の配置の計算と、差分の適用</td></tr>
       <tr class="c-pci"><td><i></i>pci_state.rs</td><td>PCI の装置の状態の取得と設定</td></tr>
       <tr class="c-pci"><td><i></i>host_work.rs</td><td>重い操作の数、I/O の完了、装置の故障の報告</td></tr>
@@ -262,10 +264,11 @@
       <tr class="c-fw"><td><i></i>lpc.rs、smbios.rs</td><td>LPC ブリッジの設定空間、VM の識別情報</td></tr>
       <tr class="c-fw"><td><i></i>firmware/info.rs、run/image_info.rs</td><td>ファームウェアの像の種類の検査</td></tr>
       <tr class="c-fw"><td><i></i>uefi_variables/、run/variables.rs</td><td>UEFI 変数の装置と、別プロセスとの接続（試験段階）</td></tr>
-      <tr class="c-fw"><td><i></i>tivisor-variables（別のクレート）</td><td>UEFI 変数を検査して保存するプロセス</td></tr>
+      <tr class="c-fw"><td><i></i>machine/renewal.rs</td><td>故障した変数の処理から、新しいプロセスへのつなぎ直し</td></tr>
+      <tr class="c-fw"><td><i></i>tivisor-variables（別のクレート）</td><td>UEFI 変数を検査して保存するプロセスと、それを起動し直す親プロセス</td></tr>
       <tr class="c-vm"><td><i></i>tivisor-launch（別のクレート）</td><td>root で準備し、別のユーザーで <code>tivisor</code> を起動するプログラム（試験段階）</td></tr>
       <tr class="c-vm"><td><i></i>tivisor-common（別のクレート）</td><td>3 つの実行ファイルで使う、隔離、検査値、通信の部品</td></tr>
-      <tr class="c-api"><td><i></i>api/</td><td>ソケットのサーバー、要求の処理、イベント、保存のジョブ、コンソール</td></tr>
+      <tr class="c-api"><td><i></i>api/</td><td>ソケットのサーバー、要求の処理、イベント、ジョブ、コンソール</td></tr>
       <tr class="c-api"><td><i></i>client.rs</td><td><code>tivisor status</code> などのコマンド</td></tr>
       <tr class="c-api"><td><i></i>json/</td><td>JSON の読み書き</td></tr>
       <tr class="c-api"><td><i></i>run/socket.rs</td><td>引き継いだソケットの検査</td></tr>

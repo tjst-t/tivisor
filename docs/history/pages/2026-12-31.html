@@ -23,18 +23,21 @@
       <div class="dayhead-date">12/31<small>2026 年・木曜日</small></div>
       <div>
         <h1>VMM を別のユーザーで動かし、装置を動作中に足す準備を進めた</h1>
-        <div class="counts">main へのコミット 34、追加された機能 5、修正されたバグ 8、設計の決定 1</div>
+        <div class="counts">main へのコミット 40、追加された機能 8、修正されたバグ 8、設計の決定 1</div>
       </div>
     </div>
-    <p class="lede">起動用のプログラム <code>tivisor-launch</code>（試験段階）が、保存データの受け渡しと、UEFI 変数の処理の起動に対応した。VMM、変数の処理、操作する人を別々のユーザーにできる。RAM を、ホストが予約したヒュージページに置けるようにもなった。動作中に装置を足して外す機能は、ポートとゲストへの通知ができたが、使う引数はまだない。どれも v0.1.0 には入っていない。</p>
+    <p class="lede">起動用のプログラム <code>tivisor-launch</code>（試験段階）が、保存データの受け渡しと、UEFI 変数の処理の起動に対応した。VMM、変数の処理、操作する人を別々のユーザーにでき、systemd のサービスとしても動かせる。RAM を、ホストが予約したヒュージページに置けるようにもなった。動作中に装置を足して外す機能は、ポート、ゲストへの通知、外した後の片付けができたが、使う引数はまだない。どれも v0.1.0 には入っていない。</p>
     <div class="strata" aria-hidden="true"></div>
     <nav class="toc" aria-label="この日の内容">
       <div><h4>追加された機能</h4><ul>
         <li><a href="#f-hugetlb">RAM の予約済みヒュージページ</a></li>
         <li><a href="#f-saved">保存データの受け渡し</a></li>
         <li><a href="#f-variables">変数の処理の別ユーザーでの起動</a></li>
+        <li><a href="#f-service">変数を保存する VM のサービス</a></li>
         <li><a href="#f-port">ホットプラグ用のポート</a></li>
         <li><a href="#f-acpi">追加と取り外しの通知</a></li>
+        <li><a href="#f-cleaner">外した装置の片付け</a></li>
+        <li><a href="#f-jobs">装置のジョブの準備</a></li>
       </ul></div>
       <div><h4>修正されたバグ</h4><ul>
         <li><a href="#b-panic">panic で装置が止まったままになる</a></li>
@@ -120,7 +123,7 @@
       <dt>順序</dt><dd>装置と保存データを開くより先に、変数の処理を起動する。後で開いたものの複製が、その中に残らないようにするためである。</dd>
       <dt>起動の失敗</dt><dd>変数の処理が終わったと確かめてから、終了コード 1 か 2 で終わる。30 秒で確かめられなければ 3 とし、残っているかもしれないものと、読む文書を表示する。</dd>
       <dt>実行するプログラム</dt><dd><code>tivisor</code> と <code>tivisor-variables</code> のどちらも、root 以外が差し替えられる場所にあれば断る。差し替えたプログラムに、VM のユーザーの権限と、開いた装置が渡るのを防ぐ。<code>target/</code> のものは使えず、<code>install</code> でコピーする。</dd>
-      <dt>まだないもの</dt><dd>変数の処理が動作中に終わると、VM も終了コード 3 で終わる。変数の処理だけを起動し直す機能はない。</dd>
+      <dt>まだないもの</dt><dd>変数の処理が動作中に終わると、VM も終了コード 3 で終わる。変数の処理だけを起動し直す機能はない（<a data-day="2027-01-01">2027-01-01</a> に加えた）。</dd>
       <dt>確認</dt><dd>3 人のユーザーで、起動、リセット、保存、復元の後も変数が残ることを、Linux 6.12 で確かめた。</dd>
     </dl>
     <figure>
@@ -137,6 +140,32 @@
         <text x="410" y="186" text-anchor="middle" class="t-s">保存先のファイルは、変数の処理だけが使える</text>
       </svg>
       <figcaption>操作する人も別のユーザーなので、VM ごとに 3 人のユーザーを使う。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-service">
+    <h3>変数を保存する VM を、systemd のサービスで動かす</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">ce43b43</span>、<span class="hash">7ed5b3b</span>、<span class="hash">3b51064</span></span><span>Backlog #347</span><span><code>examples/systemd/</code></span><span><code>docs/systemd.md</code></span><span>起動用の部品の設計 10 章</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>UEFI 変数を保存する VM は、<code>tivisor-launch</code> の長いコマンドを自分で書かないと動かせなかった。</dd>
+      <dt>使い方</dt><dd><code>tivisor-vm create NAME DISK --variables</code> で作る。起動、保存、復元、削除は、これまでの VM と同じ <code>tivisor-vm</code> のコマンドで行う。試験段階で、Secure Boot の鍵の手順はまだない。</dd>
+      <dt>サービス</dt><dd>起動用の <code>tivisor-launch@</code> と、復元用の <code>tivisor-launch-restore@</code> を加えた。1 つのサービスの中で VMM と変数の処理を動かすので、両方が終わるまで、次の起動は始まらない。</dd>
+      <dt>復元のやり直し</dt><dd>動いたか分からない復元の後も、利用者が <code>continue</code> をもう一度実行できる。ゲストが動いた後の保存データは、実行権の記録が断る。サービスは <code>continues</code> だけを申告し、<code>rolled-back</code> を渡す引数はない。</dd>
+      <dt>中断への備え</dt><dd><code>start-from-disk</code> は、VM が動くまで、保存データを <code>discarding-saved</code> という名前にする。途中で止まっても、次のコマンドがこの名前を見て続きを行う。起動を断られたら、元の名前に戻す。</dd>
+      <dt>確認</dt><dd>従来の VM と同じテストを、両方の種類の VM で行う。使い捨ての VM の本物の systemd でも、強制終了、電源断、残ったプロセスを含めて確かめた。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 200" role="img" aria-label="start-from-disk は保存データを途中の名前に変えてから起動し、動けば古い名前へ移し、断られれば元の名前に戻す">
+        <g class="save"><rect class="tint" x="10" y="70" width="150" height="52" rx="4"/><text x="85.0" y="93.0" text-anchor="middle" class="t-b">saved</text><text x="85.0" y="110.0" text-anchor="middle" class="t-s">使える保存データ</text></g>
+        <path class="ln" d="M160,96 H216" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="220" y="70" width="190" height="52" rx="4"/><text x="315.0" y="93.0" text-anchor="middle" class="t-b">discarding-saved</text><text x="315.0" y="110.0" text-anchor="middle" class="t-s">ディスクから起動する間</text></g>
+        <path class="ln" d="M410,84 H480 V40 H516" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="520" y="14" width="230" height="52" rx="4"/><text x="635.0" y="37.0" text-anchor="middle" class="t-b">old-日時-saved</text><text x="635.0" y="54.0" text-anchor="middle" class="t-s">ゲストが動いた</text></g>
+        <path class="ln" d="M410,108 H480 V156 H516" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="520" y="130" width="230" height="52" rx="4"/><text x="635.0" y="153.0" text-anchor="middle" class="t-b">saved に戻す</text><text x="635.0" y="170.0" text-anchor="middle" class="t-s">起動を断られた</text></g>
+        <text x="220" y="150" text-anchor="start" class="t-s">中断したら、次のコマンドが</text>
+        <text x="220" y="168" text-anchor="start" class="t-s">この名前から続きを行う</text>
+      </svg>
     </figure>
   </article>
 
@@ -202,6 +231,54 @@
         <path class="ln" d="M655,204 H109" marker-end="url(#ah)"/>
         <text x="517" y="196" text-anchor="middle" class="t-s">_EJ0：装置を返す</text>
         <text x="113" y="228" text-anchor="start" class="t-s">装置を見えなくしてから、vCPU を進める</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-pci" id="f-cleaner">
+    <h3>外した装置を、専用のスレッドで片付ける</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">f4061a7</span></span><span>Backlog #381</span><span><code>crates/tivisor/src/hotplug/cleaner.rs</code></span><span>ホットプラグの設計 4.3、4.4</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>内部の部品だけで、使う引数はまだない。</dd>
+      <dt>課題</dt><dd>外した装置を破棄するには、スレッドの終わり、<code>fdatasync</code>、ファイルの <code>close</code> を待つ。制御スレッドで待つと、一時停止やリセットまで止まる。</dd>
+      <dt>仕組み</dt><dd>ホットプラグ用のポートがある VM だけに、スレッド <code>hotplug</code> を 1 本作る。装置ごとに <code>hotplug-cleanup</code> を作り、装置を破棄して RAM を手放し、書き出し、ファイルを閉じてから結果を返す。</dd>
+      <dt>失敗したとき</dt><dd>スレッドを作れないときや、処理がパニックしたときも、続きから片付ける。<code>fdatasync</code> だけはやり直さない。やり直すと、失われた書き込みがあるのに成功することがある。</dd>
+      <dt>失われた書き込み</dt><dd>ディスクを付けてから外すまでに失われた書き込みを数え、プロセスの終わりまで警告する。エラーで VM を止めていたディスクを外したら、その停止も終える。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 190" role="img" aria-label="制御スレッドは外した装置をスレッド hotplug に渡し、装置ごとのスレッドが破棄、書き出し、close を行う">
+        <g class="io"><rect class="tint" x="10" y="20" width="170" height="52" rx="4"/><text x="95.0" y="43.0" text-anchor="middle" class="t-b">制御スレッド</text><text x="95.0" y="60.0" text-anchor="middle" class="t-s">ほかの要求を続ける</text></g>
+        <path class="ln" d="M180,46 H236" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="240" y="20" width="170" height="52" rx="4"/><text x="325.0" y="43.0" text-anchor="middle" class="t-b">hotplug</text><text x="325.0" y="60.0" text-anchor="middle" class="t-s">VM に 1 本</text></g>
+        <path class="ln" d="M410,46 H466" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="470" y="20" width="280" height="52" rx="4"/><text x="610.0" y="43.0" text-anchor="middle" class="t-b">hotplug-cleanup</text><text x="610.0" y="60.0" text-anchor="middle" class="t-s">外した装置ごとに 1 本</text></g>
+        <path class="ln" d="M500,72 V126" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="240" y="130" width="170" height="52" rx="4"/><text x="325.0" y="153.0" text-anchor="middle" class="t-b">結果を返す</text><text x="325.0" y="170.0" text-anchor="middle" class="t-s">閉じた後</text></g>
+        <g class="disk"><rect class="tint" x="470" y="130" width="280" height="52" rx="4"/><text x="610.0" y="153.0" text-anchor="middle" class="t-b">破棄、fdatasync、close</text><text x="610.0" y="170.0" text-anchor="middle" class="t-s">長くかかることがある</text></g>
+        <path class="ln" d="M470,156 H414" marker-end="url(#ah)"/>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-api" id="f-jobs">
+    <h3>ジョブを、装置の追加と取り外しにも使える形にした</h3>
+    <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">84b0fab</span>、<span class="hash">66ce04f</span></span><span>Backlog #382</span><span><code>crates/tivisor/src/api/device_jobs.rs</code>、<code>device_names.rs</code></span><span>VMM のソケット 6.5</span><span>ホットプラグの設計 8.2</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>装置のジョブを始めるメソッドはまだない。</dd>
+      <dt>課題</dt><dd>ジョブは保存専用で、同時に 1 つだけだった。また、装置の場所だけを持ち、応答のたびに起動時の一覧から名前を引いていた。装置を替えられるようになると、前のディスクの警告が消えるか、次のディスクの警告に見える。</dd>
+      <dt>装置の名前</dt><dd>保存のジョブが、そのときの装置の名前と番号を自分で持つ。後で装置が替わっても、警告は変わらない。</dd>
+      <dt>別に数える</dt><dd>装置のジョブは 8 つまでで、1 つのポートでは 1 つだけ動く。保存とは別に数えるので、いくつあっても、保存、一時停止、再開はできる。</dd>
+      <dt>再送</dt><dd><code>request_id</code> のある要求の結果は、終わってから 10 分間残す。同じ要求を送り直しても、二重に実行しない。装置の変更の <code>request_id</code> は、ほかの操作とは別に 64 個まで数える。</dd>
+      <dt>互換性</dt><dd>v0.1.0 の <code>status</code>、<code>save</code>、<code>terminate</code> が、装置のジョブがあるサーバーでも動くことを、v0.1.0 の実行ファイルで確かめた。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 176" role="img" aria-label="保存のジョブと装置のジョブを別の一覧で数える">
+        <g class="api"><rect class="tint" x="10" y="20" width="360" height="52" rx="4"/><text x="190.0" y="43.0" text-anchor="middle" class="t-b">保存のジョブ</text><text x="190.0" y="60.0" text-anchor="middle" class="t-s">動くのは 1 つ、終わったものは 16 個まで</text></g>
+        <g class="api"><rect class="tint" x="390" y="20" width="360" height="52" rx="4"/><text x="570.0" y="43.0" text-anchor="middle" class="t-b">装置のジョブ</text><text x="570.0" y="60.0" text-anchor="middle" class="t-s">一覧は 8 つまで、1 つのポートに 1 つ</text></g>
+        <g class="save"><rect class="tint" x="10" y="110" width="360" height="52" rx="4"/><text x="190.0" y="133.0" text-anchor="middle" class="t-b">装置の名前と番号</text><text x="190.0" y="150.0" text-anchor="middle" class="t-s">後で装置が替わっても変わらない</text></g>
+        <g class="pci"><rect class="tint" x="390" y="110" width="360" height="52" rx="4"/><text x="570.0" y="133.0" text-anchor="middle" class="t-b">段階と、片付けの結果</text><text x="570.0" y="150.0" text-anchor="middle" class="t-s">失われた書き込みなど</text></g>
+        <path class="ln-soft" d="M190,72 V110"/>
+        <path class="ln-soft" d="M570,72 V110"/>
       </svg>
     </figure>
   </article>
@@ -456,7 +533,7 @@
     <h3>強制の取り外しでも、装置をゲストから見えたまま残す</h3>
     <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">75a2c33</span></span><span>Backlog #380、#381</span><span><code>docs/spec/04-devices/07-hotplug.md</code> 4.2、4.3</span></p>
     <dl class="why">
-      <dt>状態</dt><dd>提案で、実装はまだない。</dd>
+      <dt>状態</dt><dd>この日は提案だけで、<a data-day="2027-01-01">2027-01-01</a> に実装した。</dd>
       <dt>論点</dt><dd>ゲストが応じなくても、ディスクや tap をホスト側に取り戻す方法が要る。以前の案は、装置を見えなくしてから、ゲストに知らせるものだった。</dd>
       <dt>決定</dt><dd>装置は見えたまま残し、ホスト側だけを切り離す。以後のディスクの要求にはエラーを返す。そのうえで、通常の取り外しをゲストに頼む。装置が見えなくなるのは、ゲストが応じるか、VM をリセットしたときである。</dd>
       <dt>理由</dt><dd>以前の案では、試したゲストで、装置の片付けと、同じポートの再利用を確かめられなかった。新しい案は、使用中のディスクで 3 回試し、3 回とも装置が外れ、別のディスクを使えた。</dd>
@@ -486,7 +563,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>34 件の一覧（時刻は日本時間）</summary>
+    <summary>40 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">66ed75b</span><span class="time">00:02</span><span>開発の履歴を 12/30 の変更に合わせて更新（#20）</span></li>
       <li><span class="hash">c2d6713</span><span class="time">00:37</span><span>「再開を待っている」の表示を、操作できるようになってから出す（#399）</span></li>
@@ -518,10 +595,16 @@
       <li><span class="hash">d1f9a95</span><span class="time">12:54</span><span>異常や電源断の後は、待っていた装置の変更を始めない（#407）</span></li>
       <li><span class="hash">ed6a3f4</span><span class="time">13:42</span><span>動かずに終わった復元を <code>continues</code> でやり直せるようにする（#409）</span></li>
       <li><span class="hash">d1a03a6</span><span class="time">15:39</span><span>故障の前に保存したデータの案内をテストする（#409）</span></li>
+      <li><span class="hash">ce43b43</span><span class="time">16:12</span><span>変数を保存する VM の systemd のサービス（#347）</span></li>
       <li><span class="hash">1adead4</span><span class="time">17:11</span><span>どのスレッドで起きた誤りも、その装置だけの故障にする（#410）</span></li>
       <li><span class="hash">bdc1540</span><span class="time">17:12</span><span>長い試験が、短い時期の保存を必ず確かめる（#409）</span></li>
       <li><span class="hash">75a2c33</span><span class="time">17:26</span><span>装置の追加と取り外しを ACPI で知らせる（#380）</span></li>
       <li><span class="hash">c7bc83c</span><span class="time">18:45</span><span>RAM のマッピングの失敗で、ほかのスレッドのメモリを消さない（#405）</span></li>
+      <li><span class="hash">84b0fab</span><span class="time">22:16</span><span>保存のジョブが、装置の名前と番号を自分で持つ（#382）</span></li>
+      <li><span class="hash">66ce04f</span><span class="time">22:28</span><span>ジョブを、装置の変更にも使えるようにする（#382）</span></li>
+      <li><span class="hash">f4061a7</span><span class="time">22:30</span><span>外した装置を専用のスレッドで片付ける（#381）</span></li>
+      <li><span class="hash">7ed5b3b</span><span class="time">23:20</span><span>サービスの操作の中断から、保存データを守る（#347）</span></li>
+      <li><span class="hash">3b51064</span><span class="time">23:40</span><span>同じ保存データの名前が 2 つあれば断る（#347）</span></li>
     </ol>
   </details>
 

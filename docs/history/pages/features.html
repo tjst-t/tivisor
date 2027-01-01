@@ -65,7 +65,7 @@
   <header>
     <div class="top-head">
       <h1>いま持っている機能</h1>
-      <div class="asof">基準 2026-12-31<br>main の <span class="hash">c7bc83c</span></div>
+      <div class="asof">基準 2027-01-01<br>main の <span class="hash">bf44a5d</span></div>
     </div>
     <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードを読んで確認した。コマンドからは使えず、ライブラリだけにある機能も含む。</p>
 
@@ -130,15 +130,15 @@
       <article class="feat partial">
         <h3>プロセスの隔離<span class="badge">一部</span></h3>
         <p>必要なファイルを開いた後、VM を作る前に、ファイル、プロセス、ソケットを作る権限を捨てる。使えるシステムコールは、プロセス全体とスレッドごとに制限する。root の権限は要らない。vCPU を止めるシグナルを送れない環境では、VM を作る前に断る。</p>
-        <p class="rest">残り：起動用のプログラムを、リリース用のファイルと systemd の設定例に加えること。</p>
+        <p class="rest">残り：起動用のプログラムを、リリース用のファイルに加えること。</p>
         <ul class="keys"><li><code>--isolation</code></li><li><code>Landlock</code></li><li><code>seccomp</code></li></ul>
         <p class="fref">D-35、D-41〜D-43・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>systemd の設定例</h3>
-        <p>VM ごとに別のユーザーで動かし、使える装置、書き込める場所、メモリ、CPU を制限するサービスの例。作成、保存、再開、削除は 1 つのスクリプトで行い、データは消さずに別の名前へ移す。プロセスが残っている間は、VM が終わったとみなさない。</p>
-        <ul class="keys"><li><code>tivisor@.service</code></li><li><code>tivisor-restore@.service</code></li><li><code>tivisor-vm</code></li></ul>
-        <p class="fref">隔離の設計 5.1・<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-30">2026-12-30</a></p>
+        <p>VM ごとに別のユーザーで動かし、使える装置、書き込める場所、メモリ、CPU を制限するサービスの例。作成、保存、再開、削除は 1 つのスクリプトで行い、データは消さずに別の名前へ移す。プロセスが残っている間は、VM が終わったとみなさない。UEFI 変数を保存する VM 用のサービスもあり、これは試験段階。</p>
+        <ul class="keys"><li><code>tivisor@.service</code></li><li><code>tivisor-restore@.service</code></li><li><code>tivisor-launch@.service</code></li><li><code>tivisor-vm</code></li></ul>
+        <p class="fref">隔離の設計 5.1・<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a></p>
       </article>
       <article class="feat">
         <h3>記述子を受け取る起動</h3>
@@ -148,10 +148,10 @@
       </article>
       <article class="feat partial">
         <h3>別のユーザーでの起動<span class="badge">一部</span></h3>
-        <p>root で始まる小さいプログラムが、ソケット、tap、ブロックデバイスを開き、VMM のユーザーに替わって <code>tivisor</code> に置き換わる。UEFI 変数の処理は、さらに別のユーザーで動かす。操作する人の保存データからも復元できる。上限がないとき、前のプロセスが残っているとき、プログラムを差し替えられるときは断る。試験段階で、ソースからのビルドが必要。</p>
-        <p class="rest">残り：変数の処理だけの起動し直し、systemd の設定例。</p>
+        <p>root で始まる小さいプログラムが、ソケット、tap、ブロックデバイスを開き、VMM のユーザーに替わって <code>tivisor</code> に置き換わる。UEFI 変数の処理は、さらに別のユーザーで動かし、故障したら起動し直せる。操作する人の保存データからも復元できる。上限がないとき、前のプロセスが残っているとき、プログラムを差し替えられるときは断る。試験段階で、ソースからのビルドが必要。</p>
+        <p class="rest">残り：リリース用のファイルへの追加。</p>
         <ul class="keys"><li><code>tivisor-launch</code></li><li><code>--saved</code></li><li><code>--variables-user</code></li></ul>
-        <p class="fref">起動用の部品の設計・<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a></p>
+        <p class="fref">起動用の部品の設計・<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a>、<a data-day="2027-01-01">2027-01-01</a></p>
       </article>
       <article class="feat">
         <h3>操作用コマンドの保護</h3>
@@ -302,9 +302,9 @@
       </article>
       <article class="feat">
         <h3>時計を進める復元</h3>
-        <p>復元した VM の時計を、保存した時点から続けるか、実時刻まで進めるかを選ぶ。進める量と、保存の前に止まっていた時間の合計は、既定で 10 分まで。長く止まったゲストを動かすときは警告する。</p>
+        <p>復元した VM の時計を、保存した時点から続けるか、実時刻まで進めるかを選ぶ。進める量と、保存の前に止まっていた時間の合計は、既定で 10 分まで。kvmclock は、ゲストから見た進み方に合わせて進める。長く止まったゲストを動かすときは警告する。</p>
         <ul class="keys"><li><code>--time real</code></li><li><code>--max-stopped-seconds</code></li><li><code>GuestTime</code></li></ul>
-        <p class="fref">S-T3・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
+        <p class="fref">S-T3・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2027-01-01">2027-01-01</a></p>
       </article>
       <article class="feat">
         <h3>IOAPIC の状態の移動</h3>
@@ -329,10 +329,10 @@
     <div class="feat-grid">
       <article class="feat partial">
         <h3>PCI の設定空間<span class="badge">一部</span></h3>
-        <p>I/O ポート（<code>0xCF8</code>）と MMCONFIG の両方からアクセスできる。装置はバス 0 か、ルートポートの下に置く。ホットプラグ用のポートの下の装置は、内部の部品とテストでは、動作中に足して外せる。</p>
+        <p>I/O ポート（<code>0xCF8</code>）と MMCONFIG の両方からアクセスできる。装置はバス 0 か、ルートポートの下に置く。ホットプラグ用のポートの下の装置は、内部の部品とテストでは、動作中に足して外せる。ゲストが応じなくても、ディスクのファイルと tap を取り戻せる。</p>
         <p class="rest">残り：ルートポートを使う引数と、装置を足して外す管理側の操作。</p>
         <ul class="keys"><li><code>PciRoot</code></li><li><code>ConfigSpace</code></li><li><code>add_behind_port</code></li><li><code>add_hotplug_port</code></li></ul>
-        <p class="fref">S-E1、S-E2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-31">2026-12-31</a></p>
+        <p class="fref">S-E1、S-E2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-31">2026-12-31</a>、<a data-day="2027-01-01">2027-01-01</a></p>
       </article>
       <article class="feat">
         <h3>BAR の配置</h3>
@@ -490,10 +490,10 @@
       </article>
       <article class="feat partial">
         <h3>実行権の記録<span class="badge">一部</span></h3>
-        <p>VM が使用中か停止か、最後の状態を持つ保存データはどれかを記録し、二重の起動と二重の復元を断る。UEFI 変数を保存する VM では、変数の世代も調べる。使うときだけ引数で指定する。1 台のホストの中で有効。</p>
+        <p>VM が使用中か停止か、最後の状態を持つ保存データはどれかを記録し、二重の起動と二重の復元を断る。UEFI 変数を保存する VM では、変数の世代も調べ、ディスクだけを戻した起動も受け付ける。使うときだけ引数で指定する。1 台のホストの中で有効。</p>
         <p class="rest">残り：複数のホスト用の実装、TPM の世代の管理。</p>
         <ul class="keys"><li><code>tivisor ownership create</code></li><li><code>ownership show</code></li><li><code>--ownership</code></li><li><code>--ownership-claim</code></li></ul>
-        <p class="fref">S-R4、D-20・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a></p>
+        <p class="fref">S-R4、D-20・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a>、<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2027-01-01">2027-01-01</a></p>
       </article>
       <article class="feat">
         <h3>保存データの表示</h3>
@@ -519,10 +519,10 @@
       </article>
       <article class="feat partial">
         <h3>UEFI 変数の保存<span class="badge">一部</span></h3>
-        <p>起動の順序などの UEFI 変数を、別のプロセスが検査して保存する。このプロセスが故障したら、VM を終える。この VM も保存して復元でき、変数も一緒に戻る。試験段階で、ソースからのビルドが必要。</p>
+        <p>起動の順序などの UEFI 変数を、別のプロセスが検査して保存する。このプロセスが故障したら VM を止める。指定すれば、<code>tivisor reset</code> で新しいプロセスにつなぎ直して続けられる。この VM も保存して復元でき、変数も一緒に戻る。試験段階で、ソースからのビルドが必要。</p>
         <p class="rest">残り：署名の要る変数、リリース用のファイルへの追加。</p>
-        <ul class="keys"><li><code>--variables-with</code></li><li><code>tivisor-variables</code></li><li><code>--for-restore</code></li></ul>
-        <p class="fref">UEFI 変数の処理の設計・<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a></p>
+        <ul class="keys"><li><code>--variables-with</code></li><li><code>tivisor-variables</code></li><li><code>tivisor-variables keep</code></li><li><code>--for-restore</code></li></ul>
+        <p class="fref">UEFI 変数の処理の設計・<a data-day="2026-12-29">2026-12-29</a>、<a data-day="2026-12-30">2026-12-30</a>、<a data-day="2026-12-31">2026-12-31</a>、<a data-day="2027-01-01">2027-01-01</a></p>
       </article>
       <article class="feat">
         <h3>fw_cfg</h3>
