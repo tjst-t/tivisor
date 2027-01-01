@@ -331,6 +331,17 @@ poll(LongIs(1, 0x1))
 poll(LongIs(1, 0x2))
 read(Is(0, WAKE), LongIs(2, 0x8))
 
+[variables with keep]
+sendto(Is(3, 0x4040), LongIs(4, 0x0))
+recvmsg(Is(2, 0x40))
+poll(LongIs(1, 0x1))
+poll(LongIs(1, 0x2))
+poll(LongIs(1, 0x3))
+recvmsg(Is(2, 0x40000040))
+getsockopt(Is(1, 0x1), Is(2, 0x27))
+getsockopt(Is(1, 0x1), Is(2, 0x3))
+read(Is(0, WAKE), LongIs(2, 0x8))
+
 [saved show]
 pread64()
 fstat()

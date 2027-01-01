@@ -20,7 +20,7 @@ mod thread;
 pub use device::VariableDeviceState;
 pub(crate) use device::{VariableDevice, Waited};
 pub(crate) use thread::add_calls;
-pub use thread::{CallError, Notice, Variables, VariablesFault};
+pub use thread::{CallError, Notice, RenewError, Variables, VariablesFault};
 
 #[cfg(test)]
 pub(crate) mod tests;

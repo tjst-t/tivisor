@@ -14,7 +14,7 @@ use std::{io, mem};
 
 use super::client::check_nothing_arrives;
 use super::socket::{
-    SEND_FLAGS, Socket, check_connected, is_ready, refuse_descriptors, send, wait,
+    SEND_FLAGS, Socket, TYPE_OPTIONS, check_connected, is_ready, refuse_descriptors, send, wait,
 };
 use super::{Fault, Problem};
 use crate::seccomp::{Allowed, Argument};
@@ -422,9 +422,17 @@ pub fn connection() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((one, other))
 }
 
-/// Adds what [`RestartClient`] needs besides [`add_calls`](super::add_calls).
+/// Adds what [`RestartClient`] and [`Client::for_received`](super::Client::for_received) need besides
+/// [`add_calls`](super::add_calls).
 pub fn add_client_calls(allowed: &mut Allowed) {
     allowed.add(libc::SYS_recvmsg, [Argument::Is(2, RECEIVE_FLAGS as u32)]);
+    for option in TYPE_OPTIONS {
+        let level = Argument::Is(1, libc::SOL_SOCKET as u32);
+        allowed.add(
+            libc::SYS_getsockopt,
+            [level, Argument::Is(2, option as u32)],
+        );
+    }
 }
 
 /// Adds what [`RestartServer`] needs besides [`add_calls`](super::add_calls): the only call that sends

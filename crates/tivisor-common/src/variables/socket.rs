@@ -25,10 +25,21 @@ impl Socket {
     pub(super) fn new(file: OwnedFd) -> io::Result<Self> {
         check_connected(&file)?;
         refuse_descriptors(&file)?;
-        Ok(Self {
+        Ok(Self::with_buffer(file))
+    }
+
+    /// The same for a socket that has just arrived, with the few system calls that are left then. If
+    /// it is not connected, the first packet fails. Whoever has sent it has to refuse descriptors.
+    pub(super) fn received(file: OwnedFd) -> io::Result<Self> {
+        check_type(&file)?;
+        Ok(Self::with_buffer(file))
+    }
+
+    fn with_buffer(file: OwnedFd) -> Self {
+        Self {
             file,
             buffer: vec![0; MAX_PACKET].into(),
-        })
+        }
     }
 
     /// Sends a packet. Returns false if there is no room for it now.
@@ -84,8 +95,11 @@ impl Socket {
     }
 }
 
-/// Fails if it is another file than a UNIX socket of the right type, or if it is not connected.
-pub(super) fn check_connected(file: &OwnedFd) -> io::Result<()> {
+/// What [`check_type`] reads.
+pub(super) const TYPE_OPTIONS: [libc::c_int; 2] = [libc::SO_DOMAIN, libc::SO_TYPE];
+
+/// Fails if it is another file than a UNIX socket of the right type.
+fn check_type(file: &OwnedFd) -> io::Result<()> {
     let option = |option| {
         let mut value: libc::c_int = 0;
         let mut len = size_of::<libc::c_int>() as libc::socklen_t;
@@ -101,10 +115,17 @@ pub(super) fn check_connected(file: &OwnedFd) -> io::Result<()> {
         };
         crate::check(result.into()).map(|()| value)
     };
-    let wrong = |text| Err(io::Error::new(io::ErrorKind::InvalidInput, text));
-    if option(libc::SO_DOMAIN)? != libc::AF_UNIX || option(libc::SO_TYPE)? != libc::SOCK_SEQPACKET {
-        return wrong("this is no UNIX socket of the type SOCK_SEQPACKET");
+    let [domain, kind] = TYPE_OPTIONS;
+    if option(domain)? != libc::AF_UNIX || option(kind)? != libc::SOCK_SEQPACKET {
+        let text = "this is no UNIX socket of the type SOCK_SEQPACKET";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
     }
+    Ok(())
+}
+
+/// Fails if it is another file than a UNIX socket of the right type, or if it is not connected.
+pub(super) fn check_connected(file: &OwnedFd) -> io::Result<()> {
+    check_type(file)?;
     // This also fails for a socket that waits for connections.
     let mut address = mem::MaybeUninit::<libc::sockaddr_un>::uninit();
     let mut len = size_of::<libc::sockaddr_un>() as libc::socklen_t;

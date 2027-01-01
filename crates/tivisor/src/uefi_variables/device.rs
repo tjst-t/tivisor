@@ -90,6 +90,8 @@ impl VariableDeviceState {
 pub(crate) struct VariableDevice {
     memory: Arc<GuestMemory>,
     variables: Variables,
+    /// The [`Variables::connection`] of this VM. A later one is for the next VM.
+    connection: u64,
     registers: Mutex<Registers>,
 }
 
@@ -101,6 +103,7 @@ impl VariableDevice {
     pub(crate) fn new(memory: Arc<GuestMemory>, variables: Variables) -> Self {
         Self {
             memory,
+            connection: variables.connection(),
             variables,
             registers: Mutex::new(Registers {
                 size: 0,
@@ -274,7 +277,7 @@ impl VariableDevice {
         registers.status = Status::Busy;
         registers.current = Some(Current {
             place,
-            reply: self.variables.ask(request),
+            reply: self.variables.ask(request, self.connection),
         });
         true
     }

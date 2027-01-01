@@ -93,14 +93,30 @@ impl Client {
     /// [`Request::Hello`]. This needs more system calls than [`add_calls`](super::add_calls) allows, so
     /// it comes before the thread restricts itself.
     pub fn new(socket: OwnedFd, timeouts: Timeouts) -> io::Result<Self> {
-        Ok(Self {
-            socket: Ok(Socket::new(socket)?),
+        Ok(Self::on(Socket::new(socket)?, timeouts))
+    }
+
+    /// Uses the socket of [`Restart::Started`](super::restart::Restart::Started), which both ends have
+    /// to refuse descriptors on. A thread that has restricted itself can do this, with
+    /// [`restart::add_client_calls`](super::restart::add_client_calls).
+    pub fn for_received(socket: OwnedFd, timeouts: Timeouts) -> io::Result<Self> {
+        Ok(Self::on(Socket::received(socket)?, timeouts))
+    }
+
+    fn on(socket: Socket, timeouts: Timeouts) -> Self {
+        Self {
+            socket: Ok(socket),
             order: Order::new(true),
             pending: None,
             number: 0,
             opening: timeouts.opening,
             timeouts,
-        })
+        }
+    }
+
+    /// Those that this was created with.
+    pub fn timeouts(&self) -> Timeouts {
+        self.timeouts
     }
 
     /// Sends a request, or as much of it as there is room for. The last one needs its reply first.

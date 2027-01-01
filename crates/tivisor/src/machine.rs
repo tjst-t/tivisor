@@ -1363,7 +1363,8 @@ impl Shared {
                 }
             }
             Notice::Activated => state.variables_have_begun(),
-            Notice::Failed(fault) => state.variables_have_failed(fault),
+            Notice::Failed { fault, .. } => state.variables_have_failed(fault),
+            Notice::NotRenewable => {}
         }
         drop(state);
         self.changed.notify_all();
@@ -3141,7 +3142,9 @@ impl Machine {
                 Ok(_) => Some(VariablesFault::Defect),
             };
             if let Some(fault) = fault {
-                self.shared.note_variables(Notice::Failed(fault));
+                let connection = variables.connection();
+                let failed = Notice::Failed { fault, connection };
+                self.shared.note_variables(failed);
                 return false;
             }
         }

@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor_common::generation::{Generation, GenerationNumber};
+use tivisor_common::variables::restart::RestartClient;
 use tivisor_common::variables::{
     Client, Fault, Hello, Image, Phase, Recorded, Reply, Request, Timeouts,
 };
@@ -24,6 +25,7 @@ pub(crate) mod peer;
 mod calls;
 mod faults;
 mod registers;
+mod renewal;
 mod requests;
 
 /// Nothing that works needs longer.
@@ -93,6 +95,15 @@ impl Setup {
     /// The guest runs. After that, `script` decides about each request, with its number.
     fn new(
         timeouts: Timeouts,
+        script: impl FnMut(&Request, u64, Reply) -> Vec<Step> + Send + 'static,
+    ) -> (Self, Service) {
+        Self::with(timeouts, None, script)
+    }
+
+    /// The same with the connection to `keep`.
+    fn with(
+        timeouts: Timeouts,
+        restarts: Option<RestartClient>,
         mut script: impl FnMut(&Request, u64, Reply) -> Vec<Step> + Send + 'static,
     ) -> (Self, Service) {
         let (ours, theirs) = pair();
@@ -106,7 +117,8 @@ impl Setup {
                 _ => script(request, number, reply),
             }
         });
-        let variables = Variables::start(Client::new(ours, timeouts).unwrap()).unwrap();
+        let client = Client::new(ours, timeouts).unwrap();
+        let variables = Variables::start_with(client, restarts).unwrap();
         let generation = prepare(&variables);
         let activated = variables.call(Request::Activate(generation), None, || false);
         assert!(matches!(activated, Ok(Reply::Activated { .. })));

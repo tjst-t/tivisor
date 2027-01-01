@@ -497,7 +497,7 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
         }
     }
     if parts.variables {
-        crate::uefi_variables::add_calls(&mut allowed);
+        crate::uefi_variables::add_calls(&mut allowed, false);
     }
     if parts.api {
         crate::api::add_calls(&mut allowed);

@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::*;
 use crate::variable_peer::{Raw, pair};
 use crate::variables::socket::{SO_PASSRIGHTS, add_calls};
+use crate::variables::{Client, Timeouts};
 
 fn packet(kind: u16, number: u32, left: u32) -> Vec<u8> {
     let mut bytes = b"TiVkeep\0\x01\0".to_vec();
@@ -287,6 +288,20 @@ fn only_the_right_kind_of_socket_is_used() {
     assert!(RestartServer::new(stream()).is_err());
 }
 
+#[test]
+fn only_the_right_kind_of_socket_is_taken_from_an_answer() {
+    let file = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+    let stream = OwnedFd::from(std::os::unix::net::UnixStream::pair().unwrap().0);
+    for wrong in [file, stream] {
+        assert!(Client::for_received(wrong, Timeouts::USUAL).is_err());
+    }
+    // It is only noticed later that nobody is at the other end.
+    let (ours, theirs) = pair();
+    drop(theirs);
+    let mut client = Client::for_received(ours, Timeouts::USUAL).unwrap();
+    assert_eq!(client.proceed(), Err(Fault::Closed));
+}
+
 /// Closing a descriptor can take as long as whoever has sent it wants.
 #[test]
 fn nobody_can_send_descriptors_to_the_others() {
@@ -345,8 +360,11 @@ fn both_sides_work_with_their_restrictions() {
         add_client_calls(&mut allowed);
         allowed.apply().unwrap();
         client.ask().unwrap();
-        client.wait(soon()).unwrap()
+        let Restart::Started(socket) = client.wait(soon()).unwrap().result else {
+            panic!("another answer");
+        };
+        Client::for_received(socket, Timeouts::USUAL).unwrap()
     });
-    assert!(matches!(vmm.join().unwrap().result, Restart::Started(_)));
+    vmm.join().unwrap();
     service.join().unwrap();
 }
