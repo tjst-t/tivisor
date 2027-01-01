@@ -1127,9 +1127,12 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
             |_, around| around.patience = Some(2),
         ),
         (
-            "a TSC frequency that no host can give to a guest",
+            "a TSC frequency that no guest can have had",
             Prepare,
-            error!(VmNotRestored::Clocks(ClockError::NoScaling { .. })),
+            error!(VmNotRestored::Clocks(ClockError::Impossible {
+                guest: 0,
+                ..
+            })),
             |state, _| {
                 state.contents.clocks.tsc_khz = 0;
                 state.contents.clocks.tsc_was_scaled = true;
