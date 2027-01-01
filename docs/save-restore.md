@@ -176,6 +176,7 @@ Files:          belong together (the content of the RAM was not checked)
 |---|---|---|
 | `continues` | The disks are as they were at the last end of the VM | The one of the record. `tivisor restore` creates a new one, except with `--generation-id keep` |
 | `rolled-back` | You have set the disks back to an earlier moment, for example with a snapshot | A new one, so that the guest can learn it |
+| `discards-saved` | Only for a VM that [keeps its UEFI variables](uefi-variables.md), and only with `tivisor run`. It starts from its disks, also if you have set them back, and a saved VM is given up. Unlike `rolled-back`, it refuses older UEFI variables | A new one |
 | `unknown` | You do not know it. Only for `tivisor run` | A new one |
 
 **The messages about the record tell what the record says, not what has really happened.** If somebody has set back the record, for example from a backup, it is an older copy, and `tivisor` cannot notice that. So before you follow a message, check whether there are newer saved data or newer disks of the VM than those that the record knows. If there are, do not use the saved data that it names with the newer disks: that would destroy the file systems of the guest. Look for the newest record first.
