@@ -412,6 +412,28 @@ struct Stopped {
     begun: u32,
 }
 
+/// For the message of a failure.
+fn describe(vcpus: &[Stopped]) -> String {
+    let describe = |(id, state): (usize, &Stopped)| {
+        let vectors = |has: fn(&LapicState, u8) -> bool| -> Vec<u8> {
+            let has = |&vector: &u8| has(&state.lapic, vector);
+            (0..=255).filter(has).collect()
+        };
+        format!(
+            "  vCPU {id}: RIP {:#x}, RFLAGS {:#x}, IRR {:x?}, ISR {:x?}, TMR {:x?}, \
+             injected {:x?}, {} begun\n",
+            state.regs.rip,
+            state.regs.rflags,
+            vectors(LapicState::is_requested),
+            vectors(LapicState::is_in_service),
+            vectors(LapicState::is_level_triggered),
+            state.injected,
+            state.begun,
+        )
+    };
+    vcpus.iter().enumerate().map(describe).collect()
+}
+
 struct Guest {
     workers: Vec<Worker>,
     shared: Arc<Shared>,
@@ -852,9 +874,24 @@ fn probe(setup: Setup, stops: u32, looks: bool) -> Results {
         let reports = guest.finish();
         let now = guest.read();
         shared.pin.lock().unwrap().remote_irr = false;
-        for state in &now {
-            let lapic = &state.lapic;
-            assert!(!lapic.is_requested(VECTOR) && !lapic.is_in_service(VECTOR));
+        let is_left =
+            |state: &Stopped| state.lapic.is_requested(VECTOR) || state.lapic.is_in_service(VECTOR);
+        if now.iter().any(is_left) {
+            let counts: Vec<_> = reports.iter().map(Vec::len).collect();
+            // Before the next step, which may fail too.
+            println!(
+                "{setup:?}: after {} stops, Remote IRR {remote_irr}\n\
+                 when stopped:\n{}when idle, after {counts:?} reports:\n{}",
+                results.unfinished,
+                describe(&was),
+                describe(&now),
+            );
+            // Whether the vCPU only needed another entry.
+            let more: Vec<_> = guest.finish().iter().map(Vec::len).collect();
+            panic!(
+                "an interrupt is left. When idle again, after {more:?} more reports:\n{}",
+                describe(&guest.read()),
+            );
         }
         let mut seen = Vec::new();
         let mut later = 0;
