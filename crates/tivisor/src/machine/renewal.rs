@@ -188,7 +188,8 @@ impl Machine {
     pub fn renew_variables_with(&mut self, reopen: Reopen) {
         let variables = self.plan.boot.variables();
         let is_renewable = {
-            // With the lock, or a notice that this is over could come in between.
+            // With the lock, or a notice that this is over could come in between and be overwritten. No test
+            // notices a question before the lock.
             let mut state = self.shared.lock();
             state.variables_are_renewable = variables.is_some_and(Variables::can_renew);
             state.variables_are_renewable

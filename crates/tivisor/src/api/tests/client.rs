@@ -122,7 +122,14 @@ Last event:     5
     vm.activity = Some(Activity::Resetting);
     let reply = answer_question(Question::Status, "00ff", &status).unwrap();
     let text = receive_status(&reply, Format::Text).unwrap();
-    assert!(text.contains("UEFI variables: failed, b"), "{text}");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("UEFI variables:"));
+    assert!(
+        line.unwrap().starts_with("UEFI variables: failed, b"),
+        "{text}"
+    );
+    assert!(!text.contains("but a reset"), "{text}");
 
     // All that is there without a VM.
     status.vm = Vm::Creating;

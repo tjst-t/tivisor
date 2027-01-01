@@ -942,6 +942,18 @@ mod with_files {
         }
         drop((started, vm));
 
+        // A reset tried to write another generation. Whether the record has it is not certain.
+        let (mut started, vm) = start(&saved, &saved, &saved, Claim::Continues);
+        let variables = VariableStore::default();
+        let reopened = started.reopen_variables(Some(others[1].clone()), variables);
+        std::fs::remove_file(vm.directory.0.join("record")).unwrap();
+        let store = vm.directory.store();
+        let next = sha256(1, 7, 50);
+        let result = started.renew_variables(&store, reopened.unwrap(), next);
+        result.unwrap_err();
+        assert!(!started.accepts_again(id, &saved, &saved));
+        drop((started, vm));
+
         // A new generation, whatever the other process then says.
         let everything = Claim::RolledBack(Rollback::ALL);
         let new = &others[1];
@@ -1518,6 +1530,9 @@ mod with_files {
         let recorded = sha256(1, 1, 1);
         let found = sha256(1, 4, 9);
         let new = sha256(1, 5, 9);
+        // As many as `start::ATTEMPTS`.
+        let mut last_attempt = [Registers; 100];
+        last_attempt[99] = Vanishes;
         for (events, error) in [
             (&[][..], ""),
             (&[UnknownBefore], ""),
@@ -1531,6 +1546,8 @@ mod with_files {
             (&[GivesAway], "conflict"),
             (&[ChangesHost], "conflict"),
             (&[ChangesNumber], "conflict"),
+            (&[Vanishes], "refused"),
+            (&last_attempt[..], "refused"),
             (&[UnknownBefore, GivesAway], "conflict"),
         ] {
             let (store, mut started) = running(&directory, &recorded);
@@ -1552,8 +1569,8 @@ mod with_files {
             assert_eq!(name, error, "{events:?}");
             // Also if nobody knows whether it was written.
             assert!(started.has_new_variables());
-            let after = store.contents().unwrap();
             if result.is_ok() {
+                let after = store.contents().unwrap();
                 let mut expected = before;
                 expected.generations.variables = Some(new.clone());
                 if events.contains(&Registers) || events.contains(&UnknownThenRegisters) {

@@ -2848,7 +2848,9 @@ mod tests {
     #[test]
     fn a_renewal_that_others_prevent_ends_the_advice_about_the_saved_data() {
         type Change = fn(&Vm);
-        let cases: [(&str, Change, bool); 4] = [
+        let cases: [(&str, Change, bool); 5] = [
+            // The process has not made a newer generation.
+            ("mistake", |_| {}, false),
             (
                 "owner",
                 |vm| vm.change(|contents| contents.owner.number += 1),
@@ -2867,16 +2869,17 @@ mod tests {
             ("blocked", Vm::block, false),
         ];
         for (name, change, is_by_others) in cases {
-            let name = format!("not-renewed-{name}");
-            let (vm, ready, reader) = Vm::restored_with_variables(&name, Claim::Continues);
+            let directory = format!("not-renewed-{name}");
+            let (vm, ready, reader) = Vm::restored_with_variables(&directory, Claim::Continues);
             vm.begin(ready);
             let id = SavedId::random().unwrap();
             let mut interruption = Interruption::default();
             interruption.given = Some(id);
             let interruption = Mutex::new(interruption);
             // Newer than the record.
+            let is_mistake = name == "mistake";
             let mut newer = set_back().prepared;
-            newer.number.sequence += 1;
+            newer.number.sequence += u64::from(!is_mistake);
             let found = FoundVariables {
                 candidate: Some(set_back().prepared),
                 is_from_restore: false,

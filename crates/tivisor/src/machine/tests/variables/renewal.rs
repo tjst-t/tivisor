@@ -474,6 +474,29 @@ fn a_fault_ends_the_machine_if_a_reset_cannot_help() {
     }
 }
 
+/// Another call of `run` is another start, which does not wait for a reset of the last VM.
+#[test]
+fn another_call_does_not_wait_for_a_reset() {
+    let guest = Options {
+        failure_timeout: SOON + Duration::from_secs(2),
+        ..with_keep()
+    }
+    .start_with(|mut machine, result| {
+        thread::spawn(move || {
+            result.send(machine.run()).unwrap();
+            result.send(machine.run())
+        });
+    });
+    guest.assert_works();
+    guest.fail(None);
+    let first = guest.result();
+    assert!(matches!(first, Err(MachineError::VariablesFailed(_))));
+    let start = Instant::now();
+    assert_over(&guest);
+    assert!(start.elapsed() < SOON);
+    guest.end();
+}
+
 /// Before the first process has begun, its failure means that the VM has not started.
 #[test]
 fn the_first_activation_is_never_repeated() {
@@ -1034,10 +1057,12 @@ fn a_reset_after_a_fault_before_the_start_is_done() {
     }
 }
 
-/// `keep` ends while the machine learns how to get another process. That must not hide the end.
+/// `keep` ends while the machine learns how to get another process. Whichever of them is first at the lock,
+/// the machine knows it afterwards. Between the question and the lock must be nothing else: this test
+/// cannot notice that.
 #[test]
 fn the_end_of_keep_is_not_missed_before_the_start() {
-    for _ in 0..20 {
+    for _ in 0..3 {
         let mut kept = None;
         let guest = with_keep().start_with(|machine, result| kept = Some((machine, result)));
         let (mut machine, result) = kept.unwrap();

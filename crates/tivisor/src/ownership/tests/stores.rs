@@ -159,6 +159,8 @@ pub(super) enum Event {
     GivesAway,
     /// Somebody has removed the record, or its server says so.
     Removed,
+    /// The record is gone, and the store only says that it is not the expected one.
+    Vanishes,
     Stale,
     /// Only one of the two is different.
     ChangesHost,
@@ -222,6 +224,7 @@ impl RecordStore for Script {
             UnknownBefore => return lost(),
             Registers => self.change(|c| c.rollback = Some(DISK)),
             GivesAway => self.change(give_away),
+            Vanishes => self.store.records.lock().unwrap().clear(),
             ChangesHost => self.change(|c| c.owner.host = host("elsewhere")),
             ChangesNumber => self.change(|c| c.owner.number += 1),
             Works | UnknownAfter | UnknownThenRegisters => {}
