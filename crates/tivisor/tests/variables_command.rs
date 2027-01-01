@@ -326,10 +326,13 @@ impl Process {
         wait_until("the API", || self.ask("status").0 == 0);
     }
 
-    /// Waits until the VMM has decided that the VM ends.
+    /// Waits until the VMM has decided that the VM ends, or has ended.
     #[track_caller]
-    fn wait_until_it_ends_soon(&self) {
+    fn wait_until_it_ends_soon(&mut self) {
         wait_until("the decision to end", || {
+            if self.child.try_wait().unwrap().is_some() {
+                return true;
+            }
             let mut command = tivisor(&[&"status", &"--api", &self.socket]);
             let (_, status, _) = run_to_end(&mut command);
             let mut values = status.lines().filter_map(|line| line.split_once(':'));
@@ -725,9 +728,13 @@ fn end(case: &Case, process: &mut Process, go_on: &Sender<()>) {
         (PowerOff, _) => process.send(b"\x04"),
     }
     if case.fault == EndsLater {
-        // The end was asked for. For a signal, the message says so.
-        if let End::Signal(_) = case.end {
-            process.wait_for_message("the VM");
+        // The end was asked for. For a signal, the message says so. Other messages are about the VM too.
+        if let End::Signal(signal) = case.end {
+            process.wait_for_message(if signal == libc::SIGINT {
+                "tivisor: SIGINT"
+            } else {
+                "tivisor: SIGTERM"
+            });
         }
         go_on.send(()).unwrap();
     }

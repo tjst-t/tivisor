@@ -57,8 +57,11 @@ impl Running {
     }
 
     fn fail(&mut self) {
+        // The message of an earlier failure is still there, and says nothing about this one (#394).
+        let count = || self.process.errors.text().matches(WAITS).count();
+        let before = count();
         self.leaves.now();
-        self.process.wait_for_message(WAITS);
+        wait_until("another failure", || count() > before);
     }
 
     /// The operator resets the VM, and the VMM asks for a process.
@@ -269,8 +272,9 @@ fn check(newest: u64, at: At, by: By, has: Has) {
         By::PowerOff => process.send(b"\x04"),
     }
     if matches!(by, By::Term | By::TwoSignals | By::Terminate) {
-        // What was asked for still happens, if it can.
-        thread::sleep(Duration::from_millis(100));
+        // What was asked for still happens, if it can. Without the lock, a VM that does not know of the
+        // end yet would run.
+        running.process.wait_until_it_ends_soon();
         drop(lock.take());
     }
     running.process.wait_for_end();
