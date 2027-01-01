@@ -298,7 +298,7 @@ The same values are enough for `--memory-allocation hugetlb-2m` and `hugetlb-1g`
   ```
 
   The last line shows the new owner. If it is not possible for your disk, or for a partition, write the rule yourself, with another property that only this device has. `udevadm info /dev/DISK` shows them. Then add `--disk /dev/disk/by-id/NAME` to `TIVISOR_BOTH`, and `DeviceAllow=/dev/disk/by-id/NAME rw`. `ReadWritePaths=` does not need the device.
-- **A network interface:** create the tap for the user of the VM, for example with `ip tuntap add vm1 mode tap user tivisor-vm1 vnet_hdr` and `ip link set vm1 up`. Then add `--nic vm1,MAC` to `TIVISOR_BOTH`, and `DeviceAllow=/dev/net/tun rw`. The units do not create the tap, and one from `ip tuntap` is gone after a restart of the host. If something else creates it at the start of the host, let the VM wait for it, with this at the top of `vm.conf`:
+- **A network interface:** create the tap for the user of the VM, for example with `ip tuntap add vm1 mode tap user tivisor-vm1 vnet_hdr` and `ip link set vm1 up`. Then add `--nic vm1,MAC` to `TIVISOR_BOTH`, and `DeviceAllow=/dev/net/tun rw`. The units do not create the tap, and one from `ip tuntap` is gone after a restart of the host, together with its [speed limits](running.md#limit-the-speed-of-a-network-interface). If something else creates it at the start of the host, let the VM wait for it, with this at the top of `vm.conf`:
 
   ```
   [Unit]

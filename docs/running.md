@@ -121,6 +121,52 @@ The VM has a serial port, a virtio-rng for random numbers, and the disks and net
 - `MAC` is the address that the guest gets, for example `52:54:00:12:34:56`. Choose a different one for each interface in the same network. The MTU is the one that the tap has when TiVisor starts.
 - `--nic-with mac=MAC,mtu=MTU,fd=N` is for [a tap that is already open](#files-that-are-already-open).
 - **TiVisor does not keep a guest from sending with the MAC or IP addresses of others.** Filter that on the host, for example with nftables, if you do not trust the guest.
+- **TiVisor does not limit the speed.** The next section shows how the host can do that.
+
+### Limit the speed of a network interface
+
+Without a limit, one guest can use the whole network connection of the host. Set the limit on the tap, as root, with `tc` and `ip` from iproute2. This example is for 100 Mbit/s in each direction:
+
+```
+# What the guest receives
+tc qdisc replace dev tap0 root tbf rate 100mbit burst 256kb latency 50ms
+
+# What the guest sends goes through a second interface, which has the limit
+ip link add tap0-up type ifb
+tc qdisc replace dev tap0-up root tbf rate 100mbit burst 256kb latency 50ms
+ip link set tap0-up up
+tc qdisc add dev tap0 clsact
+tc filter add dev tap0 ingress protocol all matchall action mirred egress redirect dev tap0-up
+```
+
+- **If you create the tap again, set its limits again before you start the VM.** They are gone with the old tap, and nothing tells you that. The second interface stays, so leave out `ip link add` then. All of this is also gone after a restart of the host. The limits stay while the same tap exists, also if the VM ends, restarts or is restored. A VM that is restored on another host has the limits of the tap there.
+- The user of TiVisor cannot change or remove these limits, so they also apply to a guest that has taken over TiVisor.
+- For another speed, run the two lines with `tbf` again, with the new `rate` and `burst`. This is possible while the VM runs. Use about 1 MB of `burst` for each Gbit/s, and at least 128 kB. With a much smaller one, the guest can get less than the limit, and nothing at all if it is smaller than one packet.
+- For one limit for several interfaces together, send them all through the same second interfaces, one for each direction. For example, `tap0` and `tap1` together, with these commands instead of those above:
+
+  ```
+  for together in vm1-up vm1-down; do
+      ip link add $together type ifb
+      tc qdisc replace dev $together root tbf rate 100mbit burst 256kb latency 50ms
+      ip link set $together up
+  done
+  for tap in tap0 tap1; do
+      tc qdisc add dev $tap clsact
+      tc filter add dev $tap ingress protocol all matchall action mirred egress redirect dev vm1-up
+      tc filter add dev $tap egress protocol all matchall action mirred egress redirect dev vm1-down
+  done
+  ```
+- Do not use `action police` with a `rate` for what the guest sends. It drops packets instead of letting them wait, and TCP then gets much less than the limit: in our test, 25 of 100 Mbit/s with one connection.
+- Small packets cost the host more CPU time than their bytes say. To limit the number of packets too, for example to 10,000 per second in each direction, use this instead of the last line above:
+
+  ```
+  tc filter add dev tap0 ingress protocol all matchall action police pkts_rate 10000 pkts_burst 1000 conform-exceed drop/pipe action mirred egress redirect dev tap0-up
+  tc filter add dev tap0 egress protocol all matchall action police pkts_rate 10000 pkts_burst 1000 conform-exceed drop/ok
+  ```
+
+  This does not replace the limit in Mbit/s: Linux can pass up to 64 KiB of a TCP connection as one packet.
+- **This does not limit the CPU time.** A guest can still send more than the limit, and the host drops the rest. In our test, TiVisor used about 2 CPUs for that, together with the vCPU. Limit the CPU time of the whole process too, for example with [`CPUQuota=`](systemd.md#limits).
+- `tc -s qdisc show dev tap0-up` shows how much has passed and how much was dropped. If you delete the second interface or set it down, the guest cannot send any more. To remove the limits, run `tc qdisc del dev tap0 clsact`, `tc qdisc del dev tap0 root` and `ip link del tap0-up`, in this order.
 
 ## Threads
 

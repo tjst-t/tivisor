@@ -54,7 +54,7 @@ ip link set vm1-tap0 up
 install -d -m 0711 /run/tivisor-vm1
 ```
 
-Create the tap again before every start, with `ip tuntap del vm1-tap0 mode tap` and the two commands above. A VMM that a guest has taken over can change the settings of its tap, such as its owner, and these stay for the next start.
+Create the tap again before every start, with `ip tuntap del vm1-tap0 mode tap` and the two commands above. A VMM that a guest has taken over can change the settings of its tap, such as its owner, and these stay for the next start. The new tap has no [speed limits](running.md#limit-the-speed-of-a-network-interface) until you set them again.
 
 This starts the VM, in a service with limits. The memory is that of the guest, 1/64 of it, and 256 MiB:
 
