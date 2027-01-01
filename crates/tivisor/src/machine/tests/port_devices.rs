@@ -14,18 +14,22 @@ use super::*;
 use crate::clock::GuestTime;
 use crate::device_files::DeviceFiles;
 use crate::device_names::DeviceNames;
+use crate::host_work::WaitCause;
 use crate::hotplug::ready_tests::{
     NOT_CREATED, disk, is_locked, new_file, open_again, wait_until_unlocked,
 };
-use crate::hotplug::{Flushed, PortDevice, ReadyDevice, Removed};
+use crate::hotplug::{
+    End as ChangeEnd, Flushed, NotChanged, NotMade, PortDevice, ReadyDevice, Removed, Wanted,
+};
 use crate::machine::HotplugConfig;
-use crate::machine::devices::{Failure, Listener, Phase as JobPhase, Refusal, Step};
+use crate::machine::devices::{Cause, Failure, Listener, Phase as JobPhase, Refusal, Step};
 use crate::machine::port_devices::NotRequested;
 use crate::pci::PciFunction;
 use crate::root_port::HotplugPortState;
+use crate::save::SaveError;
 use crate::saved::SavedState;
-use crate::virtio::tests::net::unused_nic;
-use crate::virtio::{Disk, DiskOptions};
+use crate::virtio::tests::net::{unused_nic, unused_nics};
+use crate::virtio::{Disk, DiskOptions, VirtioPci};
 use crate::virtqueue::Random;
 use crate::vmgenid::OnRestore;
 
@@ -91,7 +95,7 @@ impl Steps {
     }
 
     #[track_caller]
-    fn expect_nothing(&self) {
+    pub(super) fn expect_nothing(&self) {
         assert!(self.0.recv_timeout(WATCH).is_err());
     }
 }
@@ -237,7 +241,6 @@ impl TestMachine {
     fn remove(&self, port: u8, limit: Duration) -> Steps {
         let (listener, steps) = Steps::new();
         self.handle().remove_device(port, limit, listener).unwrap();
-        steps.expect_phases(&[JobPhase::WaitingForResume]);
         steps
     }
 
@@ -376,7 +379,11 @@ fn a_device_comes_and_goes() {
         assert_eq!(machine.files.len(), 2);
         // Nobody else can have the port or the disk.
         let again = machine.try_add(SECOND, &new_file(), "other", LONG);
-        assert!(matches!(again, Err(NotRequested::Port(Refusal::InUse))));
+        let expected = Refusal::Adding { is_shown: false };
+        assert!(matches!(again, Err(NotRequested::Port(e)) if e == expected));
+        let again = machine.try_add(FIRST, &new_file(), "other", LONG);
+        let expected = Refusal::HasDevice;
+        assert!(matches!(again, Err(NotRequested::Port(e)) if e == expected));
         machine.expect_devices(&[(FIRST, &first_name)]);
         machine.allow_event();
         steps.expect_phases(&[WaitingForGuest]);
@@ -385,6 +392,10 @@ fn a_device_comes_and_goes() {
         wait_until("it has its name", || machine.names.all().len() == 2);
         machine.expect_devices(&[(FIRST, &first_name), (SECOND, "new")]);
         steps.expect_nothing();
+        let (listener, _) = Steps::new();
+        let early = machine.handle().remove_device(SECOND, LONG, listener);
+        let expected = Refusal::Adding { is_shown: true };
+        assert!(matches!(early, Err(NotRequested::Port(e)) if e == expected));
         machine.use_device(SECOND);
         steps.expect_end(Step::Added);
 
@@ -394,7 +405,7 @@ fn a_device_comes_and_goes() {
             wait_until("the guest knows", || machine.state(SECOND).is_removing);
             let (listener, _) = Steps::new();
             let again = machine.handle().remove_device(SECOND, LONG, listener);
-            assert!(matches!(again, Err(NotRequested::Port(Refusal::InUse))));
+            assert!(matches!(again, Err(NotRequested::Port(Refusal::Removing))));
             assert!(is_locked(&file));
             machine.give_back(SECOND);
             steps.expect_phases(&[Destroying]);
@@ -440,7 +451,7 @@ fn a_guest_gives_a_device_back_by_itself() {
     wait_until("the port is free", || {
         !matches!(
             machine.try_add(SECOND, &file, "again", LONG),
-            Err(NotRequested::Port(Refusal::InUse))
+            Err(NotRequested::Port(Refusal::Removing))
         )
     });
     // This is the one that has just begun.
@@ -477,6 +488,7 @@ fn a_reset_makes_the_changes_that_wait() {
             }]);
             let removed = machine.remove(FIRST, LONG);
             if is_paused {
+                removed.expect_phases(&[WaitingForResume]);
                 removed.expect_nothing();
                 assert!(!machine.state(FIRST).is_removing);
             } else {
@@ -602,7 +614,7 @@ fn a_change_does_not_need_a_busy_guest() {
     let boot = machine.handle().reset().unwrap();
     machine.wait_for_boot(boot);
     assert!(matches!(requested.recv_timeout(TIMEOUT), Ok(Ok(()))));
-    removed.expect_phases(&[WaitingForResume, WaitingForGuest]);
+    removed.expect_phases(&[WaitingForGuest]);
     wait_until("the guest knows", || machine.state(FIRST).is_removing);
     machine.end();
 }
@@ -652,12 +664,38 @@ fn a_pause_takes_no_time_from_the_guest() {
     let (_file, added) = machine.add(SECOND, LONG);
     let removed = machine.remove(FIRST, SHORT);
     removed.expect_phases(&[JobPhase::WaitingForGuest]);
+    wait_until("the guest knows", || machine.state(FIRST).is_removing);
     machine.handle().pause(TIMEOUT).unwrap();
     thread::sleep(SHORT * 3);
     removed.expect_nothing();
     machine.handle().resume(TIMEOUT).unwrap();
     removed.expect_end(Step::Failed(Failure::GuestDidNotRespond));
     drop(added);
+    machine.end();
+}
+
+/// Somebody pauses the VM again and again, and it never runs for long. All of these times count together.
+#[test]
+fn short_pauses_cannot_delay_the_deadline() {
+    const LIMIT: Duration = Duration::from_millis(500);
+    let machine = TestMachine::new();
+    let (_file, steps) = machine.add(SECOND, LIMIT);
+    let mut ran = Duration::ZERO;
+    let failure = loop {
+        let start = Instant::now();
+        thread::sleep(Duration::from_millis(10));
+        ran += start.elapsed();
+        machine.handle().pause(TIMEOUT).unwrap();
+        thread::sleep(Duration::from_millis(1));
+        machine.handle().resume(TIMEOUT).unwrap();
+        let end = steps.0.try_iter().find(|s| !matches!(s, Step::Phase(_)));
+        if let Some(end) = end {
+            break end;
+        }
+        // The thread that looks at the time can be late.
+        assert!(ran < LIMIT * 20, "{ran:?}");
+    };
+    assert_eq!(failure, Step::Failed(Failure::GuestNotStarted));
     machine.end();
 }
 
@@ -749,6 +787,8 @@ fn the_end_of_the_vm_ends_the_jobs() {
             }
             let removed = machine.remove(FIRST, LONG);
             removed.expect_phases(&[WaitingForGuest]);
+            // Otherwise a failure takes the request back, and the next VM keeps the device.
+            wait_until("the guest knows", || machine.state(FIRST).is_removing);
             let expected = match way {
                 Way::Fails => Step::Failed(Failure::VmFailed),
                 Way::Ends | Way::PowersOff => Step::Ending,
@@ -808,6 +848,241 @@ fn the_end_of_the_vm_ends_the_jobs() {
     }
 }
 
+/// The writes that have failed would be lost. Whoever wants the disk back has to say that.
+#[test]
+fn a_disk_that_keeps_failed_writes_stays() {
+    let machine = TestMachine::new();
+    // The control thread has nothing to do, so it does not pause the VM because of the disk.
+    *machine.guest.choice.random.lock().unwrap() = Box::new(|| 1);
+    let handle = machine.handle();
+    let reporter = {
+        let state = handle.0.lock();
+        let disks = &state.progress.as_ref().unwrap().disks;
+        disks.reporter_for_test(PciSlot::behind_port(FIRST, 0))
+    };
+    let request = || {
+        let (listener, steps) = Steps::new();
+        handle.remove_device(FIRST, LONG, listener).map(|()| steps)
+    };
+    reporter.report_waiting_disk("no space".into(), WaitCause::NoSpace);
+    reporter.pause_for_disk();
+    assert!(matches!(request(), Err(NotRequested::HasFailedWrites)));
+    // Nobody knows the result of the other attempt.
+    reporter.disk_tries_again();
+    assert!(matches!(request(), Err(NotRequested::HasFailedWrites)));
+    assert!(!machine.state(FIRST).is_removing);
+    reporter.disk_works();
+    let steps = request().unwrap();
+    steps.expect_phases(&[JobPhase::WaitingForGuest]);
+    machine.end();
+}
+
+/// Lets the thread that creates the VMs and controls them act once, when it has chosen devices to show.
+fn at_the_next_choice(config: &mut Config, act: impl FnOnce() + Send + 'static) {
+    let mut on_event = mem::replace(&mut config.on_event, Box::new(|_, _| {}));
+    let mut act = Some(act);
+    config.on_event = Box::new(move |count, event| {
+        if let Event::Started { .. } = event
+            && let Some(act) = act.take()
+        {
+            hook::set(Point::DevicesChosen, act);
+        }
+        on_event(count, event);
+    });
+}
+
+/// What can come between the choice of a device and the moment when the guest can find it.
+#[test]
+fn a_device_that_appears_is_a_change_that_goes_on() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum What {
+        Nothing,
+        Reset,
+        Failure,
+    }
+    for what in [What::Nothing, What::Reset, What::Failure] {
+        println!("{what:?}");
+        let (chosen, is_chosen) = channel();
+        let (go_on, may_go_on) = channel::<()>();
+        // The devices of two ports wait for the guest, and only one of them is chosen here.
+        let machine = TestMachine::with(false, |config| {
+            config.failure_timeout = LONG;
+            at_the_next_choice(config, move || {
+                let _ = chosen.send(());
+                let _ = may_go_on.recv_timeout(TIMEOUT);
+            });
+        });
+        let handle = machine.handle();
+        // Nothing else has to do with the control thread.
+        let random = &machine.guest.choice.random;
+        *random.lock().unwrap() = Box::new(|| 1);
+        machine.allow_event();
+        let (file, steps) = machine.add(SECOND, LONG);
+        is_chosen.recv_timeout(TIMEOUT).unwrap();
+        let (other, later) = machine.add(FIRST, LONG);
+        let is_ready = || {
+            let state = handle.0.lock();
+            state.hotplug.devices().any(|port| port == FIRST)
+        };
+        wait_until("the other one is ready", is_ready);
+        // A save and whoever wants all files wait for it.
+        let running = || -> Vec<u8> {
+            let state = handle.0.lock();
+            state.changes.running().map(|(port, _)| port).collect()
+        };
+        assert_eq!(running(), [SECOND]);
+        match what {
+            What::Nothing => {}
+            What::Reset => {
+                // The vCPUs cannot end yet, and no other change begins any more.
+                let busy = random.lock().unwrap();
+                let boot = handle.reset().unwrap();
+                assert!(handle.0.begin_port_changes().is_empty());
+                drop(busy);
+                go_on.send(()).unwrap();
+                machine.wait_for_boot(boot);
+                steps.expect_phases(&[JobPhase::WaitingForGuest]);
+                later.expect_phases(&[JobPhase::WaitingForGuest]);
+                wait_until("both are there", || running().is_empty());
+                machine.expect_devices(&[(FIRST, "new"), (SECOND, "new")]);
+                machine.end();
+                continue;
+            }
+            What::Failure => {
+                *random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+                wait_until("the failure is known", || handle.0.lock().is_last());
+            }
+        }
+        go_on.send(()).unwrap();
+        if what == What::Failure {
+            // The reason is the VM and not the device. The first one may have appeared before the end, and
+            // stays with the VM then. No guest has seen the other one.
+            assert_eq!(steps.expect_failure(), Failure::VmFailed);
+            assert_eq!(later.expect_failure(), Failure::VmFailed);
+            wait_until_unlocked(&other);
+            wait_until("no change goes on", || running().is_empty());
+            let has_device = !machine.names.all().is_empty();
+            wait_until("it is closed or the VM has it", || {
+                is_locked(&file) == has_device
+            });
+            handle.end();
+            machine.expect_all_closed();
+            continue;
+        } else {
+            steps.expect_phases(&[JobPhase::WaitingForGuest]);
+            later.expect_phases(&[JobPhase::WaitingForGuest]);
+            wait_until("both are there", || running().is_empty());
+        }
+        machine.end();
+    }
+}
+
+/// A reset takes a device away, and its file is still open. Whoever needs the file has to wait for that.
+#[test]
+fn a_device_that_a_reset_takes_is_a_change_until_its_file_is_closed() {
+    let machine = TestMachine::new();
+    let steps = machine.remove(FIRST, LONG);
+    steps.expect_phases(&[JobPhase::WaitingForGuest]);
+    // The disk cannot end its registration.
+    let held = machine.files.hold_for_test();
+    let boot = machine.handle().reset().unwrap();
+    machine.wait_for_boot(boot);
+    steps.expect_phases(&[JobPhase::Destroying]);
+    let running = || machine.handle().0.lock().changes.running().count();
+    assert_eq!(running(), 1);
+    let limit = Duration::from_millis(50);
+    let saved = machine.saved.borrow();
+    let result = machine.handle().save(&saved, limit, &|| false);
+    let error = result.map(|_| ()).unwrap_err();
+    assert!(matches!(error, SaveError::Devices(_)), "{error:?}");
+    steps.expect_nothing();
+    drop(held);
+    steps.expect_removed();
+    wait_until("the change ends", || running() == 0);
+    machine.end();
+}
+
+/// The disks can be used for something else when this has succeeded. A device that a reset took counts too.
+#[test]
+fn whoever_waits_for_the_disks_waits_for_the_removed_ones() {
+    let (sender, ended) = channel();
+    let run_and_return = move |mut machine: Machine| {
+        let (result, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = result.send(machine.run());
+            let _ = sender.send(machine);
+        });
+        receiver
+    };
+    let make = Guest::new_machine;
+    let machine = TestMachine::made_with(Some(new_file()), |_| {}, make, run_and_return);
+    let steps = machine.remove(FIRST, LONG);
+    // The disk cannot end its registration.
+    let files = machine.files.clone();
+    let held = files.hold_for_test();
+    machine.reset();
+    steps.expect_phases(&[JobPhase::WaitingForGuest, JobPhase::Destroying]);
+    machine.guest.end();
+    let mut ended = ended.recv_timeout(TIMEOUT).unwrap();
+    let slot = PciSlot::behind_port(FIRST, 0);
+    for _ in 0..3 {
+        let result = ended.wait_until_unused(WATCH);
+        assert!(
+            matches!(&result, Err(MachineError::IoNotFinished { slots }) if *slots == [slot]),
+            "{result:?}"
+        );
+    }
+    drop(held);
+    ended.wait_until_unused(TIMEOUT).unwrap();
+    assert_eq!(files.len(), 0);
+}
+
+/// Nobody can give a VM that is about to end other devices, and the answer says why.
+#[test]
+fn a_vm_that_ends_gets_no_requests() {
+    let machine = TestMachine::new();
+    let busy = machine.guest.choice.random.lock().unwrap();
+    assert!(machine.handle().end());
+    let (listener, _) = Steps::new();
+    let removal = machine.handle().remove_device(FIRST, LONG, listener);
+    assert!(matches!(
+        removal,
+        Err(NotRequested::Vm(OperationError::Ended))
+    ));
+    let addition = machine.try_add(SECOND, &new_file(), "late", LONG);
+    assert!(matches!(
+        addition,
+        Err(NotRequested::Vm(OperationError::Ended))
+    ));
+    assert_eq!(machine.files.len(), 1);
+    drop(busy);
+    machine.expect_all_closed();
+}
+
+/// The machine creates these devices again for each VM, so the host cannot take the file of one back. The
+/// request fails at once, and everything else still works.
+#[test]
+fn a_device_of_the_machine_cannot_be_detached_yet() {
+    let machine = TestMachine::new();
+    let boot = machine.handle().status().boot;
+    for port in [FIRST, SECOND] {
+        let wanted = Wanted::Detach(TIMEOUT);
+        let result = machine.handle().change_device(port, wanted, boot).unwrap();
+        let result = result.recv_timeout(TIMEOUT).unwrap();
+        let reason = NotMade::Refused(NotChanged::NoFile);
+        assert!(
+            matches!(&result, ChangeEnd::NotMade(r, Wanted::Detach(_)) if *r == reason),
+            "{result:?}"
+        );
+    }
+    let steps = machine.remove(FIRST, LONG);
+    steps.expect_phases(&[JobPhase::WaitingForGuest]);
+    machine.give_back(FIRST);
+    steps.expect_phases(&[JobPhase::Destroying]);
+    steps.expect_removed();
+    machine.end();
+}
+
 /// The host cannot create the new device: while the VM runs, only the job fails. During a reset, the VM
 /// fails, because its next guest would miss a device. Nothing of the new one is left then, so another
 /// reset works.
@@ -831,7 +1106,11 @@ fn a_device_that_the_host_cannot_create_leaves_nothing() {
             });
         } else {
             let failure = steps.expect_failure();
-            assert!(matches!(failure, Failure::NotCreated(_)), "{failure:?}");
+            assert_eq!(failure.code(), "DeviceNotCreated");
+            let Failure::NotCreated(reason) = failure else {
+                panic!("{failure:?}");
+            };
+            assert_eq!(reason.cause, Cause::Host, "{reason:?}");
         }
         wait_until_unlocked(&file);
         wait_until("only the first disk is there", || machine.files.len() == 1);
@@ -879,7 +1158,12 @@ fn a_device_that_cannot_be_used_is_closed() {
     let locked = new_file();
     let other = open_again(&locked, false);
     Disk::lock(std::os::fd::AsFd::as_fd(&other), false).unwrap();
-    for (file, is_used) in [(first, true), (&locked, true), (&new_file(), false)] {
+    for (file, cause) in [
+        (first, Cause::UsedByVm),
+        (&locked, Cause::Locked),
+        (&new_file(), Cause::NoRoom),
+    ] {
+        let is_used = cause != Cause::NoRoom;
         if !is_used {
             let mut state = handle.0.lock();
             let (_, windows) = state.hotplug.addresses.as_mut().unwrap();
@@ -887,10 +1171,15 @@ fn a_device_that_cannot_be_used_is_closed() {
         }
         let steps = machine.try_add(SECOND, file, "bad", LONG).unwrap();
         let failure = steps.expect_failure();
-        let Failure::NotCreated(text) = failure else {
+        let code = match is_used {
+            true => "DeviceInUse",
+            false => "DeviceNotCreated",
+        };
+        assert_eq!(failure.code(), code);
+        let Failure::NotCreated(reason) = failure else {
             panic!("{failure:?}");
         };
-        println!("{text}");
+        assert_eq!(reason.cause, cause, "{reason:?}");
         wait_until("the file is closed", || machine.files.len() == 1);
         assert_eq!(is_locked(file), is_used);
     }
@@ -970,6 +1259,190 @@ fn a_nic_from_the_start_comes_back() {
     };
     steps.expect_end(Step::Removed(removed));
     machine.expect_devices(&[]);
+    machine.end();
+}
+
+/// The next VM would refuse an interface with another limit, and then it could not start. Somebody has to
+/// hear that before.
+#[test]
+fn a_nic_with_another_limit_is_refused_at_once() {
+    for is_behind_port in [false, true] {
+        let [first, same] = unused_nics();
+        let machine = TestMachine::with(false, |config| {
+            if is_behind_port {
+                let hotplug = &mut config.hotplug;
+                hotplug.ports[1].1 = Some(PortDevice {
+                    ready: ReadyDevice::from_nic(first, false, &hotplug.files).unwrap(),
+                    name: hotplug.names.add(PciSlot::behind_port(SECOND, 0), "nic"),
+                });
+            } else {
+                let mut others = mem::replace(&mut config.add_devices, Box::new(|_, _, _| Ok(())));
+                config.add_devices = Box::new(move |vm, root, editor| {
+                    root.add(3, VirtioPci::nic(vm, &first)?)?;
+                    others(vm, root, editor)
+                });
+            }
+        });
+        let mut state = machine.handle().0.lock();
+        let mut check = |nic| {
+            let ready = ReadyDevice::from_nic(nic, false, &machine.files).unwrap();
+            state.hotplug.check_device(FIRST, &ready)
+        };
+        let error = check(unused_nic()).unwrap_err();
+        assert_eq!(error.cause, Cause::Unusable, "{error:?}");
+        check(same).unwrap();
+        drop(state);
+        machine.end();
+    }
+}
+
+/// Without this, the first disk would be lost without a word.
+#[test]
+fn a_port_cannot_be_there_twice() {
+    let first = new_file();
+    let mut hotplug = hotplug(Some(&first));
+    hotplug.ports.push((FIRST, None));
+    let mut config = super::config(&linux::tests::image(), b"");
+    config.ram_allocation = RamAllocation::OnDemand;
+    config.hotplug = hotplug;
+    let error = Machine::new(Host::open().unwrap(), config).err().unwrap();
+    assert!(matches!(error, MachineError::Device(_)), "{error}");
+    wait_until_unlocked(&first);
+}
+
+/// Something of a device that no guest has seen stays open for long. An event about that would look as if it
+/// was about the device that the guest has there.
+#[test]
+fn a_device_that_nobody_has_seen_causes_no_event() {
+    let machine = TestMachine::new();
+    let (file, steps) = machine.add(SECOND, LONG);
+    steps.expect_phases(&[JobPhase::WaitingForOs]);
+    machine.guest.events.try_iter().for_each(drop);
+    // It cannot be closed yet.
+    let held = machine.files.hold_for_test();
+    let mut state = machine.handle().0.lock();
+    // As if the limit was over.
+    let unused = state.hotplug.end_all_for_test();
+    state.close_unused(unused);
+    drop(state);
+    steps.expect_end(Step::Failed(Failure::GuestNotStarted));
+    let with_files = || machine.handle().0.lock().changes.with_files();
+    assert!(with_files().contains(&SECOND));
+    thread::sleep(Duration::from_millis(300));
+    let mut events = machine.guest.events.try_iter();
+    assert!(!events.any(|event| matches!(event, Event::IoNotFinished { .. })));
+    drop(held);
+    wait_until("it is closed", || with_files().is_empty());
+    wait_until_unlocked(&file);
+    machine.end();
+}
+
+/// The bus refuses the device, which only a defect can cause. The job must not wait for the guest then.
+#[test]
+fn a_device_that_the_bus_refuses_ends_its_job() {
+    let machine = TestMachine::new();
+    machine.allow_event();
+    let handle = machine.handle();
+    // The table knows nothing of this one.
+    let vm = handle.0.lock().running_vm().unwrap();
+    let hidden = VirtioPci::disk_behind_port(&vm, &open_disk(&new_file())).unwrap();
+    drop(vm);
+    let boot = handle.status().boot;
+    let wanted = Wanted::Add(vec![hidden]);
+    let result = handle.change_device(SECOND, wanted, boot).unwrap();
+    let end = result.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(end, ChangeEnd::Added), "{end:?}");
+    let (file, steps) = machine.add(SECOND, LONG);
+    let Failure::NotCreated(reason) = steps.expect_failure() else {
+        panic!("the device is there");
+    };
+    assert_eq!(reason.cause, Cause::Defect, "{reason:?}");
+    wait_until_unlocked(&file);
+    machine.end();
+}
+
+/// The devices behind the ports are added when a new one is checked. If the others had them too, a device
+/// that fits would be refused.
+#[test]
+fn the_addresses_of_the_ports_count_once() {
+    let machine = TestMachine::new();
+    for _ in 0..2 {
+        let state = machine.handle().0.lock();
+        let (others, _) = state.hotplug.addresses.as_ref().unwrap();
+        let behind = |slot: PciSlot| slot.function().is_some();
+        assert!(!others.bars.iter().any(|(bar, _)| behind(bar.slot)));
+        drop(state);
+        machine.reset();
+    }
+    machine.end();
+}
+
+/// The first event of the next device does not wait because of one of the last device, whether that has gone
+/// with a reset or before.
+#[test]
+fn the_events_of_a_device_that_has_gone_are_forgotten() {
+    for is_reset in [false, true] {
+        println!("reset: {is_reset}");
+        let machine = TestMachine::new();
+        let gone = || machine.handle().0.lock().gone_devices.ports_for_test();
+        machine.allow_event();
+        let steps = machine.remove(FIRST, LONG);
+        steps.expect_phases(&[JobPhase::WaitingForGuest]);
+        match is_reset {
+            false => machine.give_back(FIRST),
+            true => machine.reset(),
+        }
+        steps.expect_phases(&[JobPhase::Destroying]);
+        steps.expect_removed();
+        // It is known as soon as anybody can put another one there. During a reset, the next VM can have read
+        // it already.
+        if !is_reset {
+            assert_eq!(gone(), 1 << FIRST);
+        }
+        let (_file, steps) = machine.add(FIRST, LONG);
+        match is_reset {
+            false => machine.allow_event(),
+            true => {
+                steps.expect_phases(&[JobPhase::WaitingForOs]);
+                machine.reset();
+            }
+        }
+        steps.expect_phases(&[JobPhase::WaitingForGuest]);
+        wait_until("the device is there", || machine.functions().len() == 1);
+        wait_until("the events are forgotten", || gone() == 0);
+        machine.end();
+    }
+}
+
+/// Nobody knows then whether somebody still believes that the disk is there. So the port does not change any
+/// more, and the VM cannot be saved. But the disk is free.
+#[test]
+fn a_port_stays_in_use_if_its_listener_fails() {
+    let machine = TestMachine::new();
+    let listener = Box::new(|step| {
+        if let Step::Removed(_) = step {
+            panic!("a part of the test");
+        }
+    });
+    machine
+        .handle()
+        .remove_device(FIRST, LONG, listener)
+        .unwrap();
+    wait_until("the guest knows", || machine.state(FIRST).is_removing);
+    machine.give_back(FIRST);
+    wait_until("it is known", || {
+        let result = machine.try_add(FIRST, &new_file(), "next", LONG);
+        matches!(result, Err(NotRequested::Port(Refusal::Stuck)))
+    });
+    wait_until_unlocked(machine.first.as_ref().unwrap());
+    for _ in 0..2 {
+        let (listener, _) = Steps::new();
+        let result = machine.handle().remove_device(FIRST, LONG, listener);
+        assert!(matches!(result, Err(NotRequested::Port(Refusal::Stuck))));
+        let running = machine.handle().0.lock().changes.running().count();
+        assert_eq!(running, 1);
+        machine.reset();
+    }
     machine.end();
 }
 

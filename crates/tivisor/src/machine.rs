@@ -23,8 +23,8 @@ use crate::blockers::{Blocker, Facts};
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::{ClockError, ClockStatus};
 use crate::control::{
-    Control, ControlEnd, DelayStatistics, Event, LateEvents, Limits, NoteSlot, ResetReason,
-    VcpuThread,
+    Control, ControlEnd, DelayStatistics, Event, GoneDevices, LateEvents, Limits, NoteSlot,
+    ResetReason, VcpuThread,
 };
 use crate::devices::{Devices, Health};
 use crate::ending::{END_TIMEOUT, Ending};
@@ -67,6 +67,7 @@ mod state;
 
 use activation::Activation;
 use device_changes::Withdrawn;
+pub(crate) use devices::Cause;
 pub use disk_pause::FailedWrites;
 pub(crate) use port_devices::HotplugConfig;
 use port_devices::{HotplugState, PortDevices, PortsOfVm};
@@ -1018,6 +1019,8 @@ struct State {
     lost_with_removed: LostWithRemoved,
     /// It is the one of [`Limits::late_events`].
     late_events: LateEvents,
+    /// It is the one of [`Limits::gone_devices`].
+    gone_devices: GoneDevices,
     /// The [`Operation`], if there is one.
     operating: Option<Operating>,
     /// Of the devices behind root ports. This belongs to the machine, because a device that is removed
@@ -1315,6 +1318,7 @@ impl Shared {
                 // `Machine::with_stage` sets it.
                 lost_with_removed: LostWithRemoved::default(),
                 late_events: LateEvents::default(),
+                gone_devices: GoneDevices::default(),
                 operating: None,
                 changes: hotplug::Changes::default(),
                 has_hotplug: false,
@@ -2845,7 +2849,8 @@ impl Machine {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
         };
-        let mut hotplug = HotplugState::new(config.hotplug);
+        let hotplug = HotplugState::new(config.hotplug);
+        let mut hotplug = hotplug.map_err(|e| MachineError::Device(e.into()))?;
         let mut choose = || hotplug.choose_first();
         let built = plan.build(Box::new(kept), id.value, canceled, false, &mut choose);
         let built = built.map_err(|(e, _)| e)?;
@@ -2884,6 +2889,7 @@ impl Machine {
             state.set_hotplug(hotplug, Arc::downgrade(&shared));
             state.lost_with_removed = kept.limits.lost_with_removed();
             state.late_events = kept.limits.late_events();
+            state.gone_devices = kept.limits.gone_devices();
             let vcpus = 0..plan.topology.vcpus();
             state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
             if plan.boot.variables().is_some() {
@@ -3472,7 +3478,7 @@ impl Machine {
         let has_hotplug = cleaner.is_some();
         device_changes::connect(Arc::downgrade(&self.shared), cleaner, &mut control);
         if let Ok(Some(root)) = control.devices().root() {
-            self.note_ports(&root);
+            self.note_ports(&source.vm, &root);
         }
         let disks = control.pausing_disks();
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.

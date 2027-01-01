@@ -3,7 +3,7 @@
 
 mod control;
 mod detach;
-mod host_tap;
+pub(crate) mod host_tap;
 mod io_stress;
 mod saved;
 mod socket;

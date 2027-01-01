@@ -217,7 +217,8 @@ impl Machine {
         let hotplug_ports = state.contents.configuration.hotplug_ports();
         let port_states = state.contents.pci.hotplug_ports();
         let port_states: Vec<_> = port_states.map(|(slot, s)| (slot.device(), *s)).collect();
-        let mut hotplug = HotplugState::new(config.hotplug);
+        let hotplug = HotplugState::new(config.hotplug);
+        let mut hotplug = hotplug.map_err(|e| VmNotRestored::AddDevice(e.into()))?;
         let limits = Limits::new(config.on_event);
         let mut plan = Plan {
             host,

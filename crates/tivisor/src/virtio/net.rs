@@ -300,6 +300,12 @@ impl Interfaces {
         Ok(())
     }
 
+    /// The limit of all of them. `None` if there is none yet.
+    pub(crate) fn limit(&self) -> Option<OffloadLimit> {
+        let interfaces = lock(&self.0);
+        interfaces.first().map(|(_, limit)| limit.clone())
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         lock(&self.0).len()
@@ -369,6 +375,10 @@ impl fmt::Debug for Nic {
 
 impl Nic {
     pub(super) const DEVICE_TYPE: u16 = 1;
+
+    pub(crate) fn offload_limit(&self) -> &OffloadLimit {
+        &self.0.limit
+    }
 
     /// Checks and prepares a tap. It must be open for reading and writing with `O_NONBLOCK`,
     /// and an interface must have been chosen for it with the flags `IFF_TAP`, `IFF_NO_PI` and

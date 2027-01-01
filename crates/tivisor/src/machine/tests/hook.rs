@@ -46,6 +46,8 @@ pub(in crate::machine) enum Point {
     StatusRead,
     /// Somebody has read the state of the VM, and next asks its devices why it cannot be saved.
     StateRead,
+    /// The control thread will create the devices that have to appear now.
+    DevicesChosen,
     /// A save has a VM whose vCPUs are paused, and next waits for the changes of its devices that have
     /// begun.
     WaitsForChanges,

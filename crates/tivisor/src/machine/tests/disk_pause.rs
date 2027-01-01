@@ -11,6 +11,8 @@ use super::pause::{
     Choice, Function, Ram, assert_requested, busy_config, counters, image_with, run, vm_is_paused,
     wait_for_progress, wait_until,
 };
+#[cfg(not(miri))]
+use super::port_devices::Steps;
 use super::restore::{Text, memory_file};
 use super::restore_disk::writes_and_flushes;
 use super::*;
@@ -20,6 +22,9 @@ use crate::config_space::Decoding;
 use crate::device_state::random_numbers;
 use crate::devices::Health;
 use crate::host_work::{FailureReporter, WaitCause};
+use crate::hotplug::ready_tests::{disk, new_file};
+use crate::machine::HotplugConfig;
+use crate::machine::devices::{Failure, Phase as JobPhase, Step};
 use crate::pci::{IoCompletion, PciFunction, SlowOperations, StopCompletion};
 use crate::save::{SaveError, SaveFiles};
 use crate::virtio::tests::OnDrop;
@@ -167,6 +172,13 @@ impl Guest {
 
     /// `prepare` runs on the thread of the machine, before it.
     fn start_and(prepare: impl FnOnce(&MachineHandle) + Send + 'static) -> Self {
+        Self::start_with(|_| {}, prepare)
+    }
+
+    fn start_with(
+        change: impl FnOnce(&mut Config),
+        prepare: impl FnOnce(&MachineHandle) + Send + 'static,
+    ) -> Self {
         let choice = Choice::new(false);
         // No BAR moves. The control thread would wait for the vCPU that a test holds.
         *choice.random.lock().unwrap() = Box::new(|| 0);
@@ -187,6 +199,7 @@ impl Guest {
                 Ok(())
             })
         };
+        change(&mut config);
         let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
         let handle = machine.handle();
         let (sender, result) = channel();
@@ -1209,4 +1222,39 @@ fn a_signal_during_a_resume_ends_the_pause_for_a_disk() {
     );
     assert!(writer.handle.end());
     assert_requested(&writer.result);
+}
+
+/// From the moment when a disk wants a pause, the guest has no time to do its part for a new device. It has
+/// it again when the VM goes on, also if nobody resumes it.
+#[cfg(not(miri))] // The disk is a real one.
+#[test]
+fn a_pause_for_a_disk_takes_no_time_from_a_guest_that_gets_a_device() {
+    const LIMIT: Duration = Duration::from_secs(2);
+    const PORT: u8 = 20;
+    let hotplug = HotplugConfig {
+        ports: vec![(PORT, None)],
+        ..HotplugConfig::default()
+    };
+    let names = hotplug.names.clone();
+    let guest = Guest::start_with(|config| config.hotplug = hotplug, |_| {});
+    let (listener, steps) = Steps::new();
+    let device = disk(new_file(), false);
+    let name = names.reserve("new");
+    let result = guest.handle.add_device(PORT, device, name, LIMIT, listener);
+    assert!(result.is_ok());
+    steps.expect_phases(&[JobPhase::Checking, JobPhase::WaitingForOs]);
+    // The pause cannot be complete, because a vCPU waits for this.
+    let busy = guest.choice.random.lock().unwrap();
+    guest.disk(0).fail();
+    wait_until("the disk wants a pause", || {
+        guest.handle.0.lock().disk_hold == Hold::Wanted
+    });
+    thread::sleep(LIMIT + Duration::from_millis(500));
+    steps.expect_nothing();
+    // There is no reason any more, so the VM goes on by itself.
+    guest.disk(0).reset();
+    drop(busy);
+    steps.expect_end(Step::Failed(Failure::GuestNotStarted));
+    guest.handle.end();
+    assert_requested(&guest.result);
 }

@@ -306,6 +306,20 @@ impl Pausing {
 }
 
 impl PausingDisks {
+    /// As if the device that is in this slot now had it. It wakes nobody.
+    #[cfg(test)]
+    pub(crate) fn reporter_for_test(&self, slot: PciSlot) -> FailureReporter {
+        struct Nobody;
+        impl Wake for Nobody {
+            fn wake(&self) {}
+        }
+        let failures = ReportedFailures {
+            pausing: self.clone(),
+            ..ReportedFailures::default()
+        };
+        failures.reporter(slot, Weak::<Nobody>::new())
+    }
+
     /// The slots of those that keep failed requests now.
     pub(crate) fn slots(&self) -> Vec<PciSlot> {
         lock(&self.0).slots.iter().copied().collect()

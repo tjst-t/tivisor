@@ -46,7 +46,7 @@ impl OffloadLimit {
     }
 
     /// Whether this is a clone of the other one.
-    pub(super) fn is_same(&self, other: &Self) -> bool {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 

@@ -54,8 +54,7 @@ pub(crate) enum Phase {
 /// Why a change has not succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
-    /// The device cannot be used, or the host could not create it. This is the reason.
-    NotCreated(String),
+    NotCreated(NotCreated),
     /// The guest was never ready to learn of devices. It has not seen this one.
     GuestNotStarted,
     /// The device is there, but the guest has not done its part.
@@ -65,10 +64,74 @@ pub(crate) enum Failure {
     VmFailed,
 }
 
+impl Failure {
+    /// The code in the API (8.2).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the jobs that ask for changes come later")
+    )]
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NotCreated(NotCreated { cause, .. }) => match cause {
+                Cause::UsedByVm | Cause::Locked => "DeviceInUse",
+                Cause::Unusable | Cause::NoRoom | Cause::TimedOut | Cause::Host | Cause::Defect => {
+                    "DeviceNotCreated"
+                }
+            },
+            Self::GuestNotStarted => "GuestNotStarted",
+            Self::GuestDidNotRespond => "GuestDidNotRespond",
+            Self::RemovedByGuest => "RemovedByGuest",
+            Self::VmFailed => "VmFailed",
+        }
+    }
+}
+
+/// Why a VM does not get a device. Only the cause may decide about anything. The text is for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotCreated {
+    pub(crate) cause: Cause,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// Another device of this VM has the same disk or tap, or still closes it.
+    UsedByVm,
+    /// Somebody else has locked the disk.
+    Locked,
+    /// It is the wrong file, or an option does not fit.
+    Unusable,
+    /// The VM has not enough addresses or threads for it.
+    NoRoom,
+    /// The host did not finish the checks in time.
+    TimedOut,
+    /// The host refused something, such as a thread.
+    Host,
+    /// This must not happen.
+    Defect,
+}
+
+impl Cause {
+    pub(crate) fn with(self, text: impl ToString) -> NotCreated {
+        NotCreated {
+            cause: self,
+            text: text.to_string(),
+        }
+    }
+}
+
 fn tell<R>(listener: &mut Listener<R>, step: Step<R>) {
     #[cfg(test)]
     let _inside = super::port_devices::InListener::new();
     listener(step);
+}
+
+/// What a removal waits for that the guest does not know of yet. It learns it at once unless the VM is held.
+fn phase_of_removal(is_held: bool) -> Phase {
+    match is_held {
+        true => Phase::WaitingForResume,
+        false => Phase::WaitingForGuest,
+    }
 }
 
 /// A change that somebody waits for.
@@ -79,9 +142,6 @@ struct Job<R> {
     limit: Duration,
     /// How long it has taken, without the time in which the VM did not run. A reset does not change this.
     waited: Duration,
-    /// Whether the next time that the VM has run is from after the start of this wait. Nobody knows that of
-    /// the first one, so it does not count: a guest may have a little more time than promised, but not less.
-    counts: bool,
 }
 
 impl<R> Job<R> {
@@ -92,14 +152,12 @@ impl<R> Job<R> {
             phase,
             limit,
             waited: Duration::ZERO,
-            counts: false,
         }
     }
 
     fn enter(&mut self, phase: Phase) {
         if self.phase != phase {
             self.phase = phase;
-            self.counts = false;
             tell(&mut self.listener, Step::Phase(phase));
         }
     }
@@ -112,16 +170,9 @@ impl<R> Job<R> {
         matches!(self.phase, Phase::WaitingForOs | Phase::WaitingForGuest)
     }
 
-    /// The VM has run for this time. Returns whether the guest has taken too long.
-    fn count(&mut self, time: Duration) -> bool {
-        if !self.waits_for_guest() {
-            return false;
-        }
-        if !mem::replace(&mut self.counts, true) {
-            return false;
-        }
-        self.waited += time;
-        self.waited >= self.limit
+    /// Whether the guest has taken too long.
+    fn is_late(&self) -> bool {
+        self.waits_for_guest() && self.waited >= self.limit
     }
 }
 
@@ -146,6 +197,26 @@ enum Place<D, R> {
     Leaving {
         job: Option<Job<R>>,
     },
+    /// Nothing of the device is left, but whoever had to learn that has panicked. Nobody knows what is true
+    /// then, so this port does not change any more (4.3).
+    Stuck,
+}
+
+impl<D, R> Place<D, R> {
+    /// Why nobody can put a device there.
+    fn why_not_free(&self) -> Option<Refusal> {
+        Some(match self {
+            Self::Empty => return None,
+            Self::Checking { .. } | Self::Ready { .. } => Refusal::Adding { is_shown: false },
+            Self::Chosen(chosen) => match chosen.wait {
+                Wait::No => Refusal::HasDevice,
+                Wait::Use(_) => Refusal::Adding { is_shown: true },
+                Wait::Removal { .. } => Refusal::Removing,
+            },
+            Self::Leaving { .. } => Refusal::Removing,
+            Self::Stuck => Refusal::Stuck,
+        })
+    }
 }
 
 struct Chosen<D, R> {
@@ -163,21 +234,25 @@ enum Wait<R> {
     /// For the guest to use it.
     Use(Job<R>),
     /// For the guest to give it back.
-    Removal(Job<R>),
+    Removal {
+        job: Job<R>,
+        /// The guest was told for this job ([`Begin::Ask`]).
+        is_asked: bool,
+    },
 }
 
 impl<R> Wait<R> {
     fn job(&mut self) -> Option<&mut Job<R>> {
         match self {
             Self::No => None,
-            Self::Use(job) | Self::Removal(job) => Some(job),
+            Self::Use(job) | Self::Removal { job, .. } => Some(job),
         }
     }
 
     fn take(&mut self) -> Option<Job<R>> {
         match mem::replace(self, Self::No) {
             Self::No => None,
-            Self::Use(job) | Self::Removal(job) => Some(job),
+            Self::Use(job) | Self::Removal { job, .. } => Some(job),
         }
     }
 }
@@ -186,9 +261,19 @@ impl<R> Wait<R> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
     NoPort,
-    /// For a new device: there is one, or something of it. For a removal: there is a change already.
-    InUse,
+    /// There is no device to remove.
     Empty,
+    /// There is a device, and nobody waits for anything.
+    HasDevice,
+    /// Somebody waits for a new device. If it is shown, the VM has it or gets it now, so it is too late to
+    /// take it back without the guest.
+    Adding {
+        is_shown: bool,
+    },
+    /// Somebody waits for the removal of the device, or for a new device, something of the last one is left.
+    Removing,
+    /// The port cannot change any more.
+    Stuck,
 }
 
 /// What can be done now.
@@ -224,33 +309,37 @@ pub(super) struct Ports<D, R> {
 
 impl<D, R> Default for Ports<D, R> {
     fn default() -> Self {
-        Self::new([])
+        Self {
+            places: BTreeMap::new(),
+            from_start: BTreeSet::new(),
+            count: 0,
+        }
     }
 }
 
 impl<D, R> Ports<D, R> {
-    /// These ports, with the devices from the start of the process.
-    pub(super) fn new(ports: impl IntoIterator<Item = (u8, Option<D>)>) -> Self {
-        let mut from_start = BTreeSet::new();
-        let place = |(port, device): (u8, Option<D>)| {
-            let Some(device) = device else {
-                return (port, Place::Empty);
+    /// These ports, with the devices from the start of the process. Fails with a port that is there twice.
+    pub(super) fn new(ports: impl IntoIterator<Item = (u8, Option<D>)>) -> Result<Self, u8> {
+        let mut table = Self::default();
+        for (port, device) in ports {
+            let place = match device {
+                None => Place::Empty,
+                Some(device) => {
+                    table.from_start.insert(port);
+                    Place::Chosen(Chosen {
+                        device: Arc::new(device),
+                        // The process has locked it for this VM, whatever happens to the first guest.
+                        was_shown: true,
+                        wait: Wait::No,
+                        is_requested: false,
+                    })
+                }
             };
-            from_start.insert(port);
-            let chosen = Chosen {
-                device: Arc::new(device),
-                // The process has locked it for this VM, whatever happens to the first guest.
-                was_shown: true,
-                wait: Wait::No,
-                is_requested: false,
-            };
-            (port, Place::Chosen(chosen))
-        };
-        Self {
-            places: ports.into_iter().map(place).collect(),
-            from_start,
-            count: 0,
+            if table.places.insert(port, place).is_some() {
+                return Err(port);
+            }
         }
+        Ok(table)
     }
 
     /// The slots of the ports, in ascending order.
@@ -271,11 +360,8 @@ impl<D, R> Ports<D, R> {
 
     /// The number that [`Self::request_device`] returns next, or why that would fail now.
     pub(super) fn next_number(&self, port: u8) -> Result<u64, Refusal> {
-        match self.places.get(&port) {
-            None => Err(Refusal::NoPort),
-            Some(Place::Empty) => Ok(self.count + 1),
-            Some(_) => Err(Refusal::InUse),
-        }
+        let place = self.places.get(&port).ok_or(Refusal::NoPort)?;
+        place.why_not_free().map_or(Ok(self.count + 1), Err)
     }
 
     /// Takes the port for a new device. The number is for [`Self::check_ended`].
@@ -285,18 +371,12 @@ impl<D, R> Ports<D, R> {
         limit: Duration,
         listener: Listener<R>,
     ) -> Result<u64, Refusal> {
-        match self.places.get_mut(&port) {
-            None => Err(Refusal::NoPort),
-            Some(place @ Place::Empty) => {
-                self.count += 1;
-                *place = Place::Checking {
-                    id: self.count,
-                    job: Job::new(listener, limit, Phase::Checking),
-                };
-                Ok(self.count)
-            }
-            Some(_) => Err(Refusal::InUse),
-        }
+        let number = self.next_number(port)?;
+        self.count = number;
+        let job = Job::new(listener, limit, Phase::Checking);
+        self.places
+            .insert(port, Place::Checking { id: number, job });
+        Ok(number)
     }
 
     /// The devices that the next VM would get if there was a reset now and the guest had not given any back.
@@ -316,7 +396,7 @@ impl<D, R> Ports<D, R> {
         &mut self,
         port: u8,
         number: u64,
-        result: Result<D, String>,
+        result: Result<D, NotCreated>,
     ) -> Option<D> {
         let place = self.places.get_mut(&port);
         let Some(place) =
@@ -341,32 +421,37 @@ impl<D, R> Ports<D, R> {
         None
     }
 
-    /// Asks for the removal of a device. [`Self::begin`] tells when the guest has to know of it. Until then,
-    /// the phase is the one of a paused VM.
+    /// Asks for the removal of a device. [`Self::begin`] tells when the guest has to know of it. `is_held` is
+    /// the one for that.
     pub(super) fn request_removal(
         &mut self,
         port: u8,
         limit: Duration,
         listener: Listener<R>,
+        is_held: bool,
     ) -> Result<(), Refusal> {
-        match self.places.get_mut(&port) {
-            None => Err(Refusal::NoPort),
-            Some(Place::Empty) => Err(Refusal::Empty),
-            Some(Place::Chosen(chosen)) if matches!(chosen.wait, Wait::No) => {
-                let job = Job::new(listener, limit, Phase::WaitingForResume);
-                chosen.wait = Wait::Removal(job);
+        match self.places.get_mut(&port).ok_or(Refusal::NoPort)? {
+            Place::Empty => Err(Refusal::Empty),
+            Place::Chosen(Chosen {
+                wait: wait @ Wait::No,
+                ..
+            }) => {
+                *wait = Wait::Removal {
+                    job: Job::new(listener, limit, phase_of_removal(is_held)),
+                    is_asked: false,
+                };
                 Ok(())
             }
-            Some(Place::Leaving { job: place @ None }) => {
-                *place = Some(Job::new(listener, limit, Phase::Destroying));
+            Place::Leaving { job: job @ None } => {
+                *job = Some(Job::new(listener, limit, Phase::Destroying));
                 Ok(())
             }
-            Some(_) => Err(Refusal::InUse),
+            place => Err(place.why_not_free().unwrap_or(Refusal::Empty)),
         }
     }
 
     /// Corrects the phases of what has to wait, and returns whether anything can begin now ([`Self::begin`]).
-    /// The arguments are the same.
+    /// The arguments are the same, and [`Self::vm_ran`] comes before this too.
     pub(super) fn look(&mut self, is_held: bool, guest_is_ready: bool) -> bool {
         let mut can_begin = false;
         for place in self.places.values_mut() {
@@ -375,9 +460,16 @@ impl<D, R> Ports<D, R> {
                 Place::Ready { job, .. } if !guest_is_ready => job.enter(Phase::WaitingForOs),
                 Place::Ready { .. } => can_begin = true,
                 Place::Chosen(Chosen {
-                    wait: Wait::Removal(job),
+                    wait:
+                        Wait::Removal {
+                            job,
+                            is_asked: false,
+                        },
                     ..
-                }) if job.phase == Phase::WaitingForResume => can_begin |= !is_held,
+                }) => {
+                    job.enter(phase_of_removal(is_held));
+                    can_begin |= !is_held;
+                }
                 _ => {}
             }
         }
@@ -385,7 +477,8 @@ impl<D, R> Ports<D, R> {
     }
 
     /// Returns what can begin now, in the order in which the devices became ready. Call this whenever one of
-    /// the arguments or a place has changed.
+    /// the arguments or a place has changed, and [`Self::vm_ran`] before it: a job that begins to wait for
+    /// the guest must not get the time before that.
     ///
     /// `is_held`: somebody stops the VM or has stopped it. `guest_is_ready`: the guest of this VM has once
     /// allowed the event (3.2).
@@ -400,10 +493,9 @@ impl<D, R> Ports<D, R> {
             match place {
                 Place::Ready { order, .. } if guest_is_ready => ready.push((*order, *port)),
                 Place::Chosen(chosen) => {
-                    if let Wait::Removal(job) = &mut chosen.wait
-                        && job.phase == Phase::WaitingForResume
+                    if let Wait::Removal { is_asked, .. } = &mut chosen.wait
+                        && !mem::replace(is_asked, true)
                     {
-                        job.enter(Phase::WaitingForGuest);
                         chosen.is_requested = true;
                         begun.push(Begin::Ask(*port));
                     }
@@ -460,7 +552,7 @@ impl<D, R> Ports<D, R> {
     }
 
     /// The host could not create it. Returns it, and the port is free.
-    pub(super) fn not_shown(&mut self, port: u8, reason: String) -> Option<Arc<D>> {
+    pub(super) fn not_shown(&mut self, port: u8, reason: NotCreated) -> Option<Arc<D>> {
         let place = self.places.get_mut(&port)?;
         if !matches!(place, Place::Chosen(chosen) if !chosen.was_shown) {
             return None;
@@ -501,7 +593,7 @@ impl<D, R> Ports<D, R> {
                 job.end(Step::Failed(Failure::RemovedByGuest));
                 None
             }
-            Wait::Removal(mut job) => {
+            Wait::Removal { mut job, .. } => {
                 job.enter(Phase::Destroying);
                 Some(job)
             }
@@ -520,13 +612,16 @@ impl<D, R> Ports<D, R> {
         let Some(place @ Place::Leaving { .. }) = self.places.get_mut(&port) else {
             return false;
         };
-        if let Place::Leaving { job: Some(job) } = mem::replace(place, Place::Empty) {
+        // If the listener panics, the port stays like this.
+        if let Place::Leaving { job: Some(job) } = mem::replace(place, Place::Stuck) {
             job.end(Step::Removed(result));
         }
+        *place = Place::Empty;
         true
     }
 
-    /// Chooses the devices of the next VM. Call this once for each VM, right before its devices are created.
+    /// Chooses the devices of the next VM. Call this once for each VM, right before its devices are created,
+    /// and [`Self::vm_ran`] before it.
     /// A device whose check ends later waits for the guest of that VM.
     pub(super) fn next_vm(&mut self) -> Next<D> {
         let mut next = Next {
@@ -540,7 +635,7 @@ impl<D, R> Ports<D, R> {
                 continue;
             };
             // Also if the VM was paused, so that the guest does not know of it yet.
-            if chosen.is_requested || matches!(chosen.wait, Wait::Removal(_)) {
+            if chosen.is_requested || matches!(chosen.wait, Wait::Removal { .. }) {
                 next.leaving
                     .extend(self.leave(port).map(|device| (port, device)));
             } else {
@@ -568,25 +663,35 @@ impl<D, R> Ports<D, R> {
         self.from_start.contains(&port)
     }
 
-    /// Whether [`Self::vm_ran`] has something to count.
-    pub(super) fn waits_for_guest(&mut self) -> bool {
-        self.places.values_mut().any(|place| {
-            let job = match place {
-                Place::Ready { job, .. } => Some(job),
-                Place::Chosen(chosen) => chosen.wait.job(),
-                _ => None,
-            };
-            job.is_some_and(|job| job.waits_for_guest())
-        })
+    /// The jobs that wait for the guest.
+    fn waiting_jobs(&mut self) -> impl Iterator<Item = &mut Job<R>> {
+        let jobs = self.places.values_mut().filter_map(|place| match place {
+            Place::Ready { job, .. } => Some(job),
+            Place::Chosen(chosen) => chosen.wait.job(),
+            _ => None,
+        });
+        jobs.filter(|job| job.waits_for_guest())
     }
 
-    /// The VM has run for this time since the last call. Returns what the guest was never ready for.
-    pub(super) fn vm_ran(&mut self, time: Duration) -> Unused<D> {
+    /// Whether [`Self::vm_ran`] has something to count.
+    pub(super) fn waits_for_guest(&mut self) -> bool {
+        self.waiting_jobs().next().is_some()
+    }
+
+    /// The VM has run for this time since the last call. This ends nothing ([`Self::end_late`]).
+    pub(super) fn vm_ran(&mut self, time: Duration) {
+        for job in self.waiting_jobs() {
+            job.waited += time;
+        }
+    }
+
+    /// Ends the jobs whose guest has taken too long. Returns what it was never ready for.
+    pub(super) fn end_late(&mut self) -> Unused<D> {
         let mut unused = Vec::new();
         for (port, place) in &mut self.places {
             match place {
                 Place::Ready { job, .. } => {
-                    if job.count(time)
+                    if job.is_late()
                         && let Place::Ready { device, job, .. } = mem::replace(place, Place::Empty)
                     {
                         job.end(Step::Failed(Failure::GuestNotStarted));
@@ -594,7 +699,7 @@ impl<D, R> Ports<D, R> {
                     }
                 }
                 Place::Chosen(chosen) => {
-                    if chosen.wait.job().is_some_and(|job| job.count(time))
+                    if chosen.wait.job().is_some_and(|job| job.is_late())
                         && let Some(job) = chosen.wait.take()
                     {
                         job.end(Step::Failed(Failure::GuestDidNotRespond));
@@ -633,6 +738,7 @@ impl<D, R> Ports<D, R> {
                 }
                 // The clean-up goes on.
                 Place::Leaving { job } => (Place::Leaving { job: None }, job, None),
+                Place::Stuck => (Place::Stuck, None, None),
             };
             *place = next;
             if let Some(job) = job {

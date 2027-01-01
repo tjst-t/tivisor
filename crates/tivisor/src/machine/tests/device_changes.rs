@@ -628,11 +628,19 @@ impl View {
         WaitingDisk(walker.failures.get().cloned().unwrap())
     }
 
-    /// The ports with a device.
+    /// The ports with a device. This never has a device itself: the last one that has it also drops it, and
+    /// the drop of some of them waits for the test.
     fn devices(&self) -> Vec<u8> {
-        let slots = self.functions().into_iter();
-        let behind = slots.filter(|(slot, _)| slot.function().is_some());
-        behind.map(|(slot, _)| slot.device()).collect()
+        let state = self.handle().0.lock();
+        let Phase::Running { source, .. } = &state.phase else {
+            return Vec::new();
+        };
+        let root = source.devices.root().unwrap().unwrap();
+        // Whoever has the list keeps it, but the control thread waits for that.
+        let list = root.list();
+        let slots = list.functions().map(|(slot, _)| slot);
+        let behind = slots.filter(|slot| slot.function().is_some());
+        behind.map(|slot| slot.device()).collect()
     }
 
     fn functions(&self) -> Vec<(PciSlot, Arc<dyn PciFunction>)> {
@@ -1288,7 +1296,8 @@ fn the_vm_ends_while_a_device_is_detached() {
                 wait_until("the VM has failed", || handle.state() == VmState::Failed);
             }
         }
-        thread::sleep(Duration::from_millis(50));
+        let count = || machine.wishes.io.lock().unwrap().len();
+        wait_until("all devices know of the end", || count() == PORTS.len());
         assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
         // Too late.
         handle.cancel_device_change(6);

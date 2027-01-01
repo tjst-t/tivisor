@@ -1363,7 +1363,7 @@ fn devices_come_and_go_around_a_reset_with_another_process() {
             Going::CleanUp => {
                 let (listener, steps) = Steps::new();
                 handle.remove_device(FIRST, LONG, listener).unwrap();
-                steps.expect_phases(&[JobPhase::WaitingForResume, JobPhase::WaitingForGuest]);
+                steps.expect_phases(&[JobPhase::WaitingForGuest]);
                 // The disk cannot end its registration.
                 held = Some(files.hold_for_test());
                 let boot = handle.status().boot;

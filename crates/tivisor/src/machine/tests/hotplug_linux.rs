@@ -7,6 +7,9 @@
 //! are not in it: those of virtio-blk and virtio-net, and ext4. They are loaded in the order of their names.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Weak;
@@ -20,7 +23,9 @@ use crate::clock::GuestTime;
 use crate::device_files::DeviceFile;
 use crate::directory::Directory;
 use crate::firmware::Firmware;
-use crate::hotplug::{End as ChangeEnd, NewDevice, PortDevice, ReadyDevice, Wanted};
+use crate::hotplug::{
+    End as ChangeEnd, Flushed, NewDevice, PortDevice, ReadyDevice, Removed, Wanted,
+};
 use crate::isolation::{Isolation, Uses};
 use crate::linux::Kernel;
 use crate::machine::HotplugConfig;
@@ -32,8 +37,8 @@ use crate::saved::SavedState;
 use crate::serial::SerialInput;
 use crate::uefi::{Running, firmware};
 use crate::virtio::tests::disk::{DIRECT, FakeHost};
-use crate::virtio::tests::net::{MAC, unused_nic};
-use crate::virtio::{Disk, DiskOptions, Nic, VirtioPci, WriteErrors};
+use crate::virtio::tests::net::{MAC, host_tap, unused_nic};
+use crate::virtio::{Disk, DiskOptions, Nic, NicOptions, OffloadLimit, VirtioPci, WriteErrors};
 use crate::vmgenid::OnRestore;
 use crate::{boot, efi};
 
@@ -130,7 +135,11 @@ fn host(has_37_bits: bool, restore: bool, new_disks: bool) -> Host {
         new_disks,
         ..Uses::default()
     };
-    let isolation = Isolation::begin(&uses).unwrap();
+    host_with(&uses, has_37_bits)
+}
+
+fn host_with(uses: &Uses<'_>, has_37_bits: bool) -> Host {
+    let isolation = Isolation::begin(uses).unwrap();
     let mut host = Host::open().unwrap();
     if has_37_bits {
         host.change_cpuid(with_37_bits);
@@ -901,11 +910,7 @@ fn a_new_disk_does_not_become_the_one_to_start_from() {
         let handle = linux.running.handle.clone();
         let (listener, steps) = Steps::new();
         handle.remove_device(first, LONG, listener).unwrap();
-        steps.expect_phases(&[
-            JobPhase::WaitingForResume,
-            JobPhase::WaitingForGuest,
-            JobPhase::Destroying,
-        ]);
+        steps.expect_phases(&[JobPhase::WaitingForGuest, JobPhase::Destroying]);
         steps.expect_removed();
         linux.run(&format!("wait_until_gone {first_bus}"));
         // The saved data of this VM say why its firmware has one place more than the next one (3.3).
@@ -942,4 +947,151 @@ fn a_new_disk_does_not_become_the_one_to_start_from() {
         linux.end();
         assert_eq!(registered.len(), 0);
     });
+}
+
+/// How much goes to the host and back each time.
+const TRAFFIC: u64 = 4 << 20;
+
+/// Sends back what comes, for this many connections.
+fn echo(connections: usize) -> thread::JoinHandle<()> {
+    let listener = TcpListener::bind("10.0.0.1:5000").expect("use scripts/tap-tests.sh");
+    thread::spawn(move || {
+        for _ in 0..connections {
+            let (stream, _) = listener.accept().unwrap();
+            let count = io::copy(&mut io::Read::take(&stream, TRAFFIC), &mut &stream).unwrap();
+            assert_eq!(count, TRAFFIC);
+            (&stream).flush().unwrap();
+        }
+    })
+}
+
+/// A NIC comes while Linux runs, talks to the host, goes, and the next one has the same tap. It also stays
+/// after a reset.
+///
+/// With the restrictions, nobody in this process can open the tap again. So the test keeps it open, as
+/// another process could do that. Without them, it opens the tap after each removal, and the kernel refuses
+/// that as long as anybody has it.
+fn a_nic_comes_and_goes(test: &str, is_restricted: bool) {
+    const CONNECTIONS: usize = 3;
+    // This is in the other process, which has no restrictions.
+    let is_outside = std::env::var_os("TIVISOR_TEST_ALONE").is_none();
+    let server = is_outside.then(|| echo(CONNECTIONS));
+    alone(test, || {
+        let initramfs = initramfs().expect("this host has no busybox");
+        let (port, bus) = PORTS[0];
+        let hotplug = HotplugConfig {
+            ports: vec![(port, None)],
+            ..HotplugConfig::default()
+        };
+        let (names, files) = (hotplug.names.clone(), hotplug.files.clone());
+        let boot = BootSource::Kernel(Kernel {
+            image: boot::kernel(),
+            initramfs: initramfs.clone(),
+            command_line: "console=ttyS0 panic=-1".into(),
+        });
+        let mut config = Config::new(Topology::one_package(2), 256 << 20, boot, Duration::ZERO);
+        config.ram_allocation = RamAllocation::OnDemand;
+        let input = SerialInput::new();
+        config.serial_input = input.clone();
+        config.hotplug = hotplug;
+        let kept = is_restricted.then(|| host_tap::open_tap("tap0"));
+        let running = Running::new(config, move |config| {
+            let host = match is_restricted {
+                true => {
+                    let uses = Uses {
+                        new_nics: true,
+                        ..Uses::default()
+                    };
+                    host_with(&uses, false)
+                }
+                false => Host::open().unwrap(),
+            };
+            Machine::new(host, config).unwrap_or_else(|e| panic!("{e}"))
+        });
+        let linux = Linux {
+            running,
+            input,
+            at_start: Arc::default(),
+            commands: AtomicU32::new(0),
+            is_uefi: false,
+            has_37_bits: false,
+            files: Directory::new_in(std::env::current_exe().unwrap().parent().unwrap()),
+            initramfs,
+        };
+        linux.wait_until_ready(1);
+        let handle = linux.running.handle.clone();
+        let limit = OffloadLimit::new();
+        // The next one of the same interface is another one for Linux.
+        let add = |last: u8| {
+            let tap: OwnedFd = match &kept {
+                Some(tap) => tap.try_clone().unwrap(),
+                None => host_tap::open_now("tap0").expect("nobody has the tap"),
+            };
+            let mut mac = MAC;
+            mac[5] = last;
+            let device = NewDevice::Nic {
+                tap,
+                options: NicOptions { mac, mtu: 1500 },
+                limit: limit.clone(),
+            };
+            let (listener, steps) = Steps::new();
+            let name = names.reserve(format!("nic{last}"));
+            let result = handle.add_device(port, device, name, LONG, listener);
+            result.map_err(|(e, _)| e).unwrap();
+            steps.expect_phases(&[JobPhase::Checking, JobPhase::WaitingForGuest]);
+            steps.expect_end(Step::Added);
+            let address = linux.run(&format!("wait_for {bus} net; cat $found/address"));
+            assert!(
+                address.trim().ends_with(&format!(":{last:02x}")),
+                "{address}"
+            );
+        };
+        let remove = || {
+            let (listener, steps) = Steps::new();
+            handle.remove_device(port, LONG, listener).unwrap();
+            steps.expect_phases(&[JobPhase::WaitingForGuest, JobPhase::Destroying]);
+            steps.expect_end(Step::Removed(Removed {
+                flushed: Flushed::NotNeeded,
+                lost: Default::default(),
+            }));
+            assert_eq!(files.len(), 0);
+            linux.run(&format!("wait_until_gone {bus}"));
+        };
+        let exchange = || {
+            let output = linux.run(&format!(
+                "wait_for {bus} net; ip link set ${{found##*/}} up; \
+                 ip addr add 10.0.0.2/24 dev ${{found##*/}}; \
+                 head -c {TRAFFIC} /dev/urandom >/sent; nc 10.0.0.1 5000 </sent >/received; \
+                 cmp /sent /received && wc -c </received"
+            ));
+            assert_eq!(output.trim(), TRAFFIC.to_string());
+        };
+        add(0x21);
+        exchange();
+        remove();
+        add(0x22);
+        exchange();
+        linux.reset();
+        exchange();
+        remove();
+        linux.end();
+    });
+    if let Some(server) = server {
+        server.join().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_nic_with_a_host_tap_comes_and_goes() {
+    a_nic_comes_and_goes("a_nic_with_a_host_tap_comes_and_goes", false);
+}
+
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_nic_with_a_host_tap_comes_and_goes_with_restrictions() {
+    a_nic_comes_and_goes(
+        "a_nic_with_a_host_tap_comes_and_goes_with_restrictions",
+        true,
+    );
 }

@@ -13,13 +13,15 @@
 //!
 //! **The order of the locks** is: the machine, then one of these: the jobs of the operator (in a
 //! [`Listener`]), the power management and then the registers for hotplug, the names, the jobs of the thread
-//! `hotplug`. Nobody takes the one of the machine with one of them.
+//! `hotplug`, the states of the threads of the vCPUs, the list of the disks that have failed
+//! ([`FailedWrites`](super::FailedWrites)), the events that come late. Nobody takes the one of the machine
+//! with one of them.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use super::devices::{self, Listener, Refusal, Unused};
+use super::devices::{self, Cause, Listener, NotCreated, Refusal, Unused};
 use super::{Action, DeviceError, Machine, MachineHandle, OperationError, Phase, Shared, State};
 use crate::address_map::PciWindows;
 use crate::bars::{self, BarsDoNotFit, Requirements};
@@ -31,19 +33,25 @@ use crate::hotplug::{
     ReadyDevice, Removed, RemovedDevice, Wanted,
 };
 use crate::hotplug_registers::HotplugRegisters;
-use crate::pci::{PciFunction, PciRoot, PciSlot};
+use crate::pci::{NotBehindPort, PciFunction, PciRoot, PciSlot, SlotUnavailable};
 use crate::root_port::HotplugPortState;
+use crate::virtio::OffloadLimit;
 use crate::vm::Vm;
 
 /// A VM that is reset counts at least this much of the time of its guest, if it has run at all. Otherwise a
 /// guest that resets itself all the time could delay the end of a job for much longer.
 const LEAST_PER_VM: Duration = Duration::from_secs(1);
 
+/// Somebody looks at the time of a guest that has a limit about every 0.1 s. If nobody could do that for longer
+/// than this, the host did not run the process, and so not the guest either, or hardly. The rest does not
+/// count, because the guest could do nothing in it.
+const MOST_AT_ONCE: Duration = Duration::from_secs(1);
+
 /// The ports for hotplug of a machine, and what is behind them at the start. After that, a machine gets its
 /// devices only from here, never from [`AddDevices`](super::AddDevices), which would keep their files open.
 #[derive(Default)]
 pub(crate) struct HotplugConfig {
-    /// Each port once. The name of the device is in `names` already.
+    /// Each port once, or there is no machine. The name of the device is in `names` already.
     pub(crate) ports: Vec<(u8, Option<PortDevice>)>,
     /// Has the files of all devices of the process.
     pub(crate) files: DeviceFiles,
@@ -61,6 +69,10 @@ pub(super) struct HotplugState {
     /// The thread `hotplug`. `None` if there is no port.
     cleaner: Weak<Cleaner>,
     clock: RunClock,
+    /// The one of all network interfaces of the process, as soon as there is one. A VM does not accept two
+    /// (D-28). So whatever passes the comparison with this also fits into all VMs after this one: what they
+    /// have besides is the same in each.
+    limit: Option<OffloadLimit>,
     /// Whether the thread `hotplug` looks at the clock.
     is_watched: bool,
     /// Of the newest VM. They keep nothing else of it.
@@ -79,7 +91,8 @@ pub(super) struct PortsOfVm {
     not_in_boot_order: Vec<u8>,
 }
 
-/// Counts for how long a guest can have run, also over resets.
+/// Counts for how long a guest can have run, also over resets. Between two looks, this is never more than
+/// [`MOST_AT_ONCE`].
 #[derive(Debug, Default)]
 struct RunClock {
     running_since: Option<Instant>,
@@ -101,6 +114,7 @@ impl RunClock {
     }
 
     fn add(&mut self, time: Duration) {
+        let time = time.min(MOST_AT_ONCE);
         self.ran += time;
         self.untaken += time;
     }
@@ -126,13 +140,19 @@ impl RunClock {
 }
 
 impl HotplugState {
-    pub(super) fn new(config: HotplugConfig) -> Self {
-        Self {
-            ports: devices::Ports::new(config.ports),
+    pub(super) fn new(config: HotplugConfig) -> Result<Self, NotBehindPort> {
+        let ports = devices::Ports::new(config.ports)
+            .map_err(|port| NotBehindPort::Port(SlotUnavailable(port)))?;
+        let limit = ports
+            .devices()
+            .find_map(|(_, device)| device.ready.offload_limit().cloned());
+        Ok(Self {
+            ports,
+            limit,
             files: config.files,
             names: config.names,
             ..Self::default()
-        }
+        })
     }
 
     /// For a VM that continues from saved data, after [`Self::choose_first`]: it still has what its guest was
@@ -152,8 +172,58 @@ impl HotplugState {
         PortsOfVm::new(&self.ports, next.devices)
     }
 
-    fn has(&self, port: u8) -> bool {
+    /// As [`devices::Ports::look`], at this time.
+    fn look(&mut self, is_held: bool, guest_is_ready: bool) -> bool {
+        self.ports_of_now().look(is_held, guest_is_ready)
+    }
+
+    /// As [`devices::Ports::begin`], at this time.
+    fn begin(&mut self, is_held: bool, guest_is_ready: bool) -> Vec<devices::Begin<PortDevice>> {
+        self.ports_of_now().begin(is_held, guest_is_ready)
+    }
+
+    /// As [`devices::Ports::next_vm`], at this time.
+    fn next_vm(&mut self) -> devices::Next<PortDevice> {
+        self.ports_of_now().next_vm()
+    }
+
+    /// As [`devices::Ports::request_removal`], at this time.
+    fn request_removal(
+        &mut self,
+        port: u8,
+        limit: Duration,
+        listener: Listener<Removed>,
+        is_held: bool,
+    ) -> Result<(), Refusal> {
+        let ports = self.ports_of_now();
+        ports.request_removal(port, limit, listener, is_held)
+    }
+
+    /// The ports, after all jobs have got the time of the guest until now. Use this before a job can begin to
+    /// wait for the guest. So none gets the time before that, and no time is lost, however often this
+    /// changes.
+    fn ports_of_now(&mut self) -> &mut devices::Ports<PortDevice, Removed> {
+        let time = self.clock.take(Instant::now());
+        self.ports.vm_ran(time);
+        &mut self.ports
+    }
+
+    pub(super) fn has(&self, port: u8) -> bool {
         self.ports.slots().any(|other| other == port)
+    }
+
+    /// Whether the VM can have this device too, behind this port. Everything that depends on the other
+    /// devices is checked here, so that no later VM fails because of it.
+    pub(super) fn check_device(&mut self, port: u8, ready: &ReadyDevice) -> Result<(), NotCreated> {
+        let addresses = self.check_addresses(port);
+        addresses.map_err(|e| Cause::NoRoom.with(e))?;
+        if let Some(new) = ready.offload_limit() {
+            let limit = self.limit.get_or_insert_with(|| new.clone());
+            if !limit.is_same(new) {
+                return Err(Cause::Unusable.with("it has not the limit of the other interfaces"));
+            }
+        }
+        Ok(())
     }
 
     /// Whether all of this fits into the next VM, together with what is there or comes (S-F4).
@@ -251,7 +321,7 @@ impl State {
     /// Corrects what the jobs wait for. Returns whether the control thread can begin something.
     pub(super) fn look_at_ports(&mut self) -> bool {
         let (is_held, is_ready) = (self.holds_changes(), self.guest_was_ready());
-        let can_begin = self.hotplug.ports.look(is_held, is_ready);
+        let can_begin = self.hotplug.look(is_held, is_ready);
         self.watch_guest();
         can_begin
     }
@@ -271,7 +341,7 @@ impl State {
         self.hotplug.clock.vm_has_ended(Instant::now());
     }
 
-    fn running_vm(&self) -> Option<Arc<Vm>> {
+    pub(super) fn running_vm(&self) -> Option<Arc<Vm>> {
         match &self.phase {
             Phase::Running { source, .. } => Some(Arc::clone(&source.vm)),
             _ => None,
@@ -313,7 +383,7 @@ impl State {
         self.close_unused(unused);
     }
 
-    fn close_unused(&mut self, unused: Unused<PortDevice>) {
+    pub(super) fn close_unused(&mut self, unused: Unused<PortDevice>) {
         for (port, device) in unused {
             self.discard(port, Vec::new(), Some(device));
         }
@@ -371,10 +441,11 @@ impl Shared {
     /// it does not get any more is cleaned up meanwhile.
     pub(super) fn choose_devices(self: &Arc<Self>) -> PortsOfVm {
         let mut state = self.lock();
-        let next = state.hotplug.ports.next_vm();
+        let next = state.hotplug.next_vm();
         for (port, device) in next.leaving {
-            // No VM has it, so the change is only the clean-up.
+            // No VM has it, so the change is only the clean-up. But until its end, the file is open.
             state.changes.start(port);
+            // Nothing here may drop this, because that takes the lock.
             let in_use = PortInUse::new(port, Arc::downgrade(self) as _);
             let device = RemovedDevice::new(Vec::new(), Instant::now() + IO_TIMEOUT, in_use)
                 .with_ready(Some(device));
@@ -392,15 +463,17 @@ impl Shared {
         }
         let (is_held, is_ready) = (state.holds_changes(), state.guest_was_ready());
         let mut new = Vec::new();
-        for begin in state.hotplug.ports.begin(is_held, is_ready) {
+        for begin in state.hotplug.begin(is_held, is_ready) {
             match begin {
                 devices::Begin::Show(port, device) => {
+                    // With the lock, so that a save that begins after this waits for the device.
                     state.changes.start(port);
                     new.push((port, device));
                 }
                 devices::Begin::Ask(port) => {
                     if let Some(registers) = &state.hotplug.registers {
-                        // With the lock, so that no save can begin before this is complete.
+                        // With the lock, so that no save can begin before this is complete. Without it, the
+                        // data could say that nobody has asked, and only luck would show that.
                         registers.ask_for_device(port);
                     }
                 }
@@ -409,6 +482,10 @@ impl Shared {
         state.watch_guest();
         let vm = state.running_vm();
         drop(state);
+        #[cfg(test)]
+        if !new.is_empty() {
+            super::tests::hook::reach(super::tests::hook::Point::DevicesChosen);
+        }
         let mut changes = Vec::new();
         for (port, device) in new {
             let in_use = PortInUse::new(port, Arc::downgrade(self) as _);
@@ -421,15 +498,15 @@ impl Shared {
                     reply: mpsc::channel().0,
                     in_use,
                 }),
-                Some(Err(e)) => self.not_shown(port, e.to_string()),
-                None => self.not_shown(port, "the VM has ended".into()),
+                Some(Err(e)) => self.not_shown(port, Cause::Host.with(e)),
+                None => self.not_shown(port, Cause::Defect.with("there is no VM")),
             }
         }
         changes
     }
 
     /// The device behind this port did not get into the VM.
-    fn not_shown(&self, port: u8, reason: String) {
+    fn not_shown(&self, port: u8, reason: NotCreated) {
         let mut state = self.lock();
         let device = state.hotplug.ports.not_shown(port, reason);
         state.close_unused(device.map(|device| (port, device)).into_iter().collect());
@@ -458,10 +535,12 @@ impl Shared {
         }
         // They keep the RAM. What they were made from can wait for the next VM.
         let ready = match reason {
-            // This comes to all jobs soon.
+            // This comes to all jobs soon. It needs a change of the memory of the VM that KVM refuses, so no
+            // test has it here.
             NotMade::VmFailed => None,
             reason => {
-                let reason = format!("the VM cannot get it: {reason:?}");
+                // Everything was checked before.
+                let reason = Cause::Defect.with(format_args!("the VM refuses it: {reason:?}"));
                 state.hotplug.ports.not_shown(port, reason)
             }
         };
@@ -490,8 +569,7 @@ impl Shared {
     pub(super) fn count_guest_time(&self) -> bool {
         let mut state = self.lock();
         let hotplug = &mut state.hotplug;
-        let time = hotplug.clock.take(Instant::now());
-        let unused = hotplug.ports.vm_ran(time);
+        let unused = hotplug.ports_of_now().end_late();
         let goes_on = hotplug.clock.running_since.is_some() && hotplug.ports.waits_for_guest();
         hotplug.is_watched = goes_on;
         state.close_unused(unused);
@@ -511,14 +589,13 @@ impl Shared {
             Ok(ready) => ready,
             Err(e) => {
                 let ports = &mut state.hotplug.ports;
-                let _ = ports.check_ended(port, number, Err(e.to_string()));
+                let _ = ports.check_ended(port, number, Err(e.cause().with(e)));
                 return None;
             }
         };
-        // All of them are checked here, so whatever is behind the ports fits into the next VM.
-        if let Err(e) = state.hotplug.check_addresses(port) {
+        if let Err(e) = state.hotplug.check_device(port, &ready) {
             let ports = &mut state.hotplug.ports;
-            let _ = ports.check_ended(port, number, Err(e.to_string()));
+            let _ = ports.check_ended(port, number, Err(e));
             return Some(ready);
         }
         let device = PortDevice { ready, name };
@@ -606,8 +683,10 @@ impl MachineHandle {
         if state.has_failed_writes_behind(port) {
             return Err(NotRequested::HasFailedWrites);
         }
-        let ports = &mut state.hotplug.ports;
-        let result = ports.request_removal(port, limit, listener);
+        let is_held = state.holds_changes();
+        let result = state
+            .hotplug
+            .request_removal(port, limit, listener, is_held);
         result.map_err(NotRequested::Port)?;
         state.look_at_changes();
         Ok(())
@@ -624,15 +703,17 @@ impl State {
 
 impl Machine {
     /// A new VM is complete, and nobody else knows it yet. From now on, its ports can get devices.
-    pub(super) fn note_ports(&self, root: &PciRoot) {
+    pub(super) fn note_ports(&self, vm: &Vm, root: &PciRoot) {
         let boot = &self.plan.boot;
         let windows = boot.windows_for_bars(&self.plan.map);
         // This asks the devices, so it is not with the lock.
         let mut others = root.list().requirements();
         let order = boot.boot_order().iter();
         let behind = order.filter(|slot| slot.function().is_some());
+        let limit = vm.nics().limit();
         let mut state = self.shared.lock();
         let hotplug = &mut state.hotplug;
+        hotplug.limit = hotplug.limit.take().or(limit);
         hotplug.boot_order = behind.map(|slot| slot.device()).collect();
         others.bars.retain(|(bar, _)| {
             let slot = bar.slot;
@@ -642,6 +723,20 @@ impl Machine {
         hotplug.registers = Some(root.hotplug_registers());
         let cleaner = self.plan.cleaner.as_ref();
         hotplug.cleaner = cleaner.map_or_else(Weak::new, Arc::downgrade);
+    }
+}
+
+#[cfg(test)]
+impl HotplugState {
+    /// What [`Shared::count_guest_time`] gets when all limits are over.
+    pub(super) fn end_all_for_test(&mut self) -> Unused<PortDevice> {
+        self.ports.vm_ran(Duration::MAX / 2);
+        self.ports.end_late()
+    }
+
+    /// The ports with a device that this VM or the next one gets.
+    pub(super) fn devices(&self) -> impl Iterator<Item = u8> {
+        self.ports.devices().map(|(port, _)| port)
     }
 }
 
@@ -676,7 +771,65 @@ impl Drop for InListener {
 
 #[cfg(test)]
 mod tests {
+    use super::super::devices::{Failure, Step};
     use super::*;
+    use crate::virtio::tests::net::unused_nic;
+
+    /// The guest has run for long before somebody waits for it, and nobody has counted that. However the
+    /// wait begins, this is not a part of it.
+    #[test]
+    fn a_job_gets_no_time_from_before_its_wait() {
+        const LIMIT: Duration = Duration::from_secs(60);
+        for way in ["look", "begin", "next_vm", "request_removal"] {
+            println!("{way}");
+            let config = HotplugConfig::default();
+            let nic = ReadyDevice::from_nic(unused_nic(), false, &config.files).unwrap();
+            let device = PortDevice {
+                ready: nic,
+                name: config.names.reserve("nic"),
+            };
+            let (sender, steps) = mpsc::channel();
+            let listener: Listener<Removed> = Box::new(move |step| sender.send(step).unwrap());
+            let (old, new) = match way {
+                "request_removal" => (Some(device), None),
+                _ => (None, Some(device)),
+            };
+            let config = HotplugConfig {
+                ports: vec![(5, old)],
+                ..config
+            };
+            let mut hotplug = HotplugState::new(config).unwrap();
+            let before = LIMIT * 60;
+            match new {
+                Some(device) => {
+                    let ports = &mut hotplug.ports;
+                    let number = ports.request_device(5, LIMIT, listener).unwrap();
+                    assert!(ports.check_ended(5, number, Ok(device)).is_none());
+                    assert!(!hotplug.look(true, true));
+                    hotplug.clock.untaken = before;
+                    match way {
+                        "look" => assert!(!hotplug.look(false, false)),
+                        "begin" => assert_eq!(hotplug.begin(false, true).len(), 1),
+                        _ => assert_eq!(hotplug.next_vm().devices.len(), 1),
+                    }
+                }
+                None => {
+                    hotplug.clock.untaken = before;
+                    hotplug.request_removal(5, LIMIT, listener, false).unwrap();
+                }
+            }
+            assert!(hotplug.ports_of_now().end_late().is_empty());
+            let is_end = |step: &Step<_>| !matches!(step, Step::Phase(_));
+            assert!(!steps.try_iter().any(|step| is_end(&step)));
+            hotplug.clock.untaken = LIMIT;
+            hotplug.ports_of_now().end_late();
+            let failure = match way {
+                "look" => Failure::GuestNotStarted,
+                _ => Failure::GuestDidNotRespond,
+            };
+            assert_eq!(steps.try_iter().find(is_end), Some(Step::Failed(failure)));
+        }
+    }
 
     /// Whatever a guest does, its time goes on as long as it runs or resets itself.
     #[test]
@@ -702,7 +855,16 @@ mod tests {
         }
         assert_eq!(clock.take(at(3000)), ms(2000));
         clock.start(at(4000));
+        assert_eq!(clock.take(at(5000)), ms(1000));
         clock.vm_has_ended(at(6000));
-        assert_eq!(clock.take(at(6000)), ms(2000));
+        assert_eq!(clock.take(at(6000)), ms(1000));
+
+        // The process was stopped for an hour.
+        clock.start(at(7000));
+        assert_eq!(clock.take(at(7100)), ms(100));
+        assert_eq!(clock.take(at(3_607_100)), ms(1000));
+        assert_eq!(clock.take(at(3_607_200)), ms(100));
+        clock.stop(at(7_207_200));
+        assert_eq!(clock.take(at(7_207_300)), ms(1000));
     }
 }

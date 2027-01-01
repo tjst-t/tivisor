@@ -141,8 +141,15 @@ impl<W> Changes<W> {
     /// Begins a change that the caller has kept itself until now, and that nothing holds. There is no other
     /// one of this port.
     pub(crate) fn start(&mut self, port: u8) {
-        let last = self.running.insert(port, Running::new());
-        debug_assert!(last.is_none(), "a port has two changes");
+        let running = self.running.entry(port);
+        running
+            .and_modify(|running| {
+                // Both have to end then. Only a defect leads here, and the next line stops a test, so
+                // none checks this.
+                debug_assert!(false, "a port has two changes");
+                running.parts += 1;
+            })
+            .or_insert_with(Running::new);
     }
 
     /// The guest gives its device back. This begins at once, also while changes are held: the vCPU that
@@ -280,7 +287,9 @@ impl Ports for Nobody {
     fn report(&self, _: Event) {}
 }
 
-/// The change of a port lasts until this is dropped. **Never drop it with the lock of the machine.**
+/// The change of a port lasts until this is dropped. **Never drop it with the lock of the machine**, which the
+/// drop takes itself: the thread would wait for itself forever. That is also true for everything that has
+/// one, like a [`Change`] and a [`RemovedDevice`].
 pub(crate) struct PortInUse {
     port: u8,
     ports: Weak<dyn Ports>,
@@ -412,7 +421,8 @@ pub(crate) enum NotChanged {
     InUse,
     /// There is no device to remove.
     Empty,
-    /// The device has no file that the host could take back, or has none any more.
+    /// The device has no file that the host could take back, or has none any more. Or the machine creates it
+    /// again for each VM, and nobody can take the file of these back yet.
     NoFile,
     /// The devices are stopped. It is a defect that somebody has asked.
     Stopped,

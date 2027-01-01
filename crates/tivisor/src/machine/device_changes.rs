@@ -261,8 +261,12 @@ impl Shared {
 
 impl Ports for Shared {
     fn change_ended(&self, port: u8, removed: Option<Removed>) {
+        // Both with one lock. Otherwise somebody who has waited for the end of the change could find the port
+        // in use.
         let mut state = self.lock();
         if let Some(removed) = removed {
+            // Before anybody can put the next device there.
+            state.gone_devices.add(port);
             state.port_is_free(port, removed);
         }
         state.changes.end(port);
@@ -338,6 +342,14 @@ impl MachineHandle {
             // The control thread would give the same answer. But if nobody waits for it then, there is no
             // `Cleaner` that could drop the device.
             let reason = NotMade::Refused(NotChanged::NoPort);
+            let _ = reply.send(End::NotMade(reason, wanted));
+            return Ok(result);
+        }
+        if let Wanted::Detach(_) = wanted
+            && state.hotplug.has(port)
+        {
+            // The table of the ports would keep the file, and the change would never end.
+            let reason = NotMade::Refused(NotChanged::NoFile);
             let _ = reply.send(End::NotMade(reason, wanted));
             return Ok(result);
         }

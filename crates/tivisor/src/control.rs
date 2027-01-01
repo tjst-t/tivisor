@@ -16,6 +16,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -143,6 +144,26 @@ impl LateEvents {
 
     fn take(&self) -> Vec<Event> {
         std::mem::take(&mut *self.lock())
+    }
+}
+
+/// The root ports whose device has gone, until whoever reports the events of the next one takes them. So its
+/// first event is not delayed by one of the last device, whether it comes with the next VM or into this one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GoneDevices(Arc<AtomicU32>);
+
+impl GoneDevices {
+    pub(crate) fn add(&self, port: u8) {
+        self.0.fetch_or(1 << port, SeqCst);
+    }
+
+    fn take(&self) -> u32 {
+        self.0.swap(0, SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ports_for_test(&self) -> u32 {
+        self.0.load(SeqCst)
     }
 }
 
@@ -719,6 +740,7 @@ pub(crate) struct Limits {
     pause_event: bool,
     lost_with_removed: LostWithRemoved,
     late_events: LateEvents,
+    gone_devices: GoneDevices,
     /// The failures of the devices of the last VM that ran.
     last_failures: Option<ReportedFailures>,
     /// Whether [`Event::VariablesFailed`] was sent.
@@ -760,6 +782,7 @@ impl Limits {
             pause_event: false,
             lost_with_removed: LostWithRemoved::default(),
             late_events: LateEvents::default(),
+            gone_devices: GoneDevices::default(),
             last_failures: None,
             variables_event: false,
             variables_note: NoteSlot::default(),
@@ -979,9 +1002,15 @@ impl Limits {
         }
     }
 
-    /// The device behind this root port is another one from now on.
-    fn forget_device(&mut self, port: u8) {
-        let is_other = |slot: PciSlot| slot == port.into() || slot.device() != port;
+    /// Forgets the events of the devices that have gone ([`GoneDevices`]). Call this before another one can
+    /// have any: when a VM gets its devices, and when one comes into it.
+    fn forget_devices(&mut self) {
+        let gone = self.gone_devices.take();
+        if gone == 0 {
+            return;
+        }
+        // The ports themselves are on the bus and stay.
+        let is_other = |slot: PciSlot| slot.function().is_none() || gone & 1 << slot.device() == 0;
         self.device_event.retain(|(slot, _), _| is_other(*slot));
         self.io_event.retain(|slot, _| is_other(*slot));
         self.failed_event.retain(|bar, _| is_other(bar.slot));
@@ -1088,6 +1117,11 @@ impl Limits {
     /// Where events have to be for [`Self::report_late_events`]. It stays the same object, too.
     pub(crate) fn late_events(&self) -> LateEvents {
         self.late_events.clone()
+    }
+
+    /// Where the ports have to be whose device has gone. It stays the same object, too.
+    pub(crate) fn gone_devices(&self) -> GoneDevices {
+        self.gone_devices.clone()
     }
 
     /// Reports what was found out about removed devices. `boot` is the number of the VM.
@@ -1293,7 +1327,8 @@ impl Control {
     }
 
     /// As `new`, but continues with the limits of an earlier VM.
-    pub(crate) fn with_limits(editor: BusEditor, limits: Limits) -> (ControlHandle, Self) {
+    pub(crate) fn with_limits(editor: BusEditor, mut limits: Limits) -> (ControlHandle, Self) {
+        limits.forget_devices();
         let (sender, requests) = mpsc::channel();
         let sender = Arc::new(sender);
         let wake = Arc::downgrade(&sender);
@@ -1892,9 +1927,10 @@ impl Control {
             self.refuse(change, NotMade::Refused(e));
             return result.map(drop);
         }
-        // Nothing of an earlier device there is left, or this change could not have begun. So its events do
-        // not delay those of the new one. That has none yet: its BARs are off.
-        self.limits.forget_device(port);
+        // Nothing of an earlier device there is left, or this change could not have begun. The new one has no
+        // events yet: its BARs are off.
+        self.limits.gone_devices.add(port);
+        self.limits.forget_devices();
         self.used &= !(1 << port);
         if let Some(changes) = &mut self.device_changes {
             changes.added(port);
@@ -3104,7 +3140,8 @@ mod tests {
         let old = reporter();
         failures.remove_device(slot);
         let new = reporter();
-        control.limits.forget_device(1);
+        control.limits.gone_devices.add(1);
+        control.limits.forget_devices();
         for (disk, error, is_told) in [(&old, "1", true), (&new, "2", true), (&new, "3", false)] {
             disk.report_disk_error(error.into());
             control.limits.report_failures(&failures, true, 0);
@@ -3112,6 +3149,40 @@ mod tests {
             let expected = is_told.then_some(Event::DiskError { slot, error });
             assert_eq!(events.try_recv().ok(), expected);
         }
+    }
+
+    /// A VM gets its devices together with the limits of the last one. Only the events of a device that has
+    /// gone are forgotten, not those of its port and of the others.
+    #[test]
+    fn the_next_vm_forgets_the_events_of_devices_that_have_gone() {
+        let mut limits = Limits::new(Box::new(|_, _| {}));
+        let slots = [
+            1.into(),
+            PciSlot::behind_port(1, 0),
+            PciSlot::behind_port(2, 0),
+        ];
+        for slot in slots {
+            let bar = BarId { slot, bar: 0 };
+            let now = Instant::now();
+            limits
+                .device_event
+                .insert((slot, FailureKind::DiskError), now);
+            limits.io_event.insert(slot, now);
+            limits.failed_event.insert(bar, now);
+            limits.hidden_event.insert(bar, now);
+            limits.not_assigned.insert(bar);
+        }
+        limits.gone_devices().add(1);
+        let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+        let (_bus, editor) = DeviceBus::new(map);
+        let (_, control) = Control::with_limits(editor, limits);
+        let limits = control.into_limits();
+        let kept = [slots[0], slots[2]];
+        assert!(limits.device_event.keys().map(|(slot, _)| *slot).eq(kept));
+        assert!(limits.io_event.keys().copied().eq(kept));
+        assert!(limits.failed_event.keys().map(|bar| bar.slot).eq(kept));
+        assert!(limits.hidden_event.keys().map(|bar| bar.slot).eq(kept));
+        assert!(limits.not_assigned.iter().map(|bar| bar.slot).eq(kept));
     }
 
     /// As with I/O, but no vCPU waits, and the device tells when it begins and ends.

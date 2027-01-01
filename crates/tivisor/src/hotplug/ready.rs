@@ -13,6 +13,7 @@ use crate::bars::BarId;
 use crate::config_space::Bar;
 use crate::device_files::{DeviceFile, DeviceFiles, NotRegistered};
 use crate::device_names::DeviceId;
+use crate::machine::Cause;
 use crate::pci::{LeftOpen, PciSlot};
 use crate::received::{KCMP_FILE, SIGNALS};
 use crate::seccomp::{Allowed, Argument};
@@ -89,6 +90,26 @@ pub(crate) enum NotReady {
     NoThread(io::Error),
     /// This is a defect.
     Panicked,
+}
+
+impl NotReady {
+    pub(crate) fn cause(&self) -> Cause {
+        match self {
+            Self::Registration(NotRegistered::SameDisk | NotRegistered::SameTap) => Cause::UsedByVm,
+            Self::Disk(DiskError::InUse { .. }) => Cause::Locked,
+            Self::Registration(NotRegistered::TooManyThreads) => Cause::NoRoom,
+            Self::Registration(NotRegistered::Unknown(_))
+            | Self::Disk(
+                DiskError::Lock(_) | DiskError::AlignmentUnknown(_) | DiskError::Host(_),
+            )
+            | Self::Nic(NicError::Host(_))
+            | Self::NoThread(_) => Cause::Host,
+            Self::Disk(_) | Self::Nic(_) | Self::SendsSignals => Cause::Unusable,
+            Self::TimedOut => Cause::TimedOut,
+            // Whoever has canceled a check does not get its result.
+            Self::Canceled | Self::Panicked => Cause::Defect,
+        }
+    }
 }
 
 impl fmt::Display for NotReady {
@@ -245,6 +266,14 @@ impl ReadyDevice {
         match &self.0 {
             Kind::Disk(disk) => disk.left_open(),
             Kind::Nic(nic) => nic.left_open(),
+        }
+    }
+
+    /// If it is a network interface.
+    pub(crate) fn offload_limit(&self) -> Option<&OffloadLimit> {
+        match &self.0 {
+            Kind::Disk(_) => None,
+            Kind::Nic(nic) => Some(nic.offload_limit()),
         }
     }
 

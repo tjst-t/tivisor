@@ -66,6 +66,16 @@ fn try_open(name: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
     Ok(file.into())
 }
 
+/// As whoever starts a VM opens it.
+pub(crate) fn open_tap(name: &str) -> OwnedFd {
+    open(name, FLAGS)
+}
+
+/// The same. It fails if anybody has the tap.
+pub(crate) fn open_now(name: &str) -> io::Result<OwnedFd> {
+    try_open(name, FLAGS)
+}
+
 const FLAGS: libc::c_int = libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR;
 
 fn options() -> NicOptions {
