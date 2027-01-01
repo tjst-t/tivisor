@@ -413,7 +413,7 @@ UEFI 変数を守るには、いまファームウェアと OS のどちらが�
 | 動いている VM の値を変える | `MachineHandle::change_generation_id` に値 | 渡した値 | 出す |
 | リセット、一時停止と再開 | | 同じ値。リセットでは、新しい RAM に書き直す | 出さない |
 
-- 復元のときの指定（`SavedVm::generation_id`）には既定値がない。省略すると、コンパイルできない。`tivisor restore` では `--generation-id new|keep` で選び、省くと `new`（`OnRestore::New`）になる。`OnRestore::Set` は、実行権の記録を使うとき（`--ownership`）に、記録に書く値を渡すために使う。値を自分で指定する引数は、まだない。
+- 復元のときの指定（`SavedVm::generation_id`）には既定値がない。省略すると、コンパイルできない。`tivisor restore` では `--generation-id new|keep` で選び、省くと `new`（`OnRestore::New`）になる。`OnRestore::Set` は、実行権の記録を使うとき（`--ownership`）に、記録に書く値を渡すために使う。値を自分で指定する引数は作らない。理由と見直す条件は [02-vmm-socket.md](../02-management-api/02-vmm-socket.md) の 7 章にある（#273）。
 - 新しく起動するときの `None` は「新しい VM」を表す。同じ VM を続けて起動する側は、保存しておいた値を必ず渡す。渡し忘れると、値が変わる。値を保存する仕組みは実行権の記録（[04-ownership-record.md](04-ownership-record.md) の 5 章）で、上で「省略は許さない」とした申告は `--ownership-claim` である。
 - **新しく起動するときと復元するときのイベントは、VM の開始のイベントの前に出し、受け取る側の処理が終わるまで vCPU を動かさない。** 受け取る側は、ゲストが値を使う前に保存できる。
 - **復元では、このイベントの処理にかかった時間だけ、ゲストの時計が進む。** 時計を設定した後にイベントを出すためである。保存した時点から続ける復元（`GuestTime::Saved`）でも同じである。3 秒かけて処理すると、時計は約 3 秒進んだ。値の保存に時間がかかるときは、`SavedVm::waits` を `true` にして復元し、状態が `Prepared` になってから `MachineHandle::generation_id()` の値を保存し、その後に `resume` を呼ぶ。再開の後にも同じ値のイベントが届くので、保存済みなら何もせずに戻る。待つ間は時計を設定しないので、`GuestTime::Saved` では時計は進まない。`GuestTime::REAL` では、待った時間も進める量に入る。

@@ -36,6 +36,7 @@ It creates the directory `saved-vm`, but not the ones above it, and writes the f
   - **If the VM ends,** it cannot be saved again. The message then says whether it has done nothing since the save. If it cannot tell this, run the command in the last line of the message at once, before you do anything with the files: if it succeeds, the VM has not run. Delete the files when a restored VM has continued from them, or when you do not need the memory of the guest any more.
   - **If the VM is still paused,** you can save it again to a new directory. Delete the files of the failed save only when the new one has ended with exit code 0 or 3: until then, they are the only saved data. You can also continue the VM with `tivisor resume`. The files do not fit to its disks any more after that, so delete them, unless you have copied the disks during the pause.
   - **To use the files,** move `ram.partial` to the name `ram`, and run `sync ram .` in that directory. Then move `state.partial` to the name `state`, and run `sync state .`. At the end, run `sync ..`, so that the directory itself is stored too. Do this in this order, so that `state` only exists together with its `ram`. `mv` overwrites files without asking: if another file has one of these names, move both files to a new directory on the same file system instead, and do all of this there. If one of the two `.partial` files is missing, it already has its name and only needs the `sync`. If `sync` reports an error, the file is not stored safely, so do not end the VM. **Before you restore the VM, make sure that its disks, or the copies that you use, are as they were at the save:** the VM must not have run between the save and the copy, and nothing else may have written to them. `tivisor restore` checks that `state` and `ram` belong together, but it does not find every change of the disks. If the VM has ended and you do not know whether it ran after the save, nothing can tell you later whether the files still fit. If the VM is still paused, end it only after the files have their names, with the command in the last line of the message.
+- **The message shows the ID of the saved data,** the same one that `tivisor saved show` prints for the directory, and that an [ownership record](#preventing-that-a-vm-runs-twice) has. It helps you to find these data again if a later message names an ID. The ID does not tell whether the data are the newest ones, or whether they fit to the disks. If the files could not get their names, the message shows it too: it then only tells which save the files are from, not that you can use them. There is no ID if the VM was started by TiVisor 0.1.0.
 - The guest stands still for the whole time. That is mostly the time to write its RAM. `--timeout-seconds N` (60 by default) only limits how long it takes to stop the VM, to flush its disks and to record a few hundred blocks of each, which `tivisor restore` compares.
 - Ctrl-C, SIGTERM or SIGHUP cancels the save. If it is too late for that, the files stay, and the VM is not ended even with `--terminate`. A second signal ends the command at once, but the save can go on in the process of the VM.
 - **A warning about disks that could not be flushed** means that data can be missing there that the guest believes to be written, in this VM and in the saved one. The VM is then not ended, so that you can decide what to do.
@@ -197,6 +198,28 @@ Files:          belong together (the content of the RAM was not checked)
 **If the message says that the last state is in other saved data,** first look for those. `tivisor saved show` prints the ID of the saved data in a directory. Then `tivisor restore` with their directory and `--ownership-claim continues` continues the VM. With the wrong directory, it refuses again and changes nothing. To set the disks back for older data gives the newer state up.
 
 **After `SIGKILL` or a power cut,** the record does not say whether the VM was saved at its end, also if `tivisor save` has succeeded before. Nobody knows then whether the VM has run after the save, so `tivisor restore` refuses. Copies of the disks from after the save are only right if they were made while the VM was still paused by the save, or had ended because of it. A copy from later does not fit if the VM has continued in between. `tivisor run --ownership-claim continues` still works: it warns, and the guest starts as after a power cut. **Saved data from after the last start of the VM are then lost,** because they do not fit to the disks any more. If you need them, copy the disks before you start the VM again, also if a service manager would do that by itself.
+
+**If your own script starts a VM, and a person should look first after every end that was not proper,** let it check `Usage` before. `tivisor run --ownership-claim continues` alone also starts a VM that was not stopped properly, and only warns. Usually, you need no script: [the services for systemd](systemd.md) and their command `tivisor-vm` also look for saved data and for processes that are left.
+
+```sh
+if [ -e vm1.saved ]; then
+    echo "look at vm1.saved first: it can have the last state of the VM" >&2
+    exit 1
+fi
+if ! record=$(tivisor ownership show vm1.ownership); then
+    echo "look at the VM first: its record cannot be read" >&2
+    exit 1
+fi
+usage=$(printf '%s\n' "$record" | awk '$1 == "Usage:" { print $2 }')
+if [ "$usage" != stopped ]; then
+    echo "look at the VM first: its record does not say that it was stopped" >&2
+    exit 1
+fi
+```
+
+- **`stopped` does not mean that the VM can start from its disks without a loss.** It can have been saved when it ended. Usually, the record then has a `Last saved VM`, and `tivisor run` refuses. But the record does not have every save, for example if it could not be written at the end, or if a VM was started without it. So look for saved data first, in every directory where you save this VM, also for files that end with `.partial`.
+- If the command fails, or if `Usage` is missing or has another value, do not start the VM either. Later versions can have other values.
+- The check does not replace the record: two scripts can read `stopped` at the same time. So also give `--ownership` to `tivisor run`, which then refuses the second start.
 
 **You also have to know:**
 

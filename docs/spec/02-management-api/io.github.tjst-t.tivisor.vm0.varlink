@@ -159,6 +159,9 @@ type DeviceChange (
 # vm_unchanged: not null if a save has succeeded. Whether the saved VM has done nothing since then. If
 # false, it has continued, was reset or has failed, and the saved data do not fit to its disks any more. This
 # stays false if it is paused again. See chapter 6.5 of 02-vmm-socket.md.
+# saved_id: not null if a save has succeeded: the ID that the VMM has written into the saved data, 32 hexadecimal
+# digits. tivisor saved show prints the same one. It does not tell whether the files still exist, whether
+# they are the newest ones, or whether they fit to the disks.
 # disks_not_flushed: the job has succeeded, but the host could not flush these disks of the VM before.
 # Data that the guest believes to be written can be missing there, in this VM and in the saved one.
 # disks_partly_recorded: the job has succeeded, but the saved VM has less of the content of these disks than
@@ -180,6 +183,7 @@ type Job (
   ended_ms: ?int,
   boot: ?int,
   vm_unchanged: ?bool,
+  saved_id: ?string,
   disks_not_flushed: []string,
   disks_partly_recorded: []PartlyRecorded,
   disks_left_out: ?int,

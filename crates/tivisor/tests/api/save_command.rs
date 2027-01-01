@@ -308,6 +308,114 @@ fn a_vm_that_was_saved_but_not_ended_has_its_own_exit_code() {
     server.check_files(COMPLETE);
 }
 
+const SAVED_ID: &str = "91d3e07ab2c84f56a7e0c91b3d5f2846";
+
+/// The same job with this as the ID of its data.
+fn with_id(job: Answer, id: &str) -> Answer {
+    let id = format!(r#""saved_id":{id},"disks_not_flushed""#);
+    job.map(|job| job.replace(r#""disks_not_flushed""#, &id))
+}
+
+/// The ID helps to find the data again, and is not a reason to use them.
+#[test]
+fn the_id_of_the_saved_data_is_shown_if_the_vm_was_saved() {
+    let shown = format!(
+        "tivisor: The ID of the saved data is {SAVED_ID}. tivisor saved show prints the same one"
+    );
+    let quoted = format!("\"{SAVED_ID}\"");
+    let succeeded = || with_id(partly_recorded(), &quoted);
+    let refuses = || -> Rule { Box::new(|_| error("NotAllowed")) };
+    let closes = || -> Rule { Box::new(|_| None) };
+    for (arguments, terminate, code) in [
+        (&[][..], None, 0),
+        (&["--terminate"], None, 0),
+        (&["--terminate"], Some(refuses()), 3),
+        (&["--terminate"], Some(closes()), 4),
+    ] {
+        let job = succeeded();
+        let mut rules: Vec<(_, Rule)> = vec![("GetJob", Box::new(move |_| job.clone()))];
+        rules.extend(terminate.map(|rule| ("Terminate", rule)));
+        let server = Server::new(rules);
+        let (actual, errors) = end(server.save(arguments));
+        assert_eq!(actual, Some(code), "{errors}");
+        server.check_files(COMPLETE);
+        let lines: Vec<_> = errors.lines().collect();
+        assert!(lines[0].starts_with("tivisor: the VM was saved in"));
+        assert!(lines[1].contains(PARTLY_RECORDED), "{errors}");
+        assert_eq!(lines[2], shown, "{errors}");
+        assert_eq!(errors.matches(SAVED_ID).count(), 1, "{errors}");
+        let last = lines.last().unwrap();
+        assert!(!last.contains(SAVED_ID) && lines.len() > 3, "{errors}");
+    }
+    // An old or a wrong VMM. The VM was saved nevertheless.
+    for id in ["null", "7", "\"\"", "\"91d3\\n\""] {
+        let job = with_id(self::succeeded(), id);
+        let server = Server::new(vec![("GetJob", Box::new(move |_| job.clone()))]);
+        let (code, errors) = end(server.save(&["--terminate"]));
+        assert_eq!(code, Some(0), "{errors}");
+        assert!(!errors.contains("The ID of"), "{errors}");
+        server.check_files(COMPLETE);
+    }
+
+    // There are no data, or nobody knows it.
+    for (answer, code) in [
+        (ended("failed", "FileNotWritten"), 1),
+        (ended("canceled", "Reset"), 1),
+        (error("JobNotFound"), 4),
+    ] {
+        let running = with_id(job("running", "", "null"), &quoted);
+        let answer = with_id(answer, &quoted);
+        let server = Server::new(vec![("GetJob", later(running, answer))]);
+        let (actual, errors) = end(server.save(&["--terminate"]));
+        assert_eq!(actual, Some(code), "{errors}");
+        assert!(!errors.contains(SAVED_ID), "{errors}");
+    }
+}
+
+/// The line with the ID must not look as if the files could be used as they are.
+#[test]
+fn the_id_of_files_without_their_names_does_not_recommend_them() {
+    let expected = format!(
+        "tivisor: The ID of this save is {SAVED_ID}. It only tells which save the files are from, not \
+         that they can be used"
+    );
+    type Change = fn(&Path);
+    let blocked: Change = |path| fs::write(path.join("state"), "other").unwrap();
+    let missing: Change = |path| fs::remove_file(path.join("ram.partial")).unwrap();
+    for (change, is_complete) in [(blocked, true), (missing, false)] {
+        for (now, can_be_asked) in [
+            (status("i-1", SUMMARY), is_complete),
+            (status("i-2", SUMMARY), false),
+        ] {
+            let place = Arc::new(Mutex::new(PathBuf::new()));
+            let path = Arc::clone(&place);
+            let get = move |count: usize| {
+                if count == 0 {
+                    change(&path.lock().unwrap());
+                }
+                with_id(succeeded(), &format!("\"{SAVED_ID}\""))
+            };
+            let server = Server::new(vec![
+                ("GetStatus", later(status("i-1", SUMMARY), now)),
+                ("GetJob", Box::new(get)),
+            ]);
+            *place.lock().unwrap() = server.saved();
+            let (code, errors) = end(server.save(&["--terminate"]));
+            assert_eq!(code, Some(4), "{errors}");
+            assert!(errors.starts_with("tivisor: error: the VM was saved, but"));
+            let lines: Vec<_> = errors.lines().collect();
+            // After everything that the user has to do with the files. Only how to end the VM can
+            // follow.
+            let place = lines.iter().position(|line| *line == expected);
+            let place = place.unwrap_or_else(|| panic!("{errors}"));
+            let following = lines.len() - 1 - place;
+            assert_eq!(following, if can_be_asked { 2 } else { 0 }, "{errors}");
+            assert_eq!(errors.matches(SAVED_ID).count(), 1, "{errors}");
+            assert!(!errors.contains("tivisor saved show"), "{errors}");
+        }
+    }
+}
+
 /// The VM was saved, but not all blocks of a disk were recorded.
 fn partly_recorded() -> Answer {
     let disks =
@@ -1371,8 +1479,18 @@ fn the_command_saves_a_real_vm() {
     let directory = directory();
     let (mut vmm, before) = start(&directory, write_memory());
     let path = |name: &str| directory.0.join(name);
-    check_end(begin(&vmm.socket, &path("one"), &[]), 0, &["still paused"]);
+    let (code, errors) = end(begin(&vmm.socket, &path("one"), &[]));
+    assert_eq!(code, Some(0), "{errors}");
     check_saved(&path("one"));
+    // What another command finds in the files.
+    let show = Command::new(env!("CARGO_BIN_EXE_tivisor"))
+        .args(["saved", "show"])
+        .arg(path("one"))
+        .output()
+        .unwrap();
+    let id = value(std::str::from_utf8(&show.stdout).unwrap(), "Saved VM:").to_owned();
+    let line = format!("The ID of the saved data is {id}. tivisor saved show");
+    assert_contains(&errors, &["still paused", &line]);
     assert_eq!(state_of(&vmm), "paused");
     // Into the same place again. The VM stays as it is.
     check_end(begin(&vmm.socket, &path("one"), &[]), 1, &["exists"]);

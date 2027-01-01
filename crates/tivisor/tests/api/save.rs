@@ -68,8 +68,9 @@ impl Files {
 
     /// Both are complete and belong together.
     #[track_caller]
-    fn check(&self) {
+    fn check(&self, job: &str) {
         let state = SavedState::read_from_file(&self.state).unwrap();
+        assert_eq!(member(job, "saved_id"), state.id.to_string(), "{job}");
         assert_eq!(state.contents.configuration.ram(), 64 * MIB);
         let mut header = [0; 4096];
         self.ram.read_exact_at(&mut header, 0).unwrap();
@@ -167,7 +168,7 @@ fn a_saved_vm_waits_until_it_is_resumed_and_can_be_saved_again() {
         assert_eq!(member(&job, "state"), "succeeded", "{job}");
         assert_contains(&job, &[r#""done_bytes":67108864,"total_bytes":67108864,"#]);
         assert_eq!(state_of(&vmm), "paused");
-        files.check();
+        files.check(&job);
         // All is written, and nothing changes any more.
         let printed = vmm.printed.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(50));
@@ -203,7 +204,8 @@ fn the_end_of_a_saved_vm_can_depend_on_its_job() {
         assert!(reply.starts_with(&expected), "{reply}");
     };
     refused(end(&vmm, "job-1"), "JobNotFound");
-    let job = save(&mut vmm, "a", &Files::new());
+    let first = Files::new();
+    let job = save(&mut vmm, "a", &first);
     assert_contains(&job, &[r#""boot":0,"vm_unchanged":true,"#]);
     resume(&mut vmm);
     vmm.wait_for_guest();
@@ -213,6 +215,7 @@ fn the_end_of_a_saved_vm_can_depend_on_its_job() {
     assert_eq!(state_of(&vmm), "paused");
     let job = wait_for_job(&mut vmm, "job-1");
     assert_contains(&job, &[r#""boot":0,"vm_unchanged":false,"#]);
+    first.check(&job);
 
     let job = save(&mut vmm, "b", &Files::new());
     assert_contains(&job, &[r#""vm_unchanged":true,"#]);
@@ -315,7 +318,7 @@ fn the_guest_and_the_console_go_on_after_a_save_that_fails() {
     let files = Files::new();
     let job = save(&mut vmm, "good", &files);
     assert_eq!(member(&job, "state"), "succeeded", "{job}");
-    files.check();
+    files.check(&job);
     resume(&mut vmm);
     use_console(b'c');
     // The last save has succeeded, but its data are not the newest state any more.
@@ -349,7 +352,7 @@ fn a_save_goes_on_without_its_client() {
     let job = wait_for_job(&mut vmm, member(&job, "id"));
     assert_eq!(member(&job, "id"), "job-1", "{job}");
     assert_eq!(member(&job, "state"), "succeeded", "{job}");
-    files.check();
+    files.check(&job);
     wait_for_descriptors(&mut vmm, before);
 }
 
@@ -388,7 +391,7 @@ fn a_save_can_be_ended_at_any_moment() {
         states.push((i % 2, member(&job, "state").to_owned()));
         match member(&job, "state") {
             "succeeded" => {
-                files.check();
+                files.check(&job);
                 resume(&mut vmm);
             }
             "canceled" => {

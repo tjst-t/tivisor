@@ -405,6 +405,7 @@ fn the_features_are_the_methods_that_work() {
         "Resume.disk_error",
         "Terminate.unchanged_since",
         "Job.vm_unchanged",
+        "Job.saved_id",
         "Job.disks_partly_recorded",
         "Status.uefi_variables",
     ];

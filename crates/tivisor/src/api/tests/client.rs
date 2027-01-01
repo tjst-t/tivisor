@@ -289,6 +289,42 @@ const TERMINATE: Question = Question::Terminate {
     unchanged_since: None,
 };
 
+/// The VM was saved in any case, and nothing else may hide that.
+#[test]
+fn the_client_only_takes_an_id_of_saved_data_that_it_can_show() {
+    let id = "00ff".repeat(8);
+    let is_shown = |value: &str| format!(r#","saved_id":{value}"#);
+    for (member, expected) in [
+        (is_shown(&format!("\"{id}\"")), Some(&id)),
+        (is_shown("null"), None),
+        // From an older VMM.
+        (String::new(), None),
+        (is_shown("7"), None),
+        (is_shown("[]"), None),
+        (is_shown("\"\""), None),
+        (is_shown(&format!("\"{}\"", &id[1..])), None),
+        (is_shown(&format!("\"{id}0\"")), None),
+        (is_shown(&format!("\"{}\"", id.to_uppercase())), None),
+        (is_shown(&format!("\"{}\\n\"", &id[1..])), None),
+    ] {
+        let reply = format!(
+            r#"{{"parameters":{{"job":{{"id":"job-7","state":"succeeded","done_bytes":1,"total_bytes":1,"boot":2,"disks_not_flushed":[]{member}}}}}}}"#
+        ) + "\0";
+        let files = [0; 2].map(|_| std::fs::File::open("/dev/null").unwrap());
+        let [state, ram] = files.each_ref().map(AsFd::as_fd);
+        let identity = Identity {
+            request_id: "x".into(),
+            instance: "0f".into(),
+        };
+        let request = r#"{"method":"io.github.tjst-t.tivisor.vm0.Save","parameters":{"state_descriptor":0,"ram_descriptor":1,"timeout_ms":1000,"request_id":"x","instance":"0f"}}"#;
+        let job = receive_for(request, reply.into_bytes(), |path| {
+            client::save(path, &identity, state, ram, Duration::from_secs(1)).unwrap()
+        });
+        assert_eq!(job.state, client::JobState::Succeeded, "{member}");
+        assert_eq!(job.saved_id.as_ref(), expected, "{member}");
+    }
+}
+
 /// Only the VMM knows whether the VM is still the one that was saved.
 #[test]
 fn the_client_can_end_only_a_vm_that_has_not_continued() {

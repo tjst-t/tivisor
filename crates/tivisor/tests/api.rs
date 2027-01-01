@@ -1131,7 +1131,7 @@ fn varlinkctl_can_use_the_api() {
             "GetCapabilities",
             concat!(
                 r#""features":["GetCapabilities","GetStatus","Subscribe","Pause","Resume","#,
-                r#""PressPowerButton","Reset","Terminate","OpenConsole","Save","GetJob","ListJobs","CancelJob","Resume.disk_error","Terminate.unchanged_since","Job.vm_unchanged","Job.disks_partly_recorded","Status.uefi_variables"]"#
+                r#""PressPowerButton","Reset","Terminate","OpenConsole","Save","GetJob","ListJobs","CancelJob","Resume.disk_error","Terminate.unchanged_since","Job.vm_unchanged","Job.saved_id","Job.disks_partly_recorded","Status.uefi_variables"]"#
             ),
         ),
         (

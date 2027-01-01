@@ -206,9 +206,10 @@ fn save(socket: &Path, options: &Options) -> End {
         };
         let text = format!(
             "error: the VM was saved, but the last step has failed, which gives the files \
-             their names: {error}{}\n{now}\n{}{how_to_end}",
+             their names: {error}{}\n{now}\n{}{}{how_to_end}",
             warnings(&job),
-            rescue(directory, &when_to_delete)
+            rescue(directory, &when_to_delete),
+            only_id(&job)
         );
         return End {
             command,
@@ -385,8 +386,11 @@ fn if_silent() -> String {
 /// What to do after the data are complete. Nothing here changes them any more.
 fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
     let disks = &job.disks_not_flushed;
+    let id = job.saved_id.as_ref().map_or(String::new(), |id| {
+        format!("\nThe ID of the saved data is {id}. tivisor saved show prints the same one")
+    });
     let text = format!(
-        "the VM was saved in {:?}{}",
+        "the VM was saved in {:?}{}{id}",
         options.directory,
         warnings(job)
     );
@@ -482,6 +486,17 @@ fn warnings(job: &Job) -> String {
     text
 }
 
+/// The ID for files that are not usable as they are. They have no names yet, or one is missing, so
+/// `tivisor saved show` cannot find it. Begins with a new line.
+fn only_id(job: &Job) -> String {
+    job.saved_id.as_ref().map_or(String::new(), |id| {
+        format!(
+            "\nThe ID of this save is {id}. It only tells which save the files are from, not that they \
+             can be used"
+        )
+    })
+}
+
 /// The end after a signal in time.
 fn canceled(signal: libc::c_int) -> End {
     let text = format!(
@@ -568,8 +583,9 @@ fn incomplete(directory: &Path, instance: &str, error: &io::Error, now: &Now, jo
          data are not complete. Another program has probably deleted, moved or replaced it: \
          {error}{}\n{now}\nhint: {advice}\n\
          The files that are left of those that were created in {directory:?} are not deleted. They can \
-         contain keys and passwords of the guest. Delete them only {when_to_delete}",
-        warnings(job)
+         contain keys and passwords of the guest. Delete them only {when_to_delete}{}",
+        warnings(job),
+        only_id(job)
     )
 }
 

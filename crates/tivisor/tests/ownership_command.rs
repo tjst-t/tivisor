@@ -196,7 +196,8 @@ impl Vm {
 
     /// The VM stays paused, or ends.
     #[track_caller]
-    fn save(&self, process: &Process, name: &str, ends: bool) {
+    /// Returns the messages.
+    fn save(&self, process: &Process, name: &str, ends: bool) -> String {
         let mut command = tivisor("save");
         command.arg(self.path(name)).arg("--api");
         command.arg(process.socket());
@@ -205,6 +206,7 @@ impl Vm {
         }
         let (code, errors) = run_to_end(&mut command);
         assert_eq!(code, Some(0), "{errors}");
+        errors
     }
 
     /// Fails if this runs a guest, or changes the record. Returns the messages.
@@ -427,12 +429,95 @@ fn a_record_can_be_shown_at_any_time() {
         line("Usage:"),
         "in_use (the VM runs, or it was not stopped properly)"
     );
-    vm.save(&process, "saved", true);
+    let messages = vm.save(&process, "saved", true);
     let (code, _, errors) = process.wait();
     assert_eq!(code, Some(0), "{errors}");
     assert_eq!(line("Usage:"), "stopped");
     let id = vm.record().saved_state.unwrap();
     assert_eq!(line("Last saved VM:"), id.to_string());
+    let shown = format!("The ID of the saved data is {id}. ");
+    assert!(messages.contains(&shown), "{messages}");
+}
+
+/// Runs the example of the documentation as it is there. A VM that was not stopped properly, or about which
+/// nothing is known, must not start by itself.
+#[test]
+fn the_check_before_an_automatic_start_only_accepts_a_stopped_vm() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/save-restore.md");
+    let text = fs::read_to_string(path).unwrap();
+    let blocks = text.split("```sh\n").skip(1);
+    let blocks = blocks.filter_map(|rest| rest.split("```").next());
+    let scripts: Vec<_> = blocks.filter(|block| block.contains("usage=")).collect();
+    let [script] = scripts[..] else {
+        panic!("{scripts:?}");
+    };
+    let vm = Vm::new();
+    let directory = vm.path("check");
+    fs::create_dir(&directory).unwrap();
+    std::os::unix::fs::symlink(vm.record_path(), directory.join("vm1.ownership")).unwrap();
+    let programs = vm.path("programs");
+    fs::create_dir(&programs).unwrap();
+    let program = programs.join("tivisor");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tivisor"), &program).unwrap();
+    let path = format!("{}:/usr/bin:/bin", programs.display());
+    let check = |expected: Option<&str>| {
+        let mut shell = Command::new("/bin/sh");
+        let command = format!("{script}\necho start");
+        let output = shell
+            .args(["-c", &command])
+            .current_dir(&directory)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        let (code, text): (_, &[u8]) = match expected {
+            None => (0, b"start\n"),
+            Some(_) => (1, b""),
+        };
+        assert_eq!(output.status.code(), Some(code), "{errors}");
+        assert_eq!(output.stdout, text, "{errors}");
+        assert!(errors.contains(expected.unwrap_or_default()), "{errors}");
+    };
+    check(None);
+
+    // Also if they are not complete.
+    for name in ["state", "ram.partial"] {
+        fs::create_dir(directory.join("vm1.saved")).unwrap();
+        fs::write(directory.join("vm1.saved").join(name), "").unwrap();
+        check(Some("look at vm1.saved first"));
+        fs::remove_dir_all(directory.join("vm1.saved")).unwrap();
+    }
+
+    let mut process = Process::start(vm.run("continues"));
+    process.wait_for("+");
+    check(Some("look at the VM first"));
+    process.kill();
+    check(Some("look at the VM first"));
+    // A start that has a user who knows more, and a proper end.
+    let mut process = Process::start(vm.run("continues"));
+    process.wait_for("+");
+    process.turn_off();
+    check(None);
+
+    fs::remove_file(directory.join("vm1.ownership")).unwrap();
+    check(Some("look at the VM first"));
+
+    // A later version can have other words, and the command can fail after it has printed something.
+    fs::remove_file(&program).unwrap();
+    for (text, code) in [
+        ("Usage:          stopping", 0),
+        ("Usage:          (stopped)", 0),
+        ("Stopped: stopped", 0),
+        ("", 0),
+        ("Usage:          stopped", 1),
+    ] {
+        let text = format!("#!/bin/sh\necho '{text}'\nexit {code}\n");
+        fs::write(&program, text).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        check(Some("look at the VM first"));
+    }
+    fs::write(&program, "#!/bin/sh\necho 'Usage:  stopped (by a user)'\n").unwrap();
+    check(None);
 }
 
 /// The user of the VM can put anything there, and root can look at it.

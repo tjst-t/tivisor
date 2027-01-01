@@ -902,6 +902,14 @@ fn the_end_can_depend_on_whether_the_vm_has_continued_since_a_save() {
     let changed = Some("ChangedSinceSave");
     assert_eq!(end(1).as_deref(), changed);
     assert_eq!([unchanged(1), unchanged(2)], [Some(false), Some(true)]);
+    // The data are the same, whatever the VM does.
+    let has_id = |number| {
+        let reply = ask(&answering, &asked(Question::GetJob { number }));
+        let reply = read(&reply).1;
+        assert_eq!(at(&reply, "job.saved_id"), Some(&text(&"07".repeat(16))));
+    };
+    has_id(1);
+    has_id(2);
     let list = ask(&answering, &asked(Question::ListJobs));
     for (i, expected) in [(0, false), (1, true)] {
         let (_, list) = read(&list);
@@ -1015,11 +1023,18 @@ fn nothing_is_in_progress_when_the_end_of_a_job_is_told() {
 fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
     let jobs = crate::api::Jobs::default();
     let start = Instant::now();
-    let ended = || crate::api::jobs::Ended::Succeeded {
+    let ended = |number: u64| crate::api::jobs::Ended::Succeeded {
         disks_not_flushed: Vec::new(),
         disks_partly_recorded: Vec::new(),
         moment: SavedMoment::default(),
-        id: SavedId([7; 16]),
+        id: SavedId([number as u8; 16]),
+    };
+    let saved_id = |number: u64| {
+        let job = crate::api::request::answer_job(&jobs.get(number).unwrap(), &|_| true);
+        match at(&read(&job.unwrap()).1, "job.saved_id") {
+            Some(Value::String(id)) => id.clone(),
+            other => panic!("{other:?}"),
+        }
     };
     for number in 1..=MAX_JOBS as u64 {
         let job = jobs
@@ -1027,7 +1042,7 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
             .unwrap();
         assert_eq!(job.number, number);
         let end = if number == 2 { start + KEPT } else { start };
-        jobs.finish(number, ended(), 0, end);
+        jobs.finish(number, ended(number), 0, end);
     }
     let last = start + KEPT - Duration::from_nanos(1);
     assert!(!jobs.has_room(last) && jobs.begin("a", 1, 0, DeviceNames::default(), last).is_err());
@@ -1040,6 +1055,7 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
         (1..=20).filter(|n| jobs.get(*n).is_some()).collect()
     };
     assert_eq!(numbers(&jobs), [MAX_JOBS as u64]);
+    assert_eq!(saved_id(MAX_JOBS as u64), "10".repeat(16));
     let job = jobs
         .begin("a", 1, 0, DeviceNames::default(), start + KEPT)
         .unwrap();
@@ -1047,9 +1063,10 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
     // However long it runs. Until it has succeeded, the last success is the one before it.
     assert!(jobs.has_room(start + 100 * KEPT));
     assert_eq!(numbers(&jobs), [MAX_JOBS as u64, job.number]);
-    jobs.finish(job.number, ended(), 0, start + 100 * KEPT);
+    jobs.finish(job.number, ended(job.number), 0, start + 100 * KEPT);
     assert!(jobs.has_room(start + 101 * KEPT));
     assert_eq!(numbers(&jobs), [job.number]);
+    assert_eq!(saved_id(job.number), "11".repeat(16));
     // The ownership record needs it at the end of the VM, whenever that is.
     assert!(jobs.last_success().is_some());
 }

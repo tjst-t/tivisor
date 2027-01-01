@@ -6,7 +6,14 @@
 
 | いま作ってあるもの | まだないもの |
 |---|---|
-| 記録の形式、条件付きの書き換えの API、API のテスト一式、1 台用の実装、起動の判定、起動と停止の記録、巻き戻しの登録、`tivisor run`、`restore`、`ownership create`、`ownership show` との接続。UEFI 変数の世代の判定と、停止中に世代を選ぶ操作（4.6）。`tivisor run`、`restore` の `--variables-with` との接続 | 巻き戻しを登録するコマンド、TPM の世代の書き込み（段階 3）、複数ホスト用の実装、移行の確定（段階 4） |
+| 記録の形式、条件付きの書き換えの API、API のテスト一式、1 台用の実装、起動の判定、起動と停止の記録、巻き戻しの登録、`tivisor run`、`restore`、`ownership create`、`ownership show` との接続。UEFI 変数の世代の判定と、停止中に世代を選ぶ操作（4.6）。`tivisor run`、`restore` の `--variables-with` との接続 | TPM の世代の書き込み（段階 3）、複数ホスト用の実装、移行の確定（段階 4） |
+
+次のものは、使う場面を示せないので作らない（#273）。
+
+- **巻き戻しを登録するコマンド。** 巻き戻した人が、次の起動に `--ownership-claim rolled-back` を付ければ足りる。登録の API は残す。管理デーモン（#8）で、巻き戻す人と起動する人が別になるときに見直す。
+- **「使用中」の記録で起動を断る設定。** 起動の前に `tivisor ownership show` の `Usage` を調べれば同じことができる。例は `docs/save-restore.md` にある。
+- **ホストを示す値の引数。** コンテナには、ホストの `/etc/machine-id` を読み取り専用で渡す（`docs/running.md`）。引数にすると、記録を使うすべてのコマンドに毎回同じ値が要り、2 台に同じ値を書く誤りを見つけられない。
+- **VM Generation ID の値の指定とイベント。** 理由と見直す条件は [02-vmm-socket.md](../02-management-api/02-vmm-socket.md) の 7 章にある。
 
 ## 1. 記録の形式
 

@@ -158,12 +158,16 @@ pub(super) struct SaveJob {
 }
 
 impl SaveJob {
-    /// What was saved, after a success.
-    fn moment(&self) -> Option<SavedMoment> {
+    /// What was saved, and the ID of its data, after a success.
+    fn success(&self) -> Option<(SavedMoment, SavedId)> {
         match self.ended {
-            Some((Ended::Succeeded { moment, .. }, ..)) => Some(moment),
+            Some((Ended::Succeeded { moment, id, .. }, ..)) => Some((moment, id)),
             _ => None,
         }
+    }
+
+    fn moment(&self) -> Option<SavedMoment> {
+        self.success().map(|(moment, _)| moment)
     }
 
     /// The device that was in this slot when the job ended.
@@ -296,9 +300,11 @@ impl Job {
             if let Some(time) = shown.ended {
                 job.member("ended_ms").integer(time);
             }
-            if let Some((save, moment)) = save.and_then(|save| Some((save, save.moment()?))) {
+            if let Some((save, (moment, id))) = save.and_then(|save| Some((save, save.success()?)))
+            {
                 job.member("boot").integer(save.boot);
                 job.member("vm_unchanged").boolean(is_unchanged(moment));
+                job.member("saved_id").string(&id.to_string());
             }
             let (not_flushed, partly_recorded) = save.map_or((&[][..], &[][..]), SaveJob::disks);
             let name_of = |slot| match self {
@@ -596,10 +602,7 @@ impl Jobs {
     /// The save that has succeeded last, and the ID of its data. It is never forgotten.
     pub fn last_success(&self) -> Option<(SavedMoment, SavedId)> {
         let state = self.lock();
-        state.saves.iter().rev().find_map(|job| match &job.ended {
-            Some((Ended::Succeeded { moment, id, .. }, ..)) => Some((*moment, *id)),
-            _ => None,
-        })
+        state.saves.iter().rev().find_map(SaveJob::success)
     }
 
     /// The number of the save that is not finished.

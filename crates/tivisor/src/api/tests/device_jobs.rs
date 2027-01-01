@@ -204,7 +204,7 @@ fn a_change_of_a_device_is_a_job() {
     let reply = read(&ask(&answering, &asked(Question::ListJobs))).1;
     assert_eq!(at(&reply, "jobs.2.kind"), Some(&text("save")));
     assert_eq!(at(&reply, "jobs.2.change"), None);
-    for name in ["boot", "vm_unchanged", "disks_left_out"] {
+    for name in ["boot", "vm_unchanged", "saved_id", "disks_left_out"] {
         assert_eq!(at(&reply, &format!("jobs.0.{name}")), None);
     }
     for name in ["done_bytes", "total_bytes"] {

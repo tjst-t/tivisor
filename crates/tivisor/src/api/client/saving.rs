@@ -37,6 +37,9 @@ pub struct Job {
     /// Whether the VM has done nothing since it was saved. `None` if the VMM does not tell it, and
     /// before a success.
     pub vm_unchanged: Option<bool>,
+    /// The ID of the saved data, as `tivisor saved show` prints it. `None` if the VMM does not tell
+    /// it, and before a success. It says nothing about the files.
+    pub saved_id: Option<String>,
     /// The disks that can lack data, for a human.
     pub disks_not_flushed: Vec<String>,
     /// The disks of which too little was recorded to recognize them well, for a human. Empty if the
@@ -222,6 +225,10 @@ impl ClientError {
     }
 }
 
+fn is_saved_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn read_job(parameters: &mut Members) -> Result<Job, InvalidParameter> {
     parameters.object("job", |job| {
         let state = match job.required::<String>("state")?.as_str() {
@@ -258,6 +265,11 @@ fn read_job(parameters: &mut Members) -> Result<Job, InvalidParameter> {
             done_bytes: job.required("done_bytes")?,
             total_bytes: job.required("total_bytes")?,
             vm_unchanged: job.optional("vm_unchanged")?,
+            // It is only shown. So an unusable one must not hide that the VM was saved.
+            saved_id: job
+                .optional::<String>("saved_id")
+                .unwrap_or_default()
+                .filter(|id| is_saved_id(id)),
             disks_not_flushed: disks.iter().map(|disk| printable(disk)).collect(),
             disks_partly_recorded: partly_recorded.unwrap_or_default(),
             error: match state {
