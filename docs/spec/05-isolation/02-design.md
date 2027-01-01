@@ -211,7 +211,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `interrupt-timer` | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） | |
 | `hotplug`（ホットプラグ用のポートがある VM だけ） | スレッドを作る `clone3` と `clone`、`prctl`、`seccomp` | `fdatasync` と、`hotplug-check` の呼び出しは、自分では使わず、作るスレッドに引き継ぐ |
 | `hotplug-cleanup`（外した装置ごとに 1 つ。片付けの間だけ） | `fdatasync`（外したディスクのファイルだけ）、`close` | |
-| `hotplug-check`（足す装置ごとに 1 つ。検査の間だけ。いまは、まだ使わない） | ディスクでは `fstat`、`fcntl`（`F_GETFL`、`F_SETFL`、`F_OFD_SETLK`）、`statx`、`lseek`、`preadv2`。NIC では `fcntl`（`F_GETFL`、`F_SETFL`）、`ioctl`（`TUNGETIFF`、`TUNSETVNETHDRSZ`、`TUNSETOFFLOAD`）、`kcmp` | |
+| `hotplug-check`（足す装置ごとに 1 つ。検査の間だけ。利用者が足す方法は、まだない） | ディスクでは `fstat`、`fcntl`（`F_GETFL`、`F_SETFL`、`F_OFD_SETLK`）、`statx`、`lseek`、`preadv2`。NIC では `fcntl`（`F_GETFL`、`F_SETFL`）、`ioctl`（`TUNGETIFF`、`TUNSETVNETHDRSZ`、`TUNSETOFFLOAD`）、`kcmp` | |
 | `signals` | `rt_sigtimedwait`、`getpid`、`tgkill`（SIGUSR1）、`exit_group`、`ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。`--api` のときは `lstat` と `unlink`（2.2） | |
 | `output`（2 つ） | `write` と `poll`（標準出力か標準エラー） | |
 | `backtraces` | 共通だけ。一覧を付ける前に、関数名を調べる（3.1） | |
