@@ -30,6 +30,7 @@ use crate::vmgenid::OnRestore;
 use std::fs::File;
 
 mod activation;
+mod renewal;
 mod restore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -407,6 +408,8 @@ struct Guest {
     socket: OwnedFd,
     service: Service,
     is_restored: bool,
+    /// See [`Options::has_keep`].
+    keep: renewal::Keep,
 }
 
 struct Options {
@@ -428,6 +431,8 @@ struct Options {
     end_timeout: Option<Duration>,
     /// Continues with this VM instead of a new one.
     saved: Option<Snapshot>,
+    /// Another process for the variables can be started.
+    has_keep: bool,
 }
 
 impl Default for Options {
@@ -444,6 +449,7 @@ impl Default for Options {
             gate: None,
             end_timeout: None,
             saved: None,
+            has_keep: false,
         }
     }
 }
@@ -491,7 +497,9 @@ impl Options {
                 }
             }
         });
-        let variables = Variables::start(Client::new(ours, self.timeouts).unwrap()).unwrap();
+        let (keep, restarts) = renewal::Keep::new(self.has_keep);
+        let client = Client::new(ours, self.timeouts).unwrap();
+        let variables = Variables::start_with(client, restarts).unwrap();
         let generation = match &self.saved {
             None => prepare(&variables),
             Some(saved) => saved.load_into(&variables),
@@ -538,13 +546,16 @@ impl Options {
             }
             root.add(5, Arc::new(Witness::new(&for_guest)))?;
             editor.add_ports(PORT, 1, Arc::clone(&for_guest) as _)?;
+            if self.has_keep {
+                root.add_hotplug_port(6, vec![])?;
+            }
             if let Some(timeout) = self.end_timeout {
                 editor.ending.set_timeout_for_test(timeout);
             }
             Ok(())
         });
         let host = Host::open().unwrap();
-        let machine = match &self.saved {
+        let mut machine = match &self.saved {
             None => Machine::new(host, config).unwrap(),
             Some(saved) => {
                 let saved = SavedVm {
@@ -559,6 +570,9 @@ impl Options {
         };
         if self.is_prepared {
             machine.use_variables(generation);
+        }
+        if self.has_keep {
+            machine.renew_variables_with(Box::new(renewal::reopen));
         }
         if self.is_paused && !is_restored {
             machine.pause_at_start();
@@ -576,6 +590,7 @@ impl Options {
             socket,
             service,
             is_restored,
+            keep,
         }
     }
 }

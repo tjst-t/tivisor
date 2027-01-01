@@ -299,6 +299,13 @@ fn every_event_of_the_vm_has_a_name() {
             "the guest changes its UEFI variables too often, so it has to wait",
         ),
         (
+            Event::VariablesNotRenewable,
+            "uefi_variables_not_renewable",
+            None,
+            "no other process can be started for the UEFI variables any more. The VM goes on, but if \
+             they fail, it ends, and a reset is not possible",
+        ),
+        (
             Event::VariablesNote(Note::new("a file is broken")),
             "uefi_variables_note",
             None,

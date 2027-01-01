@@ -58,6 +58,7 @@ use crate::vmgenid::{self, GenerationId};
 mod activation;
 mod device_changes;
 mod disk_pause;
+mod renewal;
 mod restore;
 mod save;
 mod state;
@@ -65,6 +66,8 @@ mod state;
 use activation::Activation;
 use device_changes::Withdrawn;
 pub use disk_pause::FailedWrites;
+use renewal::Recovery;
+pub use renewal::{NotReopened, Reopen};
 pub use restore::SavedVm;
 pub use state::{Action, PauseReasons, VmState};
 
@@ -466,7 +469,7 @@ pub enum MachineError {
     BarNotRemoved,
     /// The UEFI variables cannot be used any more, so no VM may run ([`Firmware::variables`]).
     /// [`Machine::run`] returns this at once, whatever [`Config::failure_timeout`] is, because a reset
-    /// would need them too.
+    /// would need them too. That is different only with [`Machine::renew_variables_with`].
     VariablesFailed(VariablesFault),
     /// The firmware does not use the device for the UEFI variables. Its image is not of the kind that
     /// [`Firmware::variables`] needs.
@@ -962,9 +965,16 @@ struct State {
     activation: Activation,
     /// What that process wants to tell the user. It is the one of [`Limits::variables_note`].
     variables_note: NoteSlot,
-    /// Why nobody can use them any more. No vCPU may begin to run after that, and there is never
-    /// another VM.
+    /// Why nobody can use them any more. No vCPU may begin to run after that, and there is no other VM
+    /// before they are back (`renewal`), if that is possible at all.
     variables_fault: Option<VariablesFault>,
+    recovery: Recovery,
+    /// Whether another process can be started for them, as far as that is known.
+    variables_are_renewable: bool,
+    /// Nobody was told that this is not possible any more.
+    must_tell_not_renewable: bool,
+    /// The last connection that has failed ([`Variables::connection`]).
+    failed_connection: u64,
     /// Whether this is why the machine ends. False if that was decided before.
     ends_by_variables: bool,
     /// Whether [`Config::failure_timeout`] is 0, so nobody can reset a VM that has failed.
@@ -1117,7 +1127,7 @@ impl State {
         self.must_not_start() || self.reset
     }
 
-    /// Whether there must not be another VM.
+    /// Whether no VM may start, or not yet.
     fn must_not_start(&self) -> bool {
         self.end || self.variables_fault.is_some()
     }
@@ -1193,7 +1203,7 @@ impl State {
     fn is_last(&self) -> bool {
         self.end
             || self.over
-            || self.variables_fault.is_some()
+            || self.variables_fault.is_some() && !self.renews_variables()
             || matches!(self.vm_state(), VmState::Failed | VmState::Ended)
             || self.progress.as_ref().is_some_and(Progress::is_last)
     }
@@ -1209,13 +1219,14 @@ impl State {
     /// Whether nobody can reset the machine after a failure, because [`Machine::run`] returns then.
     /// Nobody loses anything if the first VM could not start, and the caller has to know that soon.
     fn ends_with_failure(&self) -> bool {
-        self.failures_are_final || !self.started || self.variables_fault.is_some()
+        self.failures_are_final || !self.started || self.has_final_fault()
     }
 
     /// Whether it is known already that a reset would not be done. This is false if a VM has
     /// failed or is about to, and the operator can still reset it.
     fn is_too_late_for_reset(&self) -> bool {
-        if self.must_not_start() || self.over || self.next_vm_failed && self.ends_with_failure() {
+        let has_failed = self.next_vm_failed || self.variables_fault.is_some();
+        if self.end || self.over || has_failed && self.ends_with_failure() {
             return true;
         }
         // A vCPU that is left of the failed VM decides nothing any more.
@@ -1260,6 +1271,10 @@ impl Shared {
                 activation: Activation::NotNeeded,
                 variables_note: NoteSlot::default(),
                 variables_fault: None,
+                recovery: Recovery::None,
+                variables_are_renewable: false,
+                must_tell_not_renewable: false,
+                failed_connection: 0,
                 ends_by_variables: false,
                 failures_are_final: false,
                 reset: false,
@@ -1363,8 +1378,23 @@ impl Shared {
                 }
             }
             Notice::Activated => state.variables_have_begun(),
-            Notice::Failed { fault, .. } => state.variables_have_failed(fault),
-            Notice::NotRenewable => {}
+            // One that was told before the variables were back says nothing about the new process.
+            Notice::Failed { connection, .. } if connection <= state.failed_connection => {}
+            Notice::Failed { fault, connection } => {
+                state.failed_connection = connection;
+                state.variables_have_failed(fault);
+            }
+            Notice::NotRenewable => {
+                state.variables_are_renewable = false;
+                // Nobody has to wait for a reset any more.
+                if state.recovery == Recovery::Possible {
+                    state.recovery = Recovery::None;
+                }
+                match state.announced_vcpus() {
+                    Some(vcpus) => vcpus.send_event(Event::VariablesNotRenewable),
+                    None => state.must_tell_not_renewable = true,
+                }
+            }
         }
         drop(state);
         self.changed.notify_all();
@@ -1505,7 +1535,7 @@ impl Shared {
                 return Wait::Gone;
             }
             let state = self.lock();
-            if can_be_ended && state.must_not_start() {
+            if can_be_ended && state.gives_up() {
                 return Wait::Ended;
             }
             if left.is_zero() {
@@ -1521,7 +1551,7 @@ impl Shared {
     fn wait_for_start(&self, start: Option<Instant>) -> bool {
         let mut state = self.lock();
         loop {
-            if state.must_not_start() {
+            if state.gives_up() {
                 return false;
             }
             let left = start.map(|s| s.saturating_duration_since(Instant::now()));
@@ -2697,6 +2727,8 @@ pub struct Machine {
     /// Whether a VM may have told the process that keeps the UEFI variables something that the next
     /// VM does not know, like the phase of the start.
     variables_were_used: bool,
+    /// See [`Machine::renew_variables_with`].
+    reopen: Option<Reopen>,
     shared: Arc<Shared>,
 }
 
@@ -2812,6 +2844,7 @@ impl Machine {
             stage,
             saved_vm_is_gone: false,
             variables_were_used: false,
+            reopen: None,
             shared,
         }
     }
@@ -2891,6 +2924,8 @@ impl Machine {
             {
                 state.variables_fault = Some(VariablesFault::NotPrepared);
             }
+            // Another call is another start, and not a reset.
+            state.recovery = Recovery::None;
             // Also if that was after the end of the last call. If somebody has asked for the end before
             // that, this is the reason. `variables_have_failed` has seen it then.
             state.ends_by_variables |= state.variables_fault.is_some() && !state.end;
@@ -2989,6 +3024,7 @@ impl Machine {
             MachineError::Failed(_)
                 | MachineError::BarNotRemoved
                 | MachineError::FirmwareWithoutVariables
+                | MachineError::VariablesFailed(_)
         ) {
             state.reset = false;
         }
@@ -3016,13 +3052,19 @@ impl Machine {
                 kept.limits.report_late_failures();
                 // The answer can come after the VM that has asked for it.
                 kept.limits.report_variables_note();
+                // No control thread does this if they have failed after the VM.
+                let fault = shared.lock().variables_fault;
+                if let Some(fault) = fault {
+                    kept.limits.report_variables(fault);
+                }
             }
             let mut state = shared.lock();
-            if state.must_not_start() {
+            if state.end || state.has_final_fault() {
                 state.over = true;
                 return false;
             }
             if state.reset {
+                state.begin_renewal();
                 let withdrawn = state.begin_reset(ResetReason::Operator);
                 state.result = None;
                 drop(state);
@@ -3128,6 +3170,11 @@ impl Machine {
     /// Tells the process that keeps the UEFI variables that another VM begins. The last one is gone, so
     /// nobody uses them now. Returns false if there must not be another VM.
     fn reset_variables(&mut self) -> bool {
+        // The new process has nothing of the last VM, as after a reset.
+        if self.shared.lock().renews_variables() {
+            self.variables_were_used = false;
+            return self.renew_variables();
+        }
         let Some(variables) = self.plan.boot.variables() else {
             return true;
         };
@@ -3436,6 +3483,9 @@ impl Machine {
             state.started = true;
             // The answer can have come before this VM was announced.
             threads.handle().report_variables_note();
+            if std::mem::take(&mut state.must_tell_not_renewable) {
+                threads.handle().send_event(Event::VariablesNotRenewable);
+            }
             if ends {
                 threads.handle().end();
             } else if state.may_run() {
@@ -3576,6 +3626,7 @@ mod tests {
             },
             saved_vm_is_gone: false,
             variables_were_used: false,
+            reopen: None,
             shared: Shared::new(Phase::Created, kept.limits.delays(), RamStatus::default()),
             stage: Stage::Empty(Box::new(kept)),
         }

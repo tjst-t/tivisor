@@ -530,11 +530,15 @@ pub enum Event {
         error: String,
     },
     /// The process that keeps the UEFI variables, or the connection to it, has failed. This ends the
-    /// VM, and no other one follows, because nobody would protect the variables. It is sent once.
+    /// VM, and no other one follows, because nobody would protect the variables. Only if another process can
+    /// keep them, the operator can still reset the VM. It is sent once for each connection.
     VariablesFailed {
         /// What happened.
         error: String,
     },
+    /// If the process that keeps the UEFI variables fails from now on, the operator cannot reset the VM: no
+    /// other process can be started. The VM goes on until then. It is sent once.
+    VariablesNotRenewable,
     /// The guest changes its UEFI variables so often that the process that keeps them has delayed it.
     /// This is sent at most once a minute, also after a reset.
     VariablesDelayed,
@@ -836,6 +840,11 @@ impl Limits {
     pub(crate) fn report_variables(&mut self, fault: VariablesFault) {
         let error = fault.to_string();
         self.report_state(Event::VariablesFailed { error });
+    }
+
+    /// Another process keeps the variables now, and its failure would be another event.
+    pub(crate) fn variables_are_back(&mut self) {
+        self.variables_event = false;
     }
 
     /// Reports the note of the process that keeps the UEFI variables, if nobody has done that.

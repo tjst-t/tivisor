@@ -62,6 +62,13 @@ pub enum VariablesFault {
     NotPrepared,
     /// The thread has a defect.
     Defect,
+    /// The last process has failed, and there is no new one.
+    NotRenewed(RenewError),
+    /// The last process has failed, and the new one could not be prepared. Whoever has tried it has told
+    /// why ([`Machine::renew_variables_with`]).
+    ///
+    /// [`Machine::renew_variables_with`]: crate::machine::Machine::renew_variables_with
+    NotReopened,
 }
 
 impl fmt::Display for VariablesFault {
@@ -74,6 +81,16 @@ impl fmt::Display for VariablesFault {
             ),
             Self::NotPrepared => write!(f, "TiVisor has a defect: they were not prepared"),
             Self::Defect => write!(f, "TiVisor has a defect: the thread for them has panicked"),
+            Self::NotRenewed(error) => {
+                write!(
+                    f,
+                    "the process for them has failed, and there is no new one: {error}"
+                )
+            }
+            Self::NotReopened => write!(
+                f,
+                "the process for them has failed, and a new one could not be prepared"
+            ),
         }
     }
 }

@@ -71,7 +71,7 @@ impl Work {
 
 /// What a test wants from all of these devices, and what must never happen.
 #[derive(Default)]
-struct Wishes {
+pub(super) struct Wishes {
     /// The I/O of a device that is removed or detached stays here.
     keeps_io: AtomicBool,
     io: Mutex<Vec<IoCompletion>>,
@@ -128,7 +128,7 @@ impl Wishes {
 }
 
 /// A device behind a port. It writes to RAM all the time while it works.
-struct Walker {
+pub(super) struct Walker {
     space: Mutex<ConfigSpace>,
     work: Arc<Mutex<Work>>,
     wishes: Arc<Wishes>,
@@ -145,7 +145,7 @@ fn place(port: u8) -> u64 {
 }
 
 impl Walker {
-    fn new(memory: &Arc<GuestMemory>, port: u8, wishes: &Arc<Wishes>) -> Arc<Self> {
+    pub(super) fn new(memory: &Arc<GuestMemory>, port: u8, wishes: &Arc<Wishes>) -> Arc<Self> {
         let mut walker = Self::without_ram(memory, port, wishes);
         walker._memory = Some(Arc::clone(memory));
         Arc::new(walker)
@@ -699,7 +699,7 @@ impl View {
 }
 
 #[track_caller]
-fn check_made(result: Results, is_add: bool) {
+pub(super) fn check_made(result: Results, is_add: bool) {
     match (result.recv_timeout(TIMEOUT).unwrap(), is_add) {
         (ChangeEnd::Added, true) => {}
         (ChangeEnd::Removed(_), false) => {}

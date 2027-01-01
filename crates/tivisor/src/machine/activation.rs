@@ -84,11 +84,14 @@ impl State {
         }
     }
 
-    /// Nobody can use the variables any more, so the machine has to end.
+    /// Nobody can use the variables any more, so the VM has to end, and the machine too, unless the
+    /// operator can reset it (`renewal`).
     pub(super) fn variables_have_failed(&mut self, fault: VariablesFault) {
         if self.variables_fault.is_some() {
+            self.renewal_has_failed(fault);
             return;
         }
+        self.recovery = self.recovery_after_fault();
         let progress = self.progress.as_ref();
         let is_decided = self.end
             || self.over

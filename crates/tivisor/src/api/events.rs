@@ -150,6 +150,13 @@ impl Content {
                 None,
                 "the guest changes its UEFI variables too often, so it has to wait".into(),
             ),
+            Event::VariablesNotRenewable => warning(
+                "uefi_variables_not_renewable",
+                None,
+                "no other process can be started for the UEFI variables any more. The VM goes on, but if \
+                 they fail, it ends, and a reset is not possible"
+                    .into(),
+            ),
             Event::VariablesNote(note) => warning("uefi_variables_note", None, note.to_string()),
             Event::HugePagesMissing(status) => {
                 warning("huge_pages_missing", None, status.to_string())
