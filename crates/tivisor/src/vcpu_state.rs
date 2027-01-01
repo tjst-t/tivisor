@@ -60,14 +60,15 @@ use kvm_ioctls::{Cap, KvmNestedStateBuffer, VcpuFd};
 use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus, GuestPages, VcpuClock};
 use crate::saved::ItemError;
 use crate::saved::format::record;
-use crate::vcpu::{FirstRunError, Vcpu};
+use crate::vcpu::Vcpu;
 use crate::vm::VmError;
 
 mod efer;
-mod first_run;
+pub(crate) mod first_run;
 mod lapic;
 mod msrs;
 
+pub use first_run::FirstRunsError;
 pub use lapic::{LapicState, Timer, TimerMode};
 pub use msrs::Msr;
 pub(crate) use msrs::{HostMsrs, MsrList};
@@ -485,17 +486,8 @@ pub enum RestoreError {
         /// What failed.
         error: StateError,
     },
-    /// This vCPU could not run for the first time without the guest.
-    FirstRun {
-        /// ID of the vCPU.
-        id: u32,
-        /// What failed.
-        error: FirstRunError,
-    },
-    /// The thread that limits the time of these runs could not be created.
-    Watch(String),
-    /// These runs took longer than this.
-    TooSlow(Duration),
+    /// The vCPUs could not run for the first time without the guest.
+    FirstRuns(FirstRunsError),
 }
 
 impl fmt::Display for RestoreError {
@@ -505,13 +497,7 @@ impl fmt::Display for RestoreError {
                 write!(f, "there are {states} states for {vcpus} vCPUs")
             }
             Self::Vcpu { id, error } => write!(f, "cannot restore vCPU {id}: {error}"),
-            Self::FirstRun { id, error } => write!(f, "cannot restore vCPU {id}: {error}"),
-            Self::Watch(e) => write!(f, "cannot limit the time for the vCPUs: {e}"),
-            Self::TooSlow(limit) => write!(
-                f,
-                "the vCPUs were not ready for their states after {} seconds",
-                limit.as_secs_f64()
-            ),
+            Self::FirstRuns(e) => write!(f, "cannot restore the vCPUs: {e}"),
         }
     }
 }
@@ -519,9 +505,9 @@ impl fmt::Display for RestoreError {
 impl std::error::Error for RestoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Count { .. } | Self::Watch(_) | Self::TooSlow(_) => None,
+            Self::Count { .. } => None,
             Self::Vcpu { error, .. } => Some(error),
-            Self::FirstRun { error, .. } => Some(error),
+            Self::FirstRuns(e) => Some(e),
         }
     }
 }
@@ -722,13 +708,14 @@ impl TimedVcpus {
         // Otherwise, the vCPU could find what the guest has in its memory.
         assert!(!self.has_registers, "the vCPUs are as after a reset");
         let stops = self.vcpus.iter().map(|p| p.vcpu.stop_handle()).collect();
-        first_run::with_limit(stops, limit, || {
+        let result = first_run::with_limit(stops, limit, || {
             self.vcpus.iter_mut().try_for_each(|prepared| {
                 let id = prepared.vcpu.id();
                 let result = prepared.vcpu.run_nowhere(address);
-                result.map_err(|error| RestoreError::FirstRun { id, error })
+                result.map_err(|error| FirstRunsError::Vcpu { id, error })
             })
-        })?;
+        });
+        result.map_err(RestoreError::FirstRuns)?;
         Ok(self)
     }
 
@@ -896,11 +883,15 @@ fn set_msrs(vcpu: &Vcpu, state: &VcpuState, _: LapicSet) -> Result<MsrsSet, Stat
 
 /// Step 8 of S-L2, and the comparison of everything until here.
 fn finish(vcpu: &Vcpu, state: &VcpuState, _: MsrsSet) -> Result<Compared, StateError> {
-    // After all registers, because writing them discards exceptions.
-    let result = vcpu.fd().set_vcpu_events(&state.events);
-    result.map_err(failed("write the events"))?;
+    write_events(vcpu, state)?;
     vcpu.state()?.check_kept(state)?;
     Ok(Compared(()))
+}
+
+/// This comes after all registers, because writing them discards exceptions.
+fn write_events(vcpu: &Vcpu, state: &VcpuState) -> Result<(), StateError> {
+    let result = vcpu.fd().set_vcpu_events(&state.events);
+    result.map_err(failed("write the events"))
 }
 
 /// Step 9 of S-L2. Returns whether the guest gets an interrupt that it may not expect.

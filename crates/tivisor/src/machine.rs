@@ -48,7 +48,7 @@ use crate::stop::REPEAT;
 use crate::topology::Topology;
 use crate::uefi_variables::{CallError, Notice, Variables, VariablesFault};
 use crate::vcpu::{ExitReason, Vcpu};
-use crate::vcpu_state;
+use crate::vcpu_state::{self, FirstRunsError, first_run};
 use crate::vcpu_threads::{
     Failure, Failures, NotEnded, RepeatedEnd, ThreadsError, ThreadsHandle, VcpuThreads,
 };
@@ -449,6 +449,8 @@ pub enum MachineError {
     Device(DeviceError),
     /// The clocks cannot be as in the saved data that the VM was restored from.
     Clocks(ClockError),
+    /// The vCPUs of a VM that was restored could not be made ready for its guest after a reset.
+    FirstRuns(FirstRunsError),
     /// The firmware cannot boot from disks in these PCI slots ([`Firmware::boot_order`]).
     BootOrder {
         /// The slots.
@@ -525,6 +527,7 @@ impl fmt::Display for MachineError {
             Self::Bars(e) => e.fmt(f),
             Self::Device(e) => write!(f, "cannot add a device: {e}"),
             Self::Clocks(e) => e.fmt(f),
+            Self::FirstRuns(e) => write!(f, "cannot reset the vCPUs: {e}"),
             Self::BootOrder { slots } => {
                 write!(f, "the firmware cannot boot from the PCI slots {slots:?}")
             }
@@ -595,6 +598,7 @@ impl Error for MachineError {
             Self::NotEnded(e) => Some(e),
             Self::VariablesFailed(e) => Some(e),
             Self::Clocks(e) => Some(e),
+            Self::FirstRuns(e) => Some(e),
             Self::NotRestored(e) => Some(e),
             Self::FirmwareInfo(e) => Some(e),
             Self::BootOrder { .. }
@@ -630,6 +634,7 @@ convert_errors! {
     Bars(BarsDoNotFit),
     Device(DeviceError),
     Clocks(ClockError),
+    FirstRuns(FirstRunsError),
     NotRestored(VmNotRestored),
 }
 
@@ -2692,10 +2697,12 @@ impl Plan {
     ) -> Result<Parts, MachineError> {
         let mut vcpus = match &self.origin {
             Some(origin) => {
-                let vcpus = vm.create_vcpus_as_saved(&origin.vcpus)?;
+                let mut vcpus = vm.create_vcpus_as_saved(&origin.vcpus)?;
                 for (vcpu, features) in vcpus.iter().zip(&origin.features) {
                     vcpu_state::write_features(vcpu, features)?;
                 }
+                let is_common = vm.initial_clock_status(&vcpus)?.is_common();
+                first_run::after_reset(&mut vcpus, is_common)?;
                 vcpus
             }
             None => vm.create_vcpus()?,

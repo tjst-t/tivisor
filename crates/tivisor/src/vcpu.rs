@@ -57,6 +57,8 @@ pub enum FirstRunError {
     Prepare(String),
     /// `KVM_RUN` has ended in another way than expected.
     Unexpected(String),
+    /// The vCPU could not be as before again.
+    Restore(String),
     /// It took too long.
     Stopped,
 }
@@ -64,14 +66,14 @@ pub enum FirstRunError {
 impl fmt::Display for FirstRunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Prepare(e) => e.fmt(f),
+            Self::Prepare(e) | Self::Restore(e) => e.fmt(f),
             Self::Unexpected(end) => {
                 write!(
                     f,
-                    "its first run before the restore ended in an unexpected way: {end}"
+                    "its first run without the guest ended in an unexpected way: {end}"
                 )
             }
-            Self::Stopped => write!(f, "its first run before the restore did not end"),
+            Self::Stopped => write!(f, "its first run without the guest did not end"),
         }
     }
 }

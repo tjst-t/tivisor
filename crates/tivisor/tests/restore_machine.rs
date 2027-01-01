@@ -930,3 +930,117 @@ fn without_new_threads() {
     assert_eq!(output_of(&output), []);
     println!("the start has failed");
 }
+
+/// The time that a guest calculates from its kvmclock page for this TSC, in nanoseconds.
+fn time_on_page(page: [u32; 8], tsc: u64) -> i64 {
+    let [
+        _,
+        _,
+        tsc_low,
+        tsc_high,
+        time_low,
+        time_high,
+        multiplier,
+        flags,
+    ] = page;
+    let long = |low: u32, high: u32| u64::from(high) << 32 | u64::from(low);
+    let passed = u128::from(tsc - long(tsc_low, tsc_high));
+    let shift = flags as u8 as i8;
+    let passed = if shift < 0 {
+        passed >> shift.unsigned_abs()
+    } else {
+        passed << shift
+    };
+    let passed = (passed * u128::from(multiplier)) >> 32;
+    long(time_low, time_high).cast_signed() + passed as i64
+}
+
+/// KVM writes the kvmclock pages of all vCPUs again when one runs for the first time. In a VM whose TSC
+/// is scaled, the time would then go back by 1 of 2,899,999 of the time since the reset. `clock.rs` has the
+/// same test for the restore itself.
+#[test]
+fn a_vcpu_that_runs_late_after_a_reset_does_not_move_the_clock() {
+    const KHZ: u32 = 2_900_000;
+    /// Without the prevention, the clock goes back by 690 ns.
+    const LATE: Duration = Duration::from_secs(2);
+    const LIMIT: i64 = 10;
+    const MSR_KVMCLOCK: u32 = 0x4b56_4d01;
+    const PAGE: u32 = 0x9000;
+    const FLAG: u32 = 0xa000;
+
+    fn page(guest: &mut Remote) -> [u32; 8] {
+        std::array::from_fn(|i| guest.read(PAGE + 4 * i as u32))
+    }
+
+    let first = Remote::new(2);
+    let files = Files::in_memory();
+    save(&first.handle, &files).unwrap();
+    first.handle.end();
+    assert!(matches!(first.join().1, Ok(End::Requested)));
+
+    let mut state = read_state(&files.state);
+    let clocks = &mut state.contents.clocks;
+    (clocks.tsc_khz, clocks.tsc_was_scaled) = (KHZ, true);
+    let (config, parts) = Remote::config(2, remote::nothing());
+    let restored = thread::scope(|scope| {
+        // The resets have to be possible with the restrictions.
+        let machine = scope.spawn(|| {
+            let host = restricted_host();
+            Machine::restore(host, config, saved(state, &files, false), &|| false)
+                .map(|machine| Remote::start((machine, parts)))
+        });
+        machine.join().unwrap()
+    });
+    let mut guest = match restored {
+        Ok(guest) => guest,
+        Err(MachineError::NotRestored(VmNotRestored::Clocks(e))) => {
+            eprintln!("NOT TESTED, this host cannot scale the TSC: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    wait_until("the VM continues", || {
+        guest.handle.state() == VmState::Running
+    });
+    for boot in 1..=2 {
+        assert_eq!(guest.handle.reset(), Ok(boot));
+        guest.wait_for_start();
+        guest.write_msr(MSR_KVMCLOCK, PAGE | 1);
+        // mov ax, 0xa00; mov ds, ax; inc word ptr [0]; cli; hlt
+        for (i, code) in [0x8e0a_00b8, 0x0006_ffd8, 0x90f4_fa00]
+            .into_iter()
+            .enumerate()
+        {
+            guest.write(0x8000 + 4 * i as u32, code);
+        }
+        guest.write(FLAG, 0);
+        // x2APIC mode.
+        guest.write_msr(0x1b, 0xfee0_0d00);
+        guest.write_msr(0x80f, 0x1ff);
+        let before = page(&mut guest);
+        thread::sleep(LATE);
+        // KVM can write the same again, which only changes the version at the start.
+        assert_eq!(
+            page(&mut guest)[1..],
+            before[1..],
+            "only the first run changes the time"
+        );
+        // INIT and SIPI to the other vCPU.
+        guest.write_msr(0x830, 0xc_4500);
+        guest.write_msr(0x830, 0xc_4608);
+        let start = Instant::now();
+        while guest.read(FLAG) == 0 {
+            assert!(start.elapsed() < TIMEOUT, "the other vCPU does not run");
+        }
+        // The guest accesses a port all the time, so its page is written soon.
+        thread::sleep(Duration::from_millis(10));
+        let after = page(&mut guest);
+        let tsc = u64::from(after[3]) << 32 | u64::from(after[2]);
+        let tsc = tsc.max(u64::from(before[3]) << 32 | u64::from(before[2]));
+        let change = time_on_page(after, tsc) - time_on_page(before, tsc);
+        println!("reset {boot}: {change} ns");
+        assert!(change.abs() <= LIMIT, "reset {boot}: {change} ns");
+    }
+    guest.handle.end();
+    assert!(matches!(guest.join().1, Ok(End::Requested)));
+}

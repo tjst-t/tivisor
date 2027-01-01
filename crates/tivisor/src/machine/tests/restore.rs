@@ -8,9 +8,10 @@ use super::hook::{self, Point};
 use super::pause::{assert_requested, image_with, run, wait_until};
 use super::*;
 use crate::clock::{ClockError, ERROR_OF_READINGS, GuestTime, LATER, LONG_STOP};
-use crate::restore::Restored;
+use crate::restore::{Restored, VmNotRestored};
 use crate::save::SaveFiles;
 use crate::saved::SavedState;
+use crate::seccomp::tests::THREADS_LEFT;
 use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -611,6 +612,94 @@ fn a_machine_can_be_used_again_after_a_reset() {
         handle.end();
         assert_requested(&result);
     }
+}
+
+/// The saved VM with another TSC frequency. `None` if this host cannot scale the TSC.
+fn restoring_scaled(
+    failure_timeout: Duration,
+    mut on_event: impl FnMut(&Event) + Send + 'static,
+) -> Option<(Machine, Text)> {
+    let (mut state, ram) = saved_vm();
+    let clocks = &mut state.contents.clocks;
+    (clocks.tsc_khz, clocks.tsc_was_scaled) = (2_900_000, true);
+    let text = Text::default();
+    let mut config = letters_config(&text);
+    config.failure_timeout = failure_timeout;
+    config.on_event = Box::new(move |_, event| on_event(&event));
+    let saved = SavedVm {
+        state,
+        ram: &ram,
+        generation_id: OnRestore::New,
+        waits: false,
+        time: GuestTime::Saved,
+    };
+    match Machine::restore(Host::open().unwrap(), config, saved, &|| false) {
+        Ok(machine) => Some((machine, text)),
+        Err(MachineError::NotRestored(VmNotRestored::Clocks(e))) => {
+            eprintln!("NOT TESTED, this host cannot scale the TSC: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// After a reset, the vCPUs of such a VM run once before the guest (S-T3). If that fails, it is like any
+/// other VM that cannot be created, and the next reset can succeed.
+#[test]
+fn a_reset_fails_if_the_vcpus_cannot_run_before_the_guest() {
+    let mut resets = 0;
+    let restoring = restoring_scaled(TIMEOUT, move |event| match event {
+        Event::Reset(_) => {
+            resets += 1;
+            if resets == 1 {
+                // The next VM gets `interrupt-timer`, and not `first-run`.
+                THREADS_LEFT.set(1);
+            }
+        }
+        Event::Failed { .. } => THREADS_LEFT.set(usize::MAX),
+        _ => {}
+    });
+    let Some((machine, text)) = restoring else {
+        return;
+    };
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the saved guest runs", || text.len() > 10);
+    assert!(handle.reset().is_ok());
+    wait_until("the reset has failed", || handle.state() == VmState::Failed);
+    let error = handle.status().error.unwrap().to_string();
+    assert!(
+        error.starts_with("cannot reset the vCPUs: cannot limit the time of their first runs"),
+        "{error}"
+    );
+    assert_eq!(text.starts(), 0);
+    assert!(handle.reset().is_ok());
+    wait_until("a new guest runs", || text.starts() == 1);
+    handle.end();
+    assert_requested(&result);
+}
+
+/// Nobody waits longer for the end because of these runs, and no guest starts.
+#[test]
+fn a_vm_ends_although_its_vcpus_run_before_the_guest() {
+    let handle = Arc::new(Mutex::new(None::<MachineHandle>));
+    let for_event = Arc::clone(&handle);
+    let restoring = restoring_scaled(Duration::ZERO, move |event| {
+        if matches!(event, Event::Reset(_)) {
+            for_event.lock().unwrap().take().unwrap().end();
+        }
+    });
+    let Some((machine, text)) = restoring else {
+        return;
+    };
+    let own = machine.handle();
+    *handle.lock().unwrap() = Some(own.clone());
+    let result = run(machine);
+    wait_until("the saved guest runs", || text.len() > 10);
+    // The answer depends on which of them comes first.
+    let _ = own.reset();
+    assert_requested(&result);
+    assert_eq!(text.starts(), 0);
 }
 
 /// The saved guest has done something, so another start is like one after a power off.

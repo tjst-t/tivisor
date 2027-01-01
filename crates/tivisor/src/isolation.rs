@@ -415,9 +415,9 @@ const OPERATIONS: [u32; 38] = [
     0x4008_ae6a, // KVM_SET_GSI_ROUTING, by every thread that sends interrupts
 ];
 
-/// What only a restore needs, on the main thread. A guest that has taken over the process could
-/// change the state of its own vCPUs with these. Other processes do not have them, only because they
-/// never need them.
+/// What only a restore and the resets of a restored VM need, on the main thread. A guest that has
+/// taken over the process could change the state of its own vCPUs with these. Other processes do not
+/// have them, only because they never need them.
 const RESTORE_OPERATIONS: [u32; 7] = [
     0x4004_ae99, // KVM_SET_MP_STATE
     0x4040_aea0, // KVM_SET_VCPU_EVENTS

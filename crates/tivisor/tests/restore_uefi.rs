@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tivisor::address_map::AddressMap;
 use tivisor::clock::GuestTime;
 use tivisor::firmware::Firmware;
 use tivisor::host::Host;
@@ -20,6 +21,7 @@ use tivisor::saved::SavedState;
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
 use tivisor::virtio::{Disk, DiskOptions, VirtioPci};
+use tivisor::vm::VmBuilder;
 use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
@@ -355,6 +357,51 @@ fn restore_and_reset(vcpus: u32, ram: u64, count: usize) {
 fn linux_continues_and_starts_again() {
     let _alone = alone();
     restore_and_reset(2, 256 * MIB, 2);
+}
+
+/// After the reset of such a VM, each vCPU runs once before the firmware starts (S-T3). Neither the
+/// firmware nor Linux may notice that.
+#[test]
+fn linux_starts_again_with_another_tsc_frequency() {
+    const KHZ: u32 = 2_900_000;
+    let _alone = alone();
+    let vm = Vm::with_linux(4, 256 * MIB, &generation_initramfs());
+    let guest = vm.start();
+    guest.wait_for_program("TiVisor: ready.\r\n", 1);
+    let (mut saved, _) = guest.save();
+    let mut builder = VmBuilder::new(
+        &Host::open().unwrap(),
+        &AddressMap::direct_boot(2 * MIB, 40).unwrap(),
+        Topology::one_package(1),
+    )
+    .unwrap();
+    if let Err(e) = builder.set_tsc_khz(KHZ) {
+        eprintln!("NOT TESTED, this host cannot scale the TSC: {e}");
+        return;
+    }
+    let clocks = &mut saved.state.contents.clocks;
+    (clocks.tsc_khz, clocks.tsc_was_scaled) = (KHZ, true);
+    // The Linux that continues measured another frequency, so what it prints does not matter.
+    let guest = vm.restore(&saved);
+    for boot in 1..=2 {
+        let before = guest.running.output.text().len();
+        guest.running.handle.reset().unwrap();
+        let ready = "TiVisor: ready.\r\n";
+        let new = |output: &str| output.get(before..).unwrap_or_default().to_owned();
+        guest
+            .running
+            .wait_until("the next Linux is ready", |output| {
+                program_output(&new(output)).contains(ready)
+            });
+        let output = new(&guest.running.output.text());
+        has_no_problems_with_firmware(&output);
+        assert_eq!(
+            output.matches("Linux version").count(),
+            1,
+            "{boot}: {output}"
+        );
+    }
+    guest.end();
 }
 
 #[test]

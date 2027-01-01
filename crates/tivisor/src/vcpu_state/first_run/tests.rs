@@ -14,8 +14,7 @@ use crate::host::Host;
 use crate::range_map::AddressRange;
 use crate::seccomp::tests::THREADS_LEFT;
 use crate::topology::Topology;
-use crate::vcpu::FirstRunError;
-use crate::vcpu_state::{LapicState, RestoredVcpus, TimedVcpus, VcpuState};
+use crate::vcpu_state::{LapicState, RestoreError, RestoredVcpus, TimedVcpus, VcpuState};
 use crate::vm::{Vm, VmBuilder};
 
 const KHZ: u32 = 2_900_000;
@@ -165,12 +164,28 @@ fn a_first_run_that_does_not_end_is_stopped() {
             return;
         };
         assert!(
-            matches!(error, RestoreError::TooSlow(LIMIT)),
+            matches!(
+                error,
+                RestoreError::FirstRuns(FirstRunsError::TooSlow(LIMIT))
+            ),
             "{name}: {error}"
         );
         assert!(time >= LIMIT, "{name}: {time:?}");
         assert!(time < Duration::from_secs(20), "{name}: {time:?}");
     }
+}
+
+/// The same for a reset.
+#[test]
+fn a_visit_that_does_not_end_is_stopped() {
+    const LIMIT: Duration = Duration::from_millis(300);
+    let vm = builder(4).build();
+    vm.write_ram(CODE, &[0xeb, 0xfe]).unwrap(); // jmp $
+    let start = Instant::now();
+    let result = visit(&mut vm.create_vcpus().unwrap(), CODE, LIMIT);
+    let time = start.elapsed();
+    assert_eq!(result, Err(FirstRunsError::TooSlow(LIMIT)));
+    assert!(time >= LIMIT && time < Duration::from_secs(20), "{time:?}");
 }
 
 /// The first vCPU changes the code, so that only the others never end.
@@ -203,7 +218,13 @@ fn every_vcpu_has_the_limit() {
         result.unwrap_err()
     });
     let time = start.elapsed();
-    assert!(matches!(error, RestoreError::TooSlow(LIMIT)), "{error}");
+    assert!(
+        matches!(
+            error,
+            RestoreError::FirstRuns(FirstRunsError::TooSlow(LIMIT))
+        ),
+        "{error}"
+    );
     assert!(time >= LIMIT && time < HELP, "{time:?}");
     let mut first = [0; 2];
     vm.read_ram(CODE, &mut first).unwrap();
@@ -247,10 +268,10 @@ fn a_first_run_that_ends_in_another_way_is_an_error() {
         let Some((error, _)) = run_code(code, LIMIT) else {
             return;
         };
-        let RestoreError::FirstRun {
+        let RestoreError::FirstRuns(FirstRunsError::Vcpu {
             id: 0,
             error: FirstRunError::Unexpected(end),
-        } = &error
+        }) = &error
         else {
             panic!("{name}: {error}");
         };
@@ -268,7 +289,62 @@ fn a_first_run_needs_its_limit() {
     THREADS_LEFT.set(0);
     let result = timed.finish();
     THREADS_LEFT.set(usize::MAX);
-    assert!(matches!(result, Err(RestoreError::Watch(_))), "{result:?}");
+    assert!(
+        matches!(
+            result,
+            Err(RestoreError::FirstRuns(FirstRunsError::Watch(_)))
+        ),
+        "{result:?}"
+    );
+}
+
+/// A guest must not be able to tell whether its vCPUs ran before. Here, nothing replaces their state.
+#[test]
+fn a_visit_leaves_new_vcpus_as_they_were() {
+    let [one, other] = [(); 2].map(|()| builder(4).build());
+    let content: Vec<u8> = (0..RAM).map(|i| (i % 251) as u8).collect();
+    let states = |vm: &Vm, runs: bool| {
+        vm.write_ram(0, &content).unwrap();
+        let mut vcpus = vm.create_vcpus().unwrap();
+        if runs {
+            visit(&mut vcpus, EMPTY, LIMIT).unwrap();
+        }
+        assert!(ram(vm) == content, "the RAM has changed");
+        let states = vcpus.iter().map(|vcpu| {
+            assert!(vcpu.is_complete());
+            assert_eq!(vcpu.runs(), 0);
+            (vcpu.state().unwrap(), vcpu.registers().unwrap())
+        });
+        states.collect::<Vec<_>>()
+    };
+    let (with, without) = (states(&one, true), states(&other, false));
+    assert_eq!(with, without);
+    let mp_states: Vec<_> = with.iter().map(|(state, _)| state.mp_state).collect();
+    assert_eq!(mp_states[0], KVM_MP_STATE_RUNNABLE);
+    assert_eq!(mp_states[1..], [KVM_MP_STATE_UNINITIALIZED; 3]);
+}
+
+/// Otherwise, the time is of no use, or the clock is not better for it.
+#[test]
+fn only_vcpus_with_one_scaled_clock_run_before_the_guest() {
+    /// Without a thread, a run is an error.
+    fn runs(vm: &Vm, is_common: bool) -> bool {
+        let mut vcpus = vm.create_vcpus().unwrap();
+        THREADS_LEFT.set(0);
+        let result = after_reset(&mut vcpus, is_common);
+        THREADS_LEFT.set(usize::MAX);
+        match result {
+            Ok(()) => false,
+            Err(FirstRunsError::Watch(_)) => true,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(!runs(&builder(2).build(), true));
+    let (Some(one), Some(other)) = (scaled_vm(2), scaled_vm(2)) else {
+        return;
+    };
+    assert!(runs(&one, true));
+    assert!(!runs(&other, false));
 }
 
 /// The signal that stops vCPUs can come at any time, and another signal too.
