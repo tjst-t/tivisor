@@ -57,6 +57,11 @@ use crate::vmgenid::{self, GenerationId};
 
 mod activation;
 mod device_changes;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the machine does not use it yet")
+)]
+mod devices;
 mod disk_pause;
 mod renewal;
 mod restore;
