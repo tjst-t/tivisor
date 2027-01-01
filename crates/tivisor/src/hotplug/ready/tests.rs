@@ -4,9 +4,14 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 
 use super::*;
+use crate::address_map::AddressMap;
+use crate::host::Host;
 use crate::lists;
+use crate::pci::PciFunction;
 use crate::received;
+use crate::topology::Topology;
 use crate::virtio::tests::net::unused_nic;
+use crate::vm::VmBuilder;
 
 const SIZE: u64 = 1 << 20;
 
@@ -301,5 +306,39 @@ fn a_disk_from_the_start_is_locked_even_if_nobody_has_done_it() {
     Disk::lock(other.as_fd(), false).unwrap();
     let error = ReadyDevice::from_disk(disk, &files).unwrap_err();
     assert!(matches!(error, NotReady::Disk(DiskError::InUse { .. })));
+    assert_eq!(files.len(), 0);
+}
+
+fn vm() -> Vm {
+    let host = Host::open().unwrap();
+    let map = AddressMap::direct_boot(4 << 20, host.guest_address_bits().unwrap()).unwrap();
+    let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+    vm.unwrap().build()
+}
+
+/// Each VM gets a device of its own, and the next one the same disk or interface.
+#[test]
+fn every_vm_gets_its_own_device() {
+    let files = DeviceFiles::default();
+    let disk = check(disk(new_file(), false), &files).unwrap();
+    let nic = ReadyDevice::from_nic(unused_nic(), false, &files).unwrap();
+    for ready in [&disk, &nic] {
+        for _ in 0..2 {
+            let vm = vm();
+            let device = ready.connect(&vm).unwrap();
+            // The calculation before the start of the device must not miss a BAR.
+            let decoding = device.decoding();
+            let bars = decoding.bars.iter().zip(0..);
+            let bars = bars.filter_map(|(bar, number)| bar.map(|(bar, _)| (number, bar)));
+            let expected = ReadyDevice::bars(3).map(|(id, bar)| {
+                assert_eq!(id.slot, PciSlot::behind_port(3, 0));
+                (id.bar, bar)
+            });
+            assert_eq!(bars.collect::<Vec<_>>(), expected);
+            // The VM has it already.
+            assert!(ready.connect(&vm).is_err());
+        }
+    }
+    drop((disk, nic));
     assert_eq!(files.len(), 0);
 }

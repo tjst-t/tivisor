@@ -7,11 +7,18 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 
+use crate::bars::BarId;
+use crate::config_space::Bar;
 use crate::device_files::{DeviceFile, DeviceFiles, NotRegistered};
+use crate::pci::PciSlot;
 use crate::received::{KCMP_FILE, SIGNALS};
 use crate::seccomp::{Allowed, Argument};
-use crate::virtio::{Disk, DiskError, DiskOptions, Nic, NicError, NicOptions, OffloadLimit};
+use crate::virtio::{
+    Disk, DiskError, DiskOptions, Nic, NicError, NicOptions, OffloadLimit, VirtioPci,
+};
+use crate::vm::Vm;
 
 /// A file that somebody else has opened, for a device that a VM shall get while it runs. Nothing of it is
 /// checked.
@@ -191,6 +198,21 @@ impl ReadyDevice {
             files.add_tap(nic.file())?;
         }
         Ok(Self(Kind::Nic(nic)))
+    }
+
+    /// The device for this VM. It keeps the RAM of the VM, but `self` does not.
+    pub(crate) fn connect(&self, vm: &Vm) -> io::Result<Arc<VirtioPci>> {
+        match &self.0 {
+            Kind::Disk(disk) => VirtioPci::disk_behind_port(vm, disk),
+            Kind::Nic(nic) => VirtioPci::nic_behind_port(vm, nic),
+        }
+    }
+
+    /// What [`Self::connect`] needs addresses for behind this port, for the calculation before that (S-F4).
+    pub(crate) fn bars(port: u8) -> [(BarId, Bar); 1] {
+        let (bar, kind) = VirtioPci::ONLY_BAR;
+        let slot = PciSlot::behind_port(port, 0);
+        [(BarId { slot, bar }, kind)]
     }
 }
 

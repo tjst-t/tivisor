@@ -44,6 +44,7 @@ const REVISION: u8 = 1;
 // The only BAR (D-30). Each part has a page of its own.
 pub(super) const BAR: u8 = 0;
 const BAR_SIZE: u64 = 0x1_0000;
+const BAR_KIND: BarKind = BarKind::Memory64 { prefetchable: true };
 pub(super) const COMMON: u64 = 0x0000;
 pub(super) const ISR: u64 = 0x1000;
 pub(super) const CONFIG: u64 = 0x2000;
@@ -1021,6 +1022,15 @@ impl fmt::Debug for VirtioPci {
 }
 
 impl VirtioPci {
+    /// The BARs of every device, with the number. So the addresses for one are known before it exists.
+    pub(crate) const ONLY_BAR: (u8, Bar) = (
+        BAR,
+        Bar {
+            kind: BAR_KIND,
+            size: BAR_SIZE,
+        },
+    );
+
     /// A device that gives the guest random numbers of the host.
     pub fn rng(vm: &Vm) -> io::Result<Arc<Self>> {
         Self::new(Host::of(vm), &Rng::description(), |signal, _| {
@@ -1116,9 +1126,8 @@ impl VirtioPci {
             subsystem_vendor: VENDOR,
             subsystem: SUBSYSTEM,
         });
-        let kind = BarKind::Memory64 { prefetchable: true };
-        let size = BAR_SIZE;
-        space.add_bar(BAR, Bar { kind, size });
+        let (number, bar) = Self::ONLY_BAR;
+        space.add_bar(number, bar);
         // The guest sees the order, so it must stay as it is.
         let multiplier = (NOTIFY_MULTIPLIER as u32).to_le_bytes();
         let notify_len = queue_count * NOTIFY_MULTIPLIER;
