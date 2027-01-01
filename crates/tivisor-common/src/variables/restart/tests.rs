@@ -363,8 +363,10 @@ fn both_sides_work_with_their_restrictions() {
         let Restart::Started(socket) = client.wait(soon()).unwrap().result else {
             panic!("another answer");
         };
-        Client::for_received(socket, Timeouts::USUAL).unwrap()
+        Client::for_received(socket, Timeouts::USUAL).unwrap();
+        client
     });
-    vmm.join().unwrap();
+    // The other side would notice its end.
+    let _client = vmm.join().unwrap();
     service.join().unwrap();
 }
