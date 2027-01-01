@@ -716,8 +716,8 @@ impl ClockState {
     }
 
     /// The most by which the pages can be ahead of kvmclock, if KVM has never written them again. This
-    /// depends on nothing that the guest can choose. `None` only for clocks that [`Self::check`]
-    /// refuses.
+    /// depends on nothing that the guest can choose. `None` for clocks that [`Self::check`]
+    /// refuses, and for a few with extreme values that it accepts. The pages do not count then.
     fn most_ahead(&self) -> Option<u64> {
         // The guest cannot have run for longer than kvmclock says. kvmclock itself can be too slow,
         // because KVM rounds its multiplier down too, by less than 1 of 2^31.

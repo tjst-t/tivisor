@@ -15,7 +15,7 @@ use crate::range_map::AddressRange;
 use crate::seccomp::tests::THREADS_LEFT;
 use crate::topology::Topology;
 use crate::vcpu::FirstRunError;
-use crate::vcpu_state::{RestoredVcpus, TimedVcpus, VcpuState};
+use crate::vcpu_state::{LapicState, RestoredVcpus, TimedVcpus, VcpuState};
 use crate::vm::{Vm, VmBuilder};
 
 const KHZ: u32 = 2_900_000;
@@ -173,6 +173,67 @@ fn a_first_run_that_does_not_end_is_stopped() {
     }
 }
 
+/// The first vCPU changes the code, so that only the others never end.
+#[test]
+fn every_vcpu_has_the_limit() {
+    const LIMIT: Duration = Duration::from_millis(300);
+    /// If the limit does not work, the test ends this way.
+    const HELP: Duration = Duration::from_secs(20);
+    let Some(vm) = scaled_vm(4) else {
+        return;
+    };
+    let code = [
+        &[0xeb, 0x02, 0x90, 0x90][..],         // jmp to the next line
+        &[0x2e, 0xc6, 0x06, 0x01, 0x00, 0xfe], // mov byte cs:[1], 0xfe: the first jmp becomes "jmp $"
+        &[0xe9, 0xf3, 0x0f],                   // jmp to the next page, which has no memory
+    ];
+    vm.write_ram(CODE, &code.concat()).unwrap();
+    let timed = timed(&vm, states());
+    let stops: Vec<_> = timed.vcpus.iter().map(|p| p.vcpu.stop_handle()).collect();
+    let (end, ended) = mpsc::channel::<()>();
+    let start = Instant::now();
+    let error = thread::scope(|scope| {
+        scope.spawn(move || {
+            if ended.recv_timeout(HELP) == Err(RecvTimeoutError::Timeout) {
+                stops.iter().for_each(StopHandle::request);
+            }
+        });
+        let result = timed.run_once(CODE, LIMIT);
+        drop(end);
+        result.unwrap_err()
+    });
+    let time = start.elapsed();
+    assert!(matches!(error, RestoreError::TooSlow(LIMIT)), "{error}");
+    assert!(time >= LIMIT && time < HELP, "{time:?}");
+    let mut first = [0; 2];
+    vm.read_ram(CODE, &mut first).unwrap();
+    assert_eq!(first, [0xeb, 0xfe], "the first vCPU has run");
+}
+
+/// The clocks go on during the run, and the timers too.
+#[test]
+fn the_timers_count_from_when_the_clocks_were_set() {
+    /// Stands for a slow run. The timer needs 549 seconds.
+    const SLOW: Duration = Duration::from_secs(100);
+    const STEP: u128 = 128;
+    let Some(vm) = scaled_vm(1) else {
+        return;
+    };
+    let mut state = states().remove(0);
+    let mut lapic = *state.lapic.as_bytes();
+    // One shot, with steps of 128 ns.
+    for (register, value) in [(0x3e0, 0b1010), (0x380, u32::MAX), (0x390, u32::MAX)] {
+        lapic[register..register + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    state.lapic = LapicState::from_bytes(lapic);
+    let mut timed = timed(&vm, vec![state]);
+    timed.clocks.since -= SLOW;
+    let restored = timed.finish().unwrap();
+    let timer = restored.vcpus[0].state().unwrap().lapic.timer();
+    let passed = u128::from(u32::MAX - timer.remaining) * STEP;
+    assert!(passed >= SLOW.as_nanos(), "{passed} ns");
+}
+
 /// An access must not reach a device, and nothing but the expected end counts as success.
 #[test]
 fn a_first_run_that_ends_in_another_way_is_an_error() {
@@ -218,8 +279,16 @@ fn a_signal_does_not_end_the_first_run() {
     vcpu.run_nowhere(EMPTY).unwrap();
     // SAFETY: this call has no preconditions.
     let runner = unsafe { libc::pthread_self() };
+    /// Also if the test fails, because the scope waits for the other thread.
+    struct End<'a>(&'a AtomicBool);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let is_over = AtomicBool::new(false);
     thread::scope(|scope| {
+        let _end = End(&is_over);
         scope.spawn(|| {
             while !is_over.load(Ordering::Relaxed) {
                 // SAFETY: the thread is alive, because it waits for this one. The signal has its handler
@@ -230,7 +299,6 @@ fn a_signal_does_not_end_the_first_run() {
         for _ in 0..1000 {
             vcpu.run_nowhere(EMPTY).unwrap();
         }
-        is_over.store(true, Ordering::Relaxed);
     });
     vcpu.stop_handle().request();
     let stopped = vcpu.run_nowhere(EMPTY);

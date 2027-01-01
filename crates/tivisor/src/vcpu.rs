@@ -121,6 +121,14 @@ pub(crate) fn keep_causes<T>(failures: &mut Vec<T>, reason: impl Fn(&T) -> Optio
     }
 }
 
+impl ExitReason {
+    /// Whether KVM could not execute anything, as at an address without memory. KVM has this error for
+    /// every instruction that it cannot emulate.
+    fn found_no_instruction(&self) -> bool {
+        matches!(self, Self::InternalError { suberror, .. } if *suberror == KVM_INTERNAL_ERROR_EMULATION)
+    }
+}
+
 impl fmt::Display for ExitReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -559,11 +567,7 @@ impl Vcpu {
             // Not in `outside`, because this is not the guest.
             let other = match self.fd.run() {
                 Ok(VcpuExit::InternalError) => match self.internal_error() {
-                    ExitReason::InternalError { suberror, .. }
-                        if suberror == KVM_INTERNAL_ERROR_EMULATION =>
-                    {
-                        return Ok(());
-                    }
+                    end if end.found_no_instruction() => return Ok(()),
                     other => other.to_string(),
                 },
                 Ok(other) => format!("{other:?}"),
@@ -774,7 +778,32 @@ impl Vcpu {
 
 #[cfg(test)]
 mod tests {
+    use kvm_bindings::{
+        KVM_INTERNAL_ERROR_DELIVERY_EV, KVM_INTERNAL_ERROR_SIMUL_EX,
+        KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON,
+    };
+
     use super::*;
+
+    /// The others would mean that KVM did something else with the vCPU.
+    #[test]
+    fn only_one_internal_error_means_that_there_was_no_instruction() {
+        let error = |suberror| ExitReason::InternalError {
+            suberror,
+            data: vec![1, 2],
+        };
+        assert!(error(KVM_INTERNAL_ERROR_EMULATION).found_no_instruction());
+        for other in [
+            0,
+            KVM_INTERNAL_ERROR_SIMUL_EX,
+            KVM_INTERNAL_ERROR_DELIVERY_EV,
+            KVM_INTERNAL_ERROR_UNEXPECTED_EXIT_REASON,
+            u32::MAX,
+        ] {
+            assert!(!error(other).found_no_instruction(), "{other}");
+        }
+        assert!(!ExitReason::TripleFault.found_no_instruction());
+    }
 
     #[test]
     fn interruption_and_ap_wakeup_are_not_errors() {
