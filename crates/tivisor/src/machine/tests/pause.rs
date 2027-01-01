@@ -6,6 +6,7 @@
 //! cargo test --release -p tivisor --lib random_requests -- --ignored --nocapture
 //! ```
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{OnceLock, Weak};
@@ -33,14 +34,16 @@ const VECTOR: u64 = 0x100;
 pub(super) const COUNTERS: u64 = 0xa000;
 /// Reading this tells a vCPU what to do next.
 const CHOICE: u16 = 0x320;
+/// What to write for [`GIVE_BACK`], all at first.
+pub(super) const TO_GIVE_BACK: u64 = 0xa0f0;
 const COMPUTE: u8 = 0;
 const HALT: u8 = 1;
 const MOVE_BAR: u8 = 2;
 const RESET: u8 = 3;
-/// Give all devices behind ports for hotplug back.
-const GIVE_BACK: u8 = 4;
+/// Give the devices behind the ports for hotplug back that have a bit at [`TO_GIVE_BACK`].
+pub(super) const GIVE_BACK: u8 = 4;
 /// Allow the event for hotplug, and then no event.
-const ALLOW_EVENT: u8 = 5;
+pub(super) const ALLOW_EVENT: u8 = 5;
 
 // The first vCPU starts the others. It has no handler for interrupts, so it does not halt.
 machine_code!(
@@ -88,7 +91,7 @@ machine_code!(
     "out dx, al",
     "jmp 1b",
     "6: mov dx, 0x64c",
-    "mov eax, 0xffffffff",
+    "mov eax, dword ptr [0xa0f0]",
     "out dx, eax",
     "jmp 1b",
     "7: mov dx, 0x622",
@@ -161,7 +164,7 @@ machine_code!(
     "out dx, al",
     "jmp 1b",
     "6: mov dx, 0x64c",
-    "mov eax, 0xffffffff",
+    "mov eax, dword ptr [0xa0f0]",
     "out dx, eax",
     "jmp 1b",
     "7: mov dx, 0x622",
@@ -210,6 +213,8 @@ pub(super) struct Choice {
     pub(super) power_off: AtomicBool,
     /// The guest gives devices back, and allows the event for hotplug.
     pub(super) uses_hotplug: AtomicBool,
+    /// What comes before everything else. One vCPU does each of them.
+    pub(super) orders: Mutex<VecDeque<u8>>,
     /// While a test has this, no other VM can be created.
     pub(super) creation: Mutex<()>,
 }
@@ -223,6 +228,7 @@ impl Choice {
             next_reset: Mutex::new(resets.then(Instant::now)),
             power_off: AtomicBool::new(false),
             uses_hotplug: AtomicBool::new(false),
+            orders: Mutex::default(),
             creation: Mutex::default(),
         })
     }
@@ -240,6 +246,11 @@ impl Device for Choice {
         self.answers.fetch_add(1, SeqCst);
         if self.power_off.load(SeqCst) {
             return Some(ConfigChange::PowerOff);
+        }
+        let order = self.orders.lock().unwrap().pop_front();
+        if let Some(order) = order {
+            data.fill(order);
+            return None;
         }
         let random = random();
         let mut next_reset = self.next_reset.lock().unwrap();
@@ -343,6 +354,7 @@ pub(super) fn busy_config(
         drop(choice.creation.lock().unwrap());
         vm.write_ram(OTHERS, others())?;
         vm.write_ram(HANDLER, timer_handler())?;
+        vm.write_ram(TO_GIVE_BACK, &[0xff; 4])?;
         vm.write_ram(VECTOR, &(HANDLER as u32).to_le_bytes())?;
         *newest.lock().unwrap() = Arc::downgrade(&vm.ram());
         editor.add_ports(CHOICE, 1, Arc::clone(&choice) as _)?;

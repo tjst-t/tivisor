@@ -266,7 +266,7 @@ pub(super) struct Guest {
     wishes: Arc<Wishes>,
     pub(super) ram: Ram,
     pub(super) events: Receiver<Event>,
-    result: Receiver<Result<End, MachineError>>,
+    pub(super) result: Receiver<Result<End, MachineError>>,
 }
 
 fn identity() -> SystemIdentity {

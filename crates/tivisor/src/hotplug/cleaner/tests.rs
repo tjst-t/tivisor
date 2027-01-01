@@ -144,7 +144,7 @@ impl World {
 }
 
 impl Ports for World {
-    fn change_ended(&self, port: u8) {
+    fn change_ended(&self, port: u8, _: Option<Removed>) {
         self.reach(port, Step::Free);
     }
     fn discard_ended(&self, port: u8) {

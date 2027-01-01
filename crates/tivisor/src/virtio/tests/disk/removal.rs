@@ -69,7 +69,7 @@ struct Port {
 }
 
 impl Ports for Port {
-    fn change_ended(&self, _: u8) {
+    fn change_ended(&self, _: u8, _: Option<Removed>) {
         self.is_free.store(true, Ordering::SeqCst);
     }
     fn discard_ended(&self, _: u8) {}

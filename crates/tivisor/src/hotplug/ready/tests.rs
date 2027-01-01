@@ -2,6 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Mutex;
 
 use super::*;
 use crate::address_map::AddressMap;
@@ -14,6 +15,9 @@ use crate::virtio::tests::net::unused_nic;
 use crate::vm::VmBuilder;
 
 const SIZE: u64 = 1 << 20;
+
+/// The names of the devices that the host cannot create for a VM.
+pub(crate) static NOT_CREATED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Opens a new file without a name, as somebody does who knows nothing of TiVisor.
 pub(crate) fn new_file() -> OwnedFd {

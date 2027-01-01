@@ -57,12 +57,9 @@ use crate::vmgenid::{self, GenerationId};
 
 mod activation;
 mod device_changes;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the machine does not use it yet")
-)]
 mod devices;
 mod disk_pause;
+mod port_devices;
 mod renewal;
 mod restore;
 mod save;
@@ -71,6 +68,8 @@ mod state;
 use activation::Activation;
 use device_changes::Withdrawn;
 pub use disk_pause::FailedWrites;
+pub(crate) use port_devices::HotplugConfig;
+use port_devices::{HotplugState, PortDevices, PortsOfVm};
 use renewal::Recovery;
 pub use renewal::{NotReopened, Reopen};
 pub use restore::SavedVm;
@@ -234,6 +233,21 @@ impl Start {
         }
     }
 
+    /// The disks from which the firmware boots, if there is one.
+    fn boot_order(&self) -> &[PciSlot] {
+        match self {
+            Self::Kernel(_) => &[],
+            Self::Firmware(firmware) => &firmware.boot_order,
+        }
+    }
+
+    /// From now on, the firmware does not boot from the other ones.
+    fn restrict_boot_order(&mut self, is_possible: impl Fn(PciSlot) -> bool) {
+        if let Self::Firmware(firmware) = self {
+            firmware.boot_order.retain(|slot| is_possible(*slot));
+        }
+    }
+
     /// Adds the PCI devices that only this kind of start needs, before all others.
     fn add_devices(&self, root: &mut PciRoot) {
         match self {
@@ -362,6 +376,9 @@ pub struct Config {
     pub failure_timeout: Duration,
     /// Adds more devices.
     pub add_devices: AddDevices,
+    /// The ports whose devices can come and go while the VM runs. They come after those of
+    /// [`Self::add_devices`].
+    pub(crate) hotplug: HotplugConfig,
     /// Called for every event, always during [`Machine::run`] and on the thread that calls it.
     /// The conditions are those of [`Control::on_event`]. It can use a [`MachineHandle`], except
     /// for [`MachineHandle::pause`], [`MachineHandle::resume`] and [`MachineHandle::save`], which
@@ -395,6 +412,7 @@ impl Config {
             clock_offset: 0,
             failure_timeout,
             add_devices: Box::new(|_, _, _| Ok(())),
+            hotplug: HotplugConfig::default(),
             on_event: Box::new(|_, _| {}),
         }
     }
@@ -1007,6 +1025,8 @@ struct State {
     changes: hotplug::Changes<device_changes::Waiting>,
     /// Whether the VM has ports for hotplug, and so a [`Cleaner`].
     has_hotplug: bool,
+    /// What is behind them, in this VM and in the next one.
+    hotplug: HotplugState,
     /// See [`MachineHandle::cancel_operations`].
     cancels_operations: bool,
     /// How often a save has stopped the devices, or something else has changed the VM.
@@ -1097,6 +1117,7 @@ impl State {
         if !vcpus.is_ending() {
             self.has_continued = true;
             self.has_run = true;
+            self.guest_runs();
         }
         vcpus.run();
     }
@@ -1297,6 +1318,8 @@ impl Shared {
                 operating: None,
                 changes: hotplug::Changes::default(),
                 has_hotplug: false,
+                // `Machine::with_stage` sets it.
+                hotplug: HotplugState::default(),
                 cancels_operations: false,
                 stops: 0,
                 unchanged_at_end: None,
@@ -1326,6 +1349,8 @@ impl Shared {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
+        #[cfg(test)]
+        port_devices::InListener::check();
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1349,6 +1374,7 @@ impl Shared {
             }
             state.end = true;
         }
+        state.ports_end();
         if let Some(vcpus) = state.announced_vcpus() {
             vcpus.end();
         }
@@ -1797,6 +1823,8 @@ impl<'a> Operation<'a> {
         let mut state = self.shared.lock();
         self.check(&state)?;
         state.hold = Hold::Wanted;
+        state.guest_stops();
+        state.look_at_changes();
         drop(state);
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::PauseWanted);
@@ -2543,6 +2571,7 @@ impl Drop for Finish {
         (state.hold, state.disk_hold) = (Hold::No, Hold::No);
         let last = std::mem::replace(&mut state.phase, Phase::Finished);
         let withdrawn = state.withdraw_changes();
+        state.ports_end();
         drop(state);
         self.0.changed.notify_all();
         withdrawn.tell(NotMade::Ended);
@@ -2602,13 +2631,15 @@ impl Plan {
 
     /// Builds a VM up to the point where only its vCPUs have to start. If this fails, the
     /// next stage is returned too. It also fails if `canceled` returns true while the RAM is
-    /// prepared. With `is_after_vm`, it waits for the RAM of the previous VM.
+    /// prepared. With `is_after_vm`, it waits for the RAM of the previous VM. It calls `choose` once, unless
+    /// it fails before that.
     fn build(
         &mut self,
         mut kept: Box<Kept>,
         id: GenerationId,
         canceled: &dyn Fn() -> bool,
         is_after_vm: bool,
+        choose: &mut dyn FnMut() -> PortsOfVm,
     ) -> Result<Built, (MachineError, Stage)> {
         let mut tell = || kept.limits.report_wait_for_memory();
         let after_vm = is_after_vm.then_some(&mut tell as &mut dyn FnMut());
@@ -2631,7 +2662,7 @@ impl Plan {
             Ok(builder) => Arc::new(builder.build()),
             Err(e) => return Err((e, Stage::Empty(kept))),
         };
-        match self.equip(&vm, &kept, id) {
+        match self.equip(&vm, &kept, id, choose) {
             Ok(parts) => Ok(Built { vm, parts, kept }),
             Err(e) => {
                 let left = Leaving {
@@ -2648,7 +2679,13 @@ impl Plan {
     }
 
     /// Adds everything to a new VM, in the order of S-K3.
-    fn equip(&mut self, vm: &Vm, kept: &Kept, id: GenerationId) -> Result<Parts, MachineError> {
+    fn equip(
+        &mut self,
+        vm: &Vm,
+        kept: &Kept,
+        id: GenerationId,
+        choose: &mut dyn FnMut() -> PortsOfVm,
+    ) -> Result<Parts, MachineError> {
         let mut vcpus = match &self.origin {
             Some(origin) => {
                 let vcpus = vm.create_vcpus_as_saved(&origin.vcpus)?;
@@ -2671,6 +2708,10 @@ impl Plan {
         let mut root = PciRoot::new();
         self.boot.add_devices(&mut root);
         (self.add_devices)(vm, &mut root, &mut editor)?;
+        let behind_ports = choose();
+        behind_ports.add_to(vm, &mut root)?;
+        self.boot
+            .restrict_boot_order(|slot| behind_ports.may_boot_from(slot));
         let ports = root.hotplug_ports();
         self.prepare_cleaner(&ports).map_err(DeviceError::from)?;
         let firmware = self
@@ -2747,6 +2788,7 @@ pub struct Machine {
     /// See [`Machine::renew_variables_with`].
     reopen: Option<Reopen>,
     shared: Arc<Shared>,
+    _port_devices: PortDevices,
 }
 
 impl fmt::Debug for Machine {
@@ -2803,7 +2845,9 @@ impl Machine {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
         };
-        let built = plan.build(Box::new(kept), id.value, canceled, false);
+        let mut hotplug = HotplugState::new(config.hotplug);
+        let mut choose = || hotplug.choose_first();
+        let built = plan.build(Box::new(kept), id.value, canceled, false, &mut choose);
         let built = built.map_err(|(e, _)| e)?;
         let ram = built.vm.ram_status().clone();
         let stage = Stage::Built(Box::new(built));
@@ -2813,6 +2857,7 @@ impl Machine {
             stage,
             ram,
             id,
+            hotplug,
         ))
     }
 
@@ -2823,6 +2868,7 @@ impl Machine {
         stage: Stage,
         ram: RamStatus,
         id: MachineId,
+        hotplug: HotplugState,
     ) -> Self {
         let kept = match &stage {
             Stage::Empty(kept) => kept,
@@ -2835,6 +2881,7 @@ impl Machine {
         {
             let mut state = shared.lock();
             state.id = id;
+            state.set_hotplug(hotplug, Arc::downgrade(&shared));
             state.lost_with_removed = kept.limits.lost_with_removed();
             state.late_events = kept.limits.late_events();
             let vcpus = 0..plan.topology.vcpus();
@@ -2862,6 +2909,7 @@ impl Machine {
             saved_vm_is_gone: false,
             variables_were_used: false,
             reopen: None,
+            _port_devices: PortDevices(Arc::clone(&shared)),
             shared,
         }
     }
@@ -3053,6 +3101,7 @@ impl Machine {
         let boot = state.statistics.count;
         // Nobody knows when the operator decides.
         let withdrawn = state.withdraw_changes();
+        state.ports_have_failed();
         drop(state);
         // First, because the answers can take long: if nobody waits for one, its device ends here.
         shared.changed.notify_all();
@@ -3322,17 +3371,17 @@ impl Machine {
     /// The VM that was built already, or a new one.
     fn build(&mut self, canceled: &dyn Fn() -> bool) -> Result<Built, MachineError> {
         // Nobody can change it now, because there is no VM.
-        let id = self.shared.lock().id.value;
+        let shared = &self.shared;
+        let id = shared.lock().id.value;
         match std::mem::replace(&mut self.stage, Stage::InUse) {
             Stage::Built(built) => Ok(*built),
-            Stage::Empty(kept) => {
-                self.plan
-                    .build(kept, id, canceled, true)
-                    .map_err(|(e, stage)| {
-                        self.stage = stage;
-                        e
-                    })
-            }
+            Stage::Empty(kept) => self
+                .plan
+                .build(kept, id, canceled, true, &mut || shared.choose_devices())
+                .map_err(|(e, stage)| {
+                    self.stage = stage;
+                    e
+                }),
             stage @ (Stage::Prepared(_) | Stage::Leaving(_) | Stage::InUse) => {
                 self.stage = stage;
                 Err(MachineError::StillInUse)
@@ -3422,6 +3471,9 @@ impl Machine {
         let cleaner = self.plan.cleaner.clone();
         let has_hotplug = cleaner.is_some();
         device_changes::connect(Arc::downgrade(&self.shared), cleaner, &mut control);
+        if let Ok(Some(root)) = control.devices().root() {
+            self.note_ports(&root);
+        }
         let disks = control.pausing_disks();
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.
         let paused = threads.pause(END_TIMEOUT).ok();
@@ -3497,6 +3549,9 @@ impl Machine {
                     source.serial.connect(&self.plan.serial_input);
                 }
             }
+            if !ends {
+                state.vm_has_devices();
+            }
             state.started = true;
             // The answer can have come before this VM was announced.
             threads.handle().report_variables_note();
@@ -3510,6 +3565,7 @@ impl Machine {
                 // because they can need this thread, and another thread can pause them at once.
                 state.run_vcpus(&threads.handle());
             }
+            state.look_at_changes();
         }
         self.shared.changed.notify_all();
         let (control, mut limits, io) = control.run_and_keep_limits();
@@ -3517,6 +3573,7 @@ impl Machine {
         // Nobody can change it any more until the next VM is there.
         let id = {
             let mut state = self.shared.lock();
+            state.guest_has_ended();
             std::mem::take(&mut state.id.is_unannounced).then_some(state.id.value)
         };
         if let Some(id) = id {
@@ -3572,6 +3629,8 @@ mod tests {
     #[cfg(not(miri))]
     mod hotplug_linux;
     #[cfg(not(miri))]
+    mod port_devices;
+    #[cfg(not(miri))]
     mod save;
     #[cfg(not(miri))]
     mod variables;
@@ -3625,6 +3684,7 @@ mod tests {
             battery: Battery::new(0),
             limits: Limits::new(Box::new(|_, _| {})),
         };
+        let shared = Shared::new(Phase::Created, kept.limits.delays(), RamStatus::default());
         Machine {
             leave_timeout: LEAVE_TIMEOUT,
             failure_timeout: Duration::ZERO,
@@ -3644,7 +3704,8 @@ mod tests {
             saved_vm_is_gone: false,
             variables_were_used: false,
             reopen: None,
-            shared: Shared::new(Phase::Created, kept.limits.delays(), RamStatus::default()),
+            _port_devices: PortDevices(Arc::clone(&shared)),
+            shared,
             stage: Stage::Empty(Box::new(kept)),
         }
     }

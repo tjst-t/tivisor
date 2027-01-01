@@ -110,6 +110,7 @@ impl Shared {
         let vcpus = state.announced_vcpus().cloned();
         if let Some(vcpus) = vcpus.filter(|vcpus| !vcpus.is_ending()) {
             state.disk_hold = Hold::Wanted;
+            state.guest_stops();
             vcpus.pause_and_tell();
             drop(state);
             // This is not the last reference, because the control thread of the VM is here.

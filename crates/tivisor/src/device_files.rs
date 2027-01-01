@@ -221,6 +221,12 @@ impl DeviceFiles {
             .map_err(|_| IsRegistered)
     }
 
+    /// Nobody can register a file until the result is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self) -> impl Drop + '_ {
+        self.lock()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().known.len()

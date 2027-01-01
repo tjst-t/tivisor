@@ -12,7 +12,8 @@ use std::sync::Arc;
 use crate::bars::BarId;
 use crate::config_space::Bar;
 use crate::device_files::{DeviceFile, DeviceFiles, NotRegistered};
-use crate::pci::PciSlot;
+use crate::device_names::DeviceId;
+use crate::pci::{LeftOpen, PciSlot};
 use crate::received::{KCMP_FILE, SIGNALS};
 use crate::seccomp::{Allowed, Argument};
 use crate::virtio::{
@@ -23,6 +24,10 @@ use crate::vm::Vm;
 /// A file that somebody else has opened, for a device that a VM shall get while it runs. Nothing of it is
 /// checked.
 #[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the jobs that ask for changes come later")
+)]
 pub(crate) enum NewDevice {
     Disk {
         file: OwnedFd,
@@ -47,6 +52,25 @@ pub(crate) struct ReadyDevice(Kind);
 enum Kind {
     Disk(Disk),
     Nic(Nic),
+}
+
+/// A [`ReadyDevice`] and its name.
+#[derive(Debug)]
+pub(crate) struct PortDevice {
+    pub(crate) ready: ReadyDevice,
+    /// As long as a VM has the device, it is among the [`DeviceNames`](crate::device_names::DeviceNames).
+    pub(crate) name: DeviceId,
+}
+
+impl PortDevice {
+    /// As [`ReadyDevice::connect`].
+    pub(crate) fn connect(&self, vm: &Vm) -> io::Result<Arc<VirtioPci>> {
+        #[cfg(test)]
+        if tests::NOT_CREATED.lock().unwrap().contains(&self.name.id) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        self.ready.connect(vm)
+    }
 }
 
 /// Why there is no [`ReadyDevice`].
@@ -178,6 +202,10 @@ fn check_signals(flags: libc::c_int) -> Result<(), NotReady> {
 impl ReadyDevice {
     /// For a disk from before the start of the VM. This registers and locks it, whatever the caller has
     /// done already. The same open file can be locked again.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "there are no arguments for these ports yet")
+    )]
     pub(crate) fn from_disk(disk: Disk, files: &DeviceFiles) -> Result<Self, NotReady> {
         let options = disk.options();
         let (read_only, io_threads) = (options.read_only, options.io_threads);
@@ -189,6 +217,10 @@ impl ReadyDevice {
 
     /// For a network interface from before the start of the VM. `is_received` tells whether somebody else
     /// has opened the tap, and can therefore have a duplicate.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "there are no arguments for these ports yet")
+    )]
     pub(crate) fn from_nic(
         nic: Nic,
         is_received: bool,
@@ -201,10 +233,18 @@ impl ReadyDevice {
     }
 
     /// The device for this VM. It keeps the RAM of the VM, but `self` does not.
-    pub(crate) fn connect(&self, vm: &Vm) -> io::Result<Arc<VirtioPci>> {
+    fn connect(&self, vm: &Vm) -> io::Result<Arc<VirtioPci>> {
         match &self.0 {
             Kind::Disk(disk) => VirtioPci::disk_behind_port(vm, disk),
             Kind::Nic(nic) => VirtioPci::nic_behind_port(vm, nic),
+        }
+    }
+
+    /// The file, if no VM has a device for it any more.
+    pub(super) fn left_open(&self) -> LeftOpen {
+        match &self.0 {
+            Kind::Disk(disk) => disk.left_open(),
+            Kind::Nic(nic) => nic.left_open(),
         }
     }
 

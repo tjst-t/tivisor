@@ -24,6 +24,7 @@ fn add(table: &mut Table, port: u8, device: u32) -> Steps {
     let (listener, steps) = listener();
     let number = table.request_device(port, LIMIT, listener).unwrap();
     assert_eq!(table.check_ended(port, number, Ok(device)), None);
+    table.look(false, false);
     assert_eq!(
         take(&steps),
         [Phase::Checking, Phase::WaitingForOs].map(Step::Phase)
@@ -68,7 +69,8 @@ fn a_device_comes_when_the_guest_is_ready_and_leaves_when_it_agrees() {
     assert_eq!(take(&steps), []);
     assert_eq!(begin(&mut table, false, true), [(PORT, Some(1))]);
     assert_eq!(take(&steps), [Step::Phase(Phase::WaitingForGuest)]);
-    table.shown(PORT);
+    assert_eq!(table.shown(PORT), Some(&1));
+    assert_eq!(table.shown(PORT), None);
     table.is_used(PORT);
     assert_eq!(take(&steps), [Step::Added]);
 
@@ -147,6 +149,8 @@ fn a_guest_has_a_limit_for_each_step_that_a_reset_does_not_change() {
     let mut table = empty();
     let steps = add(&mut table, PORT, 1);
     begin(&mut table, false, false);
+    // Some of the first time can be from before the start, so nothing of it counts.
+    assert!(table.vm_ran(LIMIT * 2).is_empty());
     assert!(table.vm_ran(LIMIT - second).is_empty());
     assert_eq!(values(&table.vm_ran(second)), [(PORT, 1)]);
     assert_eq!(take(&steps), [Step::Failed(Failure::GuestNotStarted)]);
@@ -154,15 +158,19 @@ fn a_guest_has_a_limit_for_each_step_that_a_reset_does_not_change() {
 
     // Once the guest can see the device, it has the whole time for the other step, but only once.
     let steps = add(&mut table, PORT, 2);
-    table.vm_ran(LIMIT - second);
-    for _ in 0..3 {
+    for time in [LIMIT, LIMIT - second] {
+        assert!(table.vm_ran(time).is_empty());
+    }
+    for i in 0..4 {
         assert_eq!(values(&table.next_vm().devices), [(PORT, 2)]);
         table.vm_begins();
         begin(&mut table, false, false);
-        assert!(table.vm_ran(LIMIT / 4).is_empty());
+        // The reset has not begun another wait, so only the first time does not count.
+        let time = if i == 0 { LIMIT } else { LIMIT / 4 };
+        assert!(table.vm_ran(time).is_empty());
     }
     assert_eq!(take(&steps), [Step::Phase(Phase::WaitingForGuest)]);
-    assert!(table.vm_ran(LIMIT / 4).is_empty());
+    table.vm_ran(LIMIT / 4);
     assert_eq!(take(&steps), [Step::Failed(Failure::GuestDidNotRespond)]);
     // The device stays, and the guest can still use it.
     table.is_used(PORT);
@@ -171,10 +179,13 @@ fn a_guest_has_a_limit_for_each_step_that_a_reset_does_not_change() {
     let steps = remove(&mut table, PORT);
     begin(&mut table, false, true);
     table.vm_ran(LIMIT);
+    table.vm_ran(LIMIT - second);
     assert_eq!(
         take(&steps).last(),
-        Some(&Step::Failed(Failure::GuestDidNotRespond))
+        Some(&Step::Phase(Phase::WaitingForGuest))
     );
+    table.vm_ran(second);
+    assert_eq!(take(&steps), [Step::Failed(Failure::GuestDidNotRespond)]);
     // The guest still has the request, and so the next VM does not get the device.
     let next = table.next_vm();
     assert!(next.devices.is_empty());
@@ -270,6 +281,47 @@ fn a_failed_vm_ends_all_jobs_and_keeps_only_what_a_guest_has_seen() {
         assert_eq!(values(&next.devices), [(6, 60)]);
         assert_eq!(values(&next.leaving), [(3, 30)]);
     }
+}
+
+/// A guest that was not ready yet does not keep others from giving devices back, and the other way round.
+#[test]
+fn each_change_waits_only_for_its_own_reason() {
+    let mut table = with_device();
+    let new = add(&mut table, 6, 2);
+    let removal = remove(&mut table, PORT);
+    assert!(!table.look(true, false));
+    assert!(table.look(false, false));
+    assert_eq!(begin(&mut table, false, false), [(PORT, None)]);
+    assert_eq!(take(&new).last(), Some(&Step::Phase(Phase::WaitingForOs)));
+    assert_eq!(
+        take(&removal).last(),
+        Some(&Step::Phase(Phase::WaitingForGuest))
+    );
+    assert!(!table.look(false, false));
+    assert!(table.look(false, true));
+    assert_eq!(begin(&mut table, false, true), [(6, Some(2))]);
+}
+
+/// The guest of a restored VM was asked for a device before the save, and nobody waits for that.
+#[test]
+fn a_restored_guest_can_still_give_a_device_back() {
+    let mut table = Table::new([(PORT, Some(1)), (6, Some(2)), (7, None)]);
+    table.set_restored(PORT, true, false);
+    table.set_restored(6, false, true);
+    table.set_restored(7, false, true);
+    let boots = [PORT, 6, 7].map(|port| table.can_be_in_boot_order(port));
+    assert_eq!(boots, [true, false, false]);
+    // A reset does what the guest was asked for.
+    assert_eq!(values(&table.next_vm().devices), [(6, 2)]);
+
+    let mut table = with_device();
+    table.set_restored(PORT, true, false);
+    let steps = remove(&mut table, PORT);
+    begin(&mut table, false, true);
+    assert!(table.given_back(PORT).is_some());
+    assert!(table.destroyed(PORT, 1));
+    assert!(!table.destroyed(PORT, 1));
+    assert_eq!(take(&steps).last(), Some(&Step::Removed(1)));
 }
 
 #[test]
@@ -419,7 +471,7 @@ fn no_sequence_loses_a_device_or_a_job() {
                     }
                 }
                 _ => {
-                    let unused = table.vm_ran(LIMIT / 3);
+                    let unused = table.vm_ran(LIMIT / 2);
                     unused.into_iter().for_each(|(_, device)| close(device));
                 }
             }

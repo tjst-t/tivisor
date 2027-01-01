@@ -18,7 +18,8 @@ use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Share
 use crate::control::{Control, DeviceChanges, Event};
 use crate::devices::{NotStopped, Unfinished};
 use crate::hotplug::{
-    Change, Cleaner, End, NotChanged, NotMade, PortInUse, Ports, RemovedDevice, Wanted,
+    Change, Cleaner, End, NotChanged, NotMade, PortDevice, PortInUse, Ports, Removed,
+    RemovedDevice, Wanted,
 };
 use crate::limit::Limit;
 use crate::pci::{PciFunction, PciSlot};
@@ -62,14 +63,14 @@ fn holds_changes(hold: Hold, is_saving: bool) -> bool {
 }
 
 impl State {
-    fn holds_changes(&self) -> bool {
+    pub(super) fn holds_changes(&self) -> bool {
         let action = self.operating.as_ref().map(|o| o.action);
         holds_changes(self.hold, action == Some(Action::Save))
     }
 
     /// Whether the VM is the one that the operator means, and stays for now. A failure of a vCPU is known
     /// before the vCPUs have to end, so both count.
-    fn has_changeable_devices(&self) -> bool {
+    pub(super) fn has_changeable_devices(&self) -> bool {
         let vcpus = self.announced_vcpus();
         !self.is_last() && !self.reset && vcpus.is_some_and(|vcpus| !vcpus.is_ending())
     }
@@ -83,10 +84,11 @@ impl State {
         !self.is_last() && !self.reset && is_running(&self.phase)
     }
 
-    /// Call this when nothing holds the changes any more. The control thread then begins those that wait.
-    pub(super) fn look_at_changes(&self) {
-        if self.changes.has_waiting()
-            && !self.holds_changes()
+    /// Call this when something begins or ends to hold the changes, or there is a new one. The control thread
+    /// then begins those that can begin.
+    pub(super) fn look_at_changes(&mut self) {
+        let can_begin = self.look_at_ports();
+        if (can_begin || self.changes.has_waiting() && !self.holds_changes())
             && let Some(vcpus) = self.announced_vcpus()
         {
             vcpus.look_at_device_changes();
@@ -113,7 +115,39 @@ struct OfMachine {
 impl DeviceChanges for OfMachine {
     fn begin(&mut self) -> Vec<Change> {
         let shared = self.shared.upgrade();
-        shared.map_or_else(Vec::new, |shared| shared.begin_changes())
+        shared.map_or_else(Vec::new, |shared| {
+            let mut changes = shared.begin_changes();
+            changes.extend(shared.begin_port_changes());
+            changes
+        })
+    }
+
+    fn added(&mut self, port: u8) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.added(port);
+        }
+    }
+
+    fn not_added(
+        &mut self,
+        port: u8,
+        functions: Vec<Arc<dyn PciFunction>>,
+        reason: NotMade,
+    ) -> Option<Vec<Arc<dyn PciFunction>>> {
+        match self.shared.upgrade() {
+            Some(shared) => shared.not_added(port, functions, reason),
+            None => Some(functions),
+        }
+    }
+
+    fn is_used(&mut self, port: u8) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.is_used(port);
+        }
+    }
+
+    fn removed(&mut self, port: u8) -> Option<Arc<PortDevice>> {
+        self.shared.upgrade()?.removed(port)
     }
 
     fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change> {
@@ -226,8 +260,13 @@ impl Shared {
 }
 
 impl Ports for Shared {
-    fn change_ended(&self, port: u8) {
-        self.lock().changes.end(port);
+    fn change_ended(&self, port: u8, removed: Option<Removed>) {
+        let mut state = self.lock();
+        if let Some(removed) = removed {
+            state.port_is_free(port, removed);
+        }
+        state.changes.end(port);
+        drop(state);
         // A save can wait for this, and whoever wants the files of the devices.
         self.changed.notify_all();
     }
@@ -247,6 +286,10 @@ impl Ports for Shared {
         if let Some(vcpus) = state.announced_vcpus() {
             vcpus.look_at_device_changes();
         }
+    }
+
+    fn count_time(&self) -> bool {
+        self.count_guest_time()
     }
 }
 

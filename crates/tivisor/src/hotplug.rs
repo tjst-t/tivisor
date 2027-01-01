@@ -1,22 +1,17 @@
 //! Changes of the devices behind root ports while the VM runs (6.1 in `07-hotplug.md`).
 //!
 //! A guest can give a device back at any time ([`Changes::begin_removal_by_guest`]). Nothing in the product
-//! asks for a change from the side of the host yet. The parts that do so come later. What is left of a
-//! removed device goes to the [`Cleaner`].
+//! asks for a change from the side of the host yet: [`crate::machine`] can do it, but the arguments and the
+//! API for it come later. What is left of a removed device goes to the [`Cleaner`].
 //!
 //! The devices are stopped and continue on the thread of an operation, and the control thread changes
 //! the list of the devices. [`Changes`] keeps the two apart. It belongs to the state of the machine, so
 //! one lock protects it. The control thread takes the changes from there when it may begin them, and
 //! nobody ever waits with that lock.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nobody can ask for a new device yet")
-)]
 mod check;
 mod cleaner;
 mod cleanup;
-#[expect(dead_code, reason = "nobody can ask for a new device yet")]
 mod ready;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,15 +24,17 @@ use crate::control::Event;
 use crate::host_work::UnfinishedIo;
 use crate::pci::{NotBehindPort, PciFunction, PciSlot};
 
-pub(crate) use self::cleaner::Cleaner;
+pub(crate) use self::cleaner::{Cleaner, NotBegun};
 use self::cleanup::Cleaning;
 #[cfg(test)]
 pub(crate) use self::cleanup::Flushed;
 pub use self::cleanup::LeftOpen;
 pub(crate) use self::cleanup::{FlushFailure, IsShared, LostWrites, OpenFile, Reference, Removed};
 #[cfg(test)]
-pub(crate) use self::ready::{NewDevice, NotReady};
-pub(crate) use self::ready::{add_checks_of_disks, add_checks_of_nics};
+pub(crate) use self::ready::tests as ready_tests;
+pub(crate) use self::ready::{
+    NewDevice, NotReady, PortDevice, ReadyDevice, add_checks_of_disks, add_checks_of_nics,
+};
 
 /// What somebody wants to change behind a port.
 pub(crate) enum Wanted {
@@ -139,6 +136,13 @@ impl<W> Changes<W> {
         self.running
             .extend(begun.iter().map(|(port, _)| (*port, Running::new())));
         begun
+    }
+
+    /// Begins a change that the caller has kept itself until now, and that nothing holds. There is no other
+    /// one of this port.
+    pub(crate) fn start(&mut self, port: u8) {
+        let last = self.running.insert(port, Running::new());
+        debug_assert!(last.is_none(), "a port has two changes");
     }
 
     /// The guest gives its device back. This begins at once, also while changes are held: the vCPU that
@@ -244,7 +248,8 @@ pub(crate) struct HasBegun;
 
 /// Learns when a change is complete. All methods can lock the state of the machine.
 pub(crate) trait Ports: Send + Sync {
-    fn change_ended(&self, port: u8);
+    /// If a device was removed and nothing of it is left, this is what it has left.
+    fn change_ended(&self, port: u8, removed: Option<Removed>);
 
     /// Nothing is left of a device that nobody wanted back ([`Changes::begin_discard`]).
     fn discard_ended(&self, port: u8);
@@ -254,13 +259,19 @@ pub(crate) trait Ports: Send + Sync {
 
     /// Sends the event, which is about a removed device, as soon as somebody can do that.
     fn report(&self, event: Event);
+
+    /// Somebody waits for the guest ([`Cleaner::watch`]), and some time has passed. Returns whether this has
+    /// to be called again.
+    fn count_time(&self) -> bool {
+        false
+    }
 }
 
 /// Nobody waits for the end of a change.
 struct Nobody;
 
 impl Ports for Nobody {
-    fn change_ended(&self, _: u8) {}
+    fn change_ended(&self, _: u8, _: Option<Removed>) {}
 
     fn discard_ended(&self, _: u8) {}
 
@@ -275,6 +286,8 @@ pub(crate) struct PortInUse {
     ports: Weak<dyn Ports>,
     /// The device was never behind the port, so this keeps only its files.
     is_discarded: bool,
+    /// What the clean-up of a removed device tells, when nothing of it is left.
+    removed: Option<Removed>,
 }
 
 impl PortInUse {
@@ -283,6 +296,7 @@ impl PortInUse {
             port,
             ports,
             is_discarded: false,
+            removed: None,
         }
     }
 
@@ -292,6 +306,7 @@ impl PortInUse {
             port,
             ports,
             is_discarded: true,
+            removed: None,
         }
     }
 }
@@ -300,7 +315,7 @@ impl Drop for PortInUse {
     fn drop(&mut self) {
         if let Some(ports) = self.ports.upgrade() {
             match self.is_discarded {
-                false => ports.change_ended(self.port),
+                false => ports.change_ended(self.port, self.removed.take()),
                 true => ports.discard_ended(self.port),
             }
         }
@@ -414,6 +429,8 @@ pub(crate) enum NotChanged {
 /// must not wait for the threads and files of a device.
 pub(crate) struct RemovedDevice {
     functions: Vec<Arc<dyn PciFunction>>,
+    /// What the next VM would have created the device from.
+    ready: Option<Arc<PortDevice>>,
     /// What is left of a device that the guest still has. Then there are no `functions`.
     detached: Option<LeftOpen>,
     /// The I/O that was not finished when the VM ended. The next VM waits for it. Empty if the VM went on:
@@ -432,6 +449,7 @@ impl RemovedDevice {
     ) -> Self {
         Self {
             functions,
+            ready: None,
             detached: None,
             io: Vec::new(),
             report_at: Some(report_at),
@@ -445,6 +463,12 @@ impl RemovedDevice {
             detached: Some(left),
             ..Self::new(Vec::new(), report_at, in_use)
         }
+    }
+
+    /// Also cleans this up. Without functions, no VM has a device for it any more.
+    pub(crate) fn with_ready(mut self, device: Option<Arc<PortDevice>>) -> Self {
+        self.ready = device;
+        self
     }
 
     #[cfg(test)]
@@ -475,7 +499,7 @@ mod tests {
         struct Shared(Mutex<Changes<u32>>);
 
         impl Ports for Shared {
-            fn change_ended(&self, port: u8) {
+            fn change_ended(&self, port: u8, _: Option<Removed>) {
                 self.0.lock().unwrap().end(port);
             }
 

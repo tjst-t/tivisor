@@ -58,6 +58,7 @@ impl Check {
     /// The thread looks right before each change whether it was canceled. So it still makes at most the one
     /// that it is about to make: adding a flag to the file, locking it, or setting up the tap. The flag and
     /// the lock then stay as long as anybody has a duplicate of the descriptor.
+    #[cfg_attr(not(test), expect(dead_code, reason = "nobody can cancel a job yet"))]
     pub(crate) fn cancel(&self) -> bool {
         // Dropped without the lock, because the drop can use this check.
         let receiver = self.receiver().take();

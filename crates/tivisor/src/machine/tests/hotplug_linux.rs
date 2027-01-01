@@ -13,15 +13,18 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 use super::pause::wait_until;
+use super::port_devices::{LONG, Steps};
 use super::restore::memory_file;
 use super::*;
 use crate::clock::GuestTime;
 use crate::device_files::DeviceFile;
 use crate::directory::Directory;
 use crate::firmware::Firmware;
-use crate::hotplug::{End as ChangeEnd, Wanted};
+use crate::hotplug::{End as ChangeEnd, NewDevice, PortDevice, ReadyDevice, Wanted};
 use crate::isolation::{Isolation, Uses};
 use crate::linux::Kernel;
+use crate::machine::HotplugConfig;
+use crate::machine::devices::{Phase as JobPhase, Step};
 use crate::pci::PciFunction;
 use crate::root_port::HotplugPortState;
 use crate::save::SaveFiles;
@@ -119,11 +122,12 @@ fn alone(test: &str, run: impl FnOnce()) {
 }
 
 /// The host as the commands use it, on the thread that will run the machine.
-fn host(has_37_bits: bool, restore: bool) -> Host {
+fn host(has_37_bits: bool, restore: bool, new_disks: bool) -> Host {
     let uses = Uses {
         disks: true,
         nics: true,
         restore,
+        new_disks,
         ..Uses::default()
     };
     let isolation = Isolation::begin(&uses).unwrap();
@@ -203,7 +207,7 @@ impl Linux {
         let at_start = Arc::new(Mutex::new(at_start));
         let (config, input) = Self::config(source, is_uefi, &files, &at_start);
         let running = Running::new(config, move |config| {
-            Machine::new(host(has_37_bits, false), config).unwrap_or_else(|e| panic!("{e}"))
+            Machine::new(host(has_37_bits, false, false), config).unwrap_or_else(|e| panic!("{e}"))
         });
         Some(Self {
             running,
@@ -269,7 +273,7 @@ impl Linux {
                 waits: false,
                 time: GuestTime::Saved,
             };
-            Machine::restore(host(has_37_bits, true), config, saved, &|| false)
+            Machine::restore(host(has_37_bits, true, false), config, saved, &|| false)
                 .unwrap_or_else(|e| panic!("{e}"))
         });
         Self {
@@ -822,5 +826,120 @@ fn a_device_can_come_while_linux_starts() {
                 linux.end();
             }
         }
+    });
+}
+
+/// The disk that Linux was started from goes for good: the next start does not use its place for another one,
+/// even with a system on it, and has the other devices (3.3). This is how the commands will change devices.
+#[test]
+fn a_new_disk_does_not_become_the_one_to_start_from() {
+    alone("a_new_disk_does_not_become_the_one_to_start_from", || {
+        let Some(initramfs) = initramfs() else {
+            return;
+        };
+        let files = Directory::new_in(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.tmp")
+                .as_path(),
+        );
+        let create = |name: &str| {
+            let path = files.0.join(name);
+            let line = format!("console=ttyS0 panic=-1 from={name}");
+            efi::create_linux_disk(&path, &boot::kernel(), &initramfs, &line);
+            path
+        };
+        let [(first, first_bus), (second, _)] = PORTS;
+        let paths = ["first", "fixed", "new"].map(create);
+        let hotplug = HotplugConfig::default();
+        let names = hotplug.names.clone();
+        let registered = hotplug.files.clone();
+        let device = PortDevice {
+            ready: ReadyDevice::from_disk(open(&paths[0]), &registered).unwrap(),
+            name: names.add(PciSlot::behind_port(first, 0), "first"),
+        };
+        let mut firmware = Firmware::new(firmware());
+        firmware.boot_order = vec![PciSlot::behind_port(first, 0), BOOT_DISK.into()];
+        let boot = BootSource::Firmware(firmware);
+        let mut config = Config::new(Topology::one_package(2), 256 << 20, boot, Duration::ZERO);
+        config.ram_allocation = RamAllocation::OnDemand;
+        let input = SerialInput::new();
+        config.serial_input = input.clone();
+        config.hotplug = HotplugConfig {
+            ports: vec![(first, Some(device)), (second, None)],
+            ..hotplug
+        };
+        let fixed = open(&paths[1]);
+        config.add_devices = Box::new(move |vm, root, _| {
+            root.add(BOOT_DISK, VirtioPci::disk(vm, &fixed)?)?;
+            Ok(())
+        });
+        let running = Running::new(config, move |config| {
+            Machine::new(host(false, false, true), config).unwrap_or_else(|e| panic!("{e}"))
+        });
+        let linux = Linux {
+            running,
+            input,
+            at_start: Arc::default(),
+            commands: AtomicU32::new(0),
+            is_uefi: true,
+            has_37_bits: false,
+            files,
+            initramfs,
+        };
+        linux.wait_until_ready(1);
+        let origin = |linux: &Linux| {
+            let line = linux.run("cat /proc/cmdline");
+            let (_, from) = line.split_once("from=").expect(&line);
+            from.split_whitespace().next().unwrap().to_owned()
+        };
+        assert_eq!(origin(&linux), "first");
+        // The place in the order does not go with a reset.
+        linux.reset();
+        assert_eq!(origin(&linux), "first");
+        assert_eq!(registered.len(), 1);
+
+        let handle = linux.running.handle.clone();
+        let (listener, steps) = Steps::new();
+        handle.remove_device(first, LONG, listener).unwrap();
+        steps.expect_phases(&[
+            JobPhase::WaitingForResume,
+            JobPhase::WaitingForGuest,
+            JobPhase::Destroying,
+        ]);
+        steps.expect_removed();
+        linux.run(&format!("wait_until_gone {first_bus}"));
+        // The saved data of this VM say why its firmware has one place more than the next one (3.3).
+        let leaves_boot_order = |linux: &Linux| {
+            let source = match &linux.running.handle.0.lock().phase {
+                Phase::Running { source, .. } => Arc::clone(source),
+                _ => panic!("there is no VM"),
+            };
+            let root = source.devices.root().unwrap().unwrap();
+            root.hotplug().port_state(first).leaves_boot_order
+        };
+        assert!(leaves_boot_order(&linux));
+
+        let add = |path: &Path, name: &str| {
+            let file = OpenOptions::new().read(true).write(true).open(path);
+            let device = NewDevice::Disk {
+                file: file.unwrap().into(),
+                options: DiskOptions::default(),
+            };
+            let (listener, steps) = Steps::new();
+            let result = handle.add_device(first, device, names.reserve(name), LONG, listener);
+            result.map_err(|(e, _)| e).unwrap();
+            steps.expect_phases(&[JobPhase::Checking, JobPhase::WaitingForGuest]);
+            steps.expect_end(Step::Added);
+        };
+        add(&paths[2], "new");
+        linux.run(&format!("wait_for {first_bus} block"));
+        for _ in 0..2 {
+            linux.reset();
+            assert_eq!(origin(&linux), "fixed");
+            assert!(!leaves_boot_order(&linux));
+            linux.run(&format!("wait_for {first_bus} block"));
+        }
+        linux.end();
+        assert_eq!(registered.len(), 0);
     });
 }

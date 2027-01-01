@@ -654,7 +654,7 @@ impl Disk {
     }
 
     /// What is left of the disk after its removal from a VM.
-    pub(super) fn left_open(&self) -> LeftOpen {
+    pub(crate) fn left_open(&self) -> LeftOpen {
         LeftOpen::new(OpenDisk {
             disk: Reference::Own(Arc::clone(&self.0)),
             file: None,

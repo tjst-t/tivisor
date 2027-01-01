@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::bus::{ConfigChange, Device};
 use crate::device_state::InvalidState;
+use crate::host_work::Wake;
 use crate::pci::SLOTS;
 use crate::power::{GeneralEvent, PowerManagement};
 use crate::root_port::HotplugPortState;
@@ -47,6 +48,8 @@ pub(crate) struct HotplugRegisters {
     state: Mutex<State>,
     /// Weak, because the bus keeps both.
     power: OnceLock<Weak<PowerManagement>>,
+    /// Learns when the guest is ready for the first time.
+    control: OnceLock<Weak<dyn Wake>>,
 }
 
 /// Each number has one bit for each slot. What the bits mean is in [`HotplugPortState`].
@@ -95,6 +98,10 @@ impl HotplugRegisters {
         let mut state = self.lock();
         set(&mut state.ports, slot, true);
         set(&mut state.present, slot, has_device);
+    }
+
+    pub(crate) fn has_port(&self, slot: u8) -> bool {
+        self.lock().ports & bit(slot) != 0
     }
 
     /// The slots of the ports.
@@ -173,12 +180,31 @@ impl HotplugRegisters {
         }
     }
 
+    /// `control` learns when the guest is ready for the first time.
+    pub(crate) fn wake_when_ready(&self, control: &Weak<dyn Wake>) {
+        // A VM has only one control thread.
+        let _ = self.control.set(Weak::clone(control));
+    }
+
     /// The guest allows the event now. Returns whether it has something to do. This can be called with
     /// the lock of the power management.
+    ///
+    /// Only the first call wakes the control thread. So a guest that repeats it makes no work for others.
     pub(crate) fn guest_is_ready(&self) -> bool {
         let mut state = self.lock();
-        state.guest_was_ready = true;
-        state.is_pending()
+        let was_ready = std::mem::replace(&mut state.guest_was_ready, true);
+        let is_pending = state.is_pending();
+        drop(state);
+        if !was_ready && let Some(control) = self.control.get().and_then(Weak::upgrade) {
+            control.wake();
+        }
+        is_pending
+    }
+
+    /// The disk behind this port was there from the start and is gone. The firmware of this VM still has the
+    /// port in its boot order, and that of the next one does not.
+    pub(crate) fn leave_boot_order(&self, slot: u8) {
+        set(&mut self.lock().leaves_boot_order, slot, true);
     }
 
     /// Whether the guest has ever allowed the event in this VM.

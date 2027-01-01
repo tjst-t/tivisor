@@ -6,16 +6,19 @@ use std::fs::File;
 use std::sync::{Arc, PoisonError};
 
 use super::{
-    Config, Kept, Leaving, Machine, MachineError, MachineId, Phase, Plan, Ran, Shared, Stage, VmEnd,
+    Config, HotplugState, Kept, Leaving, Machine, MachineError, MachineId, Phase, Plan, Ran,
+    Shared, Stage, VmEnd,
 };
+use crate::bus::BusEditor;
 use crate::clock::GuestTime;
 use crate::control::{Event, Limits};
 use crate::host::Host;
+use crate::pci::PciRoot;
 use crate::restore::{PreparedVm, ReadyVm, RestoreConfig, VmNotRestored};
 use crate::rtc::Battery;
 use crate::saved::{Configuration, SavedState, VcpuConfiguration};
 use crate::vcpu_state::{Msr, features};
-use crate::vm::VmWatch;
+use crate::vm::{Vm, VmWatch};
 use crate::vmgenid::{GenerationId, OnRestore};
 
 /// The data of [`MachineHandle::save`](super::MachineHandle::save), for [`Machine::restore`].
@@ -212,6 +215,9 @@ impl Machine {
             tsc_khz: state.contents.clocks.tsc_khz,
         };
         let hotplug_ports = state.contents.configuration.hotplug_ports();
+        let port_states = state.contents.pci.hotplug_ports();
+        let port_states: Vec<_> = port_states.map(|(slot, s)| (slot.device(), *s)).collect();
+        let mut hotplug = HotplugState::new(config.hotplug);
         let limits = Limits::new(config.on_event);
         let mut plan = Plan {
             host,
@@ -230,6 +236,10 @@ impl Machine {
         // The new value is not known yet, and does not matter here.
         let id = GenerationId::from_bytes([0; 16]);
         plan.boot.check(&plan.map, &plan.identity, id)?;
+        let mut add_devices = |vm: &Vm, root: &mut PciRoot, editor: &mut BusEditor| {
+            (plan.add_devices)(vm, root, editor)?;
+            hotplug.choose_first().add_to(vm, root)
+        };
         let restore = RestoreConfig {
             variables: plan.boot.variables().cloned(),
             ram,
@@ -238,9 +248,10 @@ impl Machine {
             generation_id,
             time,
             serial: Box::new(plan.serial.clone()),
-            add_devices: &mut plan.add_devices,
+            add_devices: &mut add_devices,
         };
         let vm = PreparedVm::new(&plan.host, state, restore, canceled)?;
+        hotplug.restore(port_states);
         // `Plan::build` does this only for the next VMs.
         plan.prepare_cleaner(&hotplug_ports)
             .map_err(|e| VmNotRestored::AddDevice(e.into()))?;
@@ -267,6 +278,7 @@ impl Machine {
             stage,
             ram,
             id,
+            hotplug,
         ))
     }
 

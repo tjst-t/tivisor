@@ -567,7 +567,7 @@ impl Nic {
     }
 
     /// What is left of the interface after its removal from a VM.
-    pub(super) fn left_open(&self) -> LeftOpen {
+    pub(crate) fn left_open(&self) -> LeftOpen {
         LeftOpen::new(OpenNic {
             nic: Reference::Own(Arc::clone(&self.0)),
             file: None,

@@ -435,6 +435,8 @@ struct Options {
     saved: Option<Snapshot>,
     /// Another process for the variables can be started.
     has_keep: bool,
+    /// Instead of an empty port in slot 6.
+    hotplug: Option<HotplugConfig>,
     /// Gets a disk of each VM.
     disk: Option<Arc<Mutex<Weak<FakeDisk>>>>,
 }
@@ -454,6 +456,7 @@ impl Default for Options {
             end_timeout: None,
             saved: None,
             has_keep: false,
+            hotplug: None,
             disk: None,
         }
     }
@@ -538,6 +541,8 @@ impl Options {
         });
         let for_guest = Arc::clone(&orders);
         let mut has_ram = is_restored;
+        let has_port = self.has_keep && self.hotplug.is_none();
+        config.hotplug = self.hotplug.unwrap_or_default();
         config.add_devices = Box::new(move |vm, root, editor| {
             if for_guest.cannot_be_built.load(SeqCst) {
                 vm.write_ram(u64::MAX, &[0])?;
@@ -556,7 +561,7 @@ impl Options {
                 *newest.lock().unwrap() = Arc::downgrade(&disk);
                 root.add(7, disk)?;
             }
-            if self.has_keep {
+            if has_port {
                 root.add_hotplug_port(6, vec![])?;
             }
             if let Some(timeout) = self.end_timeout {

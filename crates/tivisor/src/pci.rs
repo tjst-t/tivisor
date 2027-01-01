@@ -462,10 +462,12 @@ impl PciRoot {
         Arc::clone(&self.list.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// From now on, `control` learns when an old list has no user any more.
+    /// From now on, `control` learns when an old list has no user any more, and when the guest is ready for
+    /// hotplug.
     pub(crate) fn connect(&self, control: &Weak<dyn Wake>) {
         // A VM has only one control thread.
         let _ = self.control.set(Weak::clone(control));
+        self.hotplug.wake_when_ready(control);
     }
 
     /// Whether the devices work, so that [`Self::replace_behind_port`] is possible.
@@ -558,8 +560,8 @@ impl PciRoot {
         &self.hotplug
     }
 
-    #[cfg(test)]
-    pub(crate) fn hotplug_for_test(&self) -> Arc<HotplugRegisters> {
+    /// The same. Whoever keeps it keeps nothing else of the VM.
+    pub(crate) fn hotplug_registers(&self) -> Arc<HotplugRegisters> {
         Arc::clone(&self.hotplug)
     }
 

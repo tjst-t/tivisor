@@ -20,12 +20,12 @@ use std::time::Duration;
 ///
 /// This is called with the lock of the machine. **It may lock the jobs and nothing else, and must not wait,
 /// make a system call or send an event.** It must not use a [`MachineHandle`](super::MachineHandle), which
-/// would wait for that lock forever.
-pub(super) type Listener<R> = Box<dyn FnMut(Step<R>) + Send>;
+/// would wait for that lock forever. A test build finds that ([`Shared::lock`](super::Shared::lock)).
+pub(crate) type Listener<R> = Box<dyn FnMut(Step<R>) + Send>;
 
 /// `R` is what the clean-up of a device tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Step<R> {
+pub(crate) enum Step<R> {
     Phase(Phase),
     /// The guest uses the new device.
     Added,
@@ -38,7 +38,7 @@ pub(super) enum Step<R> {
 
 /// What a change waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     /// The file of a new device is checked and locked.
     Checking,
     /// The guest must be ready to learn of devices.
@@ -53,7 +53,7 @@ pub(super) enum Phase {
 
 /// Why a change has not succeeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Failure {
+pub(crate) enum Failure {
     /// The device cannot be used, or the host could not create it. This is the reason.
     NotCreated(String),
     /// The guest was never ready to learn of devices. It has not seen this one.
@@ -65,6 +65,12 @@ pub(super) enum Failure {
     VmFailed,
 }
 
+fn tell<R>(listener: &mut Listener<R>, step: Step<R>) {
+    #[cfg(test)]
+    let _inside = super::port_devices::InListener::new();
+    listener(step);
+}
+
 /// A change that somebody waits for.
 struct Job<R> {
     listener: Listener<R>,
@@ -73,28 +79,33 @@ struct Job<R> {
     limit: Duration,
     /// How long it has taken, without the time in which the VM did not run. A reset does not change this.
     waited: Duration,
+    /// Whether the next time that the VM has run is from after the start of this wait. Nobody knows that of
+    /// the first one, so it does not count: a guest may have a little more time than promised, but not less.
+    counts: bool,
 }
 
 impl<R> Job<R> {
     fn new(mut listener: Listener<R>, limit: Duration, phase: Phase) -> Self {
-        listener(Step::Phase(phase));
+        tell(&mut listener, Step::Phase(phase));
         Self {
             listener,
             phase,
             limit,
             waited: Duration::ZERO,
+            counts: false,
         }
     }
 
     fn enter(&mut self, phase: Phase) {
         if self.phase != phase {
             self.phase = phase;
-            (self.listener)(Step::Phase(phase));
+            self.counts = false;
+            tell(&mut self.listener, Step::Phase(phase));
         }
     }
 
     fn end(mut self, step: Step<R>) {
-        (self.listener)(step);
+        tell(&mut self.listener, step);
     }
 
     fn waits_for_guest(&self) -> bool {
@@ -104,6 +115,9 @@ impl<R> Job<R> {
     /// The VM has run for this time. Returns whether the guest has taken too long.
     fn count(&mut self, time: Duration) -> bool {
         if !self.waits_for_guest() {
+            return false;
+        }
+        if !mem::replace(&mut self.counts, true) {
             return false;
         }
         self.waited += time;
@@ -170,7 +184,7 @@ impl<R> Wait<R> {
 
 /// Why a change cannot be asked for.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Refusal {
+pub(crate) enum Refusal {
     NoPort,
     /// For a new device: there is one, or something of it. For a removal: there is a change already.
     InUse,
@@ -208,6 +222,12 @@ pub(super) struct Ports<D, R> {
     count: u64,
 }
 
+impl<D, R> Default for Ports<D, R> {
+    fn default() -> Self {
+        Self::new([])
+    }
+}
+
 impl<D, R> Ports<D, R> {
     /// These ports, with the devices from the start of the process.
     pub(super) fn new(ports: impl IntoIterator<Item = (u8, Option<D>)>) -> Self {
@@ -230,6 +250,31 @@ impl<D, R> Ports<D, R> {
             places: ports.into_iter().map(place).collect(),
             from_start,
             count: 0,
+        }
+    }
+
+    /// The slots of the ports, in ascending order.
+    pub(super) fn slots(&self) -> impl Iterator<Item = u8> {
+        self.places.keys().copied()
+    }
+
+    /// After [`Self::new`], for a VM that continues from saved data. The guest was asked to give this device
+    /// back, and nobody waits for that any more, or the disk from the start was away.
+    pub(super) fn set_restored(&mut self, port: u8, is_requested: bool, leaves_boot_order: bool) {
+        if leaves_boot_order {
+            self.from_start.remove(&port);
+        }
+        if let Some(chosen) = self.chosen(port) {
+            chosen.is_requested = is_requested;
+        }
+    }
+
+    /// The number that [`Self::request_device`] returns next, or why that would fail now.
+    pub(super) fn next_number(&self, port: u8) -> Result<u64, Refusal> {
+        match self.places.get(&port) {
+            None => Err(Refusal::NoPort),
+            Some(Place::Empty) => Ok(self.count + 1),
+            Some(_) => Err(Refusal::InUse),
         }
     }
 
@@ -265,8 +310,8 @@ impl<D, R> Ports<D, R> {
         })
     }
 
-    /// The result of a check. Returns the device if nobody wants it any more. [`Self::begin`] tells when it
-    /// can come.
+    /// The result of a check. Returns the device if nobody wants it any more. Call [`Self::look`] after this,
+    /// which also corrects the phase.
     pub(super) fn check_ended(
         &mut self,
         port: u8,
@@ -279,13 +324,11 @@ impl<D, R> Ports<D, R> {
         else {
             return result.ok();
         };
-        let Place::Checking { mut job, .. } = mem::replace(place, Place::Empty) else {
+        let Place::Checking { job, .. } = mem::replace(place, Place::Empty) else {
             unreachable!("it was looked at");
         };
         match result {
             Ok(device) => {
-                // `begin` corrects this before the lock is free again.
-                job.enter(Phase::WaitingForOs);
                 self.count += 1;
                 *place = Place::Ready {
                     device: Arc::new(device),
@@ -322,23 +365,43 @@ impl<D, R> Ports<D, R> {
         }
     }
 
+    /// Corrects the phases of what has to wait, and returns whether anything can begin now ([`Self::begin`]).
+    /// The arguments are the same.
+    pub(super) fn look(&mut self, is_held: bool, guest_is_ready: bool) -> bool {
+        let mut can_begin = false;
+        for place in self.places.values_mut() {
+            match place {
+                Place::Ready { job, .. } if is_held => job.enter(Phase::WaitingForResume),
+                Place::Ready { job, .. } if !guest_is_ready => job.enter(Phase::WaitingForOs),
+                Place::Ready { .. } => can_begin = true,
+                Place::Chosen(Chosen {
+                    wait: Wait::Removal(job),
+                    ..
+                }) if job.phase == Phase::WaitingForResume => can_begin |= !is_held,
+                _ => {}
+            }
+        }
+        can_begin
+    }
+
     /// Returns what can begin now, in the order in which the devices became ready. Call this whenever one of
     /// the arguments or a place has changed.
     ///
     /// `is_held`: somebody stops the VM or has stopped it. `guest_is_ready`: the guest of this VM has once
     /// allowed the event (3.2).
     pub(super) fn begin(&mut self, is_held: bool, guest_is_ready: bool) -> Vec<Begin<D>> {
+        if !self.look(is_held, guest_is_ready) {
+            return Vec::new();
+        }
+        // Nothing begins while the VM is held, so it is not.
         let mut begun = Vec::new();
         let mut ready = Vec::new();
         for (port, place) in &mut self.places {
             match place {
-                Place::Ready { job, .. } if is_held => job.enter(Phase::WaitingForResume),
-                Place::Ready { job, .. } if !guest_is_ready => job.enter(Phase::WaitingForOs),
-                Place::Ready { order, .. } => ready.push((*order, *port)),
+                Place::Ready { order, .. } if guest_is_ready => ready.push((*order, *port)),
                 Place::Chosen(chosen) => {
                     if let Wait::Removal(job) = &mut chosen.wait
                         && job.phase == Phase::WaitingForResume
-                        && !is_held
                     {
                         job.enter(Phase::WaitingForGuest);
                         chosen.is_requested = true;
@@ -389,11 +452,11 @@ impl<D, R> Ports<D, R> {
         }
     }
 
-    /// The guest can find the device of [`Begin::Show`].
-    pub(super) fn shown(&mut self, port: u8) {
-        if let Some(chosen) = self.chosen(port) {
-            chosen.was_shown = true;
-        }
+    /// The guest can find the device of [`Begin::Show`]. Returns it if it is new.
+    pub(super) fn shown(&mut self, port: u8) -> Option<&D> {
+        let chosen = self.chosen(port)?;
+        let is_new = !mem::replace(&mut chosen.was_shown, true);
+        is_new.then_some(&*chosen.device)
     }
 
     /// The host could not create it. Returns it, and the port is free.
@@ -452,14 +515,15 @@ impl<D, R> Ports<D, R> {
         }
     }
 
-    /// Nothing of the device is left, and its files are closed.
-    pub(super) fn destroyed(&mut self, port: u8, result: R) {
+    /// Nothing of the device is left, and its files are closed. Returns false if it was not there.
+    pub(super) fn destroyed(&mut self, port: u8, result: R) -> bool {
         let Some(place @ Place::Leaving { .. }) = self.places.get_mut(&port) else {
-            return;
+            return false;
         };
         if let Place::Leaving { job: Some(job) } = mem::replace(place, Place::Empty) {
             job.end(Step::Removed(result));
         }
+        true
     }
 
     /// Chooses the devices of the next VM. Call this once for each VM, right before its devices are created.
@@ -486,13 +550,17 @@ impl<D, R> Ports<D, R> {
         next
     }
 
-    /// The vCPUs of the VM with these devices begin.
-    pub(super) fn vm_begins(&mut self) {
-        for place in self.places.values_mut() {
-            if let Place::Chosen(chosen) = place {
-                chosen.was_shown = true;
+    /// The vCPUs of the VM with these devices begin. Returns the new ones.
+    pub(super) fn vm_begins(&mut self) -> Vec<(u8, Arc<D>)> {
+        let mut new = Vec::new();
+        for (port, place) in &mut self.places {
+            if let Place::Chosen(chosen) = place
+                && !mem::replace(&mut chosen.was_shown, true)
+            {
+                new.push((*port, Arc::clone(&chosen.device)));
             }
         }
+        new
     }
 
     /// The disks that the next VM may have in its `bootorder`.

@@ -30,6 +30,9 @@ use crate::seccomp::{self, Allowed};
 /// How long to wait after a panic, or if there is no thread for a job.
 const PAUSE: Duration = Duration::from_secs(1);
 
+/// How often to count the time of a guest that somebody waits for.
+const INTERVAL: Duration = Duration::from_millis(100);
+
 /// What the threads that `hotplug` creates have to do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Tasks {
@@ -61,10 +64,6 @@ impl Tasks {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nobody can ask for a new device yet")
-    )]
     fn include(self, device: &NewDevice) -> bool {
         match device {
             NewDevice::Disk { .. } => self.check_disks,
@@ -92,10 +91,6 @@ pub(super) fn allowed(tasks: Tasks) -> Allowed {
 /// What a thread does for one device.
 enum Work {
     Clean(Cleaning),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nobody can ask for a new device yet")
-    )]
     Check(Checking),
 }
 
@@ -103,15 +98,13 @@ enum Order {
     Begin(Work),
     /// From the thread of a job. There is no work if all of it is done.
     Back(u64, Option<Work>),
+    /// Call [`Ports::count_time`] again and again.
+    Watch(Weak<dyn Ports>),
     /// Nobody has a job any more.
     End,
 }
 
 /// Passes jobs to the thread. After the drop, it ends as soon as they are done.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nobody can ask for a new device yet")
-)]
 #[derive(Debug)]
 pub(crate) struct Cleaner {
     orders: mpsc::Sender<Order>,
@@ -120,7 +113,6 @@ pub(crate) struct Cleaner {
 }
 
 /// Why a check does not begin. The file is still as it was.
-#[expect(dead_code, reason = "nobody can ask for a new device yet")]
 #[derive(Debug)]
 pub(crate) enum NotBegun {
     /// There are [`MOST_CHECKS`](check::MOST_CHECKS) already.
@@ -149,10 +141,6 @@ impl Cleaner {
 
     /// Checks the file, locks it, and registers it in `files`. This does not wait. `receiver` gets the
     /// result.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nobody can ask for a new device yet")
-    )]
     pub(crate) fn check(
         &self,
         device: NewDevice,
@@ -168,10 +156,6 @@ impl Cleaner {
         Ok(self.begin_check(Checking::new(device, files.clone(), receiver, slot)))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nobody can ask for a new device yet")
-    )]
     pub(super) fn begin_check(&self, (checking, check): (Checking, Check)) -> Check {
         // As below.
         let _ = self.orders.send(Order::Begin(Work::Check(checking)));
@@ -184,6 +168,13 @@ impl Cleaner {
         // The thread is there as long as this. If not, there is a defect, and the device ends here.
         let work = Work::Clean(Cleaning::new(device, reply));
         let _ = self.orders.send(Order::Begin(work));
+    }
+
+    /// Calls [`Ports::count_time`] about every [`INTERVAL`] from now on, until it returns false. This does
+    /// not wait.
+    pub(crate) fn watch(&self, ports: Weak<dyn Ports>) {
+        // As above.
+        let _ = self.orders.send(Order::Watch(ports));
     }
 }
 
@@ -208,6 +199,9 @@ impl Drop for Cleaner {
 struct Jobs {
     known: Vec<Job>,
     next_id: u64,
+    /// What to call, and when. Nothing that a guest or a check does can delay it: each round of [`Self::run`]
+    /// looks at the time first.
+    watch: Option<(Instant, Weak<dyn Ports>)>,
     is_over: bool,
     orders: mpsc::Receiver<Order>,
     /// For the threads.
@@ -247,6 +241,7 @@ impl Jobs {
         Self {
             known: Vec::new(),
             next_id: 0,
+            watch: None,
             is_over: false,
             orders,
             back,
@@ -258,6 +253,15 @@ impl Jobs {
     fn run(&mut self) {
         while !(self.is_over && self.known.is_empty()) {
             let now = Instant::now();
+            if let Some((time, ports)) = &mut self.watch
+                && *time <= now
+            {
+                // First, so that a panic does not end this.
+                *time = now + INTERVAL;
+                if !ports.upgrade().is_some_and(|ports| ports.count_time()) {
+                    self.watch = None;
+                }
+            }
             for job in &mut self.known {
                 if let Some((_, limit)) = job.limit.take_if(|(time, _)| *time <= now) {
                     limit.reach();
@@ -276,6 +280,7 @@ impl Jobs {
                 let limit = job.limit.as_ref().map(|(time, _)| *time);
                 begin.into_iter().chain(limit)
             });
+            let times = times.chain(self.watch.as_ref().map(|(time, _)| *time));
             let order = match times.min() {
                 Some(time) => {
                     let wait = time.saturating_duration_since(Instant::now());
@@ -324,6 +329,7 @@ impl Jobs {
                     check.fail(NotReady::Panicked);
                 }
             }
+            Order::Watch(ports) => self.watch = Some((Instant::now() + INTERVAL, ports)),
             Order::End => self.is_over = true,
         }
     }

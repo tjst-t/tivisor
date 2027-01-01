@@ -6,9 +6,12 @@ use tivisor_common::variables::{Note, Outcome, Refusal};
 use super::*;
 use crate::blockers::Remedy;
 use crate::hotplug::Wanted;
+use crate::hotplug::ready_tests::{disk, is_locked, new_file, open_again, wait_until_unlocked};
 use crate::machine::activation::Activation;
+use crate::machine::devices::{Failure, Phase as JobPhase};
 use crate::machine::renewal::{NotReopened, Recovery};
 use crate::machine::tests::device_changes::{Walker, Wishes, check_made};
+use crate::machine::tests::port_devices::{FIRST, SECOND, Steps, hotplug};
 use crate::uefi_variables::{RenewError, VariablesFault};
 
 const LONG: Duration = Duration::from_secs(3600);
@@ -1309,4 +1312,110 @@ fn random_faults_and_resets() {
     }
     println!("faults, resets, new processes, ends after a fault: {counts:?}");
     assert!(counts[2] > 0);
+}
+
+/// What goes on behind the ports when the variables fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Going {
+    Check,
+    /// The device is ready, but the guest is not.
+    Wait,
+    CleanUp,
+}
+
+/// The failure ends the jobs, and a device that no guest has seen does not come into the next VM. Nothing of
+/// this waits for the next process or keeps it waiting, and the next VM has the other devices.
+#[test]
+fn devices_come_and_go_around_a_reset_with_another_process() {
+    for going in [Going::Check, Going::Wait, Going::CleanUp] {
+        println!("{going:?}");
+        let first = new_file();
+        let hotplug = hotplug(Some(&first));
+        let (files, names) = (hotplug.files.clone(), hotplug.names.clone());
+        let options = Options {
+            hotplug: Some(hotplug),
+            ..with_keep()
+        };
+        let guest = options.start();
+        guest.assert_works();
+        let handle = &guest.handle;
+        let add = |file: &OwnedFd, name| {
+            let (listener, steps) = Steps::new();
+            let device = disk(open_again(file, false), false);
+            let result = handle.add_device(SECOND, device, names.reserve(name), LONG, listener);
+            assert!(result.is_ok());
+            steps.expect_phases(&[JobPhase::Checking]);
+            steps
+        };
+        let new = new_file();
+        let mut held = None;
+        let steps = match going {
+            Going::Check => {
+                // The check cannot register its file.
+                held = Some(files.hold_for_test());
+                add(&new, "new")
+            }
+            Going::Wait => {
+                let steps = add(&new, "new");
+                steps.expect_phases(&[JobPhase::WaitingForOs]);
+                steps
+            }
+            Going::CleanUp => {
+                let (listener, steps) = Steps::new();
+                handle.remove_device(FIRST, LONG, listener).unwrap();
+                steps.expect_phases(&[JobPhase::WaitingForResume, JobPhase::WaitingForGuest]);
+                // The disk cannot end its registration.
+                held = Some(files.hold_for_test());
+                let boot = handle.status().boot;
+                // As if the guest had given it back. Nobody waits for this answer.
+                drop(handle.change_device(FIRST, Wanted::Remove, boot).unwrap());
+                steps.expect_phases(&[JobPhase::Destroying]);
+                steps
+            }
+        };
+        guest.fail(None);
+        steps.expect_end(crate::machine::devices::Step::Failed(Failure::VmFailed));
+        if going == Going::Wait {
+            wait_until_unlocked(&new);
+        }
+        let (service, _) = guest.renew(5);
+        wait_until("everybody knows of the VM", || {
+            handle.0.lock().announced_vcpus().is_some()
+        });
+        guest.assert_works();
+        drop(held);
+        wait_until("one disk is open at most", || {
+            files.len() == usize::from(going != Going::CleanUp)
+        });
+        let ids = || -> Vec<_> { names.all().into_iter().map(|(_, d)| d.id).collect() };
+        if going == Going::CleanUp {
+            wait_until_unlocked(&first);
+            wait_until("the name is gone", || ids().is_empty());
+        } else {
+            assert!(is_locked(&first));
+            assert_eq!(ids(), ["first"]);
+        }
+        wait_until_unlocked(&new);
+
+        // The next one comes with the next reset, because this guest never allows the event. It is another
+        // file, because the last check can still close its own.
+        let next = new_file();
+        let steps = add(&next, "next");
+        steps.expect_phases(&[JobPhase::WaitingForOs]);
+        guest.order(IDLE);
+        handle.reset().unwrap();
+        steps.expect_phases(&[JobPhase::WaitingForGuest]);
+        guest.assert_works();
+        wait_until("the disk has its name", || {
+            ids().last().is_some_and(|id| id == "next")
+        });
+        handle.end();
+        assert_requested(&guest.result);
+        guest.end();
+        service.end();
+        wait_until("all files are closed", || files.len() == 0);
+        for file in [new, next] {
+            wait_until_unlocked(&file);
+        }
+    }
 }

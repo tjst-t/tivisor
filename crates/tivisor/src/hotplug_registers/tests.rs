@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
 use super::*;
 use crate::address_map::AddressMap;
 use crate::bus::{Bus, DeviceBus};
@@ -42,7 +44,7 @@ impl Machine {
         let root = Arc::clone(editor.pci.as_ref().unwrap().root());
         Self {
             bus,
-            registers: root.hotplug_for_test(),
+            registers: root.hotplug_registers(),
             power,
             _editor: editor,
             _vm: vm,
@@ -430,4 +432,27 @@ fn random_accesses_agree_with_the_document() {
         }
     }
     assert!(counts.iter().all(|count| *count > 10_000), "{counts:?}");
+}
+
+/// The control thread has to look only once, whatever the guest repeats.
+#[test]
+fn only_the_first_permission_wakes_the_control_thread() {
+    #[derive(Default)]
+    struct Counter(AtomicU32);
+    impl Wake for Counter {
+        fn wake(&self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+    let machine = Machine::new(&PORTS);
+    let counter = Arc::new(Counter::default());
+    let wake: Arc<dyn Wake> = Arc::clone(&counter) as _;
+    machine.registers.wake_when_ready(&Arc::downgrade(&wake));
+    machine.write_events(EVENT_ENABLE, !EVENT);
+    assert_eq!(counter.0.load(SeqCst), 0, "another event");
+    for _ in 0..3 {
+        machine.write_events(EVENT_ENABLE, EVENT);
+        machine.write_events(EVENT_ENABLE, 0);
+        assert_eq!(counter.0.load(SeqCst), 1);
+    }
 }

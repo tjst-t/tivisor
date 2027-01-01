@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{End, PortInUse, Ports, RemovedDevice};
+use super::{End, PortDevice, PortInUse, Ports, RemovedDevice};
 use crate::control::Event;
 use crate::host_work::UnfinishedIo;
 use crate::pci::{PciFunction, PciSlot};
@@ -164,6 +164,7 @@ pub(crate) struct Removed {
 /// The rest of the work for a device. It knows what is done already, so that another thread can go on.
 pub(super) struct Cleaning {
     functions: Vec<Arc<dyn PciFunction>>,
+    ready: Option<Arc<PortDevice>>,
     io: Vec<UnfinishedIo>,
     left: Option<LeftOpen>,
     /// The guest still has the device.
@@ -182,6 +183,7 @@ impl Cleaning {
     pub(super) fn new(device: RemovedDevice, reply: mpsc::Sender<End>) -> Self {
         let RemovedDevice {
             functions,
+            ready,
             detached,
             io,
             report_at,
@@ -189,6 +191,7 @@ impl Cleaning {
         } = device;
         Self {
             functions,
+            ready,
             io,
             is_detached: detached.is_some(),
             left: detached,
@@ -218,6 +221,13 @@ impl Cleaning {
             files.next().is_none(),
             "only devices with one function can be removed"
         );
+        drop(files);
+        // After this, the value above is enough to find the file, and only that closes it.
+        if let Some(device) = self.ready.take()
+            && self.left.is_none()
+        {
+            self.left = Some(device.ready.left_open());
+        }
     }
 
     /// It stays open as long as this exists.
@@ -311,7 +321,9 @@ impl Cleaning {
             flushed: self.flushed.unwrap_or(Flushed::NotNeeded),
             lost: self.lost,
         };
-        let (in_use, reply) = (self.in_use, self.reply);
+        let (mut in_use, reply) = (self.in_use, self.reply);
+        // The port is only free if the device is gone.
+        in_use.removed = (!self.is_detached).then(|| removed.clone());
         // First, so that whoever gets the result can use the port. After a panic, the port stays in use,
         // because nobody knows more. But nothing of the device is left, so the result comes all the same.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(in_use)));

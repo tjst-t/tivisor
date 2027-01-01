@@ -34,7 +34,9 @@ use crate::host_work::{
     FailureKind, HostWork, LostWithRemoved, PausingDisks, ReportedFailures, TakenFailure,
     UnfinishedIo, Wake,
 };
-use crate::hotplug::{self, Change, NotChanged, NotMade, PortInUse, RemovedDevice, Wanted};
+use crate::hotplug::{
+    self, Change, NotChanged, NotMade, PortDevice, PortInUse, RemovedDevice, Wanted,
+};
 use crate::hotplug_registers;
 use crate::machine::PauseReasons;
 use crate::pci::{
@@ -1156,6 +1158,19 @@ pub struct Control {
     detaching: Vec<Detaching>,
     /// Whether a device was removed since [`DiskPauseStep::DiskRemoved`].
     has_removed: bool,
+    /// Whether it is known that the guest was ready for devices that come and go.
+    guest_was_ready: bool,
+    /// The ports for hotplug whose device the guest has used, one bit for each slot.
+    used: u32,
+}
+
+impl From<UpdateError> for ControlEnd {
+    fn from(error: UpdateError) -> Self {
+        match error {
+            UpdateError::NotDetached { .. } => Self::BarNotRemoved,
+            UpdateError::StillInUse => Self::NotEnded,
+        }
+    }
 }
 
 /// Decides which changes of the devices begin. The control thread calls this.
@@ -1166,6 +1181,29 @@ pub(crate) trait DeviceChanges: Send {
     /// The guest gives the device behind this port back. Returns `None` if the device has to stay,
     /// because something else happens to it or to the VM.
     fn begin_removal_by_guest(&mut self, port: u8) -> Option<Change>;
+
+    /// The guest can find the new device behind this port. This and the next three are only for who keeps
+    /// the devices for the next VM, and does not wait for the answers of the changes.
+    fn added(&mut self, _port: u8) {}
+
+    /// The device that [`Self::begin`] has returned did not get there. Returns it if whoever asked for it
+    /// wants it back.
+    fn not_added(
+        &mut self,
+        _port: u8,
+        functions: Vec<Arc<dyn PciFunction>>,
+        _reason: NotMade,
+    ) -> Option<Vec<Arc<dyn PciFunction>>> {
+        Some(functions)
+    }
+
+    /// The guest was once ready to learn of devices, and it uses the one behind this port.
+    fn is_used(&mut self, _port: u8) {}
+
+    /// The guest cannot find the device behind this port any more. Returns what the next VM would have got.
+    fn removed(&mut self, _port: u8) -> Option<Arc<PortDevice>> {
+        None
+    }
 
     /// The changes that have begun and that somebody wants to take back, since the last call.
     fn canceled(&mut self) -> BTreeSet<u8>;
@@ -1288,6 +1326,8 @@ impl Control {
             removals: Vec::new(),
             detaching: Vec::new(),
             has_removed: false,
+            guest_was_ready: false,
+            used: 0,
         };
         (handle, control)
     }
@@ -1456,8 +1496,7 @@ impl Control {
                     let since = Instant::now();
                     let until = match self.update_pci() {
                         Ok(until) => until,
-                        Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
-                        Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
+                        Err(e) => return e.into(),
                     };
                     self.waiting.push(Waiting {
                         since,
@@ -1468,10 +1507,8 @@ impl Control {
                     });
                 }
                 Ok(Request::Change(ConfigChange::Eject { slots, seen }, reply)) => {
-                    match self.remove_for_guest(slots, seen) {
-                        Ok(()) => {}
-                        Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
-                        Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
+                    if let Err(e) = self.remove_for_guest(slots, seen) {
+                        return e.into();
                     }
                     // Not after the I/O: a disk that does not answer would keep the vCPU (S-H3).
                     // Nobody waits for the answer if the VM is ending.
@@ -1505,11 +1542,11 @@ impl Control {
                     // Nobody waits for the answer if the time is over.
                     let _ = reply.send(());
                 }
-                Ok(Request::DeviceChanges) => match self.change_devices() {
-                    Ok(()) => {}
-                    Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
-                    Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
-                },
+                Ok(Request::DeviceChanges) => {
+                    if let Err(e) = self.change_devices() {
+                        return e.into();
+                    }
+                }
                 Ok(Request::VcpusPaused) => self.pause_for_disk(DiskPauseStep::VcpusPaused),
                 Ok(Request::Wake) => {}
                 Ok(Request::VariablesNote) => self.limits.report_variables_note(),
@@ -1518,6 +1555,9 @@ impl Control {
                 Ok(Request::Change(ConfigChange::WaitForVariables, _)) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
+            }
+            if let Err(e) = self.look_at_guest() {
+                return e.into();
             }
             let now = Instant::now();
             self.answer_requests(now);
@@ -1546,6 +1586,38 @@ impl Control {
                 return ControlEnd::NotEnded;
             }
         }
+    }
+
+    /// Looks whether the guest has done what somebody can wait for: it was ready for devices that come and
+    /// go, and it uses one of them (3.1 and 3.2 in `07-hotplug.md`). It can be the firmware that does the
+    /// second.
+    fn look_at_guest(&mut self) -> Result<(), UpdateError> {
+        let Some(pci) = &self.editor.pci else {
+            return Ok(());
+        };
+        let root = Arc::clone(pci.root());
+        if self.device_changes.is_none() || !root.hotplug().guest_was_ready() {
+            return Ok(());
+        }
+        if !std::mem::replace(&mut self.guest_was_ready, true) {
+            self.change_devices()?;
+        }
+        let list = root.list();
+        for (slot, function) in list.functions() {
+            let port = slot.device();
+            let is_new = self.used & 1 << port == 0;
+            if slot.function().is_none() || !is_new || !root.hotplug().has_port(port) {
+                continue;
+            }
+            let bars = function.decoding().bars;
+            if bars.iter().flatten().any(|(_, address)| address.is_some()) {
+                self.used |= 1 << port;
+                if let Some(changes) = &mut self.device_changes {
+                    changes.is_used(port);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns when the limit allows the answer, unless that is now.
@@ -1616,7 +1688,7 @@ impl Control {
             in_use,
         } = change;
         match wanted {
-            Wanted::Add(functions) => self.add_device(port, functions, &reply, in_use),
+            Wanted::Add(functions) => self.add_device(port, functions, reply, in_use),
             Wanted::Remove => self.remove_device(port, reply, in_use),
             Wanted::Detach(timeout) => {
                 self.begin_detach(port, timeout, reply, in_use);
@@ -1767,9 +1839,20 @@ impl Control {
 
     /// Gives a change back that was not made.
     fn refuse(&mut self, change: Change, reason: NotMade) {
-        drop(change.in_use);
-        let end = hotplug::End::NotMade(reason, change.wanted);
-        self.answer(change.port, &change.reply, end);
+        let Change {
+            port,
+            mut wanted,
+            reply,
+            in_use,
+        } = change;
+        if let (Wanted::Add(functions), Some(changes)) = (&mut wanted, &mut self.device_changes) {
+            match changes.not_added(port, std::mem::take(functions), reason) {
+                Some(back) => *functions = back,
+                None => return,
+            }
+        }
+        drop(in_use);
+        self.answer(port, &reply, hotplug::End::NotMade(reason, wanted));
     }
 
     /// Sends the result. If nobody waits for it any more, a device that it contains goes to another
@@ -1787,28 +1870,38 @@ impl Control {
         &mut self,
         port: u8,
         functions: Vec<Arc<dyn PciFunction>>,
-        reply: &mpsc::Sender<hotplug::End>,
+        reply: mpsc::Sender<hotplug::End>,
         in_use: PortInUse,
     ) -> Result<(), UpdateError> {
         let control = Weak::<mpsc::Sender<_>>::clone(&self.wake) as Weak<dyn Wake>;
-        let mut end = hotplug::End::Added;
-        let mut is_added = false;
+        let mut refused = None;
         let result = self.change_pci(|pci, editor, work| {
-            if let Err((e, functions)) = pci.add(port, functions, &control) {
-                end = hotplug::End::NotMade(NotMade::Refused(e), Wanted::Add(functions));
+            if let Err(e) = pci.add(port, functions, &control) {
+                refused = Some(e);
                 return Ok(());
             }
-            is_added = true;
             pci.update(editor, work)
         });
-        if is_added {
-            // Nothing of an earlier device there is left, or this change could not have begun. So its
-            // events do not delay those of the new one. That has none yet: its BARs are off.
-            self.limits.forget_device(port);
+        if let Some((e, functions)) = refused {
+            let change = Change {
+                port,
+                wanted: Wanted::Add(functions),
+                reply,
+                in_use,
+            };
+            self.refuse(change, NotMade::Refused(e));
+            return result.map(drop);
+        }
+        // Nothing of an earlier device there is left, or this change could not have begun. So its events do
+        // not delay those of the new one. That has none yet: its BARs are off.
+        self.limits.forget_device(port);
+        self.used &= !(1 << port);
+        if let Some(changes) = &mut self.device_changes {
+            changes.added(port);
         }
         // First, so that whoever gets the result can ask for the next change.
         drop(in_use);
-        self.answer(port, reply, end);
+        self.answer(port, &reply, hotplug::End::Added);
         result.map(drop)
     }
 
@@ -1827,8 +1920,10 @@ impl Control {
         let (reason, result) = match result {
             Ok(Some((Ok(functions), _))) => {
                 self.has_removed = true;
+                let ready = self.device_changes.as_mut().and_then(|c| c.removed(port));
+                let report_at = Instant::now() + self.io_timeout;
                 self.removals.push(Removal {
-                    device: RemovedDevice::new(functions, Instant::now() + self.io_timeout, in_use),
+                    device: RemovedDevice::new(functions, report_at, in_use).with_ready(ready),
                     port,
                     users,
                     reply,
@@ -2924,7 +3019,7 @@ mod tests {
     fn io_of_a_removed_device_that_takes_too_long_is_reported_once() {
         struct NoPorts;
         impl hotplug::Ports for NoPorts {
-            fn change_ended(&self, _: u8) {}
+            fn change_ended(&self, _: u8, _: Option<hotplug::Removed>) {}
             fn discard_ended(&self, _: u8) {}
             fn has_lost_writes(&self, _: PciSlot) {}
             fn report(&self, _: Event) {}
