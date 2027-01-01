@@ -476,11 +476,16 @@ impl Host {
             .into()
     }
 
-    /// The script waits a second so many times, which takes less here.
+    /// The script waits a second so many times, which takes less here. On a busy computer, it can
+    /// still take long, so only each of them has a limit.
+    #[track_caller]
     fn wait_for_sleeps(&self, count: usize) {
         let all = || self.get("sleeps").lines().count();
-        let before = all();
-        self.wait(|| all() >= before + count);
+        let end = all() + count;
+        while all() < end {
+            let before = all();
+            self.wait(|| all() > before);
+        }
     }
 
     /// In a process group of its own, which includes everything that it starts.
@@ -1342,7 +1347,7 @@ fn a_start_from_the_disk_that_fails() {
     host.set("starts", "creating");
     let child = host.spawn(&["start-from-disk", "vm1"]);
     host.wait(|| host.get("vm") == "creating");
-    host.wait(|| host.get("sleeps").lines().count() > 60);
+    host.wait_for_sleeps(61);
     host.set("vm", "failed");
     let done = end(child);
     assert_eq!(done.code, Some(1), "{}", done.text);
