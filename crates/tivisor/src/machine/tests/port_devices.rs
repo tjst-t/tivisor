@@ -994,6 +994,9 @@ fn a_device_that_a_reset_takes_is_a_change_until_its_file_is_closed() {
     steps.expect_phases(&[JobPhase::Destroying]);
     let running = || machine.handle().0.lock().changes.running().count();
     assert_eq!(running(), 1);
+    // The pause comes first, because it takes longer on a busy host, and the limit would include it. It also
+    // shows that no thread of the VM waits for the file.
+    machine.handle().pause(TIMEOUT).unwrap();
     let limit = Duration::from_millis(50);
     let saved = machine.saved.borrow();
     let result = machine.handle().save(&saved, limit, &|| false);
@@ -1003,6 +1006,8 @@ fn a_device_that_a_reset_takes_is_a_change_until_its_file_is_closed() {
     drop(held);
     steps.expect_removed();
     wait_until("the change ends", || running() == 0);
+    machine.handle().resume(TIMEOUT).unwrap();
+    machine.guest.assert_works();
     machine.end();
 }
 
