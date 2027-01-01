@@ -610,7 +610,9 @@ fn a_new_tap_is_checked_in_a_restricted_process() {
                 options: options(),
                 limit: OffloadLimit::new(),
             };
-            cleaner.check(device, &files, Box::new(receiver)).unwrap();
+            cleaner
+                .check(device, &files, Box::new(receiver), Box::new(|| {}))
+                .unwrap();
             results.recv_timeout(Duration::from_secs(60)).unwrap()
         };
         assert!(is_blocking());

@@ -9,8 +9,8 @@ use super::super::net::unused_nic;
 use super::*;
 use crate::control::DeviceChanges;
 use crate::hotplug::{
-    Change, Cleaner, End, Flushed, LeftOpen, LostWrites, NotChanged, PortInUse, Ports, Removed,
-    RemovedDevice, Wanted,
+    Change, Cleaner, End, Flushed, Gone, LeftOpen, LostWrites, NotChanged, PortDevice, PortInUse,
+    Ports, Removed, RemovedDevice, Wanted,
 };
 use crate::pci::PciFunction;
 
@@ -51,8 +51,9 @@ impl DeviceChanges for Removals {
         }
         std::mem::take(&mut *self.requests.canceled.lock().unwrap())
     }
-    fn detached(&mut self, port: u8) {
+    fn detached(&mut self, port: u8) -> Option<Arc<PortDevice>> {
         self.requests.detached.lock().unwrap().push(port);
+        None
     }
     fn clean_up(&mut self, device: RemovedDevice, reply: Sender<End>) {
         self.cleaner.clean(device, reply);
@@ -69,10 +70,10 @@ struct Port {
 }
 
 impl Ports for Port {
-    fn change_ended(&self, _: u8, _: Option<Removed>) {
+    fn change_ended(&self, _: u8, _: Option<Gone>) {
         self.is_free.store(true, Ordering::SeqCst);
     }
-    fn discard_ended(&self, _: u8) {}
+    fn discard_ended(&self, _: u8, _: Option<u64>) {}
     fn has_lost_writes(&self, slot: PciSlot) {
         assert!(!self.is_free.load(Ordering::SeqCst));
         self.lost.lock().unwrap().push(slot);
@@ -475,7 +476,7 @@ fn two_cleanups_do_not_wait_for_each_other() {
         let ports = || Arc::downgrade(&port) as Weak<dyn Ports>;
         let results = [
             (removed, PortInUse::new(6, ports())),
-            (discarded, PortInUse::discarded(7, ports())),
+            (discarded, PortInUse::discarded(7, None, ports())),
         ]
         .map(|(left, in_use)| {
             let (reply, result) = channel();

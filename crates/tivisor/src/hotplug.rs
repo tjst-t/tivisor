@@ -24,12 +24,13 @@ use crate::control::Event;
 use crate::host_work::UnfinishedIo;
 use crate::pci::{NotBehindPort, PciFunction, PciSlot};
 
+pub(crate) use self::check::Check;
 pub(crate) use self::cleaner::{Cleaner, NotBegun};
 use self::cleanup::Cleaning;
-#[cfg(test)]
-pub(crate) use self::cleanup::Flushed;
 pub use self::cleanup::LeftOpen;
-pub(crate) use self::cleanup::{FlushFailure, IsShared, LostWrites, OpenFile, Reference, Removed};
+pub(crate) use self::cleanup::{
+    FlushFailure, Flushed, IsShared, LostWrites, OpenFile, Reference, Removed,
+};
 #[cfg(test)]
 pub(crate) use self::ready::tests as ready_tests;
 pub(crate) use self::ready::{
@@ -255,11 +256,12 @@ pub(crate) struct HasBegun;
 
 /// Learns when a change is complete. All methods can lock the state of the machine.
 pub(crate) trait Ports: Send + Sync {
-    /// If a device was removed and nothing of it is left, this is what it has left.
-    fn change_ended(&self, port: u8, removed: Option<Removed>);
+    /// What has gone, if something has.
+    fn change_ended(&self, port: u8, gone: Option<Gone>);
 
-    /// Nothing is left of a device that nobody wanted back ([`Changes::begin_discard`]).
-    fn discard_ended(&self, port: u8);
+    /// Nothing is left of a device that nobody wanted back ([`Changes::begin_discard`]). `number` is the one
+    /// of [`PortInUse::discarded`].
+    fn discard_ended(&self, port: u8, number: Option<u64>);
 
     /// Failed writes of the removed device are lost. It can have been in an earlier VM when they failed.
     fn has_lost_writes(&self, slot: PciSlot);
@@ -274,13 +276,22 @@ pub(crate) trait Ports: Send + Sync {
     }
 }
 
+/// What has gone with a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Gone {
+    /// The device that was removed. Nothing of it is left.
+    Device(Removed),
+    /// Only its files, which the host has taken back.
+    Files(Removed),
+}
+
 /// Nobody waits for the end of a change.
 struct Nobody;
 
 impl Ports for Nobody {
-    fn change_ended(&self, _: u8, _: Option<Removed>) {}
+    fn change_ended(&self, _: u8, _: Option<Gone>) {}
 
-    fn discard_ended(&self, _: u8) {}
+    fn discard_ended(&self, _: u8, _: Option<u64>) {}
 
     fn has_lost_writes(&self, _: PciSlot) {}
 
@@ -295,8 +306,10 @@ pub(crate) struct PortInUse {
     ports: Weak<dyn Ports>,
     /// The device was never behind the port, so this keeps only its files.
     is_discarded: bool,
-    /// What the clean-up of a removed device tells, when nothing of it is left.
-    removed: Option<Removed>,
+    /// For who has asked for the device that is discarded.
+    number: Option<u64>,
+    /// What the clean-up of a removed device tells.
+    gone: Option<Gone>,
 }
 
 impl PortInUse {
@@ -305,17 +318,19 @@ impl PortInUse {
             port,
             ports,
             is_discarded: false,
-            removed: None,
+            number: None,
+            gone: None,
         }
     }
 
-    /// After [`Changes::begin_discard`].
-    pub(crate) fn discarded(port: u8, ports: Weak<dyn Ports>) -> Self {
+    /// After [`Changes::begin_discard`]. The number is passed on to [`Ports::discard_ended`].
+    pub(crate) fn discarded(port: u8, number: Option<u64>, ports: Weak<dyn Ports>) -> Self {
         Self {
             port,
             ports,
             is_discarded: true,
-            removed: None,
+            number,
+            gone: None,
         }
     }
 }
@@ -324,8 +339,8 @@ impl Drop for PortInUse {
     fn drop(&mut self) {
         if let Some(ports) = self.ports.upgrade() {
             match self.is_discarded {
-                false => ports.change_ended(self.port, self.removed.take()),
-                true => ports.discard_ended(self.port),
+                false => ports.change_ended(self.port, self.gone.take()),
+                true => ports.discard_ended(self.port, self.number),
             }
         }
     }
@@ -509,11 +524,11 @@ mod tests {
         struct Shared(Mutex<Changes<u32>>);
 
         impl Ports for Shared {
-            fn change_ended(&self, port: u8, _: Option<Removed>) {
+            fn change_ended(&self, port: u8, _: Option<Gone>) {
                 self.0.lock().unwrap().end(port);
             }
 
-            fn discard_ended(&self, port: u8) {
+            fn discard_ended(&self, port: u8, _: Option<u64>) {
                 self.0.lock().unwrap().end_discard(port);
             }
 
@@ -539,7 +554,7 @@ mod tests {
                 changes.begin_discard(6);
             }
             let change = PortInUse::new(6, ports());
-            let discarded = PortInUse::discarded(6, ports());
+            let discarded = PortInUse::discarded(6, None, ports());
             if change_ends_first {
                 drop(change);
                 assert_eq!(ports_with(), (vec![], vec![6]));

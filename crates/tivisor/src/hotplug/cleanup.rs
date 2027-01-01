@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{End, PortDevice, PortInUse, Ports, RemovedDevice};
+use super::{End, Gone, PortDevice, PortInUse, Ports, RemovedDevice};
 use crate::control::Event;
 use crate::host_work::UnfinishedIo;
 use crate::pci::{PciFunction, PciSlot};
@@ -323,7 +323,10 @@ impl Cleaning {
         };
         let (mut in_use, reply) = (self.in_use, self.reply);
         // The port is only free if the device is gone.
-        in_use.removed = (!self.is_detached).then(|| removed.clone());
+        in_use.gone = Some(match self.is_detached {
+            true => Gone::Files(removed.clone()),
+            false => Gone::Device(removed.clone()),
+        });
         // First, so that whoever gets the result can use the port. After a panic, the port stays in use,
         // because nobody knows more. But nothing of the device is left, so the result comes all the same.
         let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(in_use)));

@@ -216,6 +216,16 @@ impl ControlHandle {
         }
     }
 
+    /// The guest asks for a reset. When this returns, the control thread has the request, but it need not
+    /// have begun with it.
+    #[cfg(test)]
+    pub(crate) fn send_reset_for_test(&self) {
+        self.ending.begin_for_guest(ControlEnd::ResetRequested);
+        let (reply, _) = mpsc::channel();
+        let request = Request::Change(ConfigChange::Reset, reply);
+        self.requests.send(request).expect("the VM runs");
+    }
+
     /// Waits until the guest has the reply from the process that keeps the UEFI variables. If there will
     /// be none, the guest must never continue.
     fn wait_for_variables(&self) -> Outcome {
@@ -1239,18 +1249,48 @@ pub(crate) trait DeviceChanges: Send {
         None
     }
 
+    /// The I/O of a device that has to stop ([`Wanted::Detach`]) has ended if `has_stopped`, or has taken too
+    /// long. After [`MayDetach::Yes`] and a stop, nobody can take the change back, and [`Self::detached`] or
+    /// [`Self::not_stopped`] follows. This and the next three are only for who keeps the devices for the next
+    /// VM.
+    fn may_detach(&mut self, _port: u8, _has_stopped: bool) -> MayDetach {
+        MayDetach::Yes
+    }
+
+    /// The device needs more time after all.
+    fn not_stopped(&mut self, _port: u8) {}
+
+    /// The device works as before.
+    fn not_detached(&mut self, _port: u8, _reason: NotMade) {}
+
+    /// The VM has ended before the decision. Returns whether somebody has taken the change back before that,
+    /// so that the next VM has the device.
+    fn is_canceled(&mut self, _port: u8) -> bool {
+        false
+    }
+
     /// The changes that have begun and that somebody wants to take back, since the last call.
     fn canceled(&mut self) -> BTreeSet<u8>;
 
     /// The host has taken back what the device behind this port uses. The guest can still give the device
-    /// back.
-    fn detached(&mut self, port: u8);
+    /// back. Returns what the next VM would have got.
+    fn detached(&mut self, port: u8) -> Option<Arc<PortDevice>>;
 
     /// Cleans up what is left of a removed device on another thread, and then sends the result.
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<hotplug::End>);
 
     /// Drops a device for this port on another thread. It did not get there, and nobody wants it back.
     fn discard(&mut self, port: u8, functions: Vec<Arc<dyn PciFunction>>);
+}
+
+/// What happens to a device that has to stop for [`Wanted::Detach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MayDetach {
+    Yes,
+    /// Somebody has taken the change back. The device has to continue.
+    Canceled,
+    /// The VM is about to end, and that decides ([`Control::remove_detaching`]).
+    VmEnds,
 }
 
 /// A device that is not in the list any more, but that somebody can still use.
@@ -1786,25 +1826,49 @@ impl Control {
     }
 
     /// Takes back what the devices use that have stopped, and lets those continue that needed too long.
+    ///
+    /// Whether that is still right is decided with the lock of whoever accepts what could be against it. So
+    /// what came first there counts.
     fn finish_detaching(&mut self, now: Instant) {
         for index in (0..self.detaching.len()).rev() {
-            if self.detaching[index].io.is_done() && self.detach(index) {
+            let Detaching {
+                port, io, until, ..
+            } = &self.detaching[index];
+            let (port, has_stopped, is_late) = (*port, io.is_done(), now >= *until);
+            if !has_stopped && !is_late {
                 continue;
             }
-            if now >= self.detaching[index].until {
-                self.continue_device(index, NotMade::TimedOut);
+            let decision = match &mut self.device_changes {
+                Some(changes) => changes.may_detach(port, has_stopped),
+                None => MayDetach::Yes,
+            };
+            match decision {
+                MayDetach::Yes => {
+                    if has_stopped && self.detach(index) {
+                        continue;
+                    }
+                    if is_late {
+                        self.continue_device(index, NotMade::TimedOut);
+                    }
+                }
+                MayDetach::Canceled => self.continue_device(index, NotMade::Canceled),
+                // The end wakes this thread. Until then, this must not come again and again.
+                MayDetach::VmEnds => self.detaching[index].until = now + self.io_timeout,
             }
         }
     }
 
-    /// The device has stopped. From here on, there is no way back. Returns false if it needs more time.
+    /// The device has stopped, and nobody can take the change back. Returns false if it needs more time.
     fn detach(&mut self, index: usize) -> bool {
         let port = self.detaching[index].port;
-        let Ok((slot, function)) = self.function_behind(port) else {
-            return false;
-        };
-        let mut operations = SlowOperations::default();
-        let Some(left) = function.detach(&mut operations) else {
+        let detached = self.function_behind(port).ok().and_then(|(slot, f)| {
+            let left = f.detach(&mut SlowOperations::default())?;
+            Some((slot, left))
+        });
+        let Some((slot, left)) = detached else {
+            if let Some(changes) = &mut self.device_changes {
+                changes.not_stopped(port);
+            }
             return false;
         };
         let Detaching { reply, in_use, .. } = self.detaching.remove(index);
@@ -1818,8 +1882,8 @@ impl Control {
         self.report_devices();
         let device = RemovedDevice::detached(left, Instant::now() + self.io_timeout, in_use);
         if let Some(changes) = &mut self.device_changes {
-            changes.detached(port);
-            changes.clean_up(device, reply);
+            let ready = changes.detached(port);
+            changes.clean_up(device.with_ready(ready), reply);
         }
         true
     }
@@ -1846,7 +1910,8 @@ impl Control {
     }
 
     /// The VM ends, and the next one does not have these devices, so they go like the others that the VM
-    /// has lost. Nobody uses them any more.
+    /// has lost. Nobody uses them any more. But if somebody has taken the change back before that, the next VM
+    /// has the device.
     fn remove_detaching(&mut self) {
         for detaching in std::mem::take(&mut self.detaching) {
             let Detaching {
@@ -1858,13 +1923,27 @@ impl Control {
             let Ok((slot, function)) = self.function_behind(port) else {
                 continue;
             };
+            let changes = self.device_changes.as_mut();
+            if changes.is_some_and(|changes| changes.is_canceled(port)) {
+                // Nothing of it has to continue.
+                let wanted = Wanted::Detach(Duration::ZERO);
+                let change = Change {
+                    port,
+                    wanted,
+                    reply,
+                    in_use,
+                };
+                self.refuse(change, NotMade::Canceled);
+                continue;
+            }
+            let ready = self.device_changes.as_mut().and_then(|c| c.removed(port));
             if let Some(pci) = &self.editor.pci {
                 // The caller reports the errors, and only those of removed devices have no limit.
                 pci.device_failures().remove_device(slot);
             }
             let report_at = Instant::now() + self.io_timeout;
             self.removals.push(Removal {
-                device: RemovedDevice::new(vec![function], report_at, in_use),
+                device: RemovedDevice::new(vec![function], report_at, in_use).with_ready(ready),
                 port,
                 users: Vec::new(),
                 reply,
@@ -1885,6 +1964,9 @@ impl Control {
                 Some(back) => *functions = back,
                 None => return,
             }
+        }
+        if let (Wanted::Detach(_), Some(changes)) = (&wanted, &mut self.device_changes) {
+            changes.not_detached(port, reason);
         }
         drop(in_use);
         self.answer(port, &reply, hotplug::End::NotMade(reason, wanted));
@@ -3055,8 +3137,8 @@ mod tests {
     fn io_of_a_removed_device_that_takes_too_long_is_reported_once() {
         struct NoPorts;
         impl hotplug::Ports for NoPorts {
-            fn change_ended(&self, _: u8, _: Option<hotplug::Removed>) {}
-            fn discard_ended(&self, _: u8) {}
+            fn change_ended(&self, _: u8, _: Option<hotplug::Gone>) {}
+            fn discard_ended(&self, _: u8, _: Option<u64>) {}
             fn has_lost_writes(&self, _: PciSlot) {}
             fn report(&self, _: Event) {}
         }

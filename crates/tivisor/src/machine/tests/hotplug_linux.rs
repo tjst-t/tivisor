@@ -23,6 +23,7 @@ use crate::clock::GuestTime;
 use crate::device_files::DeviceFile;
 use crate::directory::Directory;
 use crate::firmware::Firmware;
+use crate::hotplug::ready_tests::is_locked;
 use crate::hotplug::{
     End as ChangeEnd, Flushed, NewDevice, PortDevice, ReadyDevice, Removed, Wanted,
 };
@@ -68,12 +69,15 @@ wait_for() {
         usleep 5000
     done
 }
-# Prints the first line of the disk on this bus, and writes the text in its second sector.
-use_disk() {
+wait_for_disk() {
     wait_for "$1" block
     disk=/dev/${found##*/}
     # The file can be there before Linux can open the disk.
     until head -c 1 "$disk" >/dev/null 2>&1; do usleep 5000; done
+}
+# Prints the first line of the disk on this bus, and writes the text in its second sector.
+use_disk() {
+    wait_for_disk "$1"
     head -n 1 "$disk"
     echo "$2" | dd of="$disk" bs=512 seek=1 conv=sync,fsync 2>/dev/null
 }
@@ -185,13 +189,25 @@ struct Saved {
 
 impl Linux {
     fn new(is_uefi: bool, has_37_bits: bool, at_start: AtStart) -> Option<Self> {
-        let linux = Self::begin(is_uefi, has_37_bits, at_start)?;
+        let linux = Self::begin(is_uefi, has_37_bits, at_start, None)?;
+        linux.wait_until_ready(1);
+        Some(linux)
+    }
+
+    /// The table of the machine has the ports and their devices.
+    fn with_table(is_uefi: bool, hotplug: HotplugConfig) -> Option<Self> {
+        let linux = Self::begin(is_uefi, false, Vec::new(), Some(hotplug))?;
         linux.wait_until_ready(1);
         Some(linux)
     }
 
     /// Linux may not be ready yet.
-    fn begin(is_uefi: bool, has_37_bits: bool, at_start: AtStart) -> Option<Self> {
+    fn begin(
+        is_uefi: bool,
+        has_37_bits: bool,
+        at_start: AtStart,
+        hotplug: Option<HotplugConfig>,
+    ) -> Option<Self> {
         const COMMAND_LINE: &str = "console=ttyS0 panic=-1";
         let initramfs = initramfs()?;
         // The directory for temporary files can be on a file system without direct I/O.
@@ -214,9 +230,11 @@ impl Linux {
             })
         };
         let at_start = Arc::new(Mutex::new(at_start));
-        let (config, input) = Self::config(source, is_uefi, &files, &at_start);
+        let has_table = hotplug.is_some();
+        let (config, input) = Self::config(source, is_uefi, &files, &at_start, hotplug);
         let running = Running::new(config, move |config| {
-            Machine::new(host(has_37_bits, false, false), config).unwrap_or_else(|e| panic!("{e}"))
+            Machine::new(host(has_37_bits, false, has_table), config)
+                .unwrap_or_else(|e| panic!("{e}"))
         });
         Some(Self {
             running,
@@ -235,6 +253,7 @@ impl Linux {
         is_uefi: bool,
         files: &Directory,
         at_start: &SharedAtStart,
+        hotplug: Option<HotplugConfig>,
     ) -> (Config, SerialInput) {
         let mut config = Config::new(Topology::one_package(2), 256 << 20, boot, Duration::ZERO);
         config.ram_allocation = RamAllocation::OnDemand;
@@ -242,9 +261,14 @@ impl Linux {
         config.serial_input = input.clone();
         let boot = is_uefi.then(|| open(&files.0.join("boot")));
         let at_start = Arc::clone(at_start);
+        let has_table = hotplug.is_some();
+        config.hotplug = hotplug.unwrap_or_default();
         config.add_devices = Box::new(move |vm, root, _| {
             if let Some(disk) = &boot {
                 root.add(BOOT_DISK, VirtioPci::disk(vm, disk)?)?;
+            }
+            if has_table {
+                return Ok(());
             }
             let at_start = at_start.lock().unwrap();
             for (port, _) in PORTS {
@@ -272,7 +296,7 @@ impl Linux {
             }),
         };
         let at_start = Arc::new(Mutex::new(at_start));
-        let (config, input) = Self::config(source, self.is_uefi, &self.files, &at_start);
+        let (config, input) = Self::config(source, self.is_uefi, &self.files, &at_start, None);
         let has_37_bits = self.has_37_bits;
         let running = Running::new(config, move |config| {
             let saved = SavedVm {
@@ -826,7 +850,7 @@ fn a_device_can_come_while_linux_starts() {
             for step in 0..30 {
                 let time = Duration::from_millis(step * 10);
                 println!("UEFI {is_uefi}, 37 bits {has_37_bits}, after {time:?}");
-                let Some(linux) = Linux::begin(is_uefi, has_37_bits, Vec::new()) else {
+                let Some(linux) = Linux::begin(is_uefi, has_37_bits, Vec::new(), None) else {
                     return;
                 };
                 // Firmware takes longer until the kernel begins.
@@ -956,6 +980,127 @@ fn a_new_disk_does_not_become_the_one_to_start_from() {
     });
 }
 
+/// As [`devices_are_detached_while_linux_uses_them`], with the devices of the machine and the jobs that an
+/// operator has: the file is free when the job says so, Linux gives the rest back, and the next disk works.
+fn jobs_take_devices_that_linux_uses(is_uefi: bool) {
+    use JobPhase::*;
+    let directory = Directory::new_in(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.tmp")
+            .as_path(),
+    );
+    let create = |name: &str| {
+        let path = directory.0.join(name);
+        let file = File::create_new(&path).unwrap();
+        file.set_len(1 << 20).unwrap();
+        path
+    };
+    let [(nic_port, nic_bus), (port, bus)] = PORTS;
+    let hotplug = HotplugConfig::default();
+    let (names, files) = (hotplug.names.clone(), hotplug.files.clone());
+    let first = create("first");
+    let nic = unused_nic();
+    let tap = nic.file_for_test();
+    let device = |port, ready, name: &str| {
+        let name = names.add(PciSlot::behind_port(port, 0), name);
+        (port, Some(PortDevice { ready, name }))
+    };
+    let ports = vec![
+        device(
+            nic_port,
+            ReadyDevice::from_nic(nic, false, &files).unwrap(),
+            "nic",
+        ),
+        device(
+            port,
+            ReadyDevice::from_disk(open(&first), &files).unwrap(),
+            "first",
+        ),
+    ];
+    let Some(linux) = Linux::with_table(is_uefi, HotplugConfig { ports, ..hotplug }) else {
+        return;
+    };
+    let handle = linux.running.handle.clone();
+    let take = |port: u8, flushed: Flushed| {
+        let (listener, steps) = Steps::new();
+        handle.detach_device(port, LONG, listener).unwrap();
+        steps.expect_phases(&[WaitingForIo, Destroying]);
+        steps.expect_end(Step::Removed(Removed {
+            flushed,
+            lost: Default::default(),
+        }));
+    };
+    let is_free = |port: u8| {
+        let slot = PciSlot::behind_port(port, 0);
+        names.all().iter().all(|(other, _)| *other != slot)
+    };
+    let add = |path: &Path, name: &str| {
+        let file = File::options().read(true).write(true).open(path);
+        let device = NewDevice::Disk {
+            file: file.unwrap().into(),
+            options: DiskOptions::default(),
+        };
+        let (listener, steps) = Steps::new();
+        let result = handle.add_device(port, device, names.reserve(name), LONG, listener);
+        result.map_err(|(e, _)| e).unwrap();
+        steps.expect_phases(&[Checking, WaitingForGuest]);
+        steps.expect_end(Step::Added);
+    };
+    let mut path = first;
+    // In the first VM, and in one after a reset, with a disk that was added.
+    for round in 0..2 {
+        println!("round {round}");
+        linux.run("rm -f /ended");
+        let mounted = linux.run(&format!(
+            "wait_for_disk {bus}; mke2fs $disk >/dev/null; mkdir -p /mnt; \
+             if mount $disk /mnt; then \
+             {{ while echo text >/mnt/file && sync -d /mnt/file; do :; done 2>/dev/null; echo ENDED >/ended; }} & \
+             until [ -s /mnt/file ]; do usleep 5000; done; echo yes; fi"
+        ));
+        assert_eq!(mounted.trim(), "yes");
+        take(port, Flushed::Done);
+        assert!(!is_locked(File::open(&path).unwrap()));
+        let ended = linux.run("until [ -e /ended ]; do usleep 5000; done; cat /ended");
+        assert_eq!(ended.trim(), "ENDED");
+        linux.run(&format!("wait_until_gone {bus}; umount -l /mnt"));
+        wait_until("the port is free", || is_free(port));
+        path = create(&format!("next{round}"));
+        add(&path, "next");
+        let text = linux.run(&format!(
+            "wait_for_disk {bus}; echo {round}-works | dd of=$disk conv=fsync 2>/dev/null; head -n 1 $disk"
+        ));
+        assert_eq!(text.trim(), format!("{round}-works"));
+        if round == 0 {
+            linux.run(&format!(
+                "wait_for {nic_bus} net; ip link set ${{found##*/}} up; \
+                 ip addr add 192.0.2.1/24 dev ${{found##*/}}"
+            ));
+            linux.run("{ while ping -c 1 -W 1 192.0.2.2; do :; done >/dev/null 2>&1; } & true");
+            take(nic_port, Flushed::NotNeeded);
+            assert_eq!(tap.strong_count(), 0, "the tap is open");
+            linux.run(&format!("wait_until_gone {nic_bus}"));
+            wait_until("the port is free", || is_free(nic_port));
+            linux.reset();
+        }
+    }
+    linux.end();
+    assert_eq!(files.len(), 0);
+}
+
+#[test]
+fn jobs_take_devices_that_linux_uses_with_direct_boot() {
+    alone("jobs_take_devices_that_linux_uses_with_direct_boot", || {
+        jobs_take_devices_that_linux_uses(false);
+    });
+}
+
+#[test]
+fn jobs_take_devices_that_linux_uses_with_firmware() {
+    alone("jobs_take_devices_that_linux_uses_with_firmware", || {
+        jobs_take_devices_that_linux_uses(true);
+    });
+}
+
 /// How much goes to the host and back each time.
 const TRAFFIC: u64 = 4 << 20;
 
@@ -979,7 +1124,7 @@ fn echo(connections: usize) -> thread::JoinHandle<()> {
 /// another process could do that. Without them, it opens the tap after each removal, and the kernel refuses
 /// that as long as anybody has it.
 fn a_nic_comes_and_goes(test: &str, is_restricted: bool) {
-    const CONNECTIONS: usize = 3;
+    const CONNECTIONS: usize = 4;
     // This is in the other process, which has no restrictions.
     let is_outside = std::env::var_os("TIVISOR_TEST_ALONE").is_none();
     let server = is_outside.then(|| echo(CONNECTIONS));
@@ -1079,6 +1224,22 @@ fn a_nic_comes_and_goes(test: &str, is_restricted: bool) {
         add(0x22);
         exchange();
         linux.reset();
+        exchange();
+        // The host takes the tap while Linux uses it.
+        let (listener, steps) = Steps::new();
+        handle.detach_device(port, LONG, listener).unwrap();
+        steps.expect_phases(&[JobPhase::WaitingForIo, JobPhase::Destroying]);
+        steps.expect_end(Step::Removed(Removed {
+            flushed: Flushed::NotNeeded,
+            lost: Default::default(),
+        }));
+        assert_eq!(files.len(), 0);
+        if !is_restricted {
+            drop(host_tap::open_now("tap0").expect("nobody has the tap"));
+        }
+        linux.run(&format!("wait_until_gone {bus}"));
+        wait_until("the port is free", || names.all().is_empty());
+        add(0x23);
         exchange();
         remove();
         linux.end();

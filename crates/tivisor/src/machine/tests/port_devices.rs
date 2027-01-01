@@ -1,6 +1,8 @@
 //! Devices that come and go behind the ports of a machine: with real disks, and a guest that does its part
 //! only when the test wants it (chapters 3, 4 and 6 in `07-hotplug.md`). `hotplug_linux` has a real guest.
 
+mod taking_back;
+
 use std::mem;
 use std::os::fd::OwnedFd;
 use std::sync::OnceLock;
@@ -225,7 +227,7 @@ impl TestMachine {
         let result = self
             .handle()
             .add_device(port, device, name, limit, listener);
-        result.map(|()| steps).map_err(|(e, _)| e)
+        result.map(|_| steps).map_err(|(e, _)| e)
     }
 
     /// The check has ended.
@@ -613,7 +615,7 @@ fn a_change_does_not_need_a_busy_guest() {
     assert!(handle.set(machine.handle().clone()).is_ok());
     let boot = machine.handle().reset().unwrap();
     machine.wait_for_boot(boot);
-    assert!(matches!(requested.recv_timeout(TIMEOUT), Ok(Ok(()))));
+    assert!(matches!(requested.recv_timeout(TIMEOUT), Ok(Ok(_))));
     removed.expect_phases(&[WaitingForGuest]);
     wait_until("the guest knows", || machine.state(FIRST).is_removing);
     machine.end();
@@ -866,7 +868,7 @@ fn a_disk_that_keeps_failed_writes_stays() {
     };
     let request = || {
         let (listener, steps) = Steps::new();
-        handle.remove_device(FIRST, LONG, listener).map(|()| steps)
+        handle.remove_device(FIRST, LONG, listener).map(|_| steps)
     };
     reporter.report_waiting_disk("no space".into(), WaitCause::NoSpace);
     reporter.pause_for_disk();
@@ -881,15 +883,15 @@ fn a_disk_that_keeps_failed_writes_stays() {
     machine.end();
 }
 
-/// Lets the thread that creates the VMs and controls them act once, when it has chosen devices to show.
-fn at_the_next_choice(config: &mut Config, act: impl FnOnce() + Send + 'static) {
+/// Lets the thread that creates the VMs and controls them act once, when it reaches this point.
+fn at_the_next(config: &mut Config, point: Point, act: impl FnOnce() + Send + 'static) {
     let mut on_event = mem::replace(&mut config.on_event, Box::new(|_, _| {}));
     let mut act = Some(act);
     config.on_event = Box::new(move |count, event| {
         if let Event::Started { .. } = event
             && let Some(act) = act.take()
         {
-            hook::set(Point::DevicesChosen, act);
+            hook::set(point, act);
         }
         on_event(count, event);
     });
@@ -911,7 +913,7 @@ fn a_device_that_appears_is_a_change_that_goes_on() {
         // The devices of two ports wait for the guest, and only one of them is chosen here.
         let machine = TestMachine::with(false, |config| {
             config.failure_timeout = LONG;
-            at_the_next_choice(config, move || {
+            at_the_next(config, Point::DevicesChosen, move || {
                 let _ = chosen.send(());
                 let _ = may_go_on.recv_timeout(TIMEOUT);
             });
@@ -1068,10 +1070,10 @@ fn a_vm_that_ends_gets_no_requests() {
     machine.expect_all_closed();
 }
 
-/// The machine creates these devices again for each VM, so the host cannot take the file of one back. The
-/// request fails at once, and everything else still works.
+/// The table of the ports would keep the file, and no change would ever end. So only
+/// [`MachineHandle::detach_device`] can do it, which also asks the table.
 #[test]
-fn a_device_of_the_machine_cannot_be_detached_yet() {
+fn nobody_detaches_a_device_without_the_table() {
     let machine = TestMachine::new();
     let boot = machine.handle().status().boot;
     for port in [FIRST, SECOND] {
@@ -1498,7 +1500,7 @@ fn random_round(seed: u64, steps: u32) {
     for _ in 0..steps {
         let port = [FIRST, SECOND][random.within(0..2) as usize];
         let limit = [Duration::from_millis(20), LONG][random.within(0..2) as usize];
-        match random.within(0..9) {
+        match random.within(0..13) {
             0 | 1 => {
                 let file = new_file();
                 if let Ok(steps) = machine.try_add(port, &file, "random", limit) {
@@ -1511,6 +1513,17 @@ fn random_round(seed: u64, steps: u32) {
                 if handle.remove_device(port, limit, listener).is_ok() {
                     jobs.push(steps);
                 }
+            }
+            9 | 10 => {
+                let (listener, steps) = Steps::new();
+                if handle.detach_device(port, limit, listener).is_ok() {
+                    jobs.push(steps);
+                }
+            }
+            11 => {
+                // The numbers of the jobs are among these, and the last ones can still go on.
+                let last = handle.0.lock().hotplug.last_number_for_test();
+                handle.cancel_change(last.saturating_sub(random.within(0..3)));
             }
             3 if !is_paused => machine.allow_event(),
             4 if !is_paused => machine.give_back(port),

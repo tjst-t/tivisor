@@ -79,7 +79,12 @@ impl AsRawFd for DeviceFile {
 /// Its lock is held for a moment only, without a call that can wait for a storage. No other lock is
 /// taken while somebody has it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct DeviceFiles(Arc<Mutex<List>>);
+pub(crate) struct DeviceFiles(
+    Arc<Mutex<List>>,
+    /// How many disks have come to [`Self::add_disk`], also those that wait for the lock.
+    #[cfg(test)]
+    Arc<std::sync::atomic::AtomicUsize>,
+);
 
 #[derive(Debug, Default)]
 struct List {
@@ -150,6 +155,8 @@ impl DeviceFiles {
         read_only: bool,
         io_threads: usize,
     ) -> Result<(), NotRegistered> {
+        #[cfg(test)]
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let list = self.lock();
         let mut threads = io_threads;
         for (_, known) in &list.known {
@@ -225,6 +232,20 @@ impl DeviceFiles {
     #[cfg(test)]
     pub(crate) fn hold_for_test(&self) -> impl Drop + '_ {
         self.lock()
+    }
+
+    /// How many disks have reached the lock until now.
+    #[cfg(test)]
+    pub(crate) fn disks_for_test(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a device has this disk, or still closes it.
+    #[cfg(test)]
+    pub(crate) fn has_disk_for_test(&self, disk: FileIdentity) -> bool {
+        let list = self.lock();
+        let mut known = list.known.iter();
+        known.any(|(_, known)| matches!(known, Known::Disk { identity, .. } if *identity == disk))
     }
 
     #[cfg(test)]

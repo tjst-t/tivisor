@@ -5,7 +5,7 @@ use std::mem;
 
 use super::*;
 use crate::address_map::PCI_CONFIG;
-use crate::hotplug::{End, Ports, Removed};
+use crate::hotplug::{End, Gone, PortDevice, Ports};
 use crate::machine::FailedWrites;
 use crate::pci::NotBehindPort;
 
@@ -35,7 +35,7 @@ struct Queue {
 }
 
 impl Ports for Queue {
-    fn change_ended(&self, port: u8, _: Option<Removed>) {
+    fn change_ended(&self, port: u8, _: Option<Gone>) {
         self.ended.lock().unwrap().push(port);
         let root = self.root.get().unwrap().upgrade();
         let is_there = |slot: PciSlot| slot != port.into() && slot.device() == port;
@@ -46,7 +46,7 @@ impl Ports for Queue {
         self.had_device.lock().unwrap().push(has_device);
     }
 
-    fn discard_ended(&self, _: u8) {}
+    fn discard_ended(&self, _: u8, _: Option<u64>) {}
 
     fn has_lost_writes(&self, _: PciSlot) {}
 
@@ -79,7 +79,9 @@ impl DeviceChanges for Arc<Queue> {
         BTreeSet::new()
     }
 
-    fn detached(&mut self, _: u8) {}
+    fn detached(&mut self, _: u8) -> Option<Arc<PortDevice>> {
+        None
+    }
 
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
         self.order.lock().unwrap().push("passed on");

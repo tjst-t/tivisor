@@ -18,7 +18,7 @@ use std::sync::{Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::check::{self, Check, Checking, Receiver, Slots};
+use super::check::{self, Check, Checking, OnClosed, Receiver, Slots};
 use super::ready::{NewDevice, NotReady, add_checks_of_disks, add_checks_of_nics};
 use super::{Cleaning, End, Ports, RemovedDevice, cleanup};
 use crate::control::Event;
@@ -140,12 +140,14 @@ impl Cleaner {
     }
 
     /// Checks the file, locks it, and registers it in `files`. This does not wait. `receiver` gets the
-    /// result.
+    /// result. After that, and also if the check is canceled, `on_closed` is called once, when the check has
+    /// nothing of the file any more. If this returns an error, neither is called.
     pub(crate) fn check(
         &self,
         device: NewDevice,
         files: &DeviceFiles,
         receiver: Receiver,
+        on_closed: OnClosed,
     ) -> Result<Check, NotBegun> {
         if !self.tasks.include(&device) {
             return Err(NotBegun::NotAllowed(device));
@@ -153,7 +155,13 @@ impl Cleaner {
         let Some(slot) = self.checks.take() else {
             return Err(NotBegun::TooMany(device));
         };
-        Ok(self.begin_check(Checking::new(device, files.clone(), receiver, slot)))
+        Ok(self.begin_check(Checking::new(
+            device,
+            files.clone(),
+            receiver,
+            on_closed,
+            slot,
+        )))
     }
 
     pub(super) fn begin_check(&self, (checking, check): (Checking, Check)) -> Check {
@@ -182,6 +190,10 @@ impl Cleaner {
 impl Cleaner {
     pub(super) fn take_slot_for_test(&self) -> Option<check::Slot> {
         self.checks.take()
+    }
+
+    pub(super) fn slots_for_test(&self) -> check::Slots {
+        self.checks.clone()
     }
 
     pub(super) fn checks_for_test(&self) -> usize {

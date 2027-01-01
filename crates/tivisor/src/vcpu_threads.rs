@@ -771,6 +771,20 @@ impl ThreadsHandle {
         }
     }
 
+    /// Asks the control thread for this change, as a vCPU does after an access.
+    #[cfg(test)]
+    pub(crate) fn request_for_test(&self, change: crate::bus::ConfigChange) {
+        let control = self.0.lock().control.clone();
+        let _ = control.expect("the vCPUs do not end").request(change);
+    }
+
+    /// See [`ControlHandle::send_reset_for_test`].
+    #[cfg(test)]
+    pub(crate) fn send_reset_for_test(&self) {
+        let control = self.0.lock().control.clone();
+        control.expect("the vCPUs do not end").send_reset_for_test();
+    }
+
     /// See [`ControlHandle::look_at_device_changes`].
     pub(crate) fn look_at_device_changes(&self) {
         if let Some(control) = &self.0.lock().control {

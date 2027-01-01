@@ -58,7 +58,6 @@ impl Check {
     /// The thread looks right before each change whether it was canceled. So it still makes at most the one
     /// that it is about to make: adding a flag to the file, locking it, or setting up the tap. The flag and
     /// the lock then stay as long as anybody has a duplicate of the descriptor.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nobody can cancel a job yet"))]
     pub(crate) fn cancel(&self) -> bool {
         // Dropped without the lock, because the drop can use this check.
         let receiver = self.receiver().take();
@@ -106,7 +105,20 @@ impl Drop for Slot {
     }
 }
 
-/// The work of the thread.
+/// Learns that a check has nothing of the file any more. That is also so if somebody has got the device.
+pub(crate) type OnClosed = Box<dyn FnOnce() + Send>;
+
+struct Closed(Option<OnClosed>);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        if let Some(act) = self.0.take() {
+            act();
+        }
+    }
+}
+
+/// The work of the thread. Nobody may drop it with a lock that [`OnClosed`] takes.
 pub(super) struct Checking {
     check: Check,
     /// `None` if the thread has begun, also if it has panicked then.
@@ -116,8 +128,10 @@ pub(super) struct Checking {
     /// Called in each step.
     #[cfg(test)]
     on_step: Option<Box<dyn Fn(tests::Step) + Send>>,
-    /// The last field, so that the file is closed first.
+    /// After everything above, so that the file is closed first.
     _slot: Slot,
+    /// The last field, so that whoever learns it can begin another check.
+    _closed: Closed,
 }
 
 impl Checking {
@@ -125,6 +139,7 @@ impl Checking {
         device: NewDevice,
         files: DeviceFiles,
         receiver: Receiver,
+        on_closed: OnClosed,
         slot: Slot,
     ) -> (Self, Check) {
         let check = Check(Arc::new(Mutex::new(Some(receiver))));
@@ -136,6 +151,7 @@ impl Checking {
             #[cfg(test)]
             on_step: None,
             _slot: slot,
+            _closed: Closed(Some(on_closed)),
         };
         (checking, check)
     }

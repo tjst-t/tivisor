@@ -24,6 +24,8 @@ pub(in crate::machine) enum Point {
     WaitsForDisks,
     /// It is decided that the machine ends, and the RAM still exists.
     Over,
+    /// The VM has ended with an error, and the machine has not acted on that.
+    HasFailed,
     /// The machine has forgotten the last VM, and [`Machine::run`](crate::machine::Machine::run) has
     /// not returned.
     Forgotten,
@@ -48,6 +50,10 @@ pub(in crate::machine) enum Point {
     StateRead,
     /// The control thread will create the devices that have to appear now.
     DevicesChosen,
+    /// A device has stopped or needed too long, and the control thread next asks whether it may lose its files.
+    MayDetach,
+    /// It is decided that the device loses its files, and it still has them.
+    DetachDecided,
     /// A save has a VM whose vCPUs are paused, and next waits for the changes of its devices that have
     /// begun.
     WaitsForChanges,

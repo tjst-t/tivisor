@@ -17,20 +17,23 @@
 //! ([`FailedWrites`](super::FailedWrites)), the events that come late. Nobody takes the one of the machine
 //! with one of them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use super::devices::{self, Cause, Listener, NotCreated, Refusal, Unused};
+use super::devices::{
+    self, Cancel, Cause, Failure, Holder, Listener, NotCreated, Part, Refusal, Unused, UnusedDevice,
+};
 use super::{Action, DeviceError, Machine, MachineHandle, OperationError, Phase, Shared, State};
 use crate::address_map::PciWindows;
 use crate::bars::{self, BarsDoNotFit, Requirements};
-use crate::control::IO_TIMEOUT;
+use crate::control::{IO_TIMEOUT, MayDetach};
 use crate::device_files::DeviceFiles;
 use crate::device_names::{DeviceId, DeviceNames};
 use crate::hotplug::{
-    Change, Cleaner, NewDevice, NotBegun, NotMade, NotReady, PortDevice, PortInUse, Ports,
-    ReadyDevice, Removed, RemovedDevice, Wanted,
+    Change, Check, Cleaner, Flushed, Gone, LostWrites, NewDevice, NotBegun, NotMade, NotReady,
+    PortDevice, PortInUse, Ports, ReadyDevice, Removed, RemovedDevice, Wanted,
 };
 use crate::hotplug_registers::HotplugRegisters;
 use crate::pci::{NotBehindPort, PciFunction, PciRoot, PciSlot, SlotUnavailable};
@@ -62,6 +65,8 @@ pub(crate) struct HotplugConfig {
 #[derive(Default)]
 pub(super) struct HotplugState {
     ports: devices::Ports<PortDevice, Removed>,
+    /// Those whose result somebody wants, by the number of the addition.
+    checks: BTreeMap<u64, Check>,
     files: DeviceFiles,
     names: DeviceNames,
     /// For a [`Listener`] or a job that needs the machine later.
@@ -191,12 +196,27 @@ impl HotplugState {
     fn request_removal(
         &mut self,
         port: u8,
+        is_forced: bool,
         limit: Duration,
         listener: Listener<Removed>,
         is_held: bool,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(u64, Option<UnusedDevice<PortDevice>>), Refusal> {
         let ports = self.ports_of_now();
-        ports.request_removal(port, limit, listener, is_held)
+        ports.request_removal(port, is_forced, limit, listener, is_held)
+    }
+
+    /// Takes the checks back whose result nobody wants any more, so that they change nothing of their file
+    /// if that is still possible. Call this after everything that can end an addition.
+    fn cancel_checks(&mut self) {
+        let ports = &self.ports;
+        self.checks.retain(|number, check| {
+            let is_wanted = ports.is_checking(*number);
+            if !is_wanted {
+                // This has no effect on one that has ended.
+                check.cancel();
+            }
+            is_wanted
+        });
     }
 
     /// The ports, after all jobs have got the time of the guest until now. Use this before a job can begin to
@@ -348,14 +368,48 @@ impl State {
         }
     }
 
-    /// Nothing of the device is left that was behind this port, or there was none of these.
-    pub(super) fn port_is_free(&mut self, port: u8, removed: Removed) {
-        let hotplug = &mut self.hotplug;
-        if hotplug.has(port) {
-            // First, so that nobody who knows the result finds the old name.
-            hotplug.names.remove(PciSlot::behind_port(port, 0));
-            hotplug.ports.destroyed(port, removed);
+    /// What was behind this port has gone, if there is such a port.
+    pub(super) fn has_gone(&mut self, port: u8, gone: Gone) {
+        let (part, removed) = match gone {
+            Gone::Device(removed) => (Part::Device, removed),
+            Gone::Files(removed) => (Part::Files, removed),
+        };
+        if !self.hotplug.has(port) {
+            if part == Part::Device {
+                self.gone_devices.add(port);
+            }
+            return;
         }
+        if self.hotplug.ports.is_last_part(port, part) {
+            self.port_becomes_free(port);
+        }
+        let ports = &mut self.hotplug.ports;
+        match part {
+            Part::Device => _ = ports.destroyed(port, removed),
+            Part::Files => ports.files_closed(port, removed),
+        }
+    }
+
+    /// Call this first, so that nobody who knows the result finds the old name, and before anybody can put the
+    /// next device there.
+    fn port_becomes_free(&mut self, port: u8) {
+        self.gone_devices.add(port);
+        self.hotplug.names.remove(PciSlot::behind_port(port, 0));
+    }
+
+    /// As [`devices::Ports::closed`].
+    pub(super) fn addition_is_closed(&mut self, number: u64, holder: Holder) {
+        // No guest has written anything with it.
+        let removed = Removed {
+            flushed: Flushed::NotNeeded,
+            lost: LostWrites::default(),
+        };
+        self.hotplug.ports.closed(number, holder, removed);
+    }
+
+    /// The ports whose device shall not lose its files any more, although the control thread has begun that.
+    pub(super) fn canceled_ports(&self) -> BTreeSet<u8> {
+        self.hotplug.ports.canceled().collect()
     }
 
     /// Lets the thread `hotplug` count the time if somebody waits for the guest.
@@ -374,18 +428,20 @@ impl State {
     /// The VM has failed, so all jobs end, and nobody gets what no guest has seen.
     pub(super) fn ports_have_failed(&mut self) {
         let unused = self.hotplug.ports.vm_failed();
+        self.hotplug.cancel_checks();
         self.close_unused(unused);
     }
 
     /// No other VM follows. This can be called again.
     pub(super) fn ports_end(&mut self) {
         let unused = self.hotplug.ports.vm_ends();
+        self.hotplug.cancel_checks();
         self.close_unused(unused);
     }
 
     pub(super) fn close_unused(&mut self, unused: Unused<PortDevice>) {
-        for (port, device) in unused {
-            self.discard(port, Vec::new(), Some(device));
+        for device in unused {
+            self.discard(device.port, Vec::new(), Some(device));
         }
     }
 
@@ -397,14 +453,35 @@ impl State {
         &mut self,
         port: u8,
         functions: Vec<Arc<dyn PciFunction>>,
-        ready: Option<Arc<PortDevice>>,
+        unused: Option<UnusedDevice<PortDevice>>,
     ) {
+        let (number, ready) = match unused {
+            Some(unused) => (Some(unused.number), Some(unused.device)),
+            None => (None, None),
+        };
         self.changes.begin_discard(port);
         let machine = Weak::clone(&self.hotplug.machine) as Weak<dyn Ports>;
-        let in_use = PortInUse::discarded(port, machine);
+        let in_use = PortInUse::discarded(port, number, machine);
         let mut device = RemovedDevice::new(functions, Instant::now(), in_use).with_ready(ready);
         device.report_at = None;
         self.clean(device);
+    }
+
+    /// The device leaves this port in one of these ways. If it was in the boot order, the next VM does not have
+    /// the port there.
+    fn take_from_table(
+        &mut self,
+        port: u8,
+        take: impl FnOnce(&mut devices::Ports<PortDevice, Removed>, u8) -> Option<Arc<PortDevice>>,
+    ) -> Option<Arc<PortDevice>> {
+        let hotplug = &mut self.hotplug;
+        let was_in_order =
+            hotplug.ports.can_be_in_boot_order(port) && hotplug.boot_order.contains(&port);
+        let device = take(&mut hotplug.ports, port)?;
+        if was_in_order && let Some(registers) = &hotplug.registers {
+            registers.leave_boot_order(port);
+        }
+        Some(device)
     }
 
     fn clean(&self, device: RemovedDevice) {
@@ -441,6 +518,10 @@ impl Shared {
     /// it does not get any more is cleaned up meanwhile.
     pub(super) fn choose_devices(self: &Arc<Self>) -> PortsOfVm {
         let mut state = self.lock();
+        let freed: Vec<_> = state.hotplug.ports.freed_by_reset().collect();
+        for port in freed {
+            state.port_becomes_free(port);
+        }
         let next = state.hotplug.next_vm();
         for (port, device) in next.leaving {
             // No VM has it, so the change is only the clean-up. But until its end, the file is open.
@@ -463,12 +544,23 @@ impl Shared {
         }
         let (is_held, is_ready) = (state.holds_changes(), state.guest_was_ready());
         let mut new = Vec::new();
+        let mut changes = Vec::new();
         for begin in state.hotplug.begin(is_held, is_ready) {
             match begin {
                 devices::Begin::Show(port, device) => {
                     // With the lock, so that a save that begins after this waits for the device.
                     state.changes.start(port);
                     new.push((port, device));
+                }
+                devices::Begin::Detach(port, timeout) => {
+                    // As above. A save waits until it is known whether the device loses its files.
+                    state.changes.start(port);
+                    changes.push(Change {
+                        port,
+                        wanted: Wanted::Detach(timeout),
+                        reply: mpsc::channel().0,
+                        in_use: PortInUse::new(port, Arc::downgrade(self) as _),
+                    });
                 }
                 devices::Begin::Ask(port) => {
                     if let Some(registers) = &state.hotplug.registers {
@@ -486,7 +578,6 @@ impl Shared {
         if !new.is_empty() {
             super::tests::hook::reach(super::tests::hook::Point::DevicesChosen);
         }
-        let mut changes = Vec::new();
         for (port, device) in new {
             let in_use = PortInUse::new(port, Arc::downgrade(self) as _);
             // Without the lock, because this creates a thread.
@@ -509,7 +600,7 @@ impl Shared {
     fn not_shown(&self, port: u8, reason: NotCreated) {
         let mut state = self.lock();
         let device = state.hotplug.ports.not_shown(port, reason);
-        state.close_unused(device.map(|device| (port, device)).into_iter().collect());
+        state.close_unused(device.into_iter().collect());
     }
 
     /// The guest can find this device.
@@ -552,17 +643,59 @@ impl Shared {
         self.lock().hotplug.ports.is_used(port);
     }
 
+    /// See [`DeviceChanges::may_detach`](crate::control::DeviceChanges::may_detach). Whoever cancels the
+    /// change, resets the VM or ends it has the same lock.
+    pub(super) fn may_detach(&self, port: u8, has_stopped: bool) -> MayDetach {
+        #[cfg(test)]
+        super::tests::hook::reach(super::tests::hook::Point::MayDetach);
+        let mut state = self.lock();
+        if !state.has_changeable_devices() {
+            return MayDetach::VmEnds;
+        }
+        let decision = state.hotplug.ports.may_detach(port, has_stopped);
+        drop(state);
+        #[cfg(test)]
+        if decision == MayDetach::Yes && has_stopped {
+            super::tests::hook::reach(super::tests::hook::Point::DetachDecided);
+        }
+        decision
+    }
+
+    pub(super) fn not_stopped(&self, port: u8) {
+        self.lock().hotplug.ports.not_stopped(port);
+    }
+
+    /// The device behind this port has no files any more. Returns what the next VM would have got.
+    pub(super) fn detached(&self, port: u8) -> Option<Arc<PortDevice>> {
+        let mut state = self.lock();
+        // The guest can still give it back.
+        state.changes.detached(port);
+        state.take_from_table(port, devices::Ports::detached)
+    }
+
+    pub(super) fn not_detached(&self, port: u8, reason: NotMade) {
+        let failure = match reason {
+            NotMade::TimedOut => Failure::IoNotFinished,
+            NotMade::NoThread(error) => {
+                let error = error.map(io::Error::from_raw_os_error);
+                let text = error.map_or_else(|| "unknown error".into(), |e| e.to_string());
+                Failure::NotRemoved(format!("the host has no thread for the device: {text}"))
+            }
+            // This comes to all jobs soon.
+            NotMade::VmFailed => return,
+            // If it is so, the table knows that.
+            NotMade::Canceled => Failure::NotRemoved("it was canceled".into()),
+            NotMade::Reset | NotMade::Ended | NotMade::Refused(_) => {
+                Failure::NotRemoved(format!("the VM refuses it: {reason:?}"))
+            }
+        };
+        self.lock().hotplug.ports.not_detached(port, failure);
+    }
+
     /// The guest has given the device back. Returns what the next VM would have got.
     pub(super) fn removed(&self, port: u8) -> Option<Arc<PortDevice>> {
         let mut state = self.lock();
-        let hotplug = &mut state.hotplug;
-        let was_in_order =
-            hotplug.ports.can_be_in_boot_order(port) && hotplug.boot_order.contains(&port);
-        let device = hotplug.ports.given_back(port)?;
-        if was_in_order && let Some(registers) = &hotplug.registers {
-            registers.leave_boot_order(port);
-        }
-        Some(device)
+        state.take_from_table(port, devices::Ports::given_back)
     }
 
     /// See [`Ports::count_time`].
@@ -585,6 +718,8 @@ impl Shared {
         result: Result<ReadyDevice, NotReady>,
     ) -> Option<ReadyDevice> {
         let mut state = self.lock();
+        // Its check has nothing more to do, whatever the result is.
+        state.hotplug.checks.remove(&number);
         let ready = match result {
             Ok(ready) => ready,
             Err(e) => {
@@ -627,7 +762,7 @@ impl MachineHandle {
     ///
     /// `limit` is for each thing that the guest has to do, and counts only while it runs. `listener` gets
     /// each step, and the last one tells whether the guest uses the device. Without the last step of a
-    /// success, the device can still be there.
+    /// success, the device can still be there. The number is for [`Self::cancel_change`].
     ///
     /// The errors give the device back. Nothing has happened to its file then.
     pub(crate) fn add_device(
@@ -637,7 +772,7 @@ impl MachineHandle {
         name: DeviceId,
         limit: Duration,
         listener: Listener<Removed>,
-    ) -> Result<(), (NotRequested, NewDevice)> {
+    ) -> Result<u64, (NotRequested, NewDevice)> {
         let mut state = self.0.lock();
         if let Err(e) = state.check_request() {
             return Err((e, device));
@@ -655,16 +790,23 @@ impl MachineHandle {
             Some(machine) => machine.check_ended(port, number, name, result),
             None => result.ok(),
         });
-        // The result waits for this lock.
-        if let Err(e) = cleaner.check(device, &hotplug.files, receiver) {
-            return Err(match e {
-                NotBegun::TooMany(device) => (NotRequested::TooManyChecks, device),
-                NotBegun::NotAllowed(device) => (NotRequested::NotAllowed, device),
-            });
-        }
+        let machine = Weak::clone(&hotplug.machine);
+        let on_closed = Box::new(move || {
+            if let Some(machine) = machine.upgrade() {
+                let mut state = machine.lock();
+                state.addition_is_closed(number, Holder::Check);
+            }
+        });
+        // The result and the end wait for this lock.
+        let check = match cleaner.check(device, &hotplug.files, receiver, on_closed) {
+            Ok(check) => check,
+            Err(NotBegun::TooMany(device)) => return Err((NotRequested::TooManyChecks, device)),
+            Err(NotBegun::NotAllowed(device)) => return Err((NotRequested::NotAllowed, device)),
+        };
         let taken = hotplug.ports.request_device(port, limit, listener);
         debug_assert_eq!(taken.ok(), Some(number));
-        Ok(())
+        hotplug.checks.insert(number, check);
+        Ok(number)
     }
 
     /// Asks the guest to give the device behind this port back, or waits for the end of its clean-up. If the
@@ -672,24 +814,75 @@ impl MachineHandle {
     ///
     /// `limit` and `listener` are as for [`Self::add_device`]. If the guest does not answer in time, it can
     /// still do it later, and the device goes with the next reset in any case.
+    ///
+    /// A device that no guest has seen yet is taken back at once, also while the VM is paused. Its addition
+    /// ends with [`Step::Canceled`](devices::Step::Canceled), and this change when its file is closed.
     pub(crate) fn remove_device(
         &self,
         port: u8,
         limit: Duration,
         listener: Listener<Removed>,
-    ) -> Result<(), NotRequested> {
+    ) -> Result<u64, NotRequested> {
+        self.take_away(port, false, limit, listener)
+    }
+
+    /// As [`Self::remove_device`], but does not wait for the guest: as soon as the I/O of the device has ended,
+    /// the host takes back what it uses, and the guest gets an error for everything that it asks the device
+    /// for. What it has not written yet is lost. The change has succeeded when the file is closed. The guest is
+    /// asked to give the device back, and until it does that or the VM is reset, the port stays in use.
+    ///
+    /// If the I/O has not ended within `limit`, in real time, the device works as before. Nothing but the end of
+    /// the process takes a disk back whose storage does not answer.
+    pub(crate) fn detach_device(
+        &self,
+        port: u8,
+        limit: Duration,
+        listener: Listener<Removed>,
+    ) -> Result<u64, NotRequested> {
+        self.take_away(port, true, limit, listener)
+    }
+
+    fn take_away(
+        &self,
+        port: u8,
+        is_forced: bool,
+        limit: Duration,
+        listener: Listener<Removed>,
+    ) -> Result<u64, NotRequested> {
         let mut state = self.0.lock();
         state.check_request()?;
-        if state.has_failed_writes_behind(port) {
+        if !is_forced && state.has_failed_writes_behind(port) {
             return Err(NotRequested::HasFailedWrites);
         }
         let is_held = state.holds_changes();
-        let result = state
-            .hotplug
-            .request_removal(port, limit, listener, is_held);
-        result.map_err(NotRequested::Port)?;
+        let hotplug = &mut state.hotplug;
+        let result = hotplug.request_removal(port, is_forced, limit, listener, is_held);
+        let (number, unused) = result.map_err(NotRequested::Port)?;
+        hotplug.cancel_checks();
+        state.close_unused(unused.into_iter().collect());
         state.look_at_changes();
-        Ok(())
+        Ok(number)
+    }
+
+    /// Takes the change with this number back, or ends only the wait for the guest if it knows of the change.
+    /// This does not wait. What comes first counts: after [`Cancel::TooLate`], nobody can take it back any more,
+    /// and it goes on.
+    ///
+    /// A device that no guest has seen is not for the VM any more when this returns, but its file can still be
+    /// open ([`Self::is_closing`]).
+    pub(crate) fn cancel_change(&self, number: u64) -> Cancel {
+        let mut state = self.0.lock();
+        let (result, unused) = state.hotplug.ports.cancel(number);
+        state.hotplug.cancel_checks();
+        state.close_unused(unused.into_iter().collect());
+        state.look_at_changes();
+        result
+    }
+
+    /// Whether the file of the addition with this number is or may be open, although the VM does not get the
+    /// device. This can take forever if the storage does not answer.
+    pub(crate) fn is_closing(&self, number: u64) -> bool {
+        self.0.lock().hotplug.ports.is_closing(number)
     }
 }
 
@@ -732,6 +925,21 @@ impl HotplugState {
     pub(super) fn end_all_for_test(&mut self) -> Unused<PortDevice> {
         self.ports.vm_ran(Duration::MAX / 2);
         self.ports.end_late()
+    }
+
+    /// Whether nobody waits for the result of a check.
+    pub(super) fn has_no_check(&self) -> bool {
+        self.checks.is_empty()
+    }
+
+    /// As if the firmware of this VM could start from the disk behind this port.
+    pub(super) fn add_to_boot_order_for_test(&mut self, port: u8) {
+        self.boot_order.insert(port);
+    }
+
+    /// Of the newest job or device.
+    pub(super) fn last_number_for_test(&self) -> u64 {
+        self.ports.last_number_for_test()
     }
 
     /// The ports with a device that this VM or the next one gets.
@@ -815,7 +1023,8 @@ mod tests {
                 }
                 None => {
                     hotplug.clock.untaken = before;
-                    hotplug.request_removal(5, LIMIT, listener, false).unwrap();
+                    let removal = hotplug.request_removal(5, false, LIMIT, listener, false);
+                    assert!(removal.is_ok());
                 }
             }
             assert!(hotplug.ports_of_now().end_late().is_empty());

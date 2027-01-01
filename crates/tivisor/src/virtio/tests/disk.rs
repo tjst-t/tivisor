@@ -2,6 +2,7 @@
 
 mod content;
 mod flushes;
+pub(crate) mod in_machine;
 mod long;
 mod long_in_vm;
 pub(super) mod removal;
@@ -150,7 +151,7 @@ impl FakeHost {
         self.disk_with_file(file, options)
     }
 
-    fn disk_with_file(self: &Arc<Self>, file: OwnedFd, options: DiskOptions) -> Disk {
+    pub(crate) fn disk_with_file(self: &Arc<Self>, file: OwnedFd, options: DiskOptions) -> Disk {
         let storage = Arc::clone(self) as _;
         Disk::with_storage(file.into(), storage, SECTORS * 512, self.alignment, options).unwrap()
     }

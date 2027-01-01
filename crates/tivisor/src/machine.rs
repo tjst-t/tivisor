@@ -3073,6 +3073,8 @@ impl Machine {
     fn wait_after_error(&mut self, error: &MachineError) -> bool {
         let shared = Arc::clone(&self.shared);
         let text = error.to_string();
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::HasFailed);
         let mut state = shared.lock();
         // Whatever comes next tells it, and this has the lock until then.
         state.next_vm_failed = false;

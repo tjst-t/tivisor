@@ -10,7 +10,7 @@ use crate::bus::ConfigChange;
 use crate::config_space::Decoding;
 use crate::host_work::UnfinishedIo;
 use crate::hotplug::{
-    FlushFailure, Flushed, LeftOpen, LostWrites, OpenFile, PortInUse, Reference, Removed,
+    FlushFailure, Flushed, Gone, LeftOpen, LostWrites, OpenFile, PortInUse, Reference, Removed,
 };
 use crate::lists;
 use crate::pci::{IoCompletion, PciFunction, Saveable, SlowOperations, StopCompletion};
@@ -144,10 +144,10 @@ impl World {
 }
 
 impl Ports for World {
-    fn change_ended(&self, port: u8, _: Option<Removed>) {
+    fn change_ended(&self, port: u8, _: Option<Gone>) {
         self.reach(port, Step::Free);
     }
-    fn discard_ended(&self, port: u8) {
+    fn discard_ended(&self, port: u8, _: Option<u64>) {
         self.reach(port, Step::Discarded);
     }
     fn has_lost_writes(&self, slot: PciSlot) {

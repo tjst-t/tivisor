@@ -14,12 +14,13 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Instant;
 
+use super::devices::Holder;
 use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared, State};
-use crate::control::{Control, DeviceChanges, Event};
+use crate::control::{Control, DeviceChanges, Event, MayDetach};
 use crate::devices::{NotStopped, Unfinished};
 use crate::hotplug::{
-    Change, Cleaner, End, NotChanged, NotMade, PortDevice, PortInUse, Ports, Removed,
-    RemovedDevice, Wanted,
+    Change, Cleaner, End, Gone, NotChanged, NotMade, PortDevice, PortInUse, Ports, RemovedDevice,
+    Wanted,
 };
 use crate::limit::Limit;
 use crate::pci::{PciFunction, PciSlot};
@@ -158,14 +159,39 @@ impl DeviceChanges for OfMachine {
     fn canceled(&mut self) -> BTreeSet<u8> {
         let shared = self.shared.upgrade();
         shared.map_or_else(BTreeSet::new, |shared| {
-            shared.lock().changes.take_canceled()
+            let mut state = shared.lock();
+            let mut ports = state.changes.take_canceled();
+            ports.extend(state.canceled_ports());
+            ports
         })
     }
 
-    fn detached(&mut self, port: u8) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.lock().changes.detached(port);
+    fn may_detach(&mut self, port: u8, has_stopped: bool) -> MayDetach {
+        match self.shared.upgrade() {
+            Some(shared) => shared.may_detach(port, has_stopped),
+            None => MayDetach::VmEnds,
         }
+    }
+
+    fn not_stopped(&mut self, port: u8) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.not_stopped(port);
+        }
+    }
+
+    fn not_detached(&mut self, port: u8, reason: NotMade) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.not_detached(port, reason);
+        }
+    }
+
+    fn is_canceled(&mut self, port: u8) -> bool {
+        let shared = self.shared.upgrade();
+        shared.is_some_and(|shared| shared.lock().canceled_ports().contains(&port))
+    }
+
+    fn detached(&mut self, port: u8) -> Option<Arc<PortDevice>> {
+        self.shared.upgrade()?.detached(port)
     }
 
     fn clean_up(&mut self, device: RemovedDevice, reply: mpsc::Sender<End>) {
@@ -252,7 +278,7 @@ impl Shared {
         cleaner: &Cleaner,
     ) {
         self.lock().changes.begin_discard(port);
-        let in_use = PortInUse::discarded(port, Arc::downgrade(self) as _);
+        let in_use = PortInUse::discarded(port, None, Arc::downgrade(self) as _);
         let mut device = RemovedDevice::new(functions, Instant::now(), in_use);
         device.report_at = None;
         cleaner.clean(device, mpsc::channel().0);
@@ -260,14 +286,12 @@ impl Shared {
 }
 
 impl Ports for Shared {
-    fn change_ended(&self, port: u8, removed: Option<Removed>) {
+    fn change_ended(&self, port: u8, gone: Option<Gone>) {
         // Both with one lock. Otherwise somebody who has waited for the end of the change could find the port
         // in use.
         let mut state = self.lock();
-        if let Some(removed) = removed {
-            // Before anybody can put the next device there.
-            state.gone_devices.add(port);
-            state.port_is_free(port, removed);
+        if let Some(gone) = gone {
+            state.has_gone(port, gone);
         }
         state.changes.end(port);
         drop(state);
@@ -275,8 +299,13 @@ impl Ports for Shared {
         self.changed.notify_all();
     }
 
-    fn discard_ended(&self, port: u8) {
-        self.lock().changes.end_discard(port);
+    fn discard_ended(&self, port: u8, number: Option<u64>) {
+        let mut state = self.lock();
+        state.changes.end_discard(port);
+        if let Some(number) = number {
+            state.addition_is_closed(number, Holder::CleanUp);
+        }
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -348,7 +377,8 @@ impl MachineHandle {
         if let Wanted::Detach(_) = wanted
             && state.hotplug.has(port)
         {
-            // The table of the ports would keep the file, and the change would never end.
+            // The table of the ports would keep the file, and the change would never end. There is
+            // `MachineHandle::detach_device` for these.
             let reason = NotMade::Refused(NotChanged::NoFile);
             let _ = reply.send(End::NotMade(reason, wanted));
             return Ok(result);

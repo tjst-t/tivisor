@@ -101,7 +101,9 @@ impl Test {
     fn check(&self, file: OwnedFd) -> Ready {
         let (receiver, result) = receiver();
         let device = disk(file, false);
-        self.cleaner.check(device, &self.files, receiver).unwrap();
+        self.cleaner
+            .check(device, &self.files, receiver, Box::new(|| {}))
+            .unwrap();
         result
     }
 
@@ -115,7 +117,8 @@ impl Test {
         let (receiver, result) = receiver();
         let slot = self.cleaner.take_slot_for_test().unwrap();
         let files = self.files.clone();
-        let (mut checking, check) = Checking::new(disk(file, false), files, receiver, slot);
+        let (mut checking, check) =
+            Checking::new(disk(file, false), files, receiver, Box::new(|| {}), slot);
         checking.until = Instant::now() + limit;
         checking.on_step = Some(Box::new(act));
         (result, self.cleaner.begin_check((checking, check)))
@@ -193,7 +196,7 @@ fn the_thread_closes_what_nobody_wants() {
     };
     let device = disk(open_again(&file, false), false);
     test.cleaner
-        .check(device, &test.files, Box::new(receiver))
+        .check(device, &test.files, Box::new(receiver), Box::new(|| {}))
         .unwrap();
     let name = names.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(name.as_deref(), Some("hotplug-check"));
@@ -221,7 +224,9 @@ fn checks_that_hang_have_a_limit() {
     assert_eq!((test.files.len(), test.has_checks()), (4, 4));
     let another = new_file();
     let device = disk(open_again(&another, false), false);
-    let result_of = test.cleaner.check(device, &test.files, receiver().0);
+    let result_of = test
+        .cleaner
+        .check(device, &test.files, receiver().0, Box::new(|| {}));
     let Err(NotBegun::TooMany(_)) = result_of else {
         panic!("it has begun");
     };
@@ -356,7 +361,7 @@ fn a_check_can_be_canceled_with_the_lock_of_its_receiver() {
         let device = disk(open_again(&file, false), false);
         let check = test
             .cleaner
-            .check(device, &test.files, Box::new(receiver))
+            .check(device, &test.files, Box::new(receiver), Box::new(|| {}))
             .unwrap();
         let is_canceled = check.cancel();
         drop(guard);
@@ -388,7 +393,8 @@ fn a_receiver_is_dropped_without_the_lock() {
     let slot = Slots::default().take().unwrap();
     let device = disk(new_file(), false);
     let files = DeviceFiles::default();
-    let (_checking, check) = Checking::new(device, files, Box::new(receiver), slot);
+    let (_checking, check) =
+        Checking::new(device, files, Box::new(receiver), Box::new(|| {}), slot);
     *own.lock().unwrap() = Some(check.clone());
     // With the mistake, only this thread hangs, and not the test.
     let canceled = thread::spawn(move || check.cancel());
@@ -402,7 +408,13 @@ fn a_check_has_half_a_minute() {
     let device = disk(new_file(), false);
     let limit = Duration::from_secs(30);
     let before = Instant::now();
-    let (checking, _) = Checking::new(device, DeviceFiles::default(), receiver().0, slot);
+    let (checking, _) = Checking::new(
+        device,
+        DeviceFiles::default(),
+        receiver().0,
+        Box::new(|| {}),
+        slot,
+    );
     assert!(checking.until() >= before + limit);
     assert!(checking.until() <= Instant::now() + limit);
 }
@@ -443,9 +455,73 @@ fn a_restricted_process_can_check_disks() {
                 },
                 limit: OffloadLimit::new(),
             };
-            let result = test.cleaner.check(nic, &test.files, receiver().0);
+            let result = test
+                .cleaner
+                .check(nic, &test.files, receiver().0, Box::new(|| {}));
             assert!(matches!(result, Err(NotBegun::NotAllowed(_))));
             assert_eq!(test.has_checks(), 0);
         },
     );
+}
+
+/// Whoever learns that a check is over can rely on it: nothing of the file is left, and another check can
+/// begin. It learns that once, in whatever way the check ends.
+#[test]
+fn the_end_of_a_check_comes_after_its_file() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Way {
+        NobodyWants,
+        Used,
+        Fails,
+        Canceled,
+        Panics,
+    }
+    for way in [
+        Way::NobodyWants,
+        Way::Used,
+        Way::Fails,
+        Way::Canceled,
+        Way::Panics,
+    ] {
+        println!("{way:?}");
+        let test = Test::new();
+        let file = new_file();
+        let other = open_again(&file, false);
+        if way == Way::Fails {
+            crate::virtio::Disk::lock(std::os::fd::AsFd::as_fd(&other), false).unwrap();
+        }
+        let (ends, has_ended) = channel();
+        let (files, slots) = (test.files.clone(), test.cleaner.slots_for_test());
+        let on_closed = Box::new(move || {
+            let _ = ends.send((files.len(), slots.len_for_test()));
+        });
+        let (receiver, results) = receiver();
+        let receiver: Receiver = match way {
+            Way::NobodyWants => Box::new(|result: Result<ReadyDevice, _>| result.ok()),
+            _ => receiver,
+        };
+        let slot = test.cleaner.take_slot_for_test().unwrap();
+        let device = disk(open_again(&file, false), false);
+        let (mut checking, check) =
+            Checking::new(device, test.files.clone(), receiver, on_closed, slot);
+        let for_step = check.clone();
+        checking.on_step = Some(Box::new(move |step| match (way, step) {
+            (Way::Canceled, Step::BeforeChange) => _ = for_step.cancel(),
+            (Way::Panics, Step::BeforeChange) => panic!("a part of the test"),
+            _ => {}
+        }));
+        test.cleaner.begin_check((checking, check));
+        let (files, slots) = has_ended.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(slots, 0);
+        match way {
+            Way::Used => {
+                let device = result(&results).unwrap();
+                assert_eq!(files, 1);
+                assert!(is_locked(&file));
+                drop(device);
+            }
+            _ => assert_eq!(files, 0),
+        }
+        assert!(has_ended.recv_timeout(WATCH).is_err(), "it ends once");
+    }
 }
