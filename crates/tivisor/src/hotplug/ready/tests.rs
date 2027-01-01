@@ -5,6 +5,8 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use super::*;
 use crate::lists;
+use crate::received;
+use crate::virtio::tests::net::unused_nic;
 
 const SIZE: u64 = 1 << 20;
 
@@ -107,7 +109,7 @@ fn a_disk_is_locked_and_registered_until_it_is_closed() {
 fn a_disk_of_another_device_is_not_changed() {
     let files = DeviceFiles::default();
     let used = DeviceFile::from(new_file());
-    let identity = Disk::identify(used.as_fd(), false).unwrap();
+    let identity = Disk::check_received(used.as_fd(), false).unwrap().identity;
     files.add_disk(&used, identity, false, 8).unwrap();
     for file in [used.try_clone().unwrap(), open_again(&used, false)] {
         let copy = file.try_clone().unwrap();
@@ -173,34 +175,93 @@ fn a_disk_that_cannot_be_used_leaves_nothing() {
     wait_until_unlocked(&file);
 }
 
+/// The check can be over at any time. Nothing changes after the next look.
 #[test]
-fn a_canceled_check_does_not_change_the_file() {
+fn a_canceled_check_does_not_change_the_file_any_more() {
+    for looks_before in 0..3 {
+        let files = DeviceFiles::default();
+        let file = new_file();
+        let copy = file.try_clone().unwrap();
+        let mut looks = 0;
+        let result = disk(file, false).check(&files, || {
+            assert_eq!(files.len(), 1);
+            looks += 1;
+            // Each look allows one change, and not more.
+            assert_eq!(is_direct(&copy), looks > 1);
+            assert!(!is_locked(&copy));
+            looks > looks_before
+        });
+        // Two looks for two changes.
+        assert_eq!(looks, (looks_before + 1).min(2));
+        assert_eq!(is_direct(&copy), looks_before > 0);
+        if looks_before == 2 {
+            assert!(is_locked(&copy));
+            drop(result.unwrap());
+        } else {
+            assert!(matches!(result, Err(NotReady::Canceled)));
+            wait_until_unlocked(&copy);
+        }
+        assert_eq!(files.len(), 0);
+    }
+}
+
+/// Otherwise somebody with a duplicate could add a flag that the thread may not set. And another call
+/// between the look and the change could take long.
+#[test]
+fn the_flags_are_not_read_again_for_a_change() {
     let files = DeviceFiles::default();
     let file = new_file();
     let copy = file.try_clone().unwrap();
-    let registered = || {
-        assert_eq!(files.len(), 1);
-        true
-    };
-    let result = disk(file, false).check(&files, registered);
-    assert!(matches!(result, Err(NotReady::Canceled)));
-    assert!(!is_direct(&copy));
-    wait_until_unlocked(&copy);
-    assert_eq!(files.len(), 0);
+    let flags = received::flags(copy.as_fd()).unwrap();
+    let mut looks = 0;
+    let ready = disk(file, false).check(&files, || {
+        looks += 1;
+        if looks == 1 {
+            received::add_flag(copy.as_fd(), flags, libc::O_APPEND).unwrap();
+        }
+        false
+    });
+    // With the new flags, the file would be refused.
+    drop(ready.unwrap());
+    let now = received::flags(copy.as_fd()).unwrap();
+    assert_eq!(now, flags | libc::O_DIRECT);
 }
 
 /// The thread may not set the flags of such a file, and would end the process.
 #[test]
 fn a_file_that_sends_signals_is_refused() {
-    let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
-    check_signals(socket.as_fd()).unwrap();
-    let flags = received::flags(socket.as_fd()).unwrap();
-    received::add_flag(socket.as_fd(), flags, SIGNALS).unwrap();
-    let error = check_signals(socket.as_fd()).unwrap_err();
-    assert!(matches!(error, NotReady::SendsSignals), "{error}");
-    // Closed is not the same as without signals.
-    let flags = received::flags(socket.as_fd()).unwrap();
+    let files = DeviceFiles::default();
+    let named = new_file();
+    let path = format!("/proc/self/fd/{}", named.as_raw_fd());
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).custom_flags(SIGNALS);
+    let file = OwnedFd::from(options.open(path).unwrap());
+    let copy = file.try_clone().unwrap();
+    let flags = received::flags(copy.as_fd()).unwrap();
     assert_ne!(flags & SIGNALS, 0);
+    let error = check(disk(file, false), &files).unwrap_err();
+    assert!(matches!(error, NotReady::SendsSignals), "{error}");
+    assert_eq!(received::flags(copy.as_fd()).unwrap(), flags);
+    wait_until_unlocked(&copy);
+    assert_eq!(files.len(), 0);
+}
+
+/// Nobody else can have a duplicate of a tap that the process has opened itself.
+#[test]
+fn a_nic_from_the_start_is_registered_if_somebody_else_has_opened_it() {
+    for is_received in [false, true] {
+        let files = DeviceFiles::default();
+        let nic = unused_nic();
+        let duplicate = DeviceFile::from(nic.file().try_clone().unwrap());
+        let ready = ReadyDevice::from_nic(nic, is_received, &files).unwrap();
+        assert_eq!(files.len(), usize::from(is_received));
+        match (is_received, files.add_tap(&duplicate)) {
+            (true, Err(NotRegistered::SameTap)) | (false, Ok(())) => {}
+            (_, result) => panic!("{is_received} {result:?}"),
+        }
+        drop((ready, duplicate));
+        assert_eq!(files.len(), 0);
+    }
 }
 
 /// A start can fail after some of the devices are there.

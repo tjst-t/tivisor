@@ -28,10 +28,10 @@ fn identities() -> [FileIdentity; 2] {
     });
     files.each_ref().map(|file| {
         let only_read = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
-        let identity = Disk::identify(only_read.as_fd(), true).unwrap();
+        let received = Disk::check_received(only_read.as_fd(), true).unwrap();
         // The other open file is the same one.
-        assert!(Disk::identify(file.as_fd(), true).is_err());
-        identity
+        assert!(Disk::check_received(file.as_fd(), true).is_err());
+        received.identity
     })
 }
 

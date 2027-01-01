@@ -82,7 +82,8 @@ fn connected() -> (Nic, Network) {
 
 fn connected_by([ours, theirs]: [&str; 2]) -> (Nic, Network) {
     let nic = Nic::new(open(ours, FLAGS), options(), OffloadLimit::new()).unwrap();
-    let tap = HostTap::new(Arc::new(open(theirs, FLAGS).into())).unwrap();
+    let tap = Arc::new(open(theirs, FLAGS).into());
+    let tap = HostTap::new(tap, || Ok::<_, NicError>(())).unwrap();
     (nic, Network(tap))
 }
 
@@ -619,4 +620,93 @@ fn a_new_tap_is_checked_in_a_restricted_process() {
         assert_eq!(files.len(), 0);
         drop(check(third).unwrap());
     });
+}
+
+fn header_len(tap: &OwnedFd) -> libc::c_int {
+    let mut len = 0;
+    // SAFETY: the kernel only writes the number.
+    let result = unsafe { libc::ioctl(tap.as_raw_fd(), libc::TUNGETVNETHDRSZ, &raw mut len) };
+    assert_eq!(result, 0);
+    len
+}
+
+fn set_flags(tap: &OwnedFd, flags: libc::c_int) {
+    // SAFETY: the call has no memory operand.
+    let result = unsafe { libc::fcntl(tap.as_raw_fd(), libc::F_SETFL, flags) };
+    assert_eq!(result, 0);
+}
+
+/// Opened so that it blocks, and with another header than the one of the VMM.
+fn open_unprepared(name: &str) -> OwnedFd {
+    let tap = open(name, FLAGS);
+    set_flags(&tap, libc::O_RDWR);
+    let len: libc::c_int = 10;
+    // SAFETY: the kernel only reads the number.
+    let result = unsafe { libc::ioctl(tap.as_raw_fd(), libc::TUNSETVNETHDRSZ, &raw const len) };
+    assert_eq!(result, 0);
+    tap
+}
+
+fn new_device(tap: &OwnedFd) -> NewDevice {
+    NewDevice::Nic {
+        tap: tap.try_clone().unwrap(),
+        options: options(),
+        limit: OffloadLimit::new(),
+    }
+}
+
+/// As for a disk: each look allows the next change, and not more.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_canceled_check_does_not_change_the_tap_any_more() {
+    for looks_before in 0..3 {
+        let files = DeviceFiles::default();
+        let tap = open_unprepared("tap1");
+        let has_flag = || received::flags(tap.as_fd()).unwrap() & libc::O_NONBLOCK != 0;
+        let mut looks = 0;
+        let result = new_device(&tap).check(&files, || {
+            assert_eq!(files.len(), 1);
+            looks += 1;
+            assert_eq!(has_flag(), looks > 1);
+            assert_eq!(header_len(&tap), 10);
+            looks > looks_before
+        });
+        assert_eq!(looks, (looks_before + 1).min(2));
+        assert_eq!(has_flag(), looks_before > 0);
+        if looks_before == 2 {
+            assert_eq!(header_len(&tap), HEADER as libc::c_int);
+            drop(result.unwrap());
+        } else {
+            assert!(matches!(result, Err(NotReady::Canceled)));
+            assert_eq!(header_len(&tap), 10);
+        }
+        assert_eq!(files.len(), 0);
+    }
+}
+
+/// The thread may not set this flag, and the attempt would end the process.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_new_tap_never_sends_signals() {
+    let files = DeviceFiles::default();
+    let tap = open_unprepared("tap1");
+    set_flags(&tap, libc::O_RDWR | libc::O_ASYNC);
+    let error = new_device(&tap).check(&files, || false).unwrap_err();
+    assert!(matches!(error, NotReady::SendsSignals), "{error}");
+    let flags = received::flags(tap.as_fd()).unwrap();
+    assert_eq!(flags & libc::O_NONBLOCK, 0);
+    assert_eq!(header_len(&tap), 10);
+
+    // Whoever has a duplicate adds the flag after the check.
+    set_flags(&tap, libc::O_RDWR);
+    let ready = new_device(&tap).check(&files, || {
+        let flags = received::flags(tap.as_fd()).unwrap();
+        if flags & libc::O_NONBLOCK == 0 {
+            set_flags(&tap, flags | libc::O_ASYNC);
+        }
+        false
+    });
+    drop(ready.unwrap());
+    let flags = received::flags(tap.as_fd()).unwrap();
+    assert_eq!(flags & (libc::O_ASYNC | libc::O_NONBLOCK), libc::O_NONBLOCK);
 }

@@ -55,9 +55,13 @@ impl Check {
     /// Takes the check back. Returns false if the result came before that, or is just being passed on. If
     /// this returns true, the receiver is gone and is never called.
     ///
-    /// The thread does not change or lock the file any more if it has not done that yet.
+    /// The thread looks right before each change whether it was canceled. So it still makes at most the one
+    /// that it is about to make: adding a flag to the file, locking it, or setting up the tap. The flag and
+    /// the lock then stay as long as anybody has a duplicate of the descriptor.
     pub(crate) fn cancel(&self) -> bool {
-        self.receiver().take().is_some()
+        // Dropped without the lock, because the drop can use this check.
+        let receiver = self.receiver().take();
+        receiver.is_some()
     }
 
     fn is_over(&self) -> bool {
@@ -160,7 +164,7 @@ impl Checking {
         }
         let result = device.check(&self.files, || {
             #[cfg(test)]
-            self.reach(tests::Step::BeforeLock);
+            self.reach(tests::Step::BeforeChange);
             self.check.is_over()
         });
         #[cfg(test)]

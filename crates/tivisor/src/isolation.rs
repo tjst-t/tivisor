@@ -72,6 +72,23 @@ struct Parts {
     ownership: Option<RawFd>,
 }
 
+impl Parts {
+    fn new(uses: &Uses<'_>) -> Self {
+        Self {
+            // The list cannot get longer later.
+            disks: uses.disks || uses.new_disks,
+            nics: uses.nics || uses.new_nics,
+            new_disks: uses.new_disks,
+            new_nics: uses.new_nics,
+            restore: uses.restore,
+            variables: uses.variables,
+            api: uses.api || uses.socket.is_some(),
+            remove_socket: uses.socket.is_some(),
+            ownership: uses.ownership.map(|store| store.directory().as_raw_fd()),
+        }
+    }
+}
+
 /// What is the same for all threads.
 #[derive(Debug)]
 pub(crate) struct Restrictions {
@@ -234,19 +251,7 @@ impl Isolation {
             Ok(_) => Ok(allowed_files(uses)?),
             Err(e) => Err(e),
         };
-        let parts = Parts {
-            // The list cannot get longer later.
-            disks: uses.disks || uses.new_disks,
-            nics: uses.nics || uses.new_nics,
-            new_disks: uses.new_disks,
-            new_nics: uses.new_nics,
-            restore: uses.restore,
-            variables: uses.variables,
-            api: uses.api || uses.socket.is_some(),
-            remove_socket: uses.socket.is_some(),
-            ownership: uses.ownership.map(|store| store.directory().as_raw_fd()),
-        };
-        let restrictions = Arc::new(Restrictions::new(parts, files));
+        let restrictions = Arc::new(Restrictions::new(Parts::new(uses), files));
         NEW_THREADS.set(NewThread::Everything(Arc::clone(&restrictions)));
         Ok(Self {
             restrictions: Some(restrictions),

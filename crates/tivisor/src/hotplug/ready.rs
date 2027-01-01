@@ -6,10 +6,10 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 
 use crate::device_files::{DeviceFile, DeviceFiles, NotRegistered};
-use crate::received::{self, KCMP_FILE, SIGNALS};
+use crate::received::{KCMP_FILE, SIGNALS};
 use crate::seccomp::{Allowed, Argument};
 use crate::virtio::{Disk, DiskError, DiskOptions, Nic, NicError, NicOptions, OffloadLimit};
 
@@ -70,7 +70,8 @@ impl fmt::Display for NotReady {
             Self::TimedOut => write!(
                 f,
                 "the host did not finish the checks of the file in time. The file stays open, and \
-                 maybe locked, until it does"
+                 maybe locked, until it does. Whoever has a duplicate of the descriptor keeps the \
+                 lock for longer"
             ),
             Self::Canceled => write!(f, "it was canceled"),
             Self::NoThread(e) => e.fmt(f),
@@ -114,40 +115,45 @@ impl NewDevice {
         }
     }
 
-    /// Checks the file, registers it, and then changes and locks it. This can take forever. Before the
-    /// first change, it looks whether the check `is_over`.
+    /// Checks the file, registers it, and then changes and locks it. This can take forever. Right before
+    /// each change, it looks whether the check `is_over`, and nothing that can take long is between the
+    /// two. But a check that ends just after the look does not prevent that one change.
     ///
     /// The order matters: a duplicate of a descriptor has the same flags and the same lock. So a change
     /// before the comparison would already be one of the other device.
-    pub(super) fn check(
+    ///
+    /// The flags are read only once before the changes. Otherwise somebody with a duplicate could add one
+    /// in between that this thread may not set, and that would end the process.
+    pub(crate) fn check(
         self,
         files: &DeviceFiles,
-        is_over: impl FnOnce() -> bool,
+        mut is_over: impl FnMut() -> bool,
     ) -> Result<ReadyDevice, NotReady> {
+        let before_change = || match is_over() {
+            true => Err(NotReady::Canceled),
+            false => Ok(()),
+        };
         let kind = match self {
             Self::Disk { file, options } => {
-                let identity = Disk::identify(file.as_fd(), options.read_only)?;
-                check_signals(file.as_fd())?;
+                let received = Disk::check_received(file.as_fd(), options.read_only)?;
+                check_signals(received.flags)?;
                 let file = DeviceFile::from(file);
+                let identity = received.identity;
                 files.add_disk(&file, identity, options.read_only, options.io_threads)?;
-                if is_over() {
-                    return Err(NotReady::Canceled);
-                }
-                Kind::Disk(Disk::receive_file(file, options)?)
+                let disk = Disk::receive_file(file, &received, options, before_change);
+                Kind::Disk(disk?)
             }
             Self::Nic {
                 tap,
                 options,
                 limit,
             } => {
-                Nic::check_received(tap.as_fd())?;
-                check_signals(tap.as_fd())?;
+                let flags = Nic::check_received(tap.as_fd())?;
+                check_signals(flags)?;
                 let tap = DeviceFile::from(tap);
                 files.add_tap(&tap)?;
-                if is_over() {
-                    return Err(NotReady::Canceled);
-                }
-                Kind::Nic(Nic::receive_file(tap, options, limit)?)
+                let nic = Nic::receive_file(tap, flags, options, limit, before_change);
+                Kind::Nic(nic?)
             }
         };
         Ok(ReadyDevice(kind))
@@ -155,11 +161,10 @@ impl NewDevice {
 }
 
 /// The thread may not change the flags of such a file, which would end the process.
-fn check_signals(file: BorrowedFd<'_>) -> Result<(), NotReady> {
-    match received::flags(file) {
-        Ok(flags) if flags & SIGNALS == 0 => Ok(()),
-        Ok(_) => Err(NotReady::SendsSignals),
-        Err(e) => Err(DiskError::from(e).into()),
+fn check_signals(flags: libc::c_int) -> Result<(), NotReady> {
+    match flags & SIGNALS {
+        0 => Ok(()),
+        _ => Err(NotReady::SendsSignals),
     }
 }
 
@@ -169,7 +174,7 @@ impl ReadyDevice {
     pub(crate) fn from_disk(disk: Disk, files: &DeviceFiles) -> Result<Self, NotReady> {
         let options = disk.options();
         let (read_only, io_threads) = (options.read_only, options.io_threads);
-        let identity = Disk::identify(disk.file().as_fd(), read_only)?;
+        let identity = Disk::check_received(disk.file().as_fd(), read_only)?.identity;
         files.add_disk(disk.file(), identity, read_only, io_threads)?;
         Disk::lock(disk.file().as_fd(), read_only)?;
         Ok(Self(Kind::Disk(disk)))

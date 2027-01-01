@@ -7,7 +7,9 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
-use super::host::{HostFile, allowed, check_alignment, examine, find_alignment};
+use super::host::{
+    HostFile, allowed, check_alignment, examine, find_alignment, known_alignment_with,
+};
 use super::*;
 use crate::filter::Evaluate;
 use crate::lists;
@@ -175,6 +177,42 @@ impl Storage for Strict {
     }
     fn discard(&self, _: BorrowedFd<'_>, _: u64, _: u64) -> io::Result<bool> {
         panic!()
+    }
+}
+
+/// Only with that error can the call work with an empty path. The thread `hotplug-check` may not do that.
+#[test]
+fn the_host_is_asked_with_a_path_only_if_it_needs_one() {
+    let answer = || {
+        // SAFETY: all bytes of this structure can be zero.
+        let mut status: libc::statx = unsafe { std::mem::zeroed() };
+        status.stx_mask = libc::STATX_DIOALIGN;
+        status.stx_dio_mem_align = 4;
+        status.stx_dio_offset_align = 512;
+        status
+    };
+    let expected = Alignment {
+        memory: 4,
+        offset: 512,
+    };
+    for (first_error, paths) in [
+        (None, &[None][..]),
+        (Some(libc::EFAULT), &[None, Some(c"")]),
+        (Some(libc::EIO), &[None]),
+    ] {
+        let mut asked = Vec::new();
+        let result = known_alignment_with(|path| {
+            asked.push(path.map(ToOwned::to_owned));
+            match first_error {
+                Some(error) if path.is_none() => Err(io::Error::from_raw_os_error(error)),
+                _ => Ok(answer()),
+            }
+        });
+        assert!(asked.iter().map(Option::as_deref).eq(paths.iter().copied()));
+        match first_error {
+            Some(libc::EIO) => assert_eq!(result.unwrap_err().raw_os_error(), first_error),
+            _ => assert_eq!(result.unwrap(), Some(expected)),
+        }
     }
 }
 

@@ -106,13 +106,12 @@ fn the_lists_of_the_process_are_known() {
         ("process with new disks", true, false),
         ("process with new network interfaces", false, true),
     ] {
-        let parts = Parts {
-            disks: new_disks,
-            nics: new_nics,
+        // The list also has what such a device needs later, although there is none at the start.
+        let parts = Parts::new(&Uses {
             new_disks,
             new_nics,
-            ..NOTHING
-        };
+            ..Uses::default()
+        });
         lists::check(title, &calls_of_the_process(parts), &[]);
     }
 }

@@ -38,6 +38,7 @@ use content::Writes;
 pub use content::{DiskContent, RecordedBlock, WrittenBlocks};
 pub(super) use host::Alignment;
 pub(crate) use host::FileIdentity;
+use host::ReceivedFile;
 pub(super) use pool::Storage;
 use pool::{Buffer, End, Flush, Job, Pool, Work};
 pub use state::DiskState;
@@ -560,22 +561,30 @@ impl Disk {
     /// descriptor of it, also after an error. It is not possible to find out whether a block device
     /// was opened with `O_EXCL`.
     pub fn receive(file: OwnedFd, options: DiskOptions) -> Result<Self, DiskError> {
-        Self::receive_file(file.into(), options)
+        let received = host::check_received(file.as_fd(), options.read_only)?;
+        Self::receive_file(file.into(), &received, options, || Ok(()))
     }
 
-    /// As [`Self::receive`], for a file that can be registered already.
-    pub(crate) fn receive_file(file: DeviceFile, options: DiskOptions) -> Result<Self, DiskError> {
-        host::prepare(file.as_fd(), options.read_only)?;
-        Self::from_file(file, options)
+    /// As [`Self::receive`], after [`Self::check_received`]. The file can be registered already.
+    /// `before_change` is called right before the file gets `O_DIRECT` and right before the lock. Its
+    /// error ends this.
+    pub(crate) fn receive_file<E: From<DiskError>>(
+        file: DeviceFile,
+        received: &ReceivedFile,
+        options: DiskOptions,
+        before_change: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let flags = received.flags;
+        host::prepare(file.as_fd(), flags, options.read_only, before_change)?;
+        Ok(Self::from_file(file, options)?)
     }
 
-    /// Identifies a file that somebody else has opened, if it can be a disk. This changes nothing.
-    pub(crate) fn identify(
+    /// Checks whether a file that somebody else has opened can be a disk. This changes nothing.
+    pub(crate) fn check_received(
         file: BorrowedFd<'_>,
         read_only: bool,
-    ) -> Result<FileIdentity, DiskError> {
-        host::check_received(file, read_only)?;
-        Ok(host::identity(file)?)
+    ) -> Result<ReceivedFile, DiskError> {
+        host::check_received(file, read_only)
     }
 
     #[cfg_attr(

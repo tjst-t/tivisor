@@ -138,12 +138,18 @@ pub(in super::super) struct HostTap {
 }
 
 impl HostTap {
-    /// Checks a descriptor, and prepares the tap.
-    pub(in super::super) fn new(file: Arc<DeviceFile>) -> Result<Self, NicError> {
+    /// Checks a descriptor, and prepares the tap. `before_change` is called right before the first change,
+    /// and its error ends this.
+    pub(in super::super) fn new<E: From<NicError>>(
+        file: Arc<DeviceFile>,
+        before_change: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self, E> {
         let tap = Self::without_changes(file)?;
+        before_change()?;
         // The guest of every host sees the same features (S-N1). The device sets what the
         // driver has chosen when it starts.
-        tap.set_with(Offloads::ALL, |setting| setting.apply(tap.file.as_fd()))?;
+        tap.set_with(Offloads::ALL, |setting| setting.apply(tap.file.as_fd()))
+            .map_err(NicError::from)?;
         Ok(tap)
     }
 
@@ -192,15 +198,14 @@ fn check_access(flags: libc::c_int) -> Result<(), NicError> {
     }
 }
 
-/// Checks a tap that somebody else has opened, and adds `O_NONBLOCK`. That belongs to the open file, and
-/// not to the tap, so a restore can do this too. Another kind of file stays as it is.
-pub(in super::super) fn prepare(file: BorrowedFd<'_>) -> Result<(), NicError> {
-    let flags = check_received(file)?;
+/// Adds `O_NONBLOCK` to a tap that somebody else has opened, with the flags from [`check_received`]. That
+/// belongs to the open file, and not to the tap, so a restore can do this too.
+pub(super) fn prepare(file: BorrowedFd<'_>, flags: libc::c_int) -> Result<(), NicError> {
     received::add_flag(file, flags, libc::O_NONBLOCK)?;
     Ok(())
 }
 
-/// The checks of [`prepare`], which change nothing. Returns the flags of the file.
+/// Checks a tap that somebody else has opened. This changes nothing. Returns the flags of the file.
 pub(super) fn check_received(file: BorrowedFd<'_>) -> Result<libc::c_int, NicError> {
     let flags = received::flags(file)?;
     if flags & libc::O_PATH != 0 {
@@ -370,7 +375,9 @@ mod tests {
             let mut options = OpenOptions::new();
             let options = options.read(true).write(write).custom_flags(flags);
             let file = options.open("/dev/null").unwrap();
-            HostTap::new(Arc::new(file.into())).err().unwrap()
+            HostTap::new(Arc::new(file.into()), || Ok::<_, NicError>(()))
+                .err()
+                .unwrap()
         };
         assert!(matches!(open(false, libc::O_NONBLOCK), NicError::Access));
         assert!(matches!(open(true, 0), NicError::Blocks));

@@ -27,7 +27,8 @@ const SHORT: Duration = Duration::from_secs(2);
 pub(super) enum Step {
     /// On the thread `hotplug`, before it creates the other one.
     Create,
-    BeforeLock,
+    /// Twice for a disk: before the flag and before the lock.
+    BeforeChange,
     /// Or after an error.
     AfterLock,
 }
@@ -208,7 +209,7 @@ fn checks_that_hang_have_a_limit() {
     let files = [(); MOST_CHECKS].map(|()| new_file());
     let held = files.each_ref().map(|file| {
         let file = open_again(file, false);
-        test.held(file, SHORT, Step::BeforeLock)
+        test.held(file, SHORT, Step::BeforeChange)
     });
     for (results, ..) in &held {
         assert!(matches!(result(results), Err(NotReady::TimedOut)));
@@ -257,7 +258,7 @@ fn a_late_check_does_not_lock_or_change_the_file() {
         let file = new_file();
         let duplicate = file.try_clone().unwrap();
         let limit = if is_canceled { TIMEOUT } else { SHORT };
-        let (results, check, gate) = test.held(file, limit, Step::BeforeLock);
+        let (results, check, gate) = test.held(file, limit, Step::BeforeChange);
         gate.wait_for(1);
         if is_canceled {
             assert!(check.cancel());
@@ -301,7 +302,7 @@ fn a_lock_ends_after_a_check_that_hangs() {
 #[test]
 fn a_panic_ends_only_its_check() {
     let test = Test::new();
-    for step in [Step::BeforeLock, Step::AfterLock] {
+    for step in [Step::BeforeChange, Step::AfterLock] {
         let file = new_file();
         let ours = open_again(&file, false);
         let (results, _) = test.watched(ours, TIMEOUT, move |reached| {
@@ -363,6 +364,47 @@ fn a_check_can_be_canceled_with_the_lock_of_its_receiver() {
         assert_eq!(*state.lock().unwrap(), i32::from(!is_canceled));
         assert_eq!(test.files.len(), 0);
     }
+}
+
+/// Whatever a receiver keeps can use the check when it is dropped.
+#[test]
+fn a_receiver_is_dropped_without_the_lock() {
+    struct Cancels(Arc<Mutex<Option<Check>>>, mpsc::Sender<bool>);
+
+    impl Drop for Cancels {
+        fn drop(&mut self) {
+            let check = self.0.lock().unwrap().take().unwrap();
+            self.1.send(check.cancel()).unwrap();
+        }
+    }
+
+    let (sender, results) = channel();
+    let own = Arc::<Mutex<_>>::default();
+    let cancels = Cancels(Arc::clone(&own), sender);
+    let receiver = move |result: Result<ReadyDevice, _>| {
+        let _cancels = &cancels;
+        result.ok()
+    };
+    let slot = Slots::default().take().unwrap();
+    let device = disk(new_file(), false);
+    let files = DeviceFiles::default();
+    let (_checking, check) = Checking::new(device, files, Box::new(receiver), slot);
+    *own.lock().unwrap() = Some(check.clone());
+    // With the mistake, only this thread hangs, and not the test.
+    let canceled = thread::spawn(move || check.cancel());
+    assert!(!results.recv_timeout(TIMEOUT).unwrap());
+    assert!(canceled.join().unwrap());
+}
+
+#[test]
+fn a_check_has_half_a_minute() {
+    let slot = Slots::default().take().unwrap();
+    let device = disk(new_file(), false);
+    let limit = Duration::from_secs(30);
+    let before = Instant::now();
+    let (checking, _) = Checking::new(device, DeviceFiles::default(), receiver().0, slot);
+    assert!(checking.until() >= before + limit);
+    assert!(checking.until() <= Instant::now() + limit);
 }
 
 /// The process gives up everything else before that, as `tivisor run` does.

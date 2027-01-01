@@ -380,16 +380,17 @@ impl Nic {
     ///
     /// The host has to keep the guest from using the addresses of others (S-N6).
     pub fn new(tap: OwnedFd, options: NicOptions, limit: OffloadLimit) -> Result<Self, NicError> {
-        Self::from_file(tap.into(), options, limit)
+        Self::from_file(tap.into(), options, limit, || Ok(()))
     }
 
-    fn from_file(
+    fn from_file<E: From<NicError>>(
         tap: DeviceFile,
         options: NicOptions,
         limit: OffloadLimit,
-    ) -> Result<Self, NicError> {
+        before_change: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self, E> {
         let file = Arc::new(tap);
-        let tap = HostTap::new(Arc::clone(&file))?;
+        let tap = HostTap::new(Arc::clone(&file), before_change)?;
         let nic = Self::with_tap(file, Arc::new(tap), options, limit)?;
         lock(&nic.0.setting).current = Some(Offloads::ALL);
         Ok(nic)
@@ -423,26 +424,31 @@ impl Nic {
         limit: OffloadLimit,
         is_restored: bool,
     ) -> Result<Self, NicError> {
-        tap::prepare(tap.as_fd())?;
+        tap::prepare(tap.as_fd(), tap::check_received(tap.as_fd())?)?;
         match is_restored {
             true => Self::for_restore(tap, options, limit),
             false => Self::new(tap, options, limit),
         }
     }
 
-    /// As [`Self::receive`] for a new VM, for a tap that can be registered already.
-    pub(crate) fn receive_file(
+    /// As [`Self::receive`] for a new VM, with the flags from [`Self::check_received`]. The tap can be
+    /// registered already. `before_change` is called right before the file gets `O_NONBLOCK`, and right
+    /// before the settings of the tap change. Its error ends this.
+    pub(crate) fn receive_file<E: From<NicError>>(
         tap: DeviceFile,
+        flags: libc::c_int,
         options: NicOptions,
         limit: OffloadLimit,
-    ) -> Result<Self, NicError> {
-        tap::prepare(tap.as_fd())?;
-        Self::from_file(tap, options, limit)
+        mut before_change: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        before_change()?;
+        tap::prepare(tap.as_fd(), flags)?;
+        Self::from_file(tap, options, limit, before_change)
     }
 
-    /// Checks a file that somebody else has opened. This changes nothing.
-    pub(crate) fn check_received(tap: BorrowedFd<'_>) -> Result<(), NicError> {
-        tap::check_received(tap).map(drop)
+    /// Checks a file that somebody else has opened. This changes nothing. Returns its flags.
+    pub(crate) fn check_received(tap: BorrowedFd<'_>) -> Result<libc::c_int, NicError> {
+        tap::check_received(tap)
     }
 
     /// Whether both have the same open tap: the descriptor of one is a duplicate of the other. The host

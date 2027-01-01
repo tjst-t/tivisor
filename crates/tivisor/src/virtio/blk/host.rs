@@ -1,5 +1,6 @@
 //! Files and block devices of the host as disks (S-J1, S-J3, S-J4).
 
+use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
@@ -224,9 +225,13 @@ fn check_flags(flags: libc::c_int, read_only: bool) -> Result<(), DiskError> {
     Ok(())
 }
 
-/// Whether this is a block device, and not a regular file. Nothing else can be a disk.
 fn is_block_device(file: BorrowedFd<'_>) -> Result<bool, DiskError> {
-    match open_file::status(&file)?.st_mode & libc::S_IFMT {
+    has_block_device(&open_file::status(&file)?)
+}
+
+/// Whether this is a block device, and not a regular file. Nothing else can be a disk.
+fn has_block_device(status: &libc::stat) -> Result<bool, DiskError> {
+    match status.st_mode & libc::S_IFMT {
         libc::S_IFREG => Ok(false),
         libc::S_IFBLK => Ok(true),
         _ => Err(DiskError::NotADisk),
@@ -234,29 +239,48 @@ fn is_block_device(file: BorrowedFd<'_>) -> Result<bool, DiskError> {
 }
 
 /// Does for a file that somebody else has opened what [`examine`] and all other VMs depend on:
-/// `O_DIRECT` and the lock. A file of the wrong kind stays as it is.
-pub(super) fn prepare(file: BorrowedFd<'_>, read_only: bool) -> Result<(), DiskError> {
-    let flags = check_received(file, read_only)?;
+/// `O_DIRECT` and the lock.
+///
+/// `before_change` is called right before each of them, and its error ends this. Nothing that can take
+/// long is between the two. So this uses the flags from [`check_received`] and does not read them again.
+pub(super) fn prepare<E: From<DiskError>>(
+    file: BorrowedFd<'_>,
+    flags: libc::c_int,
+    read_only: bool,
+    mut before_change: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    before_change()?;
     received::add_flag(file, flags, libc::O_DIRECT).map_err(|e| match e.raw_os_error() {
         Some(libc::EINVAL) => DiskError::NoDirectIo,
         _ => DiskError::Host(e),
     })?;
-    lock(file, read_only)
+    before_change()?;
+    Ok(lock(file, read_only)?)
 }
 
-/// Checks the kind of a file that somebody else has opened, and how. Returns its flags. This changes
-/// nothing.
+/// A file that somebody else has opened, and that can be a disk.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReceivedFile {
+    pub(crate) flags: libc::c_int,
+    pub(crate) identity: FileIdentity,
+}
+
+/// Checks the kind of a file that somebody else has opened, and how. This changes nothing.
 pub(super) fn check_received(
     file: BorrowedFd<'_>,
     read_only: bool,
-) -> Result<libc::c_int, DiskError> {
+) -> Result<ReceivedFile, DiskError> {
     let flags = received::flags(file)?;
     if flags & libc::O_PATH != 0 {
         return Err(DiskError::OnlyAName);
     }
-    is_block_device(file)?;
+    let status = open_file::status(&file)?;
+    has_block_device(&status)?;
     check_flags(flags, read_only)?;
-    Ok(flags)
+    Ok(ReceivedFile {
+        flags,
+        identity: identity_of(&status),
+    })
 }
 
 /// Locks the file for as long as it is open, also by I/O that is still in flight. Only
@@ -289,20 +313,23 @@ pub(crate) struct FileIdentity {
 }
 
 pub(super) fn identity(file: BorrowedFd<'_>) -> io::Result<FileIdentity> {
-    let status = open_file::status(&file)?;
+    open_file::status(&file).map(|status| identity_of(&status))
+}
+
+fn identity_of(status: &libc::stat) -> FileIdentity {
     let (is_block_device, device, inode) = match status.st_mode & libc::S_IFMT {
         // One device can have more than one name.
         libc::S_IFBLK => (true, status.st_rdev, 0),
         _ => {
-            let (device, inode) = open_file::identity(&status);
+            let (device, inode) = open_file::identity(status);
             (false, device, inode)
         }
     };
-    Ok(FileIdentity {
+    FileIdentity {
         is_block_device,
         device,
         inode,
-    })
+    }
 }
 
 pub(super) fn check_alignment(alignment: Alignment, logical_block: u32) -> Result<(), DiskError> {
@@ -322,7 +349,8 @@ pub(super) fn check_alignment(alignment: Alignment, logical_block: u32) -> Resul
 
 /// What the host says about direct I/O with this file. `None` if it says nothing.
 fn known_alignment(file: BorrowedFd<'_>) -> io::Result<Option<Alignment>> {
-    let ask = |path: *const libc::c_char| {
+    known_alignment_with(|path| {
+        let path = path.map_or(std::ptr::null(), CStr::as_ptr);
         // SAFETY: all bytes of this structure can be zero.
         let mut status: libc::statx = unsafe { std::mem::zeroed() };
         // SAFETY: the path is missing or an empty string, and the kernel writes only the structure.
@@ -336,11 +364,17 @@ fn known_alignment(file: BorrowedFd<'_>) -> io::Result<Option<Alignment>> {
             )
         };
         check(result).map(|()| status)
-    };
-    // A path could name any file. So the thread `hotplug-check` may only call this without one. Before
-    // Linux 6.11, the host needs an empty path.
-    let status = match ask(std::ptr::null()) {
-        Err(e) if e.raw_os_error() == Some(libc::EFAULT) => ask(c"".as_ptr()),
+    })
+}
+
+/// `ask` is `statx` for the file, with or without a path.
+pub(super) fn known_alignment_with(
+    mut ask: impl FnMut(Option<&CStr>) -> io::Result<libc::statx>,
+) -> io::Result<Option<Alignment>> {
+    // A path could name any file. So the thread `hotplug-check` may only call this without one. That is
+    // enough on a supported host: otherwise the checks in a restricted process would fail.
+    let status = match ask(None) {
+        Err(e) if e.raw_os_error() == Some(libc::EFAULT) => ask(Some(c"")),
         result => result,
     }?;
     let is_known = status.stx_mask & libc::STATX_DIOALIGN != 0;
