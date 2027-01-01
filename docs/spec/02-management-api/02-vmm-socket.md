@@ -334,6 +334,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - 受け付けた後に状態が変わったときも、この表に合わせて返す。`Pause` が待つ間に VM が異常になれば `NotAllowed`、終わると決まれば `Ending` にする。返す前に VM が終わっていても、`Ending` にする。「終了後」の列の `NotAllowed` は、受け付ける前に終わっていたときだけに使う。いまのコードの `OperationError::Ended` は両方で返るので、`State::is_too_late_for_reset` が真なら `Ending`、偽なら `NotAllowed` とする。ただし `Resume` で装置か vCPU を動かし始めた後なら、`ResumeInterrupted` にする。
 - **準備済みの VM の保存**は断る。呼び出した側が同じデータを持っているので、写しを作る必要がない（S-L5）。`blockers` の `code` は `vm_not_resumed` である。
 - **停止の理由は、別々に付けて外す。** `disk_error` で止まった VM に `Pause` すると、`operator` が加わる。`Resume` は、指定した理由だけを外し、残りがなくなったときに VM を動かす。省略すると `operator` だけを外す。管理側の作業中に、別の担当者がディスクの問題を直して再開しても、VM は動かない。
+- 移行では、止める理由に `disk_lock`（ディスクのロックを取り直せない）を足す。装置も止まり、`Save`、移行、`Reset` を断る。操作ごとの可否と `disk_error` との関係は、[ライブマイグレーションの設計](../07-migration/01-design.md)の 7.3 に書いた（提案、実装前）。
 - `reasons` が空か、同じ値が 2 つあるか、知らない値があれば、`InvalidParameter` にする。
 - **変数を保存する VM が、変数の処理の `Activate` の応答を待つ間（最初の 1 回だけ、最大 15 秒）は、停止していない VM として扱う。** `Pause`、`Reset`、`Terminate`、シグナルは、応答を待たずに受け付ける。`Pause` が成功すれば、応答が後から届いてもゲストは動かない（[06](../03-firmware-boot/06-variable-service.md) の 7.2）。
 - 指定した理由が VM に 1 つもなければ、`NotAllowed` にする。一部だけがあれば、あるものを外す。
