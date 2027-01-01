@@ -474,6 +474,28 @@ fn a_fault_ends_the_machine_if_a_reset_cannot_help() {
     }
 }
 
+/// On a slow host, `keep` needs up to 20 seconds. The operator does not wait much longer for one that does
+/// not answer at all, and then the disks are free again.
+#[test]
+fn keep_has_thirty_seconds_for_its_answer() {
+    let guest = with_keep().start();
+    guest.assert_works();
+    guest.fail(None);
+    guest.handle.reset().unwrap();
+    guest.keep.wait_for_request();
+    let start = Instant::now();
+    wait_until("the end of the machine", || {
+        guest.handle.state() == VmState::Ended || start.elapsed() > Duration::from_secs(40)
+    });
+    let time = start.elapsed();
+    // The request was a moment before the start.
+    let expected = Duration::from_secs(29)..Duration::from_secs(40);
+    assert!(expected.contains(&time), "{time:?}");
+    let fault = RenewError::Connection(Fault::TimedOut);
+    assert_eq!(assert_over(&guest), VariablesFault::NotRenewed(fault));
+    guest.end();
+}
+
 /// Another call of `run` is another start, which does not wait for a reset of the last VM.
 #[test]
 fn another_call_does_not_wait_for_a_reset() {

@@ -1,5 +1,8 @@
 //! A new connection after a fault, with `RestartServer` as `tivisor-variables keep`.
 
+use std::os::unix::process::ExitStatusExt;
+use std::process::Command;
+
 use tivisor_common::variables::restart::{Answer, Restart, RestartClient, RestartServer};
 
 use super::super::RenewError;
@@ -404,4 +407,69 @@ fn a_defect_cannot_be_renewed() {
     assert_eq!(setup.renew(), Err(RenewError::NotPossible));
     drop(theirs);
     setup.end(service);
+}
+
+/// A call that only the connection to `keep` needs, without an effect. The last one is not one of these.
+fn call_of_keep(name: &str) {
+    let none = std::ptr::null_mut::<libc::c_void>();
+    let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
+    // SAFETY: there is no file with this number, and the kernel refuses a list at this address.
+    let result = unsafe {
+        match name {
+            "receive" => libc::recvmsg(-1, none.cast(), flags) as libc::c_int,
+            "domain" => libc::getsockopt(-1, libc::SOL_SOCKET, libc::SO_DOMAIN, none, none.cast()),
+            "type" => libc::getsockopt(-1, libc::SOL_SOCKET, libc::SO_TYPE, none, none.cast()),
+            "three files" => libc::poll(none.cast(), 3, 0),
+            _ => libc::poll(none.cast(), 2, 0),
+        }
+    };
+    assert_eq!(result, -1);
+}
+
+/// The lists are known (`the_list_is_known`), but this thread also has to get the right one of them: if the
+/// VM has no connection to `keep`, a call for that ends the process.
+#[test]
+fn the_calls_for_keep_are_only_allowed_with_it() {
+    const CASE: &str = "TIVISOR_TEST_CALL_OF_KEEP";
+    const TEST: &str =
+        "uefi_variables::tests::renewal::the_calls_for_keep_are_only_allowed_with_it";
+    if let Ok(case) = std::env::var(CASE) {
+        let (name, has_keep) = case.split_once(',').unwrap();
+        let (ours, theirs) = pair();
+        let client = (has_keep == "true").then(|| RestartClient::new(ours).unwrap());
+        // The thread of the variables calls this.
+        let script = |_: &Request, _, reply| vec![Step::Saving(true), Step::Reply(reply)];
+        let (setup, service) = Setup::with(Timeouts::USUAL, client, script);
+        let (sender, results) = channel();
+        let name = name.to_owned();
+        setup.variables.on_notice(move |_| {
+            call_of_keep(&name);
+            sender.send(()).unwrap();
+        });
+        assert_eq!(setup.send(&variable(3, &[])), Waited::Done);
+        results.recv_timeout(LONG).unwrap();
+        drop(theirs);
+        setup.end(service);
+        return;
+    }
+    for name in ["receive", "domain", "type", "three files", "two files"] {
+        for has_keep in [true, false] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", TEST])
+                .env(CASE, format!("{name},{has_keep}"))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            let what = format!("{name}, {has_keep}: {}: {text}{errors}", output.status);
+            if has_keep || name == "two files" {
+                assert!(
+                    output.status.success() && text.contains("1 passed"),
+                    "{what}"
+                );
+            } else {
+                assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{what}");
+            }
+        }
+    }
 }
