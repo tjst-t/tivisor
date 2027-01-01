@@ -60,9 +60,7 @@ impl State {
     /// Whether the variables could be used again after a fault, as far as `keep` is concerned. Before the
     /// first process has begun to use them, a fault always ends the machine.
     pub(super) fn can_renew_variables(&self) -> bool {
-        let has_begun =
-            self.activation == Activation::Done || self.recovery == Recovery::InProgress;
-        self.variables_are_renewable && has_begun
+        self.variables_are_renewable && self.activation == Activation::Done
     }
 
     /// What follows if the variables have failed.
@@ -114,6 +112,17 @@ impl State {
         self.unchanged_at_end = None;
     }
 
+    /// The VM has failed. If that was a reset after a fault, something of the last VM was left, and nobody
+    /// has asked for another process. The operator can try it again as long as that is possible.
+    pub(super) fn renewal_has_not_begun(&mut self) {
+        if self.renews_variables() {
+            self.recovery = match self.variables_are_renewable {
+                true => Recovery::Possible,
+                false => Recovery::None,
+            };
+        }
+    }
+
     /// The renewal has failed. The first reason counts. If somebody wants the end, it was only given up.
     pub(super) fn renewal_has_failed(&mut self, fault: VariablesFault) {
         if self.renews_variables() && !self.end {
@@ -147,8 +156,14 @@ impl Shared {
             state.renewal_has_failed(fault);
             return false;
         }
+        #[cfg(test)]
+        let mut state = {
+            drop(state);
+            super::tests::hook::reach(super::tests::hook::Point::ActivationAsked);
+            self.lock()
+        };
         loop {
-            // After a cancellation, the answer never counts, and whoever has canceled it ends the machine.
+            // First: the process can have failed after its answer. After a cancellation, the answer never counts, and whoever has canceled it ends the machine.
             if state.gives_up() {
                 return false;
             }
@@ -171,8 +186,12 @@ impl Machine {
     /// Without this, a fault always ends the machine.
     pub fn renew_variables_with(&mut self, reopen: Reopen) {
         let variables = self.plan.boot.variables();
-        let is_renewable = variables.is_some_and(Variables::can_renew);
-        self.shared.lock().variables_are_renewable = is_renewable;
+        let is_renewable = {
+            // With the lock, or a notice that this is over could come in between.
+            let mut state = self.shared.lock();
+            state.variables_are_renewable = variables.is_some_and(Variables::can_renew);
+            state.variables_are_renewable
+        };
         self.reopen = is_renewable.then_some(reopen);
     }
 

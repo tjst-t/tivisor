@@ -276,8 +276,12 @@ fn a_reset_gives_the_same_variables_as_another_start() {
             }
             // The guest was restarting, and then there is no VM that could wait.
             let (code, _, errors) = processes.vmm.wait();
-            println!("{errors}");
+            println!("another attempt: {errors}");
             assert_eq!(code, Some(3), "{errors}");
+            // Otherwise, it has ended for another reason, or after it has waited.
+            let is_gap = errors.contains("the UEFI variables cannot be used any more")
+                && !errors.contains("for tivisor reset or tivisor terminate");
+            assert!(is_gap, "{errors}");
             processes.service.wait();
             attempts += 1;
             assert!(attempts < 5);

@@ -35,6 +35,8 @@ pub(in crate::machine) enum Point {
     Starting,
     /// It was sent, and the vCPUs do not run yet.
     Announced,
+    /// Another process for the UEFI variables was asked to use them, and nobody has looked for its answer.
+    ActivationAsked,
     /// The devices of a restored VM run, and its vCPUs do not run yet. Other VMs come here too.
     Restored,
     /// Somebody has read the state of the VM for [`MachineHandle::status`], and next asks its

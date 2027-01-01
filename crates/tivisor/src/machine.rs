@@ -1117,16 +1117,17 @@ impl State {
                 is_announced,
                 is_restored,
                 ..
-            } => !is_announced && !is_restored,
+            } => !is_announced && !is_restored && self.variables_fault.is_none(),
             Phase::Prepared { .. } | Phase::Ending | Phase::Failed { .. } => false,
         };
         self.statistics.count + u64::from(!is_new)
     }
 
     /// Whether the VM that is complete now must not run its guest. A restored one is not what
-    /// somebody wants who asks for a reset. Any other is as new as possible, so the reset is done.
+    /// somebody wants who asks for a reset. Any other is as new as possible, so the reset is done,
+    /// unless the UEFI variables have failed: then this VM never runs.
     fn ends_before_its_start(&mut self, is_restored: bool) -> bool {
-        self.reset &= is_restored;
+        self.reset &= is_restored || self.variables_fault.is_some();
         self.must_not_start() || self.reset
     }
 
@@ -3042,6 +3043,7 @@ impl Machine {
         state.phase = Phase::Failed {
             since: Instant::now(),
         };
+        state.renewal_has_not_begun();
         state.result = Some(Err(text.clone()));
         let boot = state.statistics.count;
         // Nobody knows when the operator decides.

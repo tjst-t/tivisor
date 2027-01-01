@@ -94,6 +94,8 @@ enum Then {
     Nothing,
     Ends,
     Refuses,
+    /// It ends after its answer.
+    EndsLater,
 }
 
 impl Guest {
@@ -135,6 +137,7 @@ impl Guest {
                 return match then {
                     Then::Nothing => vec![],
                     Then::Ends => vec![Step::End],
+                    Then::EndsLater => vec![Step::Reply(reply), Step::End],
                     Then::Refuses => vec![Step::Reply(Reply::Refused(Refusal { outcome, note }))],
                 };
             }
@@ -888,6 +891,202 @@ fn a_new_process_that_fails_soon_stops_the_guest() {
     }
     println!("waits for another reset, ended: {outcomes:?}");
     assert!(outcomes.iter().all(|&count| count > 0), "{outcomes:?}");
+}
+
+/// The new process confirms and ends at once. The machine learns both at the same time.
+#[test]
+fn a_confirmation_does_not_hide_a_failure() {
+    let guest = with_keep().start_with(|mut machine, result| {
+        let handle = machine.handle();
+        thread::spawn(move || {
+            hook::set(Point::ActivationAsked, move || {
+                wait_until("the machine has both notices", || {
+                    let state = handle.0.lock();
+                    state.activation == Activation::Done && state.recovery == Recovery::None
+                });
+            });
+            result.send(machine.run())
+        });
+    });
+    guest.assert_works();
+    guest.fail(None);
+    guest.handle.reset().unwrap();
+    guest.keep.wait_for_request();
+    let fault = Some((Until::Activate, Then::EndsLater));
+    let service = guest.start_process(3, fault).0;
+    let fault = assert_over(&guest);
+    assert_eq!(fault, VariablesFault::NewConnection(Fault::Closed));
+    guest.end();
+    service.end();
+}
+
+/// A reset fails because something of the last VM is left. The operator can try it again, and no process
+/// was wasted.
+#[test]
+fn a_reset_that_waits_too_long_for_the_last_vm_can_be_repeated() {
+    for keep_ends in [false, true] {
+        let guest = with_keep().start_with(|mut machine, result| {
+            machine.leave_timeout = Duration::from_millis(50);
+            thread::spawn(move || result.send(machine.run()));
+        });
+        guest.assert_works();
+        let ram = {
+            let state = guest.handle.0.lock();
+            let Phase::Running { source, .. } = &state.phase else {
+                panic!("no VM");
+            };
+            source.vm.ram()
+        };
+        guest.fail(None);
+        for _ in 0..2 {
+            let boot = guest.handle.status().boot;
+            assert_eq!(guest.handle.reset(), Ok(boot + 1));
+            wait_until("the reset has failed", || {
+                let status = guest.handle.status();
+                status.state == VmState::Failed && status.boot == boot + 1
+            });
+            assert!(!guest.keep.is_asked());
+            assert!(!guest.handle.renews_variables());
+            assert!(guest.handle.status().variables_can_restart);
+            let remedies: Vec<_> = (guest.handle.blockers(IO_LIMIT).iter())
+                .map(|blocker| blocker.remedies[0])
+                .collect();
+            assert_eq!(remedies, [Remedy::Reset; 2]);
+        }
+        guest.is_waiting();
+        if keep_ends {
+            // Nobody waits any more for a reset that could not help.
+            guest.keep.end();
+            let result = guest.result();
+            assert!(
+                matches!(result, Err(MachineError::StillInUse)),
+                "{result:?}"
+            );
+            drop(ram);
+            guest.end();
+            continue;
+        }
+        drop(ram);
+        let (service, _) = guest.renew(3);
+        guest.assert_works();
+        guest.handle.end();
+        assert_requested(&guest.result);
+        guest.end();
+        service.end();
+    }
+}
+
+/// The variables fail when a later VM is complete, but its vCPUs do not run yet. A reset then is not the
+/// start of that VM, which never runs.
+#[test]
+fn a_reset_after_a_fault_before_the_start_is_done() {
+    for point in [Point::Starting, Point::Announced, Point::Restored] {
+        for is_before in [false, true] {
+            println!("{point:?}, the reset comes first: {is_before}");
+            let (at_point, is_there) = channel();
+            let (go, wait) = channel::<()>();
+            let guest = with_keep().start_with(|mut machine, result| {
+                thread::spawn(move || {
+                    hook::set(point, move || {
+                        // That was the first VM.
+                        hook::set(point, move || {
+                            at_point.send(()).unwrap();
+                            wait.recv().unwrap();
+                        });
+                    });
+                    result.send(machine.run())
+                });
+            });
+            guest.assert_works();
+            guest.order(IDLE);
+            assert_eq!(guest.handle.reset(), Ok(1));
+            is_there.recv_timeout(TIMEOUT).unwrap();
+            if is_before {
+                // That is still the start of this VM.
+                assert_eq!(guest.handle.reset(), Ok(1));
+            }
+            guest.cut_and_wait();
+            guest.orders.is_active.store(false, SeqCst);
+            if !is_before {
+                assert_eq!(guest.handle.reset(), Ok(2));
+            }
+            go.send(()).unwrap();
+            guest.keep.wait_for_request();
+            let (service, _) = guest.start_process(3, None);
+            wait_until("the next VM runs", || {
+                let status = guest.handle.status();
+                status.boot == 2 && !status.vcpus.is_empty()
+            });
+            guest.assert_works();
+            guest.handle.end();
+            assert_requested(&guest.result);
+            guest.end();
+            service.end();
+        }
+    }
+}
+
+/// `keep` ends while the machine learns how to get another process. That must not hide the end.
+#[test]
+fn the_end_of_keep_is_not_missed_before_the_start() {
+    for _ in 0..20 {
+        let mut kept = None;
+        let guest = with_keep().start_with(|machine, result| kept = Some((machine, result)));
+        let (mut machine, result) = kept.unwrap();
+        let state = guest.handle.0.lock();
+        let caller = thread::spawn(move || {
+            machine.renew_variables_with(Box::new(reopen));
+            machine
+        });
+        // Both wait for the lock then, or nearly.
+        thread::sleep(Duration::from_millis(10));
+        guest.keep.end();
+        thread::sleep(Duration::from_millis(20));
+        drop(state);
+        let mut machine = caller.join().unwrap();
+        wait_until("the machine has the notice", || {
+            guest.handle.0.lock().must_tell_not_renewable
+        });
+        assert!(!guest.handle.0.lock().variables_are_renewable);
+        thread::spawn(move || result.send(machine.run()));
+        guest.handle.end();
+        assert_requested(&guest.result);
+        guest.end();
+    }
+}
+
+/// A process that does not answer may still run. Its connection is closed before anybody asks for another
+/// one, or `keep` would wait for its end.
+#[test]
+fn the_last_connection_is_closed_before_the_request() {
+    let guest = Options {
+        timeouts: timeouts(200, 400),
+        script: Box::new(|request, _, reply| match request {
+            Request::Guest(_) => vec![],
+            _ => answer(reply),
+        }),
+        ..with_keep()
+    }
+    .start();
+    guest.begin();
+    wait_until("the VM has failed", || {
+        guest.handle.state() == VmState::Failed
+    });
+    guest.orders.is_active.store(false, SeqCst);
+    guest.handle.reset().unwrap();
+    guest.keep.wait_for_request();
+    let mut socket = libc::pollfd {
+        fd: guest.socket.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: this is one entry, and the call does not wait.
+    assert_eq!(unsafe { libc::poll(&mut socket, 1, 0) }, 1);
+    assert_ne!(socket.revents & libc::POLLHUP, 0);
+    guest.handle.end();
+    let fault = assert_over(&guest);
+    assert_eq!(fault, VariablesFault::Connection(Fault::TimedOut));
+    guest.end();
 }
 
 /// What the last process has still answered belongs to the last VM. The vCPU of the next one only gets
