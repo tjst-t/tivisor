@@ -90,6 +90,32 @@ The steps `lib`, `uefi` and `variables` also need the second image of the firmwa
 scripts/build-firmware.sh variables    # some minutes
 ```
 
+### Random inputs
+
+Some tests make large numbers of inputs that are nearly right, as a malicious guest or client could, and compare what happens with a model of the specification. Each runs in a process of its own, where every panic is a failure, also one that only stops a device. A case that takes more than 30 seconds and too much memory are failures too, and so is a test that reaches one of its listed cases too rarely.
+
+| Inputs | Test | What it compares |
+|---|---|---|
+| Rings and chains of a virtqueue | `virtqueue::tests::random` | Each result, the whole RAM and the record of changed pages |
+| Requests to a disk | `virtio::tests::disk::input` | The status, the length, the RAM, the content of the disk, and what the host is asked to do. With many requests at once: only what holds in every order |
+
+`cargo test` runs a short version with fixed seeds, and `scripts/long-tests.sh lib` a long one with new seeds. `TIVISOR_SECONDS` or `TIVISOR_CASES` changes how much each of them does:
+
+```sh
+TIVISOR_SECONDS=20 scripts/long-tests.sh lib      # a quick run of all long tests in src/
+TIVISOR_SECONDS=3600 cargo test -p tivisor --lib disk::input -- --ignored --nocapture
+```
+
+After a failure, the test looks for the case, leaves out steps that do not matter, and prints the command that repeats it (`TIVISOR_SEED`, `TIVISOR_CASES=1` and `TIVISOR_KEEP`). If the failure depends on the order of the threads, the seed alone does not repeat it. Then the steps before the failure are all that there is. With "has not ended", the output also shows the load of the host and where each thread waits, because a very busy host can be the reason.
+
+**If one of these tests fails and a guest or a client could do harm with that, do not publish the seed or the steps. See [SECURITY.md](../SECURITY.md).**
+
+The models do not share code with what they check, except for the following. A mistake there stays hidden:
+
+- How a guest address becomes an address of the host (`GuestMemory`), and that RAM can have several ranges. Only the tests in `virtqueue` and `memory` cover that.
+- The offsets of the registers of a virtio device.
+- The disk of these tests has 128 KiB. So they do not notice whether the limit of 64 MiB for one range of DISCARD or WRITE_ZEROES works, because the end of the disk always comes first.
+
 The tests with a real tap interface are separate, because they need the permission to create one:
 
 ```sh

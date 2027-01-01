@@ -76,6 +76,8 @@ mod host_files;
 mod host_work;
 mod hotplug;
 mod hotplug_registers;
+#[cfg(test)]
+mod input_tests;
 pub mod interrupts;
 mod ioapic;
 // Public only for the command `tivisor`.

@@ -27,7 +27,7 @@ mod request;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::Random;
+pub(crate) use tests::{Random, new_seed, variable};
 
 use std::collections::VecDeque;
 use std::fmt;

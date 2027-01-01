@@ -2,6 +2,7 @@
 
 mod content;
 mod flushes;
+mod input;
 mod long;
 mod long_in_vm;
 pub(super) mod removal;

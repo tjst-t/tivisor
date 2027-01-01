@@ -4,6 +4,7 @@
 mod bugs;
 pub(crate) mod disk;
 mod faults;
+mod input;
 mod machine;
 mod moves;
 pub(crate) mod net;

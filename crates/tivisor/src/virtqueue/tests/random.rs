@@ -42,14 +42,14 @@ impl Random {
         self.within(0..n) == 0
     }
 
-    fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+    pub(crate) fn pick<T: Copy>(&mut self, values: &[T]) -> T {
         values[self.within(0..values.len() as u64) as usize]
     }
 }
 
 // Runner.
 
-fn variable(name: &str) -> Option<u64> {
+pub(crate) fn variable(name: &str) -> Option<u64> {
     let value = std::env::var(name).ok()?;
     let parsed = match value.strip_prefix("0x") {
         Some(hex) => u64::from_str_radix(hex, 16),
@@ -58,7 +58,7 @@ fn variable(name: &str) -> Option<u64> {
     Some(parsed.expect("not a number"))
 }
 
-fn new_seed() -> u64 {
+pub(crate) fn new_seed() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     // Spread over all bits, so that runs do not share cases.
     Random(now.as_nanos() as u64).next()

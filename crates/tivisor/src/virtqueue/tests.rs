@@ -3,7 +3,7 @@
 mod random;
 mod threads;
 
-pub(crate) use random::Random;
+pub(crate) use random::{Random, new_seed, variable};
 
 use std::collections::VecDeque;
 
