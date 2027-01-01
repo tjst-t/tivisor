@@ -6,6 +6,7 @@ use tivisor_common::variables::{Note, Outcome, Refusal};
 use super::*;
 use crate::blockers::Remedy;
 use crate::hotplug::Wanted;
+use crate::machine::activation::Activation;
 use crate::machine::renewal::{NotReopened, Recovery};
 use crate::machine::tests::device_changes::{Walker, Wishes, check_made};
 use crate::uefi_variables::{RenewError, VariablesFault};
@@ -311,6 +312,9 @@ fn the_status_tells_whether_a_reset_helps() {
     assert_eq!(status.activity, Some(Activity::Resetting));
     assert!(guest.handle.renews_variables());
     assert!(matches!(guest.handle.result(), Some(Err(_))));
+    // That of the last process says nothing about the next one.
+    let is_reset = guest.handle.0.lock().activation == Activation::NotPrepared;
+    assert!(is_reset);
 
     let process = guest.start_process(0, None);
     wait_until("the next VM runs", || {
