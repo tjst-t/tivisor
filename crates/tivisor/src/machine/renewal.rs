@@ -42,13 +42,14 @@ pub struct NotReopened;
 
 impl State {
     /// What a fault that happens now means. A VM that is there can wait for the operator, and so can one
-    /// that has failed for another reason. A reset that has begun cannot.
+    /// that has failed for another reason. If somebody has asked for a reset while the VM was there, that
+    /// one gets another process. When the VM is gone already, nothing is left that could wait.
     pub(super) fn recovery_after_fault(&self) -> Recovery {
         let has_vm = match self.phase {
             Phase::Running { .. } | Phase::Ending | Phase::Failed { .. } => true,
             Phase::Created | Phase::Starting | Phase::Prepared { .. } | Phase::Finished => false,
         };
-        let is_possible = self.can_renew_variables() && !self.failures_are_final && !self.reset;
+        let is_possible = self.can_renew_variables() && !self.failures_are_final;
         match has_vm && is_possible {
             true => Recovery::Possible,
             false => Recovery::None,

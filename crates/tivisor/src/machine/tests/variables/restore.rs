@@ -48,7 +48,7 @@ impl Guest {
     }
 
     /// The guest does nothing more until it gets another order.
-    fn finish_requests(&self) {
+    pub(super) fn finish_requests(&self) {
         self.order(IDLE);
         let orders = &self.orders;
         let ends = [&orders.done, &orders.elsewhere, &orders.was_busy];

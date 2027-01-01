@@ -450,6 +450,55 @@ fn a_fault_during_a_reset_is_final() {
     guest.end();
 }
 
+/// The operator has asked for the reset before the variables failed, and the VM is still there. They do not
+/// have to ask again.
+#[test]
+fn a_fault_before_the_end_of_the_vm_does_not_stop_its_reset() {
+    let guest = with_keep().start();
+    guest.assert_works();
+    guest.order(IDLE);
+    let open = guest.block();
+    let boot = guest.handle.reset().unwrap();
+    guest.cut();
+    wait_until("the VMM notices it", || {
+        guest.handle.variables_have_failed()
+    });
+    guest.orders.is_active.store(false, SeqCst);
+    assert!(!guest.keep.is_asked());
+    drop(open);
+    guest.keep.wait_for_request();
+    let (_service, _socket) = guest.start_process(3, None);
+    wait_until("the next VM runs", || {
+        let status = guest.handle.status();
+        status.boot == boot && !status.vcpus.is_empty()
+    });
+    guest.assert_works();
+    guest.handle.end();
+    assert_requested(&guest.result);
+}
+
+/// The saved data belong to the VM that is gone after the reset.
+#[test]
+fn no_saved_data_belong_to_a_renewal() {
+    for resets in [false, true] {
+        let guest = with_keep().start();
+        guest.assert_works();
+        guest.finish_requests();
+        let snapshot = Snapshot::new(&guest.handle);
+        guest.fail(None);
+        assert!(guest.handle.is_unchanged_since(snapshot.moment));
+        if resets {
+            guest.handle.reset().unwrap();
+            guest.keep.wait_for_request();
+        }
+        guest.handle.end();
+        assert_over(&guest);
+        let is_unchanged = guest.handle.is_unchanged_since(snapshot.moment);
+        assert_eq!(is_unchanged, !resets);
+        guest.end();
+    }
+}
+
 /// The time for a reset is over, but the operator has asked for it before.
 #[test]
 fn the_time_for_a_reset_ends_with_the_reset() {
@@ -474,7 +523,7 @@ fn the_time_for_a_reset_ends_with_the_reset() {
 /// The VM has failed already. A reset replaces that VM, and the process too.
 #[test]
 fn the_variables_can_fail_after_the_vm() {
-    for keep_ends in [false, true] {
+    for (keep_ends, is_renewed) in [(false, true), (true, false), (false, false)] {
         let guest = Options {
             end_timeout: Some(Duration::from_millis(300)),
             ..with_keep()
@@ -509,6 +558,16 @@ fn the_variables_can_fail_after_the_vm() {
             events.any(|e| matches!(e, Event::VariablesFailed { .. }))
         });
         guest.is_waiting();
+        if !is_renewed {
+            // From the reset on, only the variables count.
+            guest.handle.reset().unwrap();
+            guest.keep.wait_for_request();
+            guest.keep.answer(Restart::NotStarted, 3);
+            let fault = assert_over(&guest);
+            assert_eq!(fault, VariablesFault::NotRenewed(RenewError::NotStarted));
+            guest.end();
+            continue;
+        }
         let (service, _) = guest.renew(1);
         guest.assert_works();
         guest.handle.end();
