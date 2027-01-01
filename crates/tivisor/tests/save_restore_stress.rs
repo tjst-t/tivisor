@@ -1125,6 +1125,10 @@ impl Linux {
     }
 }
 
+/// How often a short test moves Linux at most, until enough saves have hit an interrupt. Without
+/// optimization, about 16 % do. Of 100 saves, less than 10 % still hit one in 1 of 60 tests.
+const MOST_LINUX_MOVES: u64 = 300;
+
 fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64) {
     println!("{step:?}, Linux with {parameters:?}, {times} times, seed {seed}");
     let mut random = Random::new(seed);
@@ -1148,7 +1152,7 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
             (saves >= DIRECT_SAVES && hits == 0).then_some(false)
         }
     };
-    for number in 1..=10 * times {
+    for number in 1..=(10 * times).max(MOST_LINUX_MOVES) {
         // Usually, both ways take turns.
         let is_paused_first = if number <= times {
             number % 2 == 0
