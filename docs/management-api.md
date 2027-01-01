@@ -30,6 +30,20 @@ The commands for a running VM, such as `tivisor status` and `tivisor pause`, use
 - `--failure-timeout SECONDS` keeps a VM that has failed for this time, up to 604800 (7 days). `tivisor reset` starts it again, and `tivisor terminate` ends it. Without this argument, the process ends at once. While it waits, the disks stay locked. SIGINT and SIGTERM end the process at once, so a service manager does not have to wait longer. The exit code is 3 in all these cases. There is no wait if the VM fails before it has started, or if [the process with its UEFI variables](uefi-variables.md#if-the-process-with-the-variables-fails) has failed and cannot be started again.
 - `--api-fd N` is instead of `--api PATH`, for a program that starts `tivisor` and creates the socket itself. N is the number of an inherited descriptor, from 3 on, of a UNIX stream socket that listens already. TiVisor does not remove its file. If you use the same socket for the next process too, that can get requests that were meant for the last one. So most requests need the ID of the process then (`instance` in `tivisor status`), and the commands of `tivisor` always send it. The socket must not have the option `SO_PASSCRED`, `SO_PASSSEC` or `SO_PASSPIDFD`, and `SO_PASSRIGHTS` must not be off: with systemd, leave out `PassCredentials=` and similar settings, and `AcceptFileDescriptors=no`. `tivisor` also refuses `--api-fd` if it runs with the user ID 65534 (`nobody`), or the one in `/proc/sys/kernel/overflowuid`: in a user namespace, everybody whom the namespace does not know has this ID, and would be allowed. For the same reason, it refuses `--api-fd` if that file has the value 0, because they would all look like root, or if it cannot be read.
 - `--api-user UID` allows one more user, who can then do everything with the VM, also read the memory of the guest. It does not change the permissions of the file of `--api PATH`, so in practice it is for `--api-fd`. There, let only the users in question reach the socket, with the permissions of its file or directory: all others are refused, but can delay the requests.
+- **To wait until the VM can be managed, do not look for the file of the socket.** It exists a moment before the process accepts connections, and it can be left from a process that was killed. Repeat `tivisor status` instead, until its exit code is 0. Stop when the process of the VM has ended, and after some time in any case: the exit code is also 1 if the path is wrong, or if you may not connect, and that does not change by waiting. For example, this waits for at least 30 seconds before it gives up:
+
+  ```sh
+  tivisor run … --api /run/vm1/api &
+  tries=0
+  until tivisor status --api /run/vm1/api >/dev/null 2>&1; do
+      kill -0 $! 2>/dev/null || { echo "the VM has ended" >&2; exit 1; }
+      tries=$((tries + 1))
+      [ $tries -lt 300 ] || { tivisor status --api /run/vm1/api; exit 1; }
+      sleep 0.1
+  done
+  ```
+
+  The VM can still be in preparation then, and `tivisor status` shows that. Other programs try again in the same way when `connect` fails with `ENOENT` or `ECONNREFUSED`. With `--api-fd`, this is not necessary, because the socket accepts connections before `tivisor` starts.
 - There must be nothing at the path. The socket is removed when the process ends, but not if it is killed or aborts, or if the host does not support Landlock. Remove it then, after making sure that the process has ended.
 - Put the socket into a local file system, for example below `/run`. If a file system does not respond, for example that of a server in the network, the process can wait for it at its start, and at its end for the removal of the socket. No signal except for SIGKILL ends it then.
 - Use a directory that contains nothing else. If a guest takes over the process, it can remove the other files in this directory and below.

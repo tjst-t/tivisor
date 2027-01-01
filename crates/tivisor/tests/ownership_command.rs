@@ -34,9 +34,12 @@ mod boot;
 mod directory;
 #[path = "common/pass.rs"]
 mod pass;
+#[path = "common/subscribe.rs"]
+mod subscribe;
 #[path = "common/unlocked.rs"]
 mod unlocked;
 use directory::Directory;
+use subscribe::{is_listening, subscribe};
 
 /// Only for something that has gone wrong, also on a busy host.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -1148,12 +1151,12 @@ fn the_end_does_not_wait_forever_for_the_record() {
     thread::sleep(Duration::from_secs(1));
     process.signal(libc::SIGTERM);
     thread::sleep(Duration::from_secs(1));
-    assert!(!events.text().contains("ended"), "{}", events.text());
+    assert!(!events.text().contains(ENDED), "{}", events.text());
     other.unlock().unwrap();
     let (code, _, errors) = process.wait();
     assert_eq!(code, Some(0), "{errors}");
     assert_eq!(vm.record().usage, Usage::Stopped);
-    wait_until("the last event", || events.text().contains("ended"));
+    wait_until("the last event", || events.text().contains(ENDED));
 }
 
 /// The same if a further signal ends the VM, and not the main thread.
@@ -1172,9 +1175,9 @@ fn the_last_event_waits_for_the_record_after_a_second_signal() {
     wait_until("the request", || events.text().contains("shutting_down"));
     process.signal(libc::SIGINT);
     thread::sleep(Duration::from_secs(2));
-    assert!(!events.text().contains("ended"), "{}", events.text());
+    assert!(!events.text().contains(ENDED), "{}", events.text());
     other.unlock().unwrap();
-    wait_until("the last event", || events.text().contains("ended"));
+    wait_until("the last event", || events.text().contains(ENDED));
     assert_eq!(vm.record().usage, Usage::Stopped);
     let (code, _, errors) = process.wait();
     assert_eq!(code, Some(143), "{errors}");
@@ -1215,9 +1218,9 @@ fn after_the_last_event_the_vm_can_start_again() {
     let mut first = vm.with_record(first, "continues");
     first.stdin(Stdio::null()).stderr(Stdio::null());
     let mut first = first.stdout(Stdio::piped()).spawn().unwrap();
-    wait_until("the socket", || vm.path("api").exists());
+    wait_until("the API", || is_listening(&vm.path("api")));
     let events = events_of(&vm.path("api"));
-    wait_until("the last event", || events.text().contains("ended"));
+    wait_until("the last event", || events.text().contains(ENDED));
     let mut second = Process::start(second);
     second.wait_for("+");
     // Otherwise, this has tested nothing.
@@ -1247,7 +1250,7 @@ fn the_next_vm_can_use_the_same_open_disk() {
     first.send(b"a");
     first.wait_for("+A");
     vm.save(&first, "saved", true);
-    wait_until("the last event", || events.text().contains("ended"));
+    wait_until("the last event", || events.text().contains(ENDED));
     let (code, _, errors) = first.wait();
     assert_eq!(code, Some(0), "{errors}");
     assert!(!errors.contains("warning: --ownership"), "{errors}");
@@ -1273,18 +1276,12 @@ fn the_next_vm_can_use_the_same_open_disk() {
     last.turn_off();
 }
 
+const ENDED: &str = r#""kind":"ended""#;
+
+/// What happens from now on.
 fn events_of(socket: &Path) -> Bytes {
-    let mut command = tivisor("events");
-    command.arg("--api").arg(socket);
-    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let events = Bytes::default();
-    let reader = events.collect(child.stdout.take().unwrap());
-    thread::spawn(move || {
-        reader.join().unwrap();
-        child.wait().unwrap();
-    });
-    // Until it gets the events.
-    thread::sleep(Duration::from_millis(500));
+    events.collect(subscribe(socket));
     events
 }
 
@@ -1602,8 +1599,8 @@ fn a_restore_that_is_ended_early_can_be_repeated() {
     while before < 10 || after < 10 {
         assert!(start.elapsed() < TIMEOUT, "{before} {after}");
         let process = Process::start(vm.restore("saved", "continues"));
-        // It exists before the process reads the saved data.
-        wait_until("the socket", || process.socket().exists());
+        // The process accepts connections before it reads the saved data.
+        wait_until("the API", || is_listening(&process.socket()));
         delays.wait(Duration::from_millis([1, 200][usize::from(before >= 10)]));
         process.signal(libc::SIGTERM);
         let (code, output, errors) = process.wait();

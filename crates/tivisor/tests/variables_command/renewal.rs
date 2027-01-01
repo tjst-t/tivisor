@@ -495,12 +495,8 @@ fn the_api_tells_what_a_reset_can_do() {
         }
     };
     let mut running = Running::new();
-    let mut events = tivisor(&[&"events", &"--api", &running.process.socket]);
-    let mut events = events.stdout(Stdio::piped()).spawn().unwrap();
-    let collected = Bytes::default();
-    let reader = collected.collect(events.stdout.take().unwrap());
-    // It gets only what happens after its first request.
-    thread::sleep(Duration::from_secs(1));
+    let events = Bytes::default();
+    let reader = events.collect(subscribe(&running.process.socket));
     has(
         &running.status(),
         &[r#""state":"active","can_restart":true"#],
@@ -547,14 +543,21 @@ fn the_api_tells_what_a_reset_can_do() {
     let (code, _, errors, _) = running.process.wait();
     assert_eq!(code, 3, "{errors}");
     assert_eq!(errors.matches(WAITS).count(), 2, "{errors}");
-    events.wait().unwrap();
     reader.join().unwrap();
-    let text = collected.text();
-    let count = |part: &str| text.lines().filter(|line| line.contains(part)).count();
+    let text = events.text();
+    let count = |part: &str| text.matches(part).count();
     // The last one comes with the end.
-    assert_eq!(count(": device_failed (uefi_variables)"), 3, "{text}");
-    assert_eq!(count("warning (uefi_variables_not_renewable)"), 1, "{text}");
-    assert_eq!(count(": started"), 2, "{text}");
+    assert_eq!(
+        count(r#""kind":"device_failed","code":"uefi_variables""#),
+        3,
+        "{text}"
+    );
+    assert_eq!(
+        count(r#""kind":"warning","code":"uefi_variables_not_renewable""#),
+        1,
+        "{text}"
+    );
+    assert_eq!(count(r#""kind":"started""#), 2, "{text}");
 }
 
 /// `keep` takes the end of its connection for the end of the VMM, and then kills the process with the

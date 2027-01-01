@@ -22,7 +22,8 @@ const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/try-ubu
 /// Has the name of each program. @ROOT@ is the directory of the test.
 ///
 /// The file `block` stops the download as long as it exists, and `no-download` lets it fail. The VM
-/// runs until there is the file `off`. The sockets are normal files, see [`Host::new`].
+/// runs until there is the file `off`, and does not answer while there is the file `no-answer`. The
+/// sockets are normal files, see [`Host::new`].
 const PROGRAMS: &str = r##"#!/bin/sh
 set -eu
 root=@ROOT@
@@ -34,6 +35,7 @@ tivisor)
         : >api/socket
         while [ -e "$root" ] && [ ! -e "$root/off" ]; do /usr/bin/sleep 0.02; done
         ;;
+    status) [ ! -e "$root/no-answer" ] ;;
     console) echo "console of the VM" ;;
     esac
     ;;
@@ -408,10 +410,42 @@ fn a_vm_without_its_socket() {
     let _vm = host.start();
     let (code, _, errors) = host.run(&["ssh"]);
     assert_eq!(code, Some(1), "{errors}");
-    assert!(
-        errors.contains("the VM has started, but without"),
-        "{errors}"
-    );
+    assert!(errors.contains("ssh.sock does not work"), "{errors}");
+}
+
+/// The socket exists before TiVisor accepts connections (#416).
+#[test]
+fn the_console_waits_until_the_vm_answers() {
+    let host = Host::new();
+    host.set("no-answer", "");
+    let _vm = host.start();
+    let mut console = host.spawn(&["console"]);
+    thread::sleep(Duration::from_millis(600));
+    assert!(!console.has_ended(), "{:?}", console.end());
+    // The socket for SSH is another one.
+    assert_eq!(host.run(&["ssh", "uname"]).0, Some(0));
+    host.remove("no-answer");
+    let (code, output, errors) = console.end();
+    assert_eq!((code, &*errors), (Some(0), WAITS));
+    assert!(output.ends_with("console of the VM\n"), "{output}");
+}
+
+/// If the VM ends before it has answered, nobody waits for the answer any more.
+#[test]
+fn the_console_does_not_wait_for_a_vm_that_has_ended() {
+    let host = Host::new();
+    host.set("no-answer", "");
+    let vm = host.start();
+    let console = host.spawn(&["console"]);
+    thread::sleep(Duration::from_millis(600));
+    let start = Instant::now();
+    host.set("off", "");
+    let (code, output, errors) = console.end();
+    assert_eq!((code, &*output), (Some(1), ""));
+    assert_eq!(errors, format!("{WAITS}{NOT_RUNNING}"));
+    // Without this, it gives up after 30 seconds.
+    assert!(start.elapsed() < Duration::from_secs(15));
+    assert_eq!(vm.end().0, Some(0));
 }
 
 #[test]

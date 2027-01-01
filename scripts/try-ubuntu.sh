@@ -100,19 +100,26 @@ is_locked() {
     esac
 }
 
+# Whether the socket is there. That of TiVisor exists a moment before it accepts connections, so this
+# asks too.
+is_ready() {
+    [ -S "$1" ] || return 1
+    [ "$1" != "$api" ] || "$tivisor" status --api "$api" >/dev/null 2>&1
+}
+
 # Waits until the VM has started, which creates this socket. A start has one of the locks from the
 # beginning until its VM has ended, also while it downloads, so this ends if the start does.
 wait_for_vm() {
     cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
     told=
     tries=0
-    until is_locked lock && [ -S "$1" ]; do
+    until is_locked lock && is_ready "$1"; do
         is_locked start.lock || is_locked lock ||
             fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
         # With this file, the preparation is over, and the socket only needs a moment. If it does not
         # come, something is wrong.
         [ ! -s pid ] || tries=$((tries + 1))
-        [ "$tries" -lt 150 ] || fail "the VM has started, but without $directory/$1"
+        [ "$tries" -lt 150 ] || fail "the VM has started, but $directory/$1 does not work"
         [ -n "$told" ] || echo "The VM has not started yet, so this waits for it. Ctrl-C ends this." >&2
         told=yes
         sleep 0.2

@@ -69,9 +69,19 @@ class Console:
             self.tmux("set-option", "-g", "escape-time", "0")
             self.tmux("respawn-pane", "-k", "env PS1='HOST> ' bash --norc --noprofile")
             self.wait(r"HOST>$", 30)
+            self.wait_for_api()
         except BaseException:
             self.end()
             raise
+
+    def wait_for_api(self):
+        """The socket exists before it accepts connections, so this asks instead of looking for it."""
+        end = time.monotonic() + 30
+        while subprocess.run([TIVISOR, "status", "--api", self.api], capture_output=True,
+                             check=False).returncode != 0:
+            expect(self.vm.poll() is None, "the VM has not started")
+            expect(time.monotonic() < end, "the API does not answer")
+            time.sleep(0.1)
 
     def tmux(self, *arguments, data=None):
         environment = {k: v for k, v in os.environ.items() if k != "TMUX"}

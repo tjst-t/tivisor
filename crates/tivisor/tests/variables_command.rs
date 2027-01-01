@@ -37,11 +37,14 @@ mod pass;
 mod renewal;
 #[path = "variables_command/restore.rs"]
 mod restore;
+#[path = "common/subscribe.rs"]
+mod subscribe;
 #[path = "../../tivisor-common/tests/common/variable_peer.rs"]
 #[allow(dead_code, reason = "other tests need the rest")]
 mod variable_peer;
 use directory::Directory;
 use pass::pass;
+use subscribe::subscribe;
 use variable_peer::{Service, Step, Usual, generation, pair};
 
 /// Only for something that has gone wrong, also on a busy host.

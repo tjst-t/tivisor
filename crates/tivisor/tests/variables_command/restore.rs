@@ -947,12 +947,8 @@ fn the_api_answers_while_the_variables_are_not_ready() {
             process.wait_for_api();
             let (code, text) = process.ask("status");
             assert_eq!(code, 0, "{text}");
-            let mut events = tivisor(&[&"events", &"--api", &process.socket]);
-            let mut events = events.stdout(Stdio::piped()).spawn().unwrap();
-            let lines = Bytes::default();
-            let reader = lines.collect(events.stdout.take().unwrap());
-            // Nothing tells that it has subscribed, which takes milliseconds.
-            thread::sleep(Duration::from_secs(1));
+            let events = Bytes::default();
+            let reader = events.collect(subscribe(&process.socket));
             assert_eq!(process.ask("terminate").0, 0);
             let mut process = process;
             process.wait_for_end();
@@ -961,10 +957,9 @@ fn the_api_answers_while_the_variables_are_not_ready() {
             let (code, _, errors, _) = process.wait();
             assert!(took < SOON, "{took:?}: {errors}");
             assert_eq!(code, 0, "{errors}");
-            assert!(events.wait().unwrap().success());
             reader.join().unwrap();
-            let lines = lines.text();
-            assert!(lines.lines().last().unwrap().contains("ended"), "{lines}");
+            let events = events.text();
+            assert!(events.contains(r#""kind":"ended""#), "{events}");
             if let Some(mut resumed) = resumed {
                 assert_eq!(resumed.wait().unwrap().code(), Some(1));
             }
