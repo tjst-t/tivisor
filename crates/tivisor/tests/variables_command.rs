@@ -340,15 +340,16 @@ impl Process {
     #[track_caller]
     fn wait_for_end(&mut self) {
         wait_until("the end", || self.child.try_wait().unwrap().is_some());
+        // The last messages can still be in the pipe.
+        for reader in self.readers.drain(..) {
+            reader.join().unwrap();
+        }
     }
 
     /// The exit code, the output of the guest, the messages, and the requests to the other process.
     #[track_caller]
     fn wait(mut self) -> (i32, String, String, Vec<Request>) {
         self.wait_for_end();
-        for reader in self.readers.drain(..) {
-            reader.join().unwrap();
-        }
         let errors = self.errors.text();
         let code = self.child.wait().unwrap().code();
         let code = code.unwrap_or_else(|| panic!("it was killed: {errors}"));
