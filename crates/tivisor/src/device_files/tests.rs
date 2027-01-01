@@ -20,10 +20,13 @@ fn null() -> DeviceFile {
 fn identities() -> [FileIdentity; 2] {
     let path = std::env::current_exe().unwrap();
     let directory = path.parent().unwrap();
-    [(); 2].map(|()| {
+    // Both are open at the same time. The second could otherwise get the number of the first.
+    let files = [(); 2].map(|()| {
         let mut options = OpenOptions::new();
         options.write(true).custom_flags(libc::O_TMPFILE);
-        let file = options.open(directory).unwrap();
+        options.open(directory).unwrap()
+    });
+    files.each_ref().map(|file| {
         let only_read = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
         let identity = Disk::identify(only_read.as_fd(), true).unwrap();
         // The other open file is the same one.
