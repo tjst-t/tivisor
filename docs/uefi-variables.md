@@ -48,19 +48,22 @@ tivisor run \
 
 ## If the process with the variables fails
 
-Without the arguments below, the VM ends at once, with the exit code 3. With them, it stays, and `tivisor reset` starts it again with another process for the variables. This needs a program that starts both, because two connections are necessary. Each of them is a socket pair (`SOCK_SEQPACKET`):
+Without the arguments below, the VM ends at once, with the exit code 3. With them, it stays, and `tivisor reset` starts it again with another process for the variables.
+
+**[`tivisor-launch`](launcher.md#uefi-variables) does the first part,** and only needs `--failure-timeout`. [The services for systemd](systemd.md#if-the-process-with-the-variables-fails) have both, and their page has the steps.
+
+If another program starts the two, it has to create two connections. Each of them is a socket pair (`SOCK_SEQPACKET`):
 
 - `tivisor-variables keep store --fd N --control-fd M` instead of `serve`. It starts `serve` itself, and starts it again when TiVisor asks for that through `M`, up to 100 times in all.
-- `tivisor run` or `tivisor restore` with `--variables-with renew-fd=M,fd=N`, `--failure-timeout SECONDS` and `--api`. Without `--failure-timeout`, a warning says that nothing uses `renew-fd=`.
-
-`tivisor-launch` and the examples for systemd do not use this yet.
+- `tivisor run` or `tivisor restore` with `--variables-with renew-fd=M,fd=N`, `--failure-timeout SECONDS` and `--api`. Without `--failure-timeout`, the VM ends as before when the process fails, so `renew-fd=` has no effect.
+- Do not turn `SO_PASSRIGHTS` off for the socket pair of `M` and `renew-fd=`, if the kernel has this option: TiVisor gets the new connection through it.
 
 What to expect:
 
 - **The guest restarts as after a power cut.** What it had not written to its disks is lost. Every change of a variable that it was told to be stored is still there. The last one can be there even if the guest got no answer.
 - The VM waits for `tivisor reset` as long as `--failure-timeout` says, and has the exit code 3 if nobody resets it in time. `tivisor status` shows `failed, but a reset can start their process again`. The reset can take more than a minute if something does not answer.
 - **If the reset fails, the VM ends**, with the exit code 3, and nobody can try the reset again. The same is true if the process fails while the VM restarts, because no VM is there that could wait.
-- The warning `uefi_variables_not_renewable` says that `keep` has ended, or that it does not start another process any more. The VM goes on, but the next failure ends it. Restart it with new processes when that is convenient.
+- The event `uefi_variables_not_renewable` (on the standard error of `tivisor`: `no other process can be started for the UEFI variables any more`) says that `keep` has ended, or that it does not start another process any more. The VM goes on, but the next failure ends it. Restart it with new processes when that is convenient.
 
 ## Save and restore such a VM
 

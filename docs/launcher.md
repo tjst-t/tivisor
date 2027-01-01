@@ -36,7 +36,7 @@ It starts as root, prepares what follows, and then becomes `tivisor`. While the 
 
 1. It checks that the memory, the number of tasks and the CPU time of the VM are limited, that nobody else can replace the programs, and that no process of the user of the VMM is left, nor of the user of `tivisor-variables`.
 2. It creates the socket for the API.
-3. If the VM keeps its [UEFI variables](#uefi-variables), it starts `tivisor-variables` as another user.
+3. If the VM keeps its [UEFI variables](#uefi-variables), it starts `tivisor-variables keep` as another user. That has a child process with the same user, which uses the variables.
 4. It opens the taps and the block devices, and before them the files of a saved VM.
 5. It moves into a new network namespace, which has no interfaces.
 6. It becomes the user of the VMM, and gives up all privileges.
@@ -180,7 +180,8 @@ Then start the VM as above, with these arguments in addition. The memory is 64 M
 - The store belongs to the user of `tivisor-variables`, and has the permissions `0700`. If they are wrong, [these steps](uefi-variables.md#if-the-owner-or-the-permissions-of-the-store-are-wrong) correct them. The directories of its path belong to root or that user, and only their owner may write to them. **Do not put the store into a directory that belongs to the user of the VMM.** Links are refused.
 - All three users are different, and each VM has its own ones. The operator also needs a primary group of its own.
 - `tivisor-variables` gets no other group, no network, no variables of the environment, and at most 64 MiB of address space.
-- If `tivisor-variables` ends or does not answer while the VM runs, the VM ends with the exit code 3, as [without `tivisor-launch`](uefi-variables.md). Start it again in the usual way.
+- **If the process with the variables ends or does not answer while the VM runs, the VM ends** with the exit code 3. Start it again in the usual way. With `--failure-timeout 600` for `tivisor`, and `--api` and `--operator-user` for `tivisor-launch`, the VM waits 600 seconds instead, and the operator can start the guest again with `tivisor reset`: see [what to expect](uefi-variables.md#if-the-process-with-the-variables-fails).
+- After the VM, the processes with the variables end by themselves, normally at once. If a disk does not answer, this can take up to 40 seconds, and longer if not even the kernel can end them. Until then, the next start is refused, and changes nothing.
 
 ## The socket stays after the VM
 
@@ -255,9 +256,9 @@ The VMM normally gets a new, empty session keyring. A container can forbid that.
 
 This is about an exit code 3 with the message `tivisor-launch: the VM has not started`. Without this message, the exit code is [that of `tivisor`](running.md), and the guest may have run.
 
-The guest has not run, and `tivisor-launch` has not changed the disks, the record or a saved VM. **But a process may be left,** because `tivisor-launch` could not find out that it has ended. The message has its number, except after a defect of `tivisor-launch`. Usually it waits for a disk that does not answer. The socket of the API can be left too.
+The guest has not run, and `tivisor-launch` has not changed the disks, the record or a saved VM. **But a process may be left,** because `tivisor-launch` could not find out that it has ended. The message has its number if `tivisor-launch` knows it. `A process with the UEFI variables may still exist` means one that `tivisor-variables` has started. Usually it waits for a disk that does not answer. The socket of the API can be left too.
 
-**The same is true, without a message, if a signal has ended `tivisor-launch` before `tivisor` runs,** for example Ctrl+C or SIGTERM: after a failure, `tivisor-launch` can wait up to 30 seconds for the end of `tivisor-variables`, and the signal ends this wait.
+**The same is true, without a message, if a signal has ended `tivisor-launch` before `tivisor` runs,** for example Ctrl+C or SIGTERM: after a failure, `tivisor-launch` can wait up to 45 seconds for the end of `tivisor-variables`, and the signal ends this wait.
 
 **So do not simply start the VM again, and do not let anything do it automatically** (for systemd, no `Restart=`):
 

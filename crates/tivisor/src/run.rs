@@ -1647,15 +1647,8 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>, inherited: Vec
             .variables
             .as_ref()
             .map(|_| variables::IS_EXPERIMENTAL);
-        let renewal = arguments
-            .variables
-            .as_ref()
-            .and_then(variables::Arguments::renewal);
-        let is_unused = renewal.is_some() && !arguments.renews_variables();
-        let is_unused = is_unused.then_some(variables::RENEWAL_IS_UNUSED);
         let warnings = warnings.into_iter().chain(uuid_warning(arguments));
-        let of_variables = is_experimental.into_iter().chain(is_unused);
-        for warning in warnings.chain(of_variables.map(String::from)) {
+        for warning in warnings.chain(is_experimental.map(String::from)) {
             messages.message(&warning);
         }
         let backtraces = panics::report_to(messages.clone())?;

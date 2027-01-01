@@ -259,15 +259,15 @@ fn nothing_of_root_is_left() {
     let operator = OPERATOR.to_string();
     let expected = [
         "--nic-with",
-        "mac=M,mtu=1400,fd=#7",
+        "mac=M,mtu=1400,fd=#8",
         "--disk-with",
-        "discard,fd=#8",
+        "discard,fd=#9",
         "--disk-with",
-        "read-only,fd=#9",
+        "read-only,fd=#10",
         "--saved-with",
-        "ram-fd=#5,state-fd=#6",
+        "ram-fd=#5,state-fd=#7",
         "--variables-with",
-        "fd=#4",
+        "renew-fd=#6,fd=#4",
         "--api-fd",
         "#3",
         "--api-user",
@@ -295,14 +295,16 @@ fn nothing_of_root_is_left() {
         "#3 socket",
         "#4 socket",
         &format!("#5 {}", saved("ram")),
-        &format!("#6 {}", saved("state")),
-        "#7 /dev/net/tun",
-        &format!("#8 {}", setup.blocks[0].1),
-        &format!("#9 {}", setup.blocks[1].1),
+        "#6 socket",
+        &format!("#7 {}", saved("state")),
+        "#8 /dev/net/tun",
+        &format!("#9 {}", setup.blocks[0].1),
+        &format!("#10 {}", setup.blocks[1].1),
     ];
     assert_eq!(state.files, files);
     // Without O_CLOEXEC (02000000), which would not have let them stay open.
-    let access: Vec<_> = state.flags[5..]
+    let access: Vec<_> = [5, 7, 8, 9, 10]
+        .map(|number: usize| &state.flags[number])
         .iter()
         .map(|flags| &flags[flags.len() - 1..])
         .collect();
@@ -331,11 +333,13 @@ fn nothing_of_root_is_left() {
         "--new-store",
         "--fd",
         "#3",
+        "--control-fd",
+        "#4",
     ];
     assert_eq!(service.arguments, expected);
     assert_eq!(
         service.files,
-        ["0 /dev/null", "1 pipe", "2 pipe", "#3 socket"]
+        ["0 /dev/null", "1 pipe", "2 pipe", "#3 socket", "#4 socket"]
     );
     let ids = format!("{VARIABLES} {VARIABLES} {VARIABLES} {VARIABLES}");
     assert_eq!(service.status("Uid"), ids);

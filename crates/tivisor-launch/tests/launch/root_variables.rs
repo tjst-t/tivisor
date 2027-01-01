@@ -87,6 +87,92 @@ impl Files {
         let output = self.output(VARIABLES, "tivisor-variables", &arguments);
         output.trim().to_owned()
     }
+
+    /// The firmware that stores variables, and the access to KVM.
+    fn add_image(&self) {
+        std::os::unix::fs::chown("/dev/kvm", Some(0), Some(KVM)).unwrap();
+        fs::set_permissions("/dev/kvm", fs::Permissions::from_mode(0o660)).unwrap();
+        let image = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.tmp/firmware/OVMF-variables.fd"
+        );
+        for (from, to) in [("", "image"), (".info", "image.info")] {
+            fs::copy(format!("{image}{from}"), self.path(to))
+                .expect("use scripts/build-firmware.sh");
+            fs::set_permissions(self.path(to), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    /// Returns the path of the record.
+    fn create_store_and_record(&self) -> PathBuf {
+        let generation = self.create_store();
+        let record = self.path("record");
+        // As in docs/launcher.md: root creates it, because the user of the VMM can create nothing here.
+        let mut create = Command::new(self.path("bin/tivisor"));
+        create.args(["ownership", "create"]).arg(&record);
+        let ended = run(create.args(["--variables", &generation]));
+        assert_eq!(ended.code, Some(0), "{}", ended.errors);
+        for file in fs::read_dir(&record).unwrap() {
+            give(&file.unwrap().path(), VMM);
+        }
+        give(&record, VMM);
+        record
+    }
+
+    /// All files of the store and the record, if nothing is there now that changes them.
+    fn content(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let directories = ["parent/store", "record"].map(|name| self.path(name));
+        let entries = directories
+            .iter()
+            .flat_map(|path| fs::read_dir(path).unwrap());
+        let mut content: Vec<_> = entries
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect();
+        content.sort();
+        content
+    }
+}
+
+/// `tivisor-variables keep` and its child, which uses the variables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Services {
+    keep: libc::pid_t,
+    serve: libc::pid_t,
+}
+
+impl Services {
+    /// Those of this VMM, which must have no other children.
+    fn of(vmm: &Vmm) -> Self {
+        let keep = only_child(vmm.0.id() as libc::pid_t);
+        let serve = only_child(keep);
+        Self { keep, serve }
+    }
+}
+
+fn only_child(process: libc::pid_t) -> libc::pid_t {
+    let children = fs::read_to_string(format!("/proc/{process}/task/{process}/children")).unwrap();
+    children.trim().parse().expect("one child")
+}
+
+/// The process must still be there, or wait for its parent.
+fn send(process: libc::pid_t, signal: libc::c_int) {
+    // SAFETY: the call has no memory operand.
+    check(unsafe { libc::kill(process, signal) });
+}
+
+/// What the files of a process are, without numbers, except for those in `directory`.
+fn files_of(process: libc::pid_t, directory: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let links = fs::read_dir(format!("/proc/{process}/fd")).unwrap();
+    let links = links.map(|file| fs::read_link(file.unwrap().path()).unwrap());
+    let (own, others): (Vec<_>, Vec<_>) = links.partition(|link| link.starts_with(directory));
+    let name = |link: &PathBuf| {
+        let link = link.to_str().unwrap();
+        link.split(":[").next().unwrap().to_owned()
+    };
+    let mut others: Vec<_> = others.iter().map(name).collect();
+    others.sort();
+    (own, others)
 }
 
 /// Whoever could trace the process, or replace its program, could change the UEFI variables. The user of
@@ -96,7 +182,7 @@ fn only_its_own_user_can_change_the_process_and_the_store() {
     if !is_possible() {
         return;
     }
-    let files = Files::with_scripts(super::super::SHOW, "for last; do :; done; cat <&$last");
+    let files = Files::with_scripts(super::super::SHOW, super::super::UNTIL_THE_END);
     let start = || run(&mut files.launch_run());
     let is_refused = |expected: &str| {
         let ended = start();
@@ -276,16 +362,7 @@ fn linux_keeps_its_variables_with_three_users() {
     }
     let files = Files::with_real_programs();
     let path = |name: &str| files.path(name);
-    std::os::unix::fs::chown("/dev/kvm", Some(0), Some(KVM)).unwrap();
-    fs::set_permissions("/dev/kvm", fs::Permissions::from_mode(0o660)).unwrap();
-    let image = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../.tmp/firmware/OVMF-variables.fd"
-    );
-    for (from, to) in [("", "image"), (".info", "image.info")] {
-        fs::copy(format!("{image}{from}"), path(to)).expect("use scripts/build-firmware.sh");
-        fs::set_permissions(path(to), fs::Permissions::from_mode(0o644)).unwrap();
-    }
+    files.add_image();
     efi::create_linux_disk(
         &path("linux"),
         &boot::kernel(),
@@ -296,8 +373,7 @@ fn linux_keeps_its_variables_with_three_users() {
     fs::create_dir_all("/dev/disk/by-id").unwrap();
     symlink(&device, "/dev/disk/by-id/with-variables").unwrap();
     files.create_directory("saved", OPERATOR);
-    let generation = files.create_store();
-    let record = path("record");
+    let record = files.create_store_and_record();
     let ownership = |arguments: &[&str]| {
         let mut all: Vec<&OsStr> = vec!["ownership".as_ref(), arguments[0].as_ref()];
         all.push(record.as_os_str());
@@ -308,15 +384,6 @@ fn linux_keeps_its_variables_with_three_users() {
         );
         files.output(VMM, "tivisor", &all)
     };
-    // As in docs/launcher.md: root creates it, because the user of the VMM can create nothing here.
-    let mut create = Command::new(path("bin/tivisor"));
-    create.args(["ownership", "create"]).arg(&record);
-    let ended = run(create.args(["--variables", &generation]));
-    assert_eq!(ended.code, Some(0), "{}", ended.errors);
-    for file in fs::read_dir(&record).unwrap() {
-        give(&file.unwrap().path(), VMM);
-    }
-    give(&record, VMM);
 
     let api = path("api");
     let start = |arguments: &[&OsStr], program: &[&str]| {
@@ -330,7 +397,7 @@ fn linux_keeps_its_variables_with_three_users() {
         command.arg("--").arg(path("bin/tivisor")).args(program);
         command.args(["--disk-with", "fd=@data"]);
         command.arg("--ownership").arg(&record);
-        command.args(["--ownership-claim", "continues"]);
+        command.args(["--ownership-claim", "continues", "--failure-timeout=600"]);
         command.stdout(File::create(path("output")).unwrap());
         command.stderr(File::create(path("errors")).unwrap());
         Vmm(command.spawn().unwrap())
@@ -357,40 +424,34 @@ fn linux_keeps_its_variables_with_three_users() {
             is_there
         });
     };
-    // Returns the number of `tivisor-variables`, which is the only child.
     let look = |vmm: &Vmm| {
-        let vmm = vmm.0.id();
-        let children = fs::read_to_string(format!("/proc/{vmm}/task/{vmm}/children")).unwrap();
-        let service: u32 = children.trim().parse().unwrap();
-        for (process, user) in [(vmm, VMM), (service, VARIABLES)] {
+        let services = Services::of(vmm);
+        let vmm = vmm.0.id() as libc::pid_t;
+        for (process, user) in [
+            (vmm, VMM),
+            (services.keep, VARIABLES),
+            (services.serve, VARIABLES),
+        ] {
             let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap();
             let expected = format!("Uid:\t{user}\t{user}\t{user}\t{user}\n");
             assert!(status.contains(&expected), "{status}");
         }
-        // Its messages, the connection and the store.
-        let links = fs::read_dir(format!("/proc/{service}/fd")).unwrap();
-        let links = links.map(|file| fs::read_link(file.unwrap().path()).unwrap());
-        let store = path("parent/store");
-        let (own, others): (Vec<_>, Vec<_>) = links.partition(|link| link.starts_with(&store));
-        let mut others: Vec<_> = others
-            .iter()
-            .map(|link| {
-                link.to_str()
-                    .unwrap()
-                    .split(":[")
-                    .next()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        others.sort();
-        println!("tivisor-variables has {others:?} and {own:?}");
-        let expected = |name: &str| path(name).into_os_string().into_string().unwrap();
-        let expected = [expected("errors"), expected("output"), "socket".into()];
-        // The standard input is that of the test.
-        assert_eq!(others.len(), 4);
-        assert!(expected.iter().all(|link| others.contains(link)));
-        service
+        for process in [services.keep, services.serve] {
+            // Its messages, one connection and the store. The standard input is that of the test.
+            let (own, mut others) = files_of(process, &path("parent/store"));
+            println!("{process} has {others:?} and {own:?}");
+            let expected = |name: &str| path(name).into_os_string().into_string().unwrap();
+            let sockets = others.iter().filter(|link| *link == "socket").count();
+            assert_eq!(sockets, 1, "{others:?}");
+            for name in [&*expected("errors"), &expected("output"), "socket"] {
+                let at = others.iter().position(|link| link == name).expect(name);
+                others.remove(at);
+            }
+            // That for the end of the child.
+            others.retain(|link| process != services.keep || link != "anon_inode");
+            assert_eq!(others.len(), 1, "{others:?}");
+        }
+        services
     };
     let operate = |arguments: &[&str]| {
         let mut command = Command::new(path("bin/tivisor"));
@@ -398,7 +459,9 @@ fn linux_keeps_its_variables_with_three_users() {
         let ended = run(command.args(&arguments[1..]).uid(OPERATOR).gid(OPERATOR));
         assert_eq!(ended.code, Some(0), "{}", ended.errors);
         // The VMM cannot do that.
-        fs::remove_file(&api).unwrap();
+        if arguments[0] != "reset" {
+            fs::remove_file(&api).unwrap();
+        }
     };
     let mut all = Vec::new();
 
@@ -420,13 +483,34 @@ fn linux_keeps_its_variables_with_three_users() {
     ];
     let mut vmm = start(&arguments, &["restore"]);
     wait_for(&mut vmm, 2);
-    let service = look(&vmm);
-    // SAFETY: the call has no memory operand, and the VMM still has this child.
-    check(unsafe { libc::kill(service as libc::pid_t, libc::SIGKILL) });
+    let first = look(&vmm);
     let errors = || read("errors");
+    let has_waited = |times| {
+        send(Services::of(&vmm).serve, libc::SIGKILL);
+        wait_until("the end of the guest", || {
+            errors()
+                .matches("waits up to 600 seconds for tivisor reset")
+                .count()
+                == times
+        });
+    };
+    has_waited(1);
+    let before = read("output").len();
+    // The operator starts the guest again, with another process for the variables.
+    operate(&["reset"]);
+    wait_until("the next start of the guest", || {
+        !steps(&read("output")[before..]).is_empty()
+    });
+    let second = look(&vmm);
+    assert!(second.keep == first.keep && second.serve != first.serve);
+    // This time, nobody does, and a signal ends the wait.
+    has_waited(2);
+    let output = read("output");
+    send(vmm.0.id() as libc::pid_t, libc::SIGTERM);
     assert_eq!(vmm.0.wait().unwrap().code(), Some(3), "{}", errors());
     println!("{}", errors());
-    all.push(steps(&read("output")));
+    all.push(steps(&output[..before]));
+    all.push(steps(&output[before..]));
     assert!(ownership(&["show"]).contains("in_use"));
     fs::remove_file(&api).unwrap();
 
@@ -447,4 +531,223 @@ fn linux_keeps_its_variables_with_three_users() {
             last = step;
         }
     }
+}
+
+/// A VM with an empty disk. The firmware uses its variables, and then does nothing.
+struct Empty {
+    files: Files,
+    record: PathBuf,
+}
+
+impl Empty {
+    fn new() -> Self {
+        let files = Files::with_real_programs();
+        files.add_image();
+        let record = files.create_store_and_record();
+        files.create_directory("disks", VMM);
+        let disk = files.path("disks/disk");
+        File::create(&disk).unwrap().set_len(1 << 20).unwrap();
+        give(&disk, VMM);
+        Self { files, record }
+    }
+
+    fn command(&self, program: &Path) -> Command {
+        let mut command = self.files.launch();
+        command.arg(format!("--vmm-group={KVM}"));
+        command.arg(format!("--operator-user={OPERATOR}:{OPERATOR}"));
+        command.arg("--api").arg(self.files.path("api"));
+        command.arg("--").arg(program);
+        command.args(["run", "--cpus=1", "--memory-mib=256", "--firmware"]);
+        command.arg(self.files.path("image"));
+        command.arg("--disk").arg(self.files.path("disks/disk"));
+        command.arg("--ownership").arg(&self.record);
+        command.args(["--ownership-claim=continues", "--failure-timeout=600"]);
+        // The firmware does not know the power button.
+        command.arg("--shutdown-timeout=1");
+        command
+    }
+
+    fn start(&self) -> Vmm {
+        let mut command = self.command(&self.files.path("bin/tivisor"));
+        command.stdout(Stdio::null());
+        command.stderr(File::create(self.files.path("errors")).unwrap());
+        let mut vmm = Vmm(command.spawn().unwrap());
+        wait_until("the VM runs", || {
+            let ended = vmm.0.try_wait().unwrap();
+            assert!(ended.is_none(), "{ended:?}: {}", self.errors());
+            self.operate("status").output.contains("running")
+        });
+        vmm
+    }
+
+    fn errors(&self) -> String {
+        fs::read_to_string(self.files.path("errors")).unwrap()
+    }
+
+    fn operate(&self, what: &str) -> Ended {
+        let mut command = Command::new(self.files.path("bin/tivisor"));
+        command.arg(what).arg("--api").arg(self.files.path("api"));
+        run(command.uid(OPERATOR).gid(OPERATOR))
+    }
+}
+
+/// Who ends, or is told to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// By force.
+    Vmm,
+    Keep,
+    Serve,
+    /// SIGTERM for all three, as from systemd.
+    Stop,
+    /// The operator does this.
+    Reset,
+    Terminate,
+    /// The process does nothing any more, and does not end either.
+    ServeHangs,
+    KeepHangs,
+    /// As [`Self::Reset`], but nobody waits for the result.
+    ResetBegins,
+}
+
+/// The table of 9.2: whoever ends first, no process is left, and the next start works.
+#[test]
+fn whoever_ends_first_no_process_is_left() {
+    if !is_possible() {
+        return;
+    }
+    let vm = Empty::new();
+    for (steps, code) in [
+        (&[Step::Stop][..], Some(143)),
+        (&[Step::Terminate], Some(0)),
+        (&[Step::Vmm], None),
+        // The VM goes on without `keep`.
+        (&[Step::Keep, Step::Stop], Some(143)),
+        (&[Step::Keep, Step::Terminate], Some(0)),
+        (&[Step::Keep, Step::Vmm], None),
+        // After a failure, it waits.
+        (&[Step::Serve, Step::Stop], Some(3)),
+        (&[Step::Serve, Step::Vmm], None),
+        (&[Step::Serve, Step::Reset, Step::Stop], Some(143)),
+        (&[Step::Serve, Step::Reset, Step::Vmm], None),
+        // In the middle of the reset.
+        (
+            &[Step::Serve, Step::KeepHangs, Step::ResetBegins, Step::Stop],
+            Some(3),
+        ),
+        // Without `keep`, nothing can help, so it ends by itself.
+        (&[Step::Keep, Step::Serve], Some(3)),
+        (&[Step::Serve, Step::Keep], Some(3)),
+        // `keep` ends this one after 30 seconds.
+        (&[Step::ServeHangs, Step::Vmm], None),
+    ] {
+        let mut vmm = vm.start();
+        let services = Services::of(&vmm);
+        let id = vmm.0.id() as libc::pid_t;
+        let mut can_run = true;
+        for step in steps {
+            match step {
+                Step::Vmm => send(id, libc::SIGKILL),
+                Step::Keep => {
+                    send(services.keep, libc::SIGKILL);
+                    wait_until("the end of keep", || {
+                        let status = fs::read_to_string(format!("/proc/{}/status", services.keep));
+                        status.unwrap().contains("State:\tZ")
+                    });
+                }
+                Step::Serve => {
+                    send(services.serve, libc::SIGKILL);
+                    let expected = match steps[0] == Step::Keep {
+                        true => "the UEFI variables have failed",
+                        false => "waits up to 600 seconds",
+                    };
+                    wait_until("the failure", || vm.errors().contains(expected));
+                    can_run = false;
+                }
+                Step::Stop => {
+                    // Those that have ended cannot get it.
+                    for process in [services.serve, services.keep, id] {
+                        // SAFETY: the call has no memory operand.
+                        unsafe { libc::kill(process, libc::SIGTERM) };
+                    }
+                }
+                Step::Reset => {
+                    let ended = vm.operate("reset");
+                    assert_eq!(ended.code, Some(0), "{}", ended.errors);
+                    wait_until("the VM runs again", || {
+                        let status = vm.operate("status").output;
+                        status.contains("running") && !status.contains("failed")
+                    });
+                    assert_ne!(Services::of(&vmm), services);
+                    can_run = true;
+                }
+                Step::Terminate => assert_eq!(vm.operate("terminate").code, Some(0)),
+                Step::ServeHangs => send(services.serve, libc::SIGSTOP),
+                Step::KeepHangs => send(services.keep, libc::SIGSTOP),
+                Step::ResetBegins => {
+                    assert_eq!(vm.operate("reset").code, Some(0));
+                    wait_until("the reset", || vm.errors().contains("the VM restarts"));
+                }
+            }
+            if matches!(step, Step::Keep) && can_run {
+                assert!(vm.operate("status").output.contains("running"));
+            }
+        }
+        let begin = Instant::now();
+        let status = vmm.0.wait().unwrap();
+        let of_vmm = begin.elapsed();
+        assert_eq!(status.code(), code, "{steps:?}: {}", vm.errors());
+        if steps.contains(&Step::KeepHangs) {
+            send(services.keep, libc::SIGCONT);
+        }
+        if steps.contains(&Step::ServeHangs) {
+            // Somebody starts the VM again, and nothing changes, because a process may still write.
+            let before = vm.files.content();
+            fs::remove_file(vm.files.path("api")).unwrap();
+            let ended = run(&mut vm.command(&vm.files.path("bin/tivisor")));
+            ended.is_refused(
+                1,
+                "there are processes of the user of tivisor-variables (50002): ",
+            );
+            assert!(vm.files.content() == before && !vm.files.path("api").exists());
+        } else {
+            fs::remove_file(vm.files.path("api")).unwrap();
+        }
+        wait_for_the_end();
+        println!(
+            "{steps:?}: {status} after {of_vmm:?}, and nothing left after {:?}",
+            begin.elapsed()
+        );
+        // `TimeoutStopSec=` has to be longer.
+        let limit = match steps.contains(&Step::ServeHangs) {
+            true => 45,
+            false => 20,
+        };
+        assert!(begin.elapsed() < Duration::from_secs(limit), "{steps:?}");
+    }
+    vm.start();
+}
+
+/// The table of 9.3 with the real program: it is ready, but there is no VMM for it.
+#[test]
+fn nothing_is_left_without_a_vmm() {
+    if !is_possible() {
+        return;
+    }
+    let vm = Empty::new();
+    let before = vm.files.content();
+    write_program(&vm.files.path("bin/broken"), "no program");
+    let begin = Instant::now();
+    let ended = run(&mut vm.command(&vm.files.path("bin/broken")));
+    println!("{:?}: {}", begin.elapsed(), ended.errors);
+    assert_eq!((ended.code, &*ended.output), (Some(1), ""));
+    assert!(ended.errors.contains("Exec format error"));
+    assert!(begin.elapsed() < Duration::from_secs(20));
+    assert!(!is_left(VARIABLES) && !is_left(VMM));
+    assert!(vm.files.content() == before);
+    // Root does not own the directory of the socket here, so it can say that this is left.
+    let api = vm.files.path("api");
+    assert_eq!(api.exists(), ended.errors.contains("is still there ("));
+    let _ = fs::remove_file(api);
+    vm.start();
 }

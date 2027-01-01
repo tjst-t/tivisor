@@ -1,7 +1,8 @@
 //! Starts `tivisor-variables`, which keeps the UEFI variables of the VM as another user (3 and 9.3).
 //!
-//! It is a child of this process, and stays one when this process becomes the VMM. The two only share a
-//! connection. It ends by itself when the other side of that is closed, so nothing here sends a signal.
+//! The child of this process is `tivisor-variables keep`. It stays one when this process becomes the VMM, and
+//! has a child itself, which uses the variables and can be replaced after a failure. Both end by themselves
+//! when the two connections to the VMM are closed, so nothing here sends a signal.
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -10,6 +11,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+use tivisor_common::variables::restart;
 
 use crate::arguments::{Arguments, Variables};
 use crate::child::{handle_ends, is_left, wait};
@@ -21,8 +24,9 @@ use crate::{Failure, check, execute, tell};
 
 /// Until the child has become the program. The file system of the program can be slow.
 const START_LIMIT: Duration = Duration::from_secs(10);
-/// After the connection is closed. The process may have to wait for a slow disk.
-const END_LIMIT: Duration = Duration::from_secs(30);
+/// After the connections are closed. `keep` waits up to 30 seconds for its child, which may have to wait for a
+/// slow disk, and 10 more after it has killed it. So it nearly always says itself whether that has ended.
+const END_LIMIT: Duration = Duration::from_secs(45);
 
 /// What is necessary to start it.
 pub(crate) struct Service<'a> {
@@ -32,9 +36,18 @@ pub(crate) struct Service<'a> {
     share_network: bool,
 }
 
-/// The process, which has to end before this one can say that nothing is left.
+/// `tivisor-variables keep`, which has to end before this process can say that nothing is left.
 #[derive(Clone, Copy)]
 pub(crate) struct Child(libc::pid_t);
+
+/// What the VMM gets, or the other ends of it.
+pub(crate) struct Connections {
+    /// For the variables.
+    pub(crate) variables: OwnedFd,
+    /// For another process after a failure. The VMM keeps it open until its end, because `keep` takes the end
+    /// of it for the end of the VMM.
+    pub(crate) control: OwnedFd,
+}
 
 impl<'a> Service<'a> {
     /// Refuses what could not work, or what the VMM could have changed. Nothing is started or created here,
@@ -84,15 +97,15 @@ impl<'a> Service<'a> {
     /// Starts the process, and waits until it has become the program. So nothing that is opened later can
     /// stay open in it. `old_handler` is what SIGCHLD did before this process.
     ///
-    /// Returns the child whenever there is one, and the connection for the VMM. The error is a message for
+    /// Returns the child whenever there is one, and the connections for the VMM. The error is a message for
     /// the user.
     pub(crate) fn start(
         &self,
         old_handler: libc::sighandler_t,
-    ) -> (Option<Child>, Result<OwnedFd, String>) {
+    ) -> (Option<Child>, Result<Connections, String>) {
         let failed = |e: io::Error| format!("cannot start tivisor-variables: {e}");
-        let files = connection().and_then(|ends| Ok((ends, pipe()?)));
-        let ([own, other], [result, sender]) = match files {
+        let files = connections().and_then(|ends| Ok((ends, pipe()?)));
+        let ((own, other), [result, sender]) = match files {
             Ok(files) => files,
             Err(e) => return (None, Err(failed(e))),
         };
@@ -100,7 +113,7 @@ impl<'a> Service<'a> {
         // SAFETY: this process has one thread, so the child can do everything.
         let child = match check(unsafe { libc::fork() }) {
             Ok(0) => {
-                // `execve` closes them too. Until then, only the parent has the end for the VMM.
+                // `execve` closes them too. Until then, only the parent has the ends for the VMM.
                 drop((own, result));
                 let become_it = AssertUnwindSafe(|| self.become_it(&other, old_handler));
                 // The usual message for a panic is already there.
@@ -121,7 +134,7 @@ impl<'a> Service<'a> {
     /// What the child does. It returns only without the program.
     fn become_it(
         &self,
-        connection: &OwnedFd,
+        connections: &Connections,
         old_handler: libc::sighandler_t,
     ) -> Result<Infallible, String> {
         handle_ends(old_handler)?;
@@ -134,18 +147,34 @@ impl<'a> Service<'a> {
             .map_err(|e| format!("cannot change the directory: {e}"))?;
         privileges::limit_memory(VARIABLES_MEMORY)?;
         privileges::become_user(Program::Variables, self.identity)?;
-        privileges::keep_open(connection)?;
-        let mut program: Vec<OsString> = vec![self.file.clone().into(), "serve".into()];
+        let Connections { variables, control } = connections;
+        let mut program: Vec<OsString> = vec![self.file.clone().into(), "keep".into()];
         program.push(self.arguments.store.clone().into());
         program.extend(self.arguments.flags.iter().map(OsString::from));
-        program.push("--fd".into());
-        program.push(connection.as_raw_fd().to_string().into());
+        for (option, connection) in [("--fd", variables), ("--control-fd", control)] {
+            privileges::keep_open(connection)?;
+            program.push(option.into());
+            program.push(connection.as_raw_fd().to_string().into());
+        }
         Err(execute(&program, &[]))
     }
 }
 
-/// Two ends for whole messages.
-fn connection() -> io::Result<[OwnedFd; 2]> {
+/// The ends for the VMM, and those for `keep`.
+fn connections() -> io::Result<(Connections, Connections)> {
+    let (variables, other_variables) = restart::connection()?;
+    let [control, other_control] = control_connection()?;
+    let own = Connections { variables, control };
+    let other = Connections {
+        variables: other_variables,
+        control: other_control,
+    };
+    Ok((own, other))
+}
+
+/// Two ends for whole messages. Not [`restart::connection`]: its ends refuse descriptors where the kernel can
+/// do that, but this one exists to send the VMM a new connection for the variables.
+fn control_connection() -> io::Result<[OwnedFd; 2]> {
     let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
     let mut ends = [-1; 2];
     // SAFETY: the kernel writes two numbers.
@@ -200,23 +229,89 @@ fn has_started(result: &OwnedFd) -> Result<(), String> {
 }
 
 impl Child {
-    /// Waits for the end, after the connection and everything else was closed. Returns what this process can
+    /// Waits for the end, after the connections and everything else were closed. Returns what this process can
     /// say about its own failure then.
+    ///
+    /// The child of `keep` is not one of this process, so only the exit code of `keep` tells whether that has
+    /// ended too (9.3).
     pub(crate) fn end(self, problem: String) -> Failure {
         // It may have been set back for the VMM. An error only means that the next step may find no child.
         let _ = handle_ends(libc::SIG_DFL);
         let why = match wait(self.0, END_LIMIT) {
-            Ok(Some(_)) => return Failure::Other(problem),
-            // The kernel has forgotten it, because whoever has started this process ignores SIGCHLD.
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ECHILD | libc::ESRCH)) => {
-                return Failure::Other(problem);
-            }
-            Ok(None) => format!(
-                "tivisor-variables did not end within {} seconds",
-                END_LIMIT.as_secs()
+            Ok(Some(status)) if libc::WIFEXITED(status) => match libc::WEXITSTATUS(status) {
+                // After these, `keep` has seen the end of its child, or never had one.
+                0..=2 => return Failure::Other(problem),
+                code => format!("tivisor-variables has ended with the exit code {code}"),
+            },
+            Ok(Some(status)) => format!(
+                "tivisor-variables was ended by the signal {}",
+                libc::WTERMSIG(status)
             ),
-            Err(e) => format!("cannot wait for tivisor-variables: {e}"),
+            Ok(None) => {
+                let limit = END_LIMIT.as_secs();
+                let why = format!("tivisor-variables did not end within {limit} seconds");
+                return Failure::Left(format!("{problem}. {}", is_left(self.0, &why)));
+            }
+            // Also if the kernel has forgotten it, because whoever has started this process ignores SIGCHLD.
+            Err(e) => format!("it is not known how tivisor-variables has ended: {e}"),
         };
-        Failure::Left(format!("{problem}. {}", is_left(self.0, &why)))
+        Failure::Left(format!(
+            "{problem}. A process with the UEFI variables may still exist: {why}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn option(connection: &OwnedFd, option: libc::c_int) -> io::Result<libc::c_int> {
+        let mut value: libc::c_int = -1;
+        let mut len = size_of_val(&value) as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes to `value`.
+        let result = unsafe {
+            libc::getsockopt(
+                connection.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        check(result).map(|_| value)
+    }
+
+    /// `keep` has to be able to send a new connection to the VMM, and the connection for the variables must
+    /// not pass any.
+    #[test]
+    fn only_the_control_connection_passes_descriptors() {
+        const SO_PASSRIGHTS: libc::c_int = 83;
+        let (own, other) = connections().unwrap();
+        for ends in [&own, &other] {
+            for connection in [&ends.variables, &ends.control] {
+                let kind = option(connection, libc::SO_TYPE).unwrap();
+                assert_eq!(kind, libc::SOCK_SEQPACKET);
+            }
+            match option(&ends.control, SO_PASSRIGHTS) {
+                Ok(passes) => {
+                    assert_eq!(passes, 1);
+                    assert_eq!(option(&ends.variables, SO_PASSRIGHTS).unwrap(), 0);
+                }
+                Err(_) => println!("NOT TESTED: this kernel has no SO_PASSRIGHTS"),
+            }
+        }
+    }
+
+    /// Nobody knows then whether `keep` has seen the end of its child.
+    #[test]
+    fn an_unknown_end_is_not_the_end_of_everything() {
+        // No process can have this number.
+        let Failure::Left(message) = Child(libc::pid_t::MAX).end("the problem".into()) else {
+            panic!("it was taken for an end");
+        };
+        assert!(
+            message.contains("it is not known how tivisor-variables has ended"),
+            "{message}"
+        );
     }
 }

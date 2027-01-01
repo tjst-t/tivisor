@@ -34,6 +34,9 @@ NEW_RECORD = "/ownership.new"
 OTHER_KINDS = [UNITS / f"tivisor{part}@vm1.service.d" for part in ("", "-restore")]
 PRIVILEGES = 1 << 6 | 1 << 7 | 1 << 21  # CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN
 NOT_RUN = "the guest has not run this time"
+RESET = "tivisor reset --api"
+CAN_RESET = "but a reset can start their process again"
+WAITING = "Environment=TIVISOR_FAILURE_TIMEOUT="
 
 
 class Vm(base.Vm):
@@ -67,6 +70,20 @@ class Vm(base.Vm):
             except OSError:
                 pass
         return found
+
+    def roles(self, unit):
+        """The numbers of TiVisor, `tivisor-variables keep` and its child, which uses the variables."""
+        vmm = int(show(unit, "MainPID"))
+
+        def child(pid):
+            try:
+                [found] = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+                return int(found)
+            except (OSError, ValueError):
+                return 0
+
+        keep = child(vmm) if vmm else 0
+        return vmm, keep, child(keep) if keep else 0
 
     def has_no_process(self):
         numbers = {must("id", "-u", user).strip() for user in (self.vmm, self.user, self.keeper)}
@@ -177,7 +194,9 @@ def set_up():
     numbers = {name: int(must("id", "-u", user)) for name, user in
                (("tivisor", vm.vmm), ("tivisor-variabl", vm.keeper))}
     found = vm.processes(vm.unit)
-    check("TiVisor and the process with the variables", sorted(found.values()) == sorted(numbers), found)
+    check("TiVisor and the two processes with the variables",
+          sorted(found.values()) == ["tivisor", "tivisor-variabl", "tivisor-variabl"]
+          and sorted(found) == sorted(vm.roles(vm.unit)), found, vm.roles(vm.unit))
     for pid, name in found.items():
         for task in Path(f"/proc/{pid}/task").iterdir():
             text = (task / "status").read_text()
@@ -276,16 +295,16 @@ def start_again():
               result.stderr, vm.why())
         is_active("the VM runs")
         is_up("with the variable of the last start", boots)
-    for kind, names in (("TiVisor", ["tivisor"]), ("the process with the variables", ["tivisor-variabl"]),
-                        ("both processes", ["tivisor", "tivisor-variabl"])):
+    for kind, roles in (("TiVisor", (0,)), ("the processes with the variables", (1, 2)),
+                        ("all processes", (0, 1, 2))):
         for number in range(3):
             boots = len(vm.boots())
-            pids = [pid for pid, name in vm.processes(vm.unit).items() if name in names]
+            pids = [vm.roles(vm.unit)[role] for role in roles]
             for pid in pids:
                 os.kill(pid, signal.SIGKILL)
             wait_end(vm.unit)
             result = start(vm.unit)
-            check(f"{kind} killed, {number + 1}", len(pids) == len(names) and result.returncode == 0,
+            check(f"{kind} killed, {number + 1}", all(pids) and result.returncode == 0,
                   pids, result.stderr, vm.why())
             is_active("the VM runs")
         is_up("with the variable of the last start", boots)
@@ -294,6 +313,177 @@ def start_again():
     must("systemctl", "stop", vm.unit)
     # As a guest that turns its power off while the host waits.
     check("it has ended normally", vm.end() == base.GOOD and vm.has_no_process(), vm.end(), vm.why())
+
+
+def waiting(seconds):
+    """Sets how long the VM waits after a failure, or removes the line with None. Applies to the next start."""
+    lines = [line for line in settings.read_text().splitlines() if not line.startswith(WAITING)]
+    settings.write_text("\n".join(lines + ([] if seconds is None else [f"{WAITING}{seconds}"])) + "\n")
+    must("systemctl", "daemon-reload")
+
+
+def fail_variables(unit, what):
+    """Kills the process with the variables. The VM waits, and its service still runs."""
+    before = vm.roles(unit)
+    os.kill(before[2], signal.SIGKILL)
+    wait(lambda: "State:          failed" in vm.command("status").stdout, 30)
+    code, text = Shell(HOME).run("sudo tivisor-vm status vm1")
+    check(f"{what}: the VM waits", code == 0 and CAN_RESET in text and "State:          failed" in text
+          and state(unit) == "active" and vm.roles(unit)[:2] == before[:2], code, text, vm.why())
+    return before
+
+
+def reset_variables(unit, what):
+    """The documented command, and the guest has the variable of its last start."""
+    boots = len(vm.boots())
+    before = vm.roles(unit)
+    code, text = follow(vm, RESET)
+    check(f"{what}: the documented reset", code == 0, text)
+    is_up(f"{what}: the guest has its variable", boots, unit)
+    after = vm.roles(unit)
+    status = vm.command("status").stdout
+    check(f"{what}: only the process with the variables is new", after[:2] == before[:2] and after[2]
+          and "UEFI variables: active" in status, before, after, status)
+
+
+def has_failed(unit, what, seconds):
+    """The VM ends by itself, and the next start needs nothing else."""
+    begin = time.monotonic()
+    ended = wait_end(unit, seconds + 30)
+    spent = time.monotonic() - begin
+    good = state(unit) == "failed" and show(unit, "ExecMainStatus") == "3" and vm.has_no_process()
+    check(f"{what}: the service has failed", ended and good and not Path(vm.api).exists(),
+          spent, vm.end(), vm.why())
+    return spent
+
+
+def stop_service(unit, what):
+    """Much sooner than `TimeoutStopSec=`, which is 300 seconds."""
+    begin = time.monotonic()
+    must("systemctl", "stop", unit)
+    spent = time.monotonic() - begin
+    say(f"     stopped after {spent:.1f} seconds: {vm.end()}")
+    check(f"{what}: stopped in time, and no process is left", spent < 30 and vm.has_no_process()
+          and not Path(vm.api).exists() and show(unit, "Result") == "exit-code", spent, vm.end(), vm.why())
+
+
+def variables_fail():
+    """The process with the variables fails, in a VM that was started and in one that was restored."""
+    say("== the process with the variables fails")
+    boots = len(vm.boots())
+    must("systemctl", "start", vm.unit)
+    is_up("the guest runs", boots)
+    for number in range(2):
+        fail_variables(vm.unit, f"failure {number + 1}")
+        reset_variables(vm.unit, f"failure {number + 1}")
+    check("an ownership record of a VM that runs", "in_use (" in show_record(), show_record())
+
+    # Nobody can do something wrong while it waits.
+    fail_variables(vm.unit, "the commands")
+    for word, text in ((CONTINUE, "nothing was changed"), (FROM_DISK, "nothing was changed"), (REMOVE, ""),
+                       (SAVE, "was not saved")):
+        code, seen = follow(vm, word)
+        check(f"while it waits: {word}", code == 1 and text in seen and state(vm.unit) == "active"
+              and "saved" not in places(vm) and settings.exists(), code, seen, places(vm))
+    result = start(vm.restore)
+    check("while it waits: no restore", result.returncode != 0 and state(vm.unit) == "active", result.stderr)
+    reset_variables(vm.unit, "after the commands")
+    code, text = follow(vm, SAVE)
+    check("it can be saved after a reset", code == 0, text, vm.why())
+    code, text = follow(vm, CONTINUE)
+    check("and continued", code == 0 and vm.runs_on(), text, vm.why())
+    base.delete_old(vm)
+    time.sleep(3)
+
+    # The restored one, whose saved data have their last name already.
+    fail_variables(vm.restore, "restored")
+    reset_variables(vm.restore, "restored")
+    fail_variables(vm.restore, "restored, and stopped")
+    stop_service(vm.restore, "restored")
+    boots = len(vm.boots())
+    code, text = follow(vm, FROM_DISK)
+    check("the documented start after it has ended", code == 0, text, vm.why())
+    is_up("the guest runs", boots)
+
+    fail_variables(vm.unit, "stopped while it waits")
+    stop_service(vm.unit, "while it waits")
+    boots = len(vm.boots())
+    must("systemctl", "start", vm.unit)
+    is_up("the guest runs after that", boots)
+    # The reset cannot go on, because nobody starts the new process.
+    _, keep, _ = fail_variables(vm.unit, "stopped during the reset")
+    os.kill(keep, signal.SIGSTOP)
+    code, text = follow(vm, RESET)
+    time.sleep(1)
+    check("the reset waits", code == 0 and "resetting" in vm.command("status").stdout, text)
+    stop_service(vm.unit, "during the reset")
+
+    # Without the process that starts them, the VM goes on, and nothing can help after a failure.
+    boots = len(vm.boots())
+    must("systemctl", "start", vm.unit)
+    is_up("the guest runs", boots)
+    _, keep, serve = vm.roles(vm.unit)
+    os.kill(keep, signal.SIGKILL)
+    time.sleep(2)
+    check("the VM goes on", "State:          running" in vm.command("status").stdout
+          and "no other process can be started for the UEFI variables any more" in base.journal(vm.unit) and state(vm.unit) == "active", vm.why())
+    os.kill(serve, signal.SIGKILL)
+    has_failed(vm.unit, "without the process that starts them", 0)
+
+    say("== the time after a failure")
+    for seconds in (5, 0):
+        waiting(seconds)
+        boots = len(vm.boots())
+        code, text = follow(vm, FROM_DISK)
+        check(f"the next start, with {seconds} seconds", code == 0, text, vm.why())
+        is_up("the guest runs", boots)
+        os.kill(vm.roles(vm.unit)[2], signal.SIGKILL)
+        spent = has_failed(vm.unit, f"{seconds} seconds", seconds)
+        check("it has waited that long", seconds - 1 < spent < seconds + 20, spent)
+    waiting(None)
+    must("systemctl", "start", vm.unit)
+    is_up("the guest runs", len(vm.boots()))
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    run_it = start(vm.restore)
+    check("it continues", run_it.returncode == 0 and vm.runs_on(), run_it.stderr, vm.why())
+    time.sleep(3)
+    fail_variables(vm.restore, "no command has seen the restore")
+    reset_variables(vm.restore, "no command has seen the restore")
+    must("systemctl", "stop", vm.restore)
+    is_refused("the guest has run after the reset", (CONTINUE, CONTINUE))
+
+    for wrong in ("", "abc", "-1", "604801", "5s"):
+        waiting(wrong)
+        before = vm.everything()
+        code, text = follow(vm, FROM_DISK)
+        check(f"the time {wrong!r}: refused", code == 1 and "the guest has not run." in text and "--failure-timeout" in text
+              and vm.everything() == before and vm.has_no_process(), code, text)
+        # systemd only allows a few starts in a short time.
+        must("systemctl", "reset-failed", vm.unit)
+    waiting(None)
+    boots = len(vm.boots())
+    code, text = follow(vm, FROM_DISK)
+    check("with the right time", code == 0, text, vm.why())
+    is_up("the guest runs", boots)
+    code, text = follow(vm, SAVE)
+    check("save", code == 0, text, vm.why())
+    for wrong in ("", "abc"):
+        waiting(wrong)
+        # The service gives the saved VM its other name before TiVisor refuses the value.
+        is_refused(f"the time {wrong!r}", (CONTINUE, CONTINUE), "--failure-timeout")
+        check("the saved VM is still there", "restored" in places(vm) or "saved" in places(vm), places(vm))
+    waiting(None)
+    code, text = follow(vm, CONTINUE)
+    check("continue with the right time", code == 0 and "the saved VM is back" in text and vm.runs_on(),
+          text, vm.why())
+    time.sleep(3)
+    must("systemctl", "stop", vm.restore)
+    base.delete_old(vm)
+
+
+def show_record():
+    return must("runuser", "-u", vm.vmm, "--", TIVISOR, "ownership", "show", str(vm.directory / "ownership"))
 
 
 def save_and_continue():
@@ -350,10 +540,9 @@ def restores_that_fail():
     stopped = []
 
     def stop_it():
-        for pid, name in vm.processes(vm.restore).items():
-            if name == "tivisor-variabl":
-                os.kill(pid, signal.SIGSTOP)
-                stopped.append(pid)
+        if pid := vm.roles(vm.restore)[2]:
+            os.kill(pid, signal.SIGSTOP)
+            stopped.append(pid)
         return stopped
 
     end = time.monotonic() + 60
@@ -409,12 +598,11 @@ def ran_and_killed():
     """The guest runs after a restore that no command has seen, so `restored` is still there. Whatever
     happens then, this data must never be used again."""
     say("== a guest that has run with the saved data")
-    for kind, names in (("TiVisor is killed", ["tivisor"]),
-                        ("the process with the variables is killed", ["tivisor-variabl"])):
+    for kind, roles in (("TiVisor is killed", (0,)), ("the processes with the variables are killed", (1, 2))):
         run_from_saved()
-        for pid, name in vm.processes(vm.restore).items():
-            if name in names:
-                os.kill(pid, signal.SIGKILL)
+        pids = vm.roles(vm.restore)
+        for role in roles:
+            os.kill(pids[role], signal.SIGKILL)
         wait_end(vm.restore)
         say(f"     {vm.end()}")
         is_refused(kind, (CONTINUE, CONTINUE))
@@ -1019,7 +1207,7 @@ def removal():
 
 
 PHASES = [
-    [set_up, missing_lines, start_again, save_and_continue, restores_that_fail, ran_and_killed],
+    [set_up, missing_lines, start_again, variables_fail, save_and_continue, restores_that_fail, ran_and_killed],
     [after_the_power_failure, conditions, killed_after_the_guest_has_run, other_versions, old_store,
      two_names, new_store, go_back, process_left, removal],
 ]

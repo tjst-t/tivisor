@@ -41,15 +41,16 @@ use std::convert::Infallible;
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::Display;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::panic::UnwindSafe;
 use std::process::ExitCode;
 
 use arguments::{Arguments, Command};
 use saved::Saved;
 use socket::Socket;
 use users::{Program, Users};
-use variables::Service;
+use variables::{Connections, Service};
 
 /// The VMM reads these variables of the environment, and nothing else.
 const ENVIRONMENT: [&str; 2] = ["GLIBC_TUNABLES", "MALLOC_ARENA_MAX"];
@@ -89,20 +90,26 @@ fn check(result: impl Into<i64>) -> io::Result<i64> {
     }
 }
 
-fn main() -> ExitCode {
-    // The guest has not run, but after a defect nothing else is certain. So this is not exit code 1.
-    let result = std::panic::catch_unwind(|| run(std::env::args_os().skip(1)));
-    let (code, message) = match result {
-        Ok(Ok(())) => return ExitCode::SUCCESS,
+/// The exit code and the message, unless the arguments only asked for a text.
+fn failure_of(run: impl FnOnce() -> Result<(), Failure> + UnwindSafe) -> Option<(u8, String)> {
+    Some(match std::panic::catch_unwind(run) {
+        Ok(Ok(())) => return None,
         Ok(Err(Failure::Arguments(message))) => (2, message),
         Ok(Err(Failure::Other(message))) => (1, message),
         Ok(Err(Failure::Left(message))) => (3, message),
+        // The guest has not run, but after a defect nothing else is certain. So this is not exit code 1.
         Err(_) => (
             3,
             "this is a defect of tivisor-launch. The socket of the API and a process of \
              tivisor-variables may be left"
                 .into(),
         ),
+    })
+}
+
+fn main() -> ExitCode {
+    let Some((code, message)) = failure_of(|| run(std::env::args_os().skip(1))) else {
+        return ExitCode::SUCCESS;
     };
     tell("error: ", message);
     match code {
@@ -160,16 +167,16 @@ fn start(arguments: &Arguments, users: &Users) -> Result<Infallible, Failure> {
     let socket = socket
         .map(|path| Socket::create(path, users.operator))
         .transpose()?;
-    let (child, connection) = match service {
+    let (child, connections) = match service {
         Some(service) => {
-            let (child, connection) = service.start(old_handler);
-            (child, connection.map(Some))
+            let (child, connections) = service.start(old_handler);
+            (child, connections.map(Some))
         }
         None => (None, Ok(None)),
     };
     // All that is open ends here after a failure, so the child ends too.
-    let problem = match connection {
-        Ok(connection) => become_vmm(arguments, users, socket, connection, old_handler),
+    let problem = match connections {
+        Ok(connections) => become_vmm(arguments, users, socket, connections, old_handler),
         Err(problem) => {
             drop(socket);
             problem
@@ -186,7 +193,7 @@ fn become_vmm(
     arguments: &Arguments,
     users: &Users,
     socket: Option<Socket>,
-    connection: Option<OwnedFd>,
+    connections: Option<Connections>,
     old_handler: libc::sighandler_t,
 ) -> String {
     let become_it = || -> Result<Infallible, String> {
@@ -209,9 +216,10 @@ fn become_vmm(
         if let Some(saved) = &saved {
             program.extend(saved.arguments().map(OsString::from));
         }
-        if let Some(connection) = &connection {
+        if let Some(Connections { variables, control }) = &connections {
             program.push("--variables-with".into());
-            program.push(format!("fd={}", connection.as_raw_fd()).into());
+            let (variables, control) = (variables.as_raw_fd(), control.as_raw_fd());
+            program.push(format!("renew-fd={control},fd={variables}").into());
         }
         if let Some(socket) = &socket {
             program.push("--api-fd".into());
@@ -223,7 +231,8 @@ fn become_vmm(
         }
         let given = devices.iter().map(|device| &device.file);
         let given = given.chain(socket.as_ref().map(|socket| &socket.listener));
-        let given = given.chain(&connection);
+        let connections = connections.iter();
+        let given = given.chain(connections.flat_map(|both| [&both.variables, &both.control]));
         let saved = saved.iter().flat_map(|saved| [&saved.ram, &saved.state]);
         for file in given.chain(saved) {
             privileges::keep_open(file)?;

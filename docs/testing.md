@@ -175,6 +175,8 @@ for test in root::nothing_of_root_is_left root::a_failure_at_any_time_leaves_not
     root::variables::a_program_that_starts_too_late_ends \
     root::variables::a_process_that_has_ended_stays_only_as_long_as_the_vmm \
     root::variables::linux_keeps_its_variables_with_three_users \
+    root::variables::whoever_ends_first_no_process_is_left \
+    root::variables::nothing_is_left_without_a_vmm \
     root::limits_of_real_control_groups_are_found root::linux_runs_with_a_disk_and_a_network \
     tests::a_directory_of_the_effective_user_is_not_safe without_root_less_has_to_be_wanted; do
     TEST_CPUS=8 TEST_MEMORY_GIB=8 TEST_AS_ROOT=1 TEST_NAME=$test scripts/test-on-kernel.sh 6.12 || break

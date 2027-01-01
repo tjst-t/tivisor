@@ -42,8 +42,8 @@ serve        Answers one VMM, and ends with it. Signals to stop count only until
   --new-store         STORE is empty, and gets the saved variables.
 
 keep         Runs serve in a child process, and starts it again when the VMM asks for that after a
-             failure. It is made for tivisor-launch, and nothing uses it yet. It ignores the usual
-             signals to stop, and ends when the VMM ends or has finished.
+             failure. tivisor-launch starts it. It ignores the usual signals to stop, and ends when
+             the VMM ends or has finished.
   --fd N              As for serve.
   --control-fd M      This descriptor is a second socket that is connected to the VMM, for its
                       requests to start serve again. While the VMM runs, it must not close it.
@@ -58,7 +58,7 @@ Exit codes of serve:
   3  The VM may have run, and the VMM has not finished. The last change of the variables may be
      stored or not.
 
-Those of keep are the same. After 0 and 1, no process that it has started is left. After 3 or a
+Those of keep are the same. After 0, 1 and 2, no process that it has started is left. After 3 or a
 signal, there may be one. It writes a message if it knows that, but a missing message does not prove
 that there is none.
 ";

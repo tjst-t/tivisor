@@ -84,8 +84,9 @@ Arguments:
                       scripts/build-firmware.sh variables builds, its file with the information,
                       --ownership, and a host with Landlock. There is no way yet to set the keys
                       for Secure Boot. renew-fd=M, before fd=N, is the connection to
-                      tivisor-variables keep, which then starts the process: if it fails, the
-                      command reset gets another one. This also needs --failure-timeout.
+                      tivisor-variables keep, which then starts the process: if that fails, the
+                      command reset gets another one. Without --failure-timeout, the VM ends then
+                      before anybody can reset it. tivisor-launch passes both descriptors.
   --cpus N            Number of vCPUs, from 1 to 255
   --memory-mib N      RAM in MiB
   --memory-allocation on-demand|prepared|hugetlb-2m|hugetlb-1g

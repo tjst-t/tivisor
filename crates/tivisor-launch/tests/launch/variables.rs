@@ -83,21 +83,59 @@ fn nothing_else_gets_to_the_uefi_variables() {
     let ended = run(&mut command);
     let vmm = State::of(&ended);
     println!("{}", ended.errors);
-    let expected = ["--variables-with", "fd=#4", "--api-fd", "#3"];
+    let expected = ["--variables-with", "renew-fd=#5,fd=#4", "--api-fd", "#3"];
     assert_eq!(vmm.arguments, expected);
-    assert_eq!(vmm.files[3..], ["#3 socket", "#4 socket"]);
+    assert_eq!(vmm.files[3..], ["#3 socket", "#4 socket", "#5 socket"]);
     assert_eq!(vmm.memory_limit, "unlimited unlimited bytes");
     assert_eq!(Path::new(&vmm.directory), files.0.0);
 
     let service = State::of_output(&fs::read_to_string(files.state()).unwrap());
     let store = files.path("store");
-    assert_eq!(service.arguments, [store.to_str().unwrap(), "--fd", "#3"]);
+    assert_eq!(
+        service.arguments,
+        [store.to_str().unwrap(), "--fd", "#3", "--control-fd", "#4"]
+    );
     assert_eq!(
         service.files,
-        ["0 /dev/null", "1 pipe", "2 pipe", "#3 socket"]
+        ["0 /dev/null", "1 pipe", "2 pipe", "#3 socket", "#4 socket"]
     );
     has_what_every_user_gets(&service);
     assert!(service.has_network);
+}
+
+/// All of them, also what the other scripts do not see. `keep` has to get what is for its first child.
+#[test]
+fn the_process_gets_these_arguments() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Files::new();
+    let store = files.path("store");
+    let list = files.path("arguments");
+    write_program(
+        &files.path("tivisor-variables"),
+        &format!("#!/bin/sh\necho \"$*\" >{}\n", list.display()),
+    );
+    // It ends before the VMM is asked, so the files are complete.
+    write_program(&files.path("broken"), "no program");
+    for (what, flags) in [
+        ("run", [].as_slice()),
+        ("restore", ["--for-restore"].as_slice()),
+        ("restore", ["--for-restore", "--new-store"].as_slice()),
+    ] {
+        let mut command = launch_as_same_user();
+        command.arg("--variables").arg(&store).args(flags);
+        command.arg("--").arg(files.path("broken")).arg(what);
+        run(&mut command).is_refused(1, "Exec format error");
+        let expected = [&["keep", store.to_str().unwrap()], flags]
+            .concat()
+            .join(" ");
+        let arguments = fs::read_to_string(&list).unwrap();
+        let (given, connections) = arguments.split_once(" --fd ").unwrap();
+        assert_eq!(given, expected);
+        assert!(connections.contains(" --control-fd "), "{connections}");
+    }
 }
 
 /// As for the VMM in `the_signals_stay_as_they_were`.
@@ -147,7 +185,7 @@ fn a_failed_start_waits_until_nothing_is_left() {
     let ended_file = files.path("ended");
     let service = |before_the_end: &str| {
         files.set_service(&format!(
-            "for connection; do :; done\ncat <&$connection\n{before_the_end}\necho 1 >{}",
+            "{UNTIL_THE_END}\n{before_the_end}\necho 1 >{}",
             ended_file.display()
         ));
     };
@@ -182,6 +220,53 @@ fn a_failed_start_waits_until_nothing_is_left() {
     State::of(&run(&mut files.launch()));
 }
 
+/// `keep` is the only one who knows whether its child has ended, and says it with the exit code (9.3).
+#[test]
+fn the_exit_code_tells_whether_a_process_is_left() {
+    if is_root() {
+        println!("NOT TESTED, root cannot use --same-user");
+        return;
+    }
+    let files = Files::new();
+    write_program(&files.path("broken"), "no program");
+    let launch = || {
+        let _ = fs::remove_file(files.api());
+        run(&mut files.launch_with(&files.path("store"), &files.path("broken")))
+    };
+    for (end, why) in [
+        ("exit 0", None),
+        ("exit 1", None),
+        ("exit 2", None),
+        ("exit 3", Some("has ended with the exit code 3")),
+        ("exit 101", Some("has ended with the exit code 101")),
+        ("kill -9 $$", Some("was ended by the signal 9")),
+        ("kill -6 $$", Some("was ended by the signal 6")),
+    ] {
+        files.set_service(&format!("{UNTIL_THE_END}; {end}"));
+        let ended = launch();
+        let mut expected = format!(
+            "tivisor-launch: error: cannot start {:?}: Exec format error (os error 8)",
+            files.path("broken")
+        );
+        if let Some(why) = why {
+            expected += &format!(
+                ". A process with the UEFI variables may still exist: tivisor-variables {why}\n\
+                 tivisor-launch: the VM has not started. Before anybody starts it again, read \
+                 \"If the exit code is 3\" in docs/launcher.md"
+            );
+        }
+        expected += "\n";
+        assert!(ended.errors.ends_with(&expected), "{end}: {}", ended.errors);
+        let code = if why.is_some() { 3 } else { 1 };
+        assert_eq!(ended.code, Some(code), "{end}");
+        assert!(!files.api().exists());
+    }
+
+    // The same after the program could not start: this child never had another one.
+    write_program(&files.path("tivisor-variables"), "no program");
+    launch().is_refused(1, "tivisor-variables was not started");
+}
+
 /// The last line of the same table: exit code 3, and what to do is only in the documentation.
 #[test]
 fn a_process_that_does_not_end_is_told() {
@@ -209,7 +294,7 @@ fn a_process_that_does_not_end_is_told() {
     for expected in [
         "Exec format error",
         &format!(
-            "The process {number} may still exist: tivisor-variables did not end within 30 seconds"
+            "The process {number} may still exist: tivisor-variables did not end within 45 seconds"
         ),
         "the VM has not started",
         "read \"If the exit code is 3\" in docs/launcher.md",

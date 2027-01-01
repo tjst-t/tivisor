@@ -467,7 +467,7 @@ What is different:
 - **Three users for each VM:** `tivisor-vm1` for TiVisor, `tivars-vm1` for the process that keeps the variables, and `tiop-vm1` for the commands that control the VM. So a guest that has taken over TiVisor cannot read or write the files with the variables or a saved VM. **Nothing else may run as one of these users,** and none of their numbers may be used elsewhere, also not in a container: the VM does not start as long as there is such a process.
 - **The service starts as root.** `tivisor-launch` needs that to change to the users, and becomes TiVisor in the first seconds. [This page](launcher.md) explains what it does. After that, nothing in the service is root, or has a privilege. A list of the service (`CapabilityBoundingSet=`) still names three, but no process can get them.
 - **The ownership record is always there**, in `/var/lib/tivisor/vm1/ownership`. Do not add `TIVISOR_OWNERSHIP`, and never write `TIVISOR_CLAIM` or `--ownership-claim` into `vm.conf`: the record would not protect the VM any more. The steps for [a new record](#a-new-record) are not for these VMs, which have [their own](#the-ownership-record-is-lost).
-- **If the process that keeps the variables ends, the VM ends too,** as after a power failure, and the service has failed with exit code 3. Nothing starts it again by itself. Start it again with the usual command. No change that the guest was told to be stored is lost.
+- **If the process that keeps the variables ends, the guest stops, as after a power failure.** TiVisor then waits 10 minutes, and [you can start the guest again with `tivisor reset`](#if-the-process-with-the-variables-fails). After that, the service has failed with exit code 3. Nothing starts the guest again by itself.
 - **`continue` can be tried again, also if the guest has perhaps run.** The record decides it: if the guest has run with the saved data, TiVisor refuses them, and nothing changes. Then use `start-from-disk`. Do not let anything run `continue` automatically.
 - **`save` fails if there is a saved VM already.** It cannot tell whether the guest has run with it since the save. `continue` finds that out.
 - **`start-from-disk` does not accept an older copy of the variables,** and changes nothing then: a saved VM keeps its name. Until the VM runs, this name is `discarding-saved` or `discarding-restored`. If you see it later, the command was interrupted, for example with Ctrl+C or because the host has crashed. No service starts the VM then. Run `start-from-disk` again to give the saved VM up, or `continue` to keep it: if the guest has already run from its disk, the record refuses the saved VM.
@@ -483,6 +483,26 @@ What is different:
 
 - **A block device** works as [above](#other-disks-and-the-network), with `DeviceAllow=`. Another disk file belongs in `/var/lib/tivisor/vm1/disks`, or needs a line with `ReadWritePaths=`.
 - **If a line is missing**, TiVisor or `tivisor-launch` says so in the journal, and nothing has changed. `cannot open … Operation not permitted` means that `DeviceAllow=` is missing, and `Read-only file system` that `ReadWritePaths=` is.
+
+### If the process with the variables fails
+
+The guest stops at once, and loses what it has not written to its disks. Every change of a variable that it was told to be stored is still there. TiVisor waits 10 minutes for you, with the disks locked. The same is true for other failures in which TiVisor itself goes on. These steps are for both services:
+
+1. Look at the VM with `sudo tivisor-vm status vm1`. They help if it shows `State: failed`, and, if the variables have failed, also `but a reset can start their process again`. The reason is in the same line.
+2. Start the guest again:
+
+   ```sh
+   sudo -u tiop-vm1 tivisor reset --api /run/tivisor/vm1/api
+   ```
+
+   This only asks for it. Look at the status again: `State: running` and `UEFI variables: active` mean that it has worked. It can take more than a minute if something does not answer.
+3. If the VM has ended, because the reset has failed or the 10 minutes are over, the service has failed with exit code 3. Start it with `sudo tivisor-vm start-from-disk vm1`. That is also right if the VM was restored before the failure: the saved data can never be used again after the guest has run.
+
+- **The service only fails after the 10 minutes.** If `OnFailure=` or a monitoring of failed services should tell you sooner, set `Environment=TIVISOR_FAILURE_TIMEOUT=0` in `vm.conf`. The VM then ends at once, and only step 3 is possible. Or keep the time, and watch the VM with `tivisor status` or `tivisor events`.
+- The value is a whole number of seconds, up to 604800 (7 days). With anything else, the VM does not start, and nothing changes. Run `sudo systemctl daemon-reload` after a change. It applies from the next start of the VM.
+- `systemctl stop` ends the wait at once.
+- The process can be started again up to 100 times until the VM ends. The warning `no other process can be started for the UEFI variables any more` in the journal (with `tivisor events`, the event `uefi_variables_not_renewable`) says that it is not possible any more, for example because the process that starts it has ended. The VM goes on, but ends at the next failure.
+- **If the kernel has killed the process because there was not enough memory,** systemd ends the whole service by default (`OOMPolicy=stop`, not tested here), so only step 3 is possible. `MemoryMax=` is then probably too small.
 
 ### If such a VM does not start or continue
 
@@ -694,7 +714,8 @@ LogNamespace=tivisor-%i
 **A VM that keeps its UEFI variables** has its own tests in the same script, and `cargo test` uses the same tests of `tivisor-vm` for both kinds:
 
 - the commands of [its section](#a-vm-that-keeps-its-uefi-variables), users, files and privileges, and that a variable is still there after a new start and in a VM that continues
-- starting it again at once, several times: after `restart`, after the guest has turned its power off, after TiVisor or both processes were killed
+- starting it again at once, several times: after `restart`, after the guest has turned its power off, after TiVisor, the processes with the variables, or all of them were killed
+- [a process with the variables that fails](#if-the-process-with-the-variables-fails), in both services: the reset, each command of `tivisor-vm` and `systemctl stop` while the VM waits, a stop during the reset, the end of the wait (with 5 seconds), and wrong values for the time
 - a save, a restore, a start from the disk, and an older copy of the store, which is refused
 - each condition of the two services alone, a new store, and an image of the firmware for another version
 - a start from the disk that was interrupted, or killed after the guest has run: no command uses the old saved data after that

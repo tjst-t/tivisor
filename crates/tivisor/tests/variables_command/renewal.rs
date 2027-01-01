@@ -575,15 +575,7 @@ fn the_connection_to_keep_stays_open_until_the_end() {
         };
         result == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
     };
-    for (timeout, message) in [
-        // A wrong message: the VMM does not use the connection any more.
-        (
-            "3600",
-            "no other process can be started for the UEFI variables",
-        ),
-        // It never did.
-        ("0", "warning: renew-fd= of --variables-with is not used"),
-    ] {
+    for timeout in ["3600", "0"] {
         let vm = Vm::new();
         let (own, other) = pair();
         let (keep, its) = pair();
@@ -598,14 +590,16 @@ fn the_connection_to_keep_stays_open_until_the_end() {
         process.service = Some(Service::usual(own, false));
         drop((other, its));
         process.wait_for_output("+");
+        // `tivisor-launch` always gives the connection, so this is nothing to warn about.
+        assert!(!process.errors.text().contains("renew-fd"));
+        // Without the time, the VMM never uses it.
         if timeout != "0" {
-            assert!(!process.errors.text().contains("renew-fd"));
             variable_peer::Raw::new(keep.try_clone().unwrap())
                 .send(b"something else")
                 .unwrap();
+            // This is wrong, so the thread has closed its own descriptor.
+            process.wait_for_message("no other process can be started for the UEFI variables");
         }
-        process.wait_for_message(message);
-        // The thread has closed its own descriptor.
         assert!(is_open(&keep));
         process.send(b"r");
         process.wait_for_output("++");

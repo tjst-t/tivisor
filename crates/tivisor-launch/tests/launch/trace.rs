@@ -356,7 +356,7 @@ pub fn every_failure(api: &Path, service: &Path, command: &dyn Fn() -> Command) 
         run(command(), target, change)
     };
     let Run { ended, calls, .. } = run(Target::Launch, None);
-    let expected = State::of(&ended);
+    let expected = State::of(&ended).in_order_of_arguments();
     let expected_service = state_of_service();
     assert!(expected_service.is_some());
     fs::remove_file(api).unwrap();
@@ -453,12 +453,14 @@ pub fn every_failure(api: &Path, service: &Path, command: &dyn Fn() -> Command) 
                 let result = match (status.code(), status.signal()) {
                     // The VMM finds nobody at the connection.
                     (Some(0), _) if changed.was_child_killed => {
-                        assert_eq!(State::of(ended), expected, "{what}: {errors}");
+                        let state = State::of(ended).in_order_of_arguments();
+                        assert_eq!(state, expected, "{what}: {errors}");
                         assert_eq!(state_of_service(), None, "{what}");
                         "runs without the other program"
                     }
                     (Some(0), _) => {
-                        assert_eq!(State::of(ended), expected, "{what}: {errors}");
+                        let state = State::of(ended).in_order_of_arguments();
+                        assert_eq!(state, expected, "{what}: {errors}");
                         assert_eq!(state_of_service(), expected_service, "{what}: {errors}");
                         assert!(is_left());
                         "runs"
@@ -514,7 +516,7 @@ pub fn every_failure(api: &Path, service: &Path, command: &dyn Fn() -> Command) 
     }
     // The last state shows that all devices are free again.
     let last = run(Target::Launch, None);
-    assert_eq!(State::of(&last.ended), expected);
+    assert_eq!(State::of(&last.ended).in_order_of_arguments(), expected);
     assert_eq!(state_of_service(), expected_service);
 }
 

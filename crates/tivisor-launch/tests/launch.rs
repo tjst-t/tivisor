@@ -62,13 +62,14 @@ sed 's/^/key /' /proc/keys
 sed 's/^/variable /; s/\x00$//; s/\x00/\nvariable /g' /proc/$$/environ
 "#;
 
-/// Instead of `tivisor-variables`: shows its state in this file, and ends like the real one, when nobody
-/// has the other side of its connection any more.
+/// The end of `tivisor-variables`: as for the real one, when nobody has the other sides of its two
+/// connections any more. Their numbers are the last of the arguments, with the name of an option between them.
+const UNTIL_THE_END: &str =
+    "while [ $# -gt 3 ]; do shift; done; cat <&$1; connection=$3; cat <&$connection";
+
+/// Instead of `tivisor-variables`: shows its state in this file, and ends like the real one.
 fn show_service(state: &Path) -> String {
-    format!(
-        "({SHOW}) >{}\nfor connection; do :; done\ncat <&$connection",
-        state.display()
-    )
+    format!("({SHOW}) >{}\n{UNTIL_THE_END}", state.display())
 }
 
 /// Creates a program that is a script for the shell, which gets the arguments after the first one, such as
@@ -275,6 +276,32 @@ impl State {
             output: output.into(),
             errors: String::new(),
         })
+    }
+
+    /// With the files in the order of the arguments. A number that stayed in use in the launcher, which ends
+    /// with it, changes their own order, but not what the program gets.
+    fn in_order_of_arguments(mut self) -> Self {
+        let (files, flags) = (self.files.split_off(3), self.flags.split_off(3));
+        let mut files: Vec<_> = files.into_iter().zip(flags).collect();
+        let mut next = 3;
+        for argument in &mut self.arguments {
+            let parts = argument.split(',').map(|part| {
+                let Some((name, _)) = part.split_once('#') else {
+                    return part.to_owned();
+                };
+                let number = format!("{} ", &part[name.len()..]);
+                let at = files.iter().position(|(file, _)| file.starts_with(&number));
+                let (file, flags) = files.remove(at.expect("every file has one argument"));
+                self.files
+                    .push(format!("#{next} {}", &file[number.len()..]));
+                self.flags.push(flags);
+                next += 1;
+                format!("{name}#{}", next - 1)
+            });
+            *argument = parts.collect::<Vec<_>>().join(",");
+        }
+        assert!(files.is_empty(), "{files:?}");
+        self
     }
 
     fn status(&self, name: &str) -> &str {

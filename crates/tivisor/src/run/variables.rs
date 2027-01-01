@@ -52,10 +52,6 @@ const CONNECT_INTERVAL: Duration = Duration::from_millis(20);
 pub(super) const IS_EXPERIMENTAL: &str = "warning: --variables-with is experimental: there is no way yet to \
     set the keys for Secure Boot";
 
-/// If nobody can reset a VM that has failed.
-pub(super) const RENEWAL_IS_UNUSED: &str = "warning: renew-fd= of --variables-with is not used, because \
-    only a reset uses it, and without --failure-timeout, the VM ends as soon as its UEFI variables fail";
-
 /// Why the process does not start with `--isolation off`.
 pub(super) const NEEDS_ISOLATION: &str = "--variables-with cannot be used with --isolation off: a guest \
     that takes this process over could then change the ownership record, which protects the UEFI variables";

@@ -20,6 +20,26 @@ use crate::processes::{can_act, check_mount, is_own_namespace};
 use crate::saved::Saved;
 use crate::socket::Socket;
 use crate::users::{Identity, Names, User};
+use crate::{Failure, failure_of};
+
+/// Exit code 1 means that no process is left. After a panic, nobody knows that.
+#[test]
+fn the_exit_code_of_a_panic_is_that_of_an_unknown_end() {
+    let (code, message) = failure_of(|| panic!("a test of a panic")).unwrap();
+    assert_eq!(code, 3);
+    assert!(
+        message.contains("a process of tivisor-variables may be left"),
+        "{message}"
+    );
+    for (failure, expected) in [
+        (Failure::Other("why".into()), 1),
+        (Failure::Arguments("why".into()), 2),
+        (Failure::Left("why".into()), 3),
+    ] {
+        assert_eq!(failure_of(|| Err(failure)), Some((expected, "why".into())));
+    }
+    assert_eq!(failure_of(|| Ok(())), None);
+}
 
 fn parse_text(text: &str) -> Result<Command, String> {
     parse(text.split_whitespace().map(OsString::from))

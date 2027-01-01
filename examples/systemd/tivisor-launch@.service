@@ -46,12 +46,17 @@ Type=exec
 # The other variables come from the settings of the VM. Without a network interface, the first one stays
 # empty.
 Environment=TIVISOR_DEVICES=
+# If only the process with the variables fails, or something else in TiVisor, the VM waits this long, in
+# seconds, and `tivisor reset` can start it again. Then it ends, and this service has failed. With 0, it
+# does not wait.
+Environment=TIVISOR_FAILURE_TIMEOUT=600
 # Do not change this in the settings of the VM.
 Environment=TIVISOR_CLAIM=continues
 ExecStart=/usr/local/bin/tivisor-launch \
     --vmm-user tivisor-%i --vmm-group kvm --operator-user tiop-%i \
     --api %t/tivisor/%i/api --variables-user tivars-%i --variables /var/lib/tivisor/%i/variables $TIVISOR_DEVICES -- \
     /usr/local/bin/tivisor run $TIVISOR_RUN $TIVISOR_BOTH \
+    --failure-timeout=${TIVISOR_FAILURE_TIMEOUT} \
     --ownership /var/lib/tivisor/%i/ownership --ownership-claim $TIVISOR_CLAIM
 # `tivisor-vm start-from-disk` writes this for one start, and only root can do that. It replaces
 # TIVISOR_CLAIM.
@@ -63,9 +68,9 @@ Restart=no
 # SIGINT and SIGTERM have ended the VM.
 SuccessExitStatus=130 143
 # SIGTERM presses the power button. The guest has 30 seconds, or the time of --shutdown-timeout.
-# TiVisor needs up to 49 seconds more, if the storage of the host responds, and the process that keeps
-# the variables can write for 20 seconds after that. So this is enough for up to 180 seconds.
-# docs/systemd.md tells what to do for more.
+# TiVisor needs up to 49 seconds more, if the storage of the host responds, and the processes that keep
+# the variables up to 40 seconds after that. So this is enough for up to 180 seconds. docs/systemd.md
+# tells what to do for more. A VM that waits after a failure ends at once.
 TimeoutStopSec=300
 # The guest can print whatever it wants, and as much. `tivisor console` shows it.
 StandardOutput=null

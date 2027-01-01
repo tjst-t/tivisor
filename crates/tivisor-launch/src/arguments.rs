@@ -41,8 +41,10 @@ UID:GID, and GROUP is a name in /etc/group or a number. Use users of their own f
                           have access to them.
   --variables STORE       The directory with the UEFI variables. It has to belong to that user, and only
                           root and that user may be able to change its directories. This starts
-                          tivisor-variables from the same directory as tivisor, and passes the
-                          connection with --variables-with.
+                          tivisor-variables keep from the same directory as tivisor, and passes
+                          the connections with --variables-with. With --failure-timeout for
+                          tivisor, tivisor reset can then start the VM again after that process
+                          has failed.
   --for-restore           Necessary with --variables for tivisor restore, and only for that: the VMM may
                           replace all variables with the saved ones.
   --new-store             STORE is empty, and gets the saved variables.
