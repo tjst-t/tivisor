@@ -148,6 +148,8 @@ scripts/test-on-kernel.sh 6.12         # what `cargo test` runs, without the doc
 scripts/test-on-kernel.sh 6.18 clock   # long tests, named as for long-tests.sh
 ```
 
+All tests need up to 6 GB of disk space in `.tmp/` until they end. On a host with little disk space and much memory, `TEST_DIRECTORY=/dev/shm` puts these files into memory.
+
 One test needs root to become other users. Elsewhere, it succeeds without testing anything, and only says `NOT TESTED`, which `cargo test` hides without `-- --nocapture`. So run it in that VM after changes to `--api-user` or `--api-fd`:
 
 ```sh
