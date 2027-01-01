@@ -236,7 +236,7 @@ fn a_frequency_converts_between_cycles_and_time() {
         ..host
     };
     assert_eq!(half.scale(u64::MAX), u64::MAX / 2);
-    assert_eq!(cycles(u64::MAX, 1_000_000), u64::MAX);
+    assert_eq!(cycles(u64::MAX, 1_000_000), u64::MAX.into());
     // 30 days with 5 GHz, whose product has more than 64 bits.
     assert_eq!(
         cycles(2_592_000_000_000_000, 5_000_000),
@@ -388,9 +388,11 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
         set(&vm.keep_alive(), &[&vcpus[0]], &state, HOUR).unwrap();
         let now = clocks(&vm, &vcpus);
         // The clock went on after it was set, which does not count.
-        let after = now.kvmclock - saved.kvmclock - HOUR.as_nanos() as u64;
+        let advance = HOUR.as_nanos() as u64;
+        let after = now.pm_timer - saved.pm_timer - advance;
+        let cycles = |nanoseconds, khz| cycles(nanoseconds, khz) as u64;
         let advanced = now.tsc[0] - saved.tsc[0] - cycles(after, saved.tsc_khz);
-        let wrong = advanced.abs_diff(cycles(HOUR.as_nanos() as u64, real));
+        let wrong = advanced.abs_diff(cycles(advance, real));
         let limit = cycles(after + 10_000, saved.tsc_khz);
         assert!(wrong <= limit, "{wrong} of {advanced} cycles");
     }
@@ -723,4 +725,151 @@ fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
     let result = old.advance_at(any, NOW);
     assert!(matches!(result, Err(ClockError::TooLarge("kvmclock"))));
     old.advance_at(any, NOW - 1).unwrap();
+}
+
+/// KVM wrote these pages, on Linux 7.0 and 6.12 with a host of 3,092,673 or 3,092,672 kHz. There is
+/// no other way to know them, so a change of the calculation has to fit to them too.
+#[test]
+fn the_rate_of_the_page_is_the_one_of_kvm() {
+    const HOST: u32 = 3_092_673;
+    for (khz, is_scaled, multiplier, shift) in [
+        (HOST, false, 2_777_511_425, -1),
+        // KVM ignores this difference, so the page has the frequency of the host.
+        (HOST + 300, false, 2_777_511_425, -1),
+        // The ratio is exactly 2.
+        (2 * HOST, true, 2_777_511_425, -2),
+        (500_000, true, 2_147_487_942, 2),
+        (1_000_000, true, 2_147_485_795, 1),
+        (1_000_001, true, 1 << 31, 1),
+        (1_048_576, true, 4_096_003_906, 0),
+        (2_000_000, true, 2_147_484_721, 0),
+        (2_000_001, true, 1 << 31, 0),
+        (2_900_000, true, 2_962_047_432, -1),
+        (4_000_000, true, 2_147_484_184, -1),
+        (4_000_001, true, 1 << 31, -1),
+        (4_294_968, true, 4_000_000_275, -2),
+        (8_000_001, true, 1 << 31, -2),
+    ] {
+        let rate = PageRate::new(page_khz(khz, HOST, is_scaled).unwrap());
+        assert_eq!(rate, Some(PageRate { multiplier, shift }), "{khz} kHz");
+    }
+    // A half is exact too.
+    assert_eq!(page_khz(1_546_336, 3_092_672, true), Some(1_546_336));
+}
+
+#[test]
+fn every_frequency_but_0_has_a_rate() {
+    let powers = (0..32).map(|bit| 1u32 << bit);
+    for khz in powers.flat_map(|n| [n, n + 1, n - 1]).chain([u32::MAX]) {
+        let Some(rate) = PageRate::new(khz) else {
+            assert_eq!(khz, 0);
+            continue;
+        };
+        // For one second. Only the multiplier is rounded, by less than 1 of 2^31.
+        let second = rate.nanoseconds(u128::from(khz) * 1000);
+        assert!(
+            (999_999_998..=1_000_000_000).contains(&second),
+            "{khz} kHz: {second}"
+        );
+    }
+    assert_eq!(PageRate::new(0), None);
+}
+
+fn saved_clocks(kvmclock: u64, pm_timer: u64, [tsc_khz, host_khz]: [u32; 2]) -> ClockState {
+    ClockState {
+        kvmclock,
+        tsc: vec![5],
+        tsc_khz,
+        host_khz,
+        tsc_was_scaled: tsc_khz != host_khz,
+        pm_timer,
+        real_time: 0,
+        stopped: 0,
+        tsc_offsets: vec![0],
+        was_common: true,
+        error: 0,
+    }
+}
+
+/// The page of a guest can go slower or faster than the real time. Neither may overflow, or accept
+/// clocks that were refused before kvmclock was converted.
+#[test]
+fn the_longest_advance_is_converted() {
+    const HOST: u32 = 3_092_673;
+    for khz in [
+        [HOST, HOST],
+        [2, HOST],
+        [2, 1],
+        [HOST - 1, HOST],
+        [u32::MAX, 1],
+        [u32::MAX; 2],
+    ] {
+        let state = |kvmclock| saved_clocks(kvmclock, 0, khz);
+        let on_page = state(0).advance_on_page(MAX_TIME).unwrap();
+        // The rounding of the multiplier, and the kHz that the page of a scaled guest lacks.
+        let least = MAX_TIME - (MAX_TIME >> 31) - 2;
+        let most = u128::from(MAX_TIME) * u128::from(khz[0]) / u128::from(khz[0].max(2) - 1);
+        assert!(
+            (least..=most as u64).contains(&on_page),
+            "{khz:?}: {on_page}"
+        );
+
+        let accepts = |kvmclock, advance| match state(kvmclock).check(advance) {
+            Ok((set, pm_timer)) => {
+                assert!(set <= MAX_TIME && pm_timer == advance);
+                true
+            }
+            Err(ClockError::TooLarge(_)) => false,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(accepts(0, MAX_TIME), on_page <= MAX_TIME, "{khz:?}");
+        for advance in [1, 1_000_000_000, MAX_TIME / 2, MAX_TIME] {
+            // The page of a guest with 2 kHz goes twice as fast.
+            let on_page = state(0).advance_on_page(advance).unwrap();
+            let limit = MAX_TIME.saturating_sub(on_page.max(advance));
+            if on_page <= MAX_TIME {
+                assert!(accepts(limit, advance), "{khz:?} {advance}");
+            }
+            assert!(!accepts(limit + 1, advance), "{khz:?} {advance}");
+        }
+        assert!(accepts(MAX_TIME, 0) && !accepts(MAX_TIME + 1, 0));
+        assert!(!accepts(0, MAX_TIME + 1) && !accepts(0, u64::MAX) && !accepts(u64::MAX, 1));
+    }
+    let timer = |pm_timer, advance| saved_clocks(0, pm_timer, [HOST; 2]).check(advance);
+    assert!(timer(MAX_TIME - 5, 5).is_ok());
+    let result = timer(MAX_TIME - 5, 6);
+    assert!(matches!(
+        result,
+        Err(ClockError::TooLarge("power management timer"))
+    ));
+    // No VM can have these.
+    for khz in [[HOST, 0], [0, HOST], [1, HOST]] {
+        for advance in [0, MAX_TIME] {
+            let result = saved_clocks(0, 0, khz).check(advance);
+            assert!(
+                matches!(result, Err(ClockError::Impossible { .. })),
+                "{khz:?}"
+            );
+        }
+    }
+}
+
+/// So the difference between kvmclock and the real time does not change by how much a later restore
+/// advances the clocks.
+#[test]
+fn the_advance_does_not_depend_on_the_clocks_of_the_guest() {
+    const SECOND: u64 = 1_000_000_000;
+    for kvmclock in [0, 5 * SECOND, 5 * SECOND + 300, MAX_TIME / 2] {
+        let state = ClockState {
+            real_time: 100 * SECOND,
+            ..saved_clocks(kvmclock, 7, [2_900_000, 3_092_673])
+        };
+        let advance = state.advance_at(GuestTime::REAL, 200 * SECOND).unwrap();
+        assert_eq!(advance.time, Duration::from_secs(100));
+        let (set, pm_timer) = state.check(100 * SECOND).unwrap();
+        // 1 of 2,899,999 more, less the rounding of the multiplier, which is below 1 of 2^31.
+        let on_page = (100 * SECOND + 34_482 - 47)..=(100 * SECOND + 34_483);
+        assert!(on_page.contains(&(set - kvmclock)), "{}", set - kvmclock);
+        assert_eq!(pm_timer, 100 * SECOND + 7);
+    }
 }

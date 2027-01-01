@@ -378,7 +378,9 @@ pub struct Restored {
     pub clock: ClockStatus,
     /// How long the guest had been stopped before the save.
     pub stopped: Duration,
-    /// By how much all clocks were advanced. It is 0 without [`GuestTime::Real`].
+    /// By how much all clocks were advanced, in the real time. It is 0 without [`GuestTime::Real`].
+    /// The guest itself can count a little more or less with kvmclock, as it does while it runs
+    /// (S-T3).
     pub advanced: Duration,
     /// How long it took from the decision about [`Self::advanced`] until kvmclock was set, or a
     /// little more. All clocks and timers of the guest are behind the real time by this, unless the

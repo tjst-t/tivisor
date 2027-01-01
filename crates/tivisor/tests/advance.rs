@@ -871,23 +871,10 @@ fn check_steps(missed: Duration, times: usize) {
             assert_no_problems_but_parameters(&after.printed);
             let AfterRestore {
                 over_all,
-                mut wrong,
+                wrong,
                 tsc,
                 ..
             } = after;
-            if clocksource == "kvm-clock" {
-                // It is known that this one can go back very little on some hosts (S-T3). That
-                // depends on the frequency of the TSC, and must not become more without a notice.
-                const LITTLE: i64 = 1_000;
-                wrong.retain(|step| {
-                    let is_little = (-LITTLE..0).contains(&step.length());
-                    if is_little {
-                        let back = -step.length();
-                        println!("known: {step:?} goes back by {back} ns, {tsc:?}");
-                    }
-                    !is_little
-                });
-            }
             assert!(wrong.is_empty(), "{clocksource}, {tsc:?}: {wrong:?}");
             let mut cpus: Vec<_> = over_all.iter().map(|step| step.cpu).collect();
             cpus.sort_unstable();
@@ -897,7 +884,7 @@ fn check_steps(missed: Duration, times: usize) {
 }
 
 /// A few restores find an error of Linux only if it comes often. The long test finds more, and
-/// `clock/tests.rs` checks the limit itself. Very small steps of `kvm-clock` are only printed.
+/// `clock/tests.rs` checks the limit itself.
 #[test]
 fn the_clock_of_linux_never_goes_back_after_the_longest_usual_advance() {
     unless_the_clock_steps(|| check_steps(LIMIT, 3));

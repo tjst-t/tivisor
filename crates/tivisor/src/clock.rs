@@ -344,9 +344,65 @@ fn real_khz(guest_khz: u32, host_khz: u32, is_scaled: bool) -> u32 {
     if is_scaled { guest_khz } else { host_khz }
 }
 
-/// The cycles in this time.
-fn cycles(nanoseconds: u64, khz: u32) -> u64 {
-    (u128::from(nanoseconds) * u128::from(khz) / 1_000_000) as u64
+/// The cycles in this time. This can be more than a TSC can count before it starts at 0 again.
+fn cycles(nanoseconds: u64, khz: u32) -> u128 {
+    u128::from(nanoseconds) * u128::from(khz) / 1_000_000
+}
+
+/// The frequency with which KVM calculates the kvmclock page of a guest, in kHz. `None` if the host
+/// has none.
+///
+/// This was measured, because KVM does not tell it (chapter 6 of the design). With scaling, KVM
+/// converts the frequency of the host with the ratio for the CPU, and rounds both down. That gives
+/// 1 kHz less than the guest has, unless the ratio is exact.
+fn page_khz(guest_khz: u32, host_khz: u32, is_scaled: bool) -> Option<u32> {
+    if !is_scaled {
+        return Some(host_khz);
+    }
+    let is_exact = (u64::from(guest_khz) << 32).checked_rem(host_khz.into())? == 0;
+    Some(if is_exact {
+        guest_khz
+    } else {
+        guest_khz.saturating_sub(1)
+    })
+}
+
+/// How the kvmclock page of a guest converts cycles of the TSC to nanoseconds, as the documentation
+/// of KVM describes `tsc_shift` and `tsc_to_system_mul`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRate {
+    multiplier: u32,
+    shift: i8,
+}
+
+impl PageRate {
+    /// The multiplier is rounded down, and has its highest bit set. `None` if the frequency is 0.
+    fn new(khz: u32) -> Option<Self> {
+        // The nanoseconds for one cycle, with 32 bits after the point.
+        let one = |shift: i8| {
+            let hz = u128::from(khz) * 1000;
+            let second = 1_000_000_000u128 << 32;
+            let (dividend, divisor) = match shift {
+                0.. => (second, hz << shift),
+                _ => (second << shift.unsigned_abs(), hz),
+            };
+            dividend.checked_div(divisor)
+        };
+        // All frequencies above 0 are between these: 1 kHz needs 20, and 2^32 kHz needs -12.
+        (-12..=20).find_map(|shift| {
+            let multiplier = u32::try_from(one(shift)?).ok()?;
+            (multiplier >> 31 == 1).then_some(Self { multiplier, shift })
+        })
+    }
+
+    /// The result has to fit into 64 bits.
+    fn nanoseconds(self, cycles: u128) -> u64 {
+        let shifted = match self.shift {
+            0.. => cycles << self.shift,
+            _ => cycles >> self.shift.unsigned_abs(),
+        };
+        ((shifted * u128::from(self.multiplier)) >> 32) as u64
+    }
 }
 
 /// The CPUs of Intel have more bits after the point of the ratio: "TSC multiplier" of VMX, and
@@ -485,24 +541,39 @@ impl ClockState {
         let &Self {
             tsc_khz, host_khz, ..
         } = self;
+        let impossible = ClockError::Impossible {
+            host: host_khz,
+            guest: tsc_khz,
+        };
         if !self.tsc_was_scaled && !is_within(host_khz, tsc_khz, TOLERANCE_PPM) {
-            return Err(ClockError::Impossible {
-                host: host_khz,
-                guest: tsc_khz,
-            });
+            return Err(impossible);
         }
         // No guest can have been stopped for longer than it exists.
         if self.stopped > MAX_TIME {
             return Err(ClockError::TooLarge("time that the guest was stopped"));
         }
-        let advanced = |value: u64, name| match value.checked_add(advance) {
+        let advanced = |value: u64, advance: u64, name| match value.checked_add(advance) {
             Some(sum) if sum <= MAX_TIME => Ok(sum),
             _ => Err(ClockError::TooLarge(name)),
         };
-        Ok((
-            advanced(self.kvmclock, "kvmclock")?,
-            advanced(self.pm_timer, "power management timer")?,
-        ))
+        let pm_timer = advanced(self.pm_timer, advance, "power management timer")?;
+        // A page that goes slower must not move the limit. From here, `advance` is small enough to
+        // be converted.
+        advanced(self.kvmclock, advance, "kvmclock")?;
+        let Some(on_page) = self.advance_on_page(advance) else {
+            return Err(impossible);
+        };
+        Ok((advanced(self.kvmclock, on_page, "kvmclock")?, pm_timer))
+    }
+
+    /// By how much kvmclock has to advance, so that the guest reads the same time for the same TSC
+    /// as with the page that it had before the save (S-T3). `None` if the frequency is 0.
+    ///
+    /// `advance` is at most [`MAX_TIME`], and the result at most twice as much.
+    fn advance_on_page(&self, advance: u64) -> Option<u64> {
+        let rate = PageRate::new(page_khz(self.tsc_khz, self.host_khz, self.tsc_was_scaled)?)?;
+        let khz = real_khz(self.tsc_khz, self.host_khz, self.tsc_was_scaled);
+        Some(rate.nanoseconds(cycles(advance, khz)))
     }
 
     /// [`Self::real_time`] as text, such as `2000-02-29T23:59:59Z`. The clock of the host can have been
@@ -893,7 +964,7 @@ pub(crate) fn set(
     let host_tsc = frequency.scale(reading.host_tsc);
     // As fast as the TSC was before the save, because the guest knows it like that (S-T3).
     let khz = real_khz(*tsc_khz, *host_khz, *tsc_was_scaled);
-    let cycles = cycles(advance + elapsed, khz);
+    let cycles = cycles(advance + elapsed, khz) as u64;
     for (vcpu, tsc) in vcpus.iter().zip(tsc) {
         // Different values stay different.
         let now = tsc.wrapping_add(cycles);

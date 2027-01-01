@@ -428,16 +428,21 @@ fn clocks(vm: &Vm, vcpus: &[Vcpu]) -> (ClockState, ClockMoment) {
 fn kvmclock(ram: &[u8], page: u64, tsc: u64) -> u64 {
     let version = u64_at(ram, page) as u32;
     assert!(version != 0 && version.is_multiple_of(2), "{version}");
+    let cycles = i128::from(tsc) - i128::from(u64_at(ram, page + 8));
+    let nanoseconds = time_on_page(ram, page, cycles);
+    u64_at(ram, page + 16).wrapping_add_signed(nanoseconds as i64)
+}
+
+/// How much time the guest sees on kvmclock in these cycles of its TSC, in nanoseconds.
+fn time_on_page(ram: &[u8], page: u64, cycles: i128) -> i128 {
     let multiplier = u64_at(ram, page + 24) as u32;
     let shift = ram[page as usize + 28].cast_signed();
-    let cycles = i128::from(tsc) - i128::from(u64_at(ram, page + 8));
     let cycles = if shift < 0 {
         cycles >> -shift
     } else {
         cycles << shift
     };
-    let nanoseconds = (cycles * i128::from(multiplier)) >> 32;
-    u64_at(ram, page + 16).wrapping_add_signed(nanoseconds as i64)
+    (cycles * i128::from(multiplier)) >> 32
 }
 
 /// There is no PIT and no device at this port. Linux measures the TSC with channel 2 of the
@@ -647,7 +652,8 @@ fn differences(saved: &ClockState, now: &ClockState) -> Vec<i64> {
     all.map(|time| (time - passed) as i64).collect()
 }
 
-/// Compares the clocks after a restore with this advance.
+/// Compares the clocks after a restore with this advance. kvmclock is advanced as on the page of the
+/// guest, which has no exact frequency (S-T3).
 ///
 /// The restore reads the clocks too, and does not tell the error. It is small unless the host
 /// interrupts the reading, which does not happen every time.
@@ -678,12 +684,22 @@ fn clocks_stay_together(advance: Duration, change: impl Fn(u32, &mut VcpuState))
     let now = clocks(&guest.vm, &guest.vcpus).0;
     let longest = start.elapsed();
 
-    let passed = Duration::from_nanos(now.kvmclock - saved.clocks.kvmclock);
+    let cycles = advance.as_nanos() * u128::from(saved.clocks.host_khz) / 1_000_000;
+    let on_page = time_on_page(&saved.ram, CLOCKS, cycles.cast_signed());
+    // At most 1 of 2^31, because only the multiplier on the page is rounded.
+    let slower = advance.as_nanos().cast_signed() - on_page;
+    assert!(
+        (0..=(advance.as_nanos() >> 31).cast_signed() + 2).contains(&slower),
+        "{slower}"
+    );
+    let passed = now.kvmclock - saved.clocks.kvmclock;
+    let passed = Duration::from_nanos(passed + slower as u64);
     // The clock of the host that limits this can be a little slower.
     let more = passed.checked_sub(advance).expect("not less");
     assert!(more <= longest + longest / 1000 + Duration::from_micros(10));
     let limit = saved.clocks.error + now.error + ROUNDING + drift(more.as_nanos() as f64) as u64;
     let host = differences(&saved.clocks, &now);
+    let host: Vec<_> = host.iter().map(|d| d - slower as i64).collect();
     println!("{advance:?}: {host:?} ns, limit {limit} ns");
     let most = host.iter().map(|d| d.unsigned_abs()).max().unwrap();
     assert!(most < limit + READING, "{host:?}");
@@ -696,7 +712,7 @@ fn clocks_stay_together(advance: Duration, change: impl Fn(u32, &mut VcpuState))
     let khz = i128::from(saved.clocks.tsc_khz);
     for (vcpu, (before, after)) in before.iter().zip(&after).enumerate() {
         let time = |from: u64, to: u64| i128::from(to - from) * 1_000_000 / khz;
-        let kvmclock = i128::from(after.kvmclock - before.kvmclock);
+        let kvmclock = i128::from(after.kvmclock - before.kvmclock) + slower;
         assert!(kvmclock > advance.as_nanos() as i128);
         let delay = match saved.clocks.was_common {
             true => 0,
@@ -733,6 +749,130 @@ fn ticks_of(nanoseconds: i128) -> i128 {
 fn all_clocks_are_advanced_by_the_same_time() {
     for advance in [Duration::ZERO, Duration::from_secs(1), HOUR, MONTH] {
         advance_clocks(advance, |_, _| {});
+    }
+}
+
+/// Restores a guest again and again with this advance, and compares the page of each vCPU before and
+/// after: for the same TSC, both have to give the same time. The pages of the last restore are also
+/// compared with those before the first one. Returns whether this could be tested.
+///
+/// The page of a scaled guest and the kvmclock of KVM drift apart while the guest runs, and every
+/// restore sets the page to kvmclock, also without an advance (S-T3). That does not count here.
+fn compare_pages(khz: u32, advance: Duration, restores: i64) -> bool {
+    /// For one restore, in nanoseconds.
+    const LIMIT: i64 = 10;
+    /// For each of many, because each rounds down a few times.
+    const ROUNDING: i64 = 3;
+    let mut guest = Guest::that_looks(2, Some(khz), |_, _| {});
+    guest.look(None);
+    let mut all = [0; 2];
+    let mut worst = 0;
+    for _ in 0..restores {
+        let saved = guest.save(Duration::ZERO);
+        let scaled = saved.clocks.tsc_was_scaled;
+        drop(guest);
+        let (restored, status) = Guest::restore(&saved, advance);
+        guest = restored;
+        guest.look(None);
+        let after = guest.save(Duration::ZERO);
+        // Without a common clock, a page is right only for the moment when KVM wrote it.
+        if !(saved.clocks.was_common && status.is_common() && after.clocks.was_common) {
+            println!("NOT TESTED, the vCPUs do not share one clock: {status:?}");
+            return false;
+        }
+        for vcpu in 0..2 {
+            let page = CLOCKS + 64 * vcpu as u64;
+            let before = |tsc| kvmclock(&saved.ram, page, tsc) as i64;
+            let tsc = u64_at(&after.ram, page + 8);
+            let mut change = kvmclock(&after.ram, page, tsc) as i64 - before(tsc);
+            let apart = saved.clocks.kvmclock as i64 - before(saved.clocks.tsc[vcpu]);
+            if scaled {
+                // KVM wrote the page again only when the vCPU ran.
+                let advanced = advance.as_nanos() as i128 * i128::from(khz) / 1_000_000;
+                let cycles = i128::from(tsc - saved.clocks.tsc[vcpu]) - advanced;
+                let more =
+                    time_on_page(&saved.ram, page, cycles) - cycles * 1_000_000 / i128::from(khz);
+                change += more as i64 - apart;
+            } else {
+                assert!(apart.abs() <= 2, "{khz} kHz: {apart} ns");
+            }
+            assert!(change.abs() <= LIMIT, "{khz} kHz, {advance:?}: {change} ns");
+            worst = worst.max(change.abs());
+            all[vcpu] += change;
+        }
+    }
+    println!("{khz} kHz, {advance:?}: at most {worst} ns, in {restores} restores {all:?} ns");
+    let limit = LIMIT + ROUNDING * restores;
+    assert!(
+        all.iter().all(|all| all.abs() <= limit),
+        "{khz} kHz: {all:?} ns"
+    );
+    true
+}
+
+/// The frequencies that this host can give to a guest, with and without scaling. For some, KVM can
+/// calculate the frequency of the page exactly.
+fn possible_frequencies() -> (u32, Vec<u32>) {
+    let host = new_vm(1, None).tsc_frequency().unwrap().host_khz();
+    let near = [host, host + 300, host - 700];
+    let other = [
+        host * 2,
+        host / 2,
+        host / 10 * 9,
+        host / 10 * 11,
+        2_000_000,
+        2_900_000,
+    ];
+    let can = |khz: &u32| match builder(1).set_tsc_khz(*khz) {
+        Ok(_) => true,
+        Err(ClockError::NoScaling { .. }) => {
+            println!("NOT TESTED with {khz} kHz, this host cannot scale the TSC to it");
+            false
+        }
+        Err(e) => panic!("{e}"),
+    };
+    (host, near.into_iter().chain(other).filter(can).collect())
+}
+
+/// Otherwise the guest can read a time that is before the one that it has read before the save.
+#[test]
+fn a_guest_reads_the_same_kvmclock_for_the_same_tsc_after_a_restore() {
+    let (_, frequencies) = possible_frequencies();
+    for khz in frequencies {
+        for advance in [Duration::ZERO, Duration::from_secs(600), MONTH] {
+            if !compare_pages(khz, advance, 3) {
+                return;
+            }
+        }
+    }
+}
+
+/// Restores do not add a difference of their own, however many there are.
+#[test]
+fn the_kvmclock_page_stays_the_same_over_many_restores() {
+    let (host, frequencies) = possible_frequencies();
+    for khz in frequencies
+        .into_iter()
+        .filter(|khz| [host, 2_900_000].contains(khz))
+    {
+        if !compare_pages(khz, Duration::from_secs(600), 100) {
+            return;
+        }
+    }
+}
+
+#[test]
+#[ignore = "takes a minute"]
+fn a_guest_reads_the_same_kvmclock_for_the_same_tsc_with_many_frequencies_long() {
+    let (host, frequencies) = possible_frequencies();
+    if !frequencies.contains(&2_900_000) {
+        return;
+    }
+    for khz in (0..300u32).map(|n| 1_000_000 + n * 20_011) {
+        // KVM would ignore the difference on other hosts, or refuse it.
+        if khz.abs_diff(host) > host / 1000 && !compare_pages(khz, MONTH, 1) {
+            return;
+        }
     }
 }
 

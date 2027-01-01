@@ -85,6 +85,7 @@ The number of vCPUs, the size of the RAM, the UUID and the serial number come fr
 
 - `--time real` needs the right time on both hosts. If the clock of this host is before the time of the save, a warning appears and the VM continues with the time of the save.
 - With `--time real`, the guest may miss 10 minutes, including the time that it was already stopped before the save. `--max-stopped-seconds N` allows another limit. **With more than 10 minutes, Linux can return wrong times for a moment, even some that are smaller than before the save.** Programs that measure time can fail then. A warning (`the guest was stopped for`) says so, also if the guest had been stopped for that long before the save.
+- With `--time real`, `kvm-clock`, which Linux can use instead of the TSC, advances at the rate that the guest has seen before. So the restore adds a small difference to the real time: at most 1 microsecond for 10 minutes if the guest has the TSC frequency of the host that saved it, otherwise less than 1 millisecond. **If the frequency is another one, `kvm-clock` can go back a little at every restore,** also with `--time saved`. After a guest had run for 2 seconds, this was less than 1 microsecond. It is probably more after a longer time, which was not measured.
 - Linux can print a warning about `rcu_tasks` once after a large advance. This was seen when a guest was saved just after its start and then advanced by an hour. It continued to work.
 
 **If it fails,** the exit code tells whether this attempt has left the saved data as useful as before:
