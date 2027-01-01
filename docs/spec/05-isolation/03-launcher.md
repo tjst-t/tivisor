@@ -963,7 +963,7 @@ G は記録にある世代、N は `Prepare` の後に使う世代とする。�
 | `launch` の `root::limits_of_real_control_groups_are_found` | 4 章の表を、本物の cgroup と、cgroup の名前空間で調べた |
 | `launch` の `root::nothing_of_root_is_left` と `variables::nothing_else_gets_to_the_uefi_variables`（#392） | 3.3 の変数の処理の子の表の全行。10.2 の 3 つの権限だけで起動できる |
 | `launch` の `a_failure_at_any_time_leaves_nothing_unknown`（#392 で広げた） | 変数の処理も起動する形で、部品と、変数の処理になる子の、両方のシステムコールを 1 つずつ変えた。終了コード 1 のときは、2 人のユーザーのプロセスが 1 つも残っていなかった（root の試験）。9.4 の強制終了も、すべての時点で行い、その後の起動ができた |
-| `launch` の `variables::a_failed_start_waits_until_nothing_is_left`、`variables::a_process_that_does_not_end_is_told`（#392） | 9.3 の表の全行。子がすぐ終わる、2 秒残る、終わらない（30 秒後に終了コード 3 と、残ったプロセスの番号）、`execve` の失敗（両方の側） |
+| `launch` の `variables::a_failed_start_waits_until_nothing_is_left`、`variables::a_process_that_does_not_end_is_told`（#392） | 9.3 の表の全行。子がすぐ終わる、2 秒残る、終わらない（45 秒後に終了コード 3 と、残ったプロセスの番号）、`execve` の失敗（両方の側） |
 | `launch` の `a_program_that_others_can_change_is_refused`（#408、root でないとき） | 2.2 の、プログラムの場所の条件。断るのは、ソケットを作るより前である |
 | `launch` の `root::variables::only_its_own_user_can_change_the_process_and_the_store`（#392、#408） | `tivisor`、`tivisor-variables`、保存先の場所の条件、変数の処理のユーザーの残ったプロセス |
 | `launch` の `root::variables::a_program_that_starts_too_late_ends`（#392） | 部品が 10 秒であきらめた後に、子が本物の `tivisor-variables` に置き換わっても、保存先を変えずに終わる。終了コードは 1 |
@@ -980,7 +980,7 @@ G は記録にある世代、N は `Prepare` の後に使う世代とする。�
 |---|---|
 | `launch` の `variables::the_exit_code_tells_whether_a_process_is_left` | 9.3 の表。`keep` の代わりのプログラムを、0、1、2、3、ほかの値、シグナルで終わらせた。2 つの接続の両方が閉じるまで終わらないので、部品に複製が残れば失敗する |
 | `launch` の `root::variables::whoever_ends_first_no_process_is_left` | 本物の 3 つのプロセスを、14 通りの順序で、強制終了するか止めた。9.2 の表のとおりに、すべて終わった。普通は 0.1 秒以内、`serve` が止まったままなら約 30 秒だった。残っている間の次の起動は断られ、保存先、記録、ソケットは変わらなかった |
-| `launch` の `root::variables::nothing_is_left_without_a_vmm` | 部品が失敗したときと、部品が強制終了されたときに、`keep` も `serve` も残らない |
+| `launch` の `root::variables::nothing_is_left_without_a_vmm` | `tivisor` の `execve` が失敗したとき、本物の `keep` も `serve` も残らない。部品の強制終了は、本物の `keep` では確かめていない。`keep` の代わりのスクリプトでは、`a_failure_at_any_time_leaves_nothing_unknown` がすべての時点で確かめた |
 | `launch` の `root::variables::linux_keeps_its_variables_with_three_users`（広げた） | `serve` の強制終了の後、操作する人の `tivisor reset` で Linux がもう一度起動し、変数が残った。`keep` は同じプロセスで、`serve` は新しい。それぞれが開いている記述子も調べた |
 | 手で 1 回 | 一般ユーザーの起動（`--same-user`）でも、`serve` の強制終了の後に `tivisor reset` で続けられた（Linux 7.0。ソケットで記述子を渡すことを断る設定 `SO_PASSRIGHTS` があるカーネル） |
 | `scripts/systemd-tests.sh variables`（使い捨ての VM、Debian 13、systemd 257、Linux 6.12） | `tivisor-launch@` と `tivisor-launch-restore@` のどちらでも、`serve` の強制終了の後、文書のコマンドで Linux がもう一度起動し、変数が残った。新しくなったプロセスは `serve` だけだった。リセットの後も保存と継続ができた。待つ間は、`tivisor-vm` の `save`、`continue`、`start-from-disk`、`remove` が断られ、VM は待ち続けた |

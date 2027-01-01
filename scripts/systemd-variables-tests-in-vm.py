@@ -34,6 +34,8 @@ NEW_RECORD = "/ownership.new"
 OTHER_KINDS = [UNITS / f"tivisor{part}@vm1.service.d" for part in ("", "-restore")]
 PRIVILEGES = 1 << 6 | 1 << 7 | 1 << 21  # CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN
 NOT_RUN = "the guest has not run this time"
+# docs/systemd.md tells what to do after this one.
+NOT_LAST = "the ownership record says that these saved data do not have the last state of the VM"
 RESET = "tivisor reset --api"
 CAN_RESET = "but a reset can start their process again"
 WAITING = "Environment=TIVISOR_FAILURE_TIMEOUT="
@@ -451,7 +453,7 @@ def variables_fail():
     fail_variables(vm.restore, "no command has seen the restore")
     reset_variables(vm.restore, "no command has seen the restore")
     must("systemctl", "stop", vm.restore)
-    is_refused("the guest has run after the reset", (CONTINUE, CONTINUE))
+    is_refused("the guest has run after the reset", (CONTINUE, CONTINUE), NOT_LAST)
 
     for wrong in ("", "abc", "-1", "604801", "5s"):
         waiting(wrong)

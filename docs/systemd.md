@@ -496,10 +496,14 @@ The guest stops at once, and loses what it has not written to its disks. Every c
    ```
 
    This only asks for it. Look at the status again: `State: running` and `UEFI variables: active` mean that it has worked. It can take more than a minute if something does not answer.
-3. If the VM has ended, because the reset has failed or the 10 minutes are over, the service has failed with exit code 3. Start it with `sudo tivisor-vm start-from-disk vm1`. That is also right if the VM was restored before the failure: the saved data can never be used again after the guest has run.
+3. If the VM has ended, for example because the reset has failed or the 10 minutes are over, the service has failed with exit code 3. This code alone does not tell whether the guest has run. So first run `sudo tivisor-vm continue vm1`, which cannot do any harm here:
+
+   - If the guest has not run since a save, this continues the saved VM, and nothing is lost.
+   - If it says `there is no complete saved VM`, or `the ownership record says that these saved data do not have the last state of the VM`, run `sudo tivisor-vm start-from-disk vm1`. After the second message, the guest has run with the saved data, or perhaps has, so nothing can use them again.
+   - After any other message, follow that one first, and [the next section](#if-such-a-vm-does-not-start-or-continue). `start-from-disk` would give up a saved VM that can perhaps still continue.
 
 - **The service only fails after the 10 minutes.** If `OnFailure=` or a monitoring of failed services should tell you sooner, set `Environment=TIVISOR_FAILURE_TIMEOUT=0` in `vm.conf`. The VM then ends at once, and only step 3 is possible. Or keep the time, and watch the VM with `tivisor status` or `tivisor events`.
-- The value is a whole number of seconds, up to 604800 (7 days). With anything else, the VM does not start, and nothing changes. Run `sudo systemctl daemon-reload` after a change. It applies from the next start of the VM.
+- The value is a whole number of seconds, up to 604800 (7 days). With anything else, the VM does not start, and nothing changes. Run `sudo systemctl daemon-reload` after a change. It applies from the next start of the VM. **If `vm.conf` already has `--failure-timeout` in `TIVISOR_RUN` or `TIVISOR_BOTH`, remove it and use `TIVISOR_FAILURE_TIMEOUT` instead:** the services pass this argument themselves now, so the VM does not start with it (`given twice`).
 - `systemctl stop` ends the wait at once.
 - The process can be started again up to 100 times until the VM ends. The warning `no other process can be started for the UEFI variables any more` in the journal (with `tivisor events`, the event `uefi_variables_not_renewable`) says that it is not possible any more, for example because the process that starts it has ended. The VM goes on, but ends at the next failure.
 - **If the kernel has killed the process because there was not enough memory,** systemd ends the whole service by default (`OOMPolicy=stop`, not tested here), so only step 3 is possible. `MemoryMax=` is then probably too small.

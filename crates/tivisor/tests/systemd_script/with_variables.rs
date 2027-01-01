@@ -667,6 +667,20 @@ fn both_services_have_the_same_settings() {
         );
         let text = fs::read_to_string(path).unwrap();
         let service = text.split_once("[Service]\n").unwrap().1;
+        // Each one on its own: they could both be wrong in the same way. The first two are one setting, and
+        // the time to stop must be enough for a guest and for a VM that waits for a reset.
+        let lines = service
+            .lines()
+            .map(|line| line.trim().trim_end_matches(" \\"));
+        let lines = lines.collect::<Vec<_>>();
+        for line in [
+            "--failure-timeout=${TIVISOR_FAILURE_TIMEOUT}",
+            "Environment=TIVISOR_FAILURE_TIMEOUT=600",
+            "TimeoutStopSec=300",
+        ] {
+            let count = lines.iter().filter(|other| **other == line).count();
+            assert_eq!(count, 1, "{name}: {line}");
+        }
         let service = service.split("\n[Install]").next().unwrap();
         let mut is_command = false;
         let lines = service.lines().filter(|line| {

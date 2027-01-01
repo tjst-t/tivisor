@@ -208,6 +208,19 @@ fn a_failed_start_waits_until_nothing_is_left() {
         assert!(has_ended() && !files.api().exists());
     }
 
+    // Whoever starts this can ignore the ends of children, but this one has to see them. The last service
+    // still takes two seconds, so that this does not depend on who is faster.
+    let mut command = files.launch_with(&files.path("store"), &files.path("broken"));
+    let ignore = || {
+        // SAFETY: the call has no memory operand.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        Ok(())
+    };
+    // SAFETY: the closure only makes a system call.
+    unsafe { command.pre_exec(ignore) };
+    run(&mut command).is_refused(1, "Exec format error");
+    assert!(has_ended() && !files.api().exists());
+
     // The other program cannot start.
     write_program(&files.path("tivisor-variables"), "no program");
     let ended = run(&mut files.launch());
