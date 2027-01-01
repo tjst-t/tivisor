@@ -41,10 +41,26 @@ tivisor run \
 - **Use two users for a VM that you do not trust:** one for `tivisor`, and another one for `tivisor-variables` and the store. `--peer-user` is the number of the first one. With the same user, as above, TiVisor warns: a guest that has taken over `tivisor` can then also change the store. [`tivisor-launch`](launcher.md#uefi-variables) starts both with their users, and connects them without a socket in the file system.
 - `tivisor` waits up to 5 seconds for the socket. If `tivisor-variables` was killed, it leaves the file of the socket, and the next `serve` refuses to start. Remove the file then.
 - A program that starts both can also connect them itself: `--fd N` of `tivisor-variables` and `--variables-with fd=N` are the two ends of one socket pair (`SOCK_SEQPACKET`). `tivisor-variables` then warns if its own user has made the socket pair. It cannot find out who uses the other end: the warning also appears if `tivisor` has another user, and it is missing if, for example, root has made the pair and both programs have the same user.
-- **If `tivisor-variables` ends or does not answer while the VM runs, the VM ends at once**, as after a power cut, with the exit code 3. A reset is not possible. Start both again. A change of a variable that the guest was told to be stored is still there.
+- **If `tivisor-variables` ends or does not answer while the VM runs, the VM ends at once**, as after a power cut, with the exit code 3. A reset is not possible. Start both again. A change of a variable that the guest was told to be stored is still there. With `tivisor-variables keep`, a reset can help: see [If the process with the variables fails](#if-the-process-with-the-variables-fails).
 - Every change is written to the disk before the guest continues. So the store needs a file system that keeps its promise after `fsync`, and a slow one makes the guest wait. After 15 seconds, the VM ends.
 - **`BootOrder`:** a new order that the guest sets stays, but the firmware sorts it at each start: the disks of the command line come first, in that order. TiVisor cannot turn this off yet.
 - **Before you start the VM from an older copy of its disks, read [Start from the disks](#start-from-the-disks).** The store and the record are not a part of the disks.
+
+## If the process with the variables fails
+
+Without the arguments below, the VM ends at once, with the exit code 3. With them, it stays, and `tivisor reset` starts it again with another process for the variables. This needs a program that starts both, because two connections are necessary. Each of them is a socket pair (`SOCK_SEQPACKET`):
+
+- `tivisor-variables keep store --fd N --control-fd M` instead of `serve`. It starts `serve` itself, and starts it again when TiVisor asks for that through `M`, up to 100 times in all.
+- `tivisor run` or `tivisor restore` with `--variables-with renew-fd=M,fd=N`, `--failure-timeout SECONDS` and `--api`. Without `--failure-timeout`, a warning says that nothing uses `renew-fd=`.
+
+`tivisor-launch` and the examples for systemd do not use this yet.
+
+What to expect:
+
+- **The guest restarts as after a power cut.** What it had not written to its disks is lost. Every change of a variable that it was told to be stored is still there. The last one can be there even if the guest got no answer.
+- The VM waits for `tivisor reset` as long as `--failure-timeout` says, and has the exit code 3 if nobody resets it in time. `tivisor status` shows `failed, but a reset can start their process again`. The reset can take more than a minute if something does not answer.
+- **If the reset fails, the VM ends**, with the exit code 3, and nobody can try the reset again. The same is true if the process fails while the VM restarts, because no VM is there that could wait.
+- The warning `uefi_variables_not_renewable` says that `keep` has ended, or that it does not start another process any more. The VM goes on, but the next failure ends it. Restart it with new processes when that is convenient.
 
 ## Save and restore such a VM
 

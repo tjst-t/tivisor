@@ -309,7 +309,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - `ending` は、リセットを受け付けられなくなった時点からとする（`State::is_too_late_for_reset`）。「異常」で、まだリセットできる間は含めない。
 - `GetStatus` は、`sequence`（7 章）を先に読んでから、1 つのロックの中で VM の状態を読む。装置の状態と `blockers` は、その後に読むので、わずかに新しいことがある。その間に VM が終わっていれば、VM の状態から読み直す。3 回続けて終わっていたら、`vcpus` と `devices` を空にして返す。シグナルを待っているかと、かけた制限は、VM の状態より先に、別のロックの中で読む。
 - 装置の `state` は、装置が故障して次のリセットまで止まっているとき `failed`、書き込みエラーで待つディスクで `waiting`、ほかは `active` である。ゲストには伝えたが装置は動き続けるエラー（読み取りエラーなど）と、BAR の登録の失敗は、イベントだけで分かる。ゲストが装置をリセットすれば `active` に戻る。
-- `uefi_variables` は、別のプロセスが UEFI 変数を保存する VM だけで返す。`state` は `active` か `failed` で、`failed` では `error` に理由が入る。`failed` は変数の処理の故障で、VM は `--failure-timeout` を待たずに終わり、リセットもできない（[変数の処理](../03-firmware-boot/06-variable-service.md)の 5.3）。先に決まった終わり方は変わらないので、`failed` でも、VM の `error` に別の理由が入るか、`error` がないことがある。
+- `uefi_variables` は、別のプロセスが UEFI 変数を保存する VM だけで返す。`state` は `active` か `failed` で、`failed` では `error` に理由が入る。`failed` は変数の処理の故障である。`can_restart` は、変数の処理を起動し直せるかを表す（#394）。`--variables-with renew-fd=` と `--failure-timeout` があり、`keep` が使え、回数が残っている間は真である。**故障していて `can_restart` が真なら、`Reset` で新しい変数の処理につなぎ直して動かせる。** 偽なら、VM は `--failure-timeout` を待たずに終わり、リセットもできない（[変数の処理](../03-firmware-boot/06-variable-service.md)の 5.3、[起動用の部品](../05-isolation/03-launcher.md)の 7 章）。`can_restart` がない応答（0.1.0）は、偽とみなす。つなぎ直しの途中は、`activity` が `resetting`、`uefi_variables` が `failed` のままである。先に決まった終わり方は変わらないので、`failed` でも、VM の `error` に別の理由が入るか、`error` がないことがある。
 - `isolation` は、かかっている制限を返す（[隔離の設計](../05-isolation/02-design.md)の 2.3）。ファイルを開き終えるまでは `pending` で、`--isolation off` では `enabled` が偽になる。
 
 ### 6.2 操作の可否
@@ -352,7 +352,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `Pause` | 全 vCPU が止まった後 | 30 秒 | `MachineHandle::pause`。装置は動き続ける。期限を過ぎたら止めるのを取り消し、`TimedOut` を返す。短い期限の問題は、`Save` と同じ（6.5） |
 | `Resume` | 全 vCPU が動ける状態になった後。理由が残れば、外した後すぐ。`disk_error` を外すときは、その後、再試行の結果を最大 1 秒待つ（下に書く） | 30 秒 | `MachineHandle::resume_from`。`disk_error` を外すときは、待っている要求をすべて再試行する。準備済みの VM では、`reasons` を無視して実行を始める |
 | `PressPowerButton` | すぐ | | `MachineHandle::ask_to_turn_off`。ゲストがボタンのイベントを有効にしていなければ `GuestNotReady` |
-| `Reset` | 受け付けた後すぐ | | `MachineHandle::reset`。応答の `boot` に、待つべき VM の番号を返す。**この番号以上の `boot` の `started` を受け取れば、完了である。** `failed` か `ended` を受け取ったら、失敗なので待つのをやめる。 進行中のリセットにまとめたときも、同じように待てる |
+| `Reset` | 受け付けた後すぐ | | `MachineHandle::reset`。応答の `boot` に、待つべき VM の番号を返す。**この番号以上の `boot` の `started` を受け取れば、完了である。** `failed` か `ended` を受け取ったら、失敗なので待つのをやめる。変数の処理が故障した VM では、先につなぎ直すので、最大で 80 秒ほどかかる（[起動用の部品](../05-isolation/03-launcher.md)の 7.2）。進行中のリセットにまとめたときも、同じように待てる |
 | `Terminate` | 受け付けた後すぐ | | `MachineHandle::end`。ゲストに頼まない。ゲストが FLUSH していないデータは失われる。`unchanged_since` にジョブの ID を付けると、そのジョブの保存の後に VM が動いていないときだけ終える（6.5）。動いていれば `ChangedSinceSave`、別の保存の途中なら `Busy` を返し、何も変えない |
 | `Save` | ジョブを作った後すぐ | 60 秒（VM の停止と、ディスクの書き込みの確定） | 6.5 |
 | `OpenConsole` | すぐ。その後は、同じ接続がシリアルポートになる | | 6.6 |
@@ -559,8 +559,8 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `ended` | `powered_off`、`terminated`、`signal`、`error` | VM が終わった。最後のイベントである |
 | `job` | ジョブの状態 | ジョブが始まった、終わった |
 | `device_failed`、`disk_error`、`disk_waits`、`io_not_finished` | | 装置の故障など（`control::Event` の同じ名前のもの）。`io_not_finished` は、NIC の tap の設定や、保存に伴うディスクの書き出しが終わらないときにも出る（D-37） |
-| `device_failed` | `uefi_variables` | UEFI 変数が故障した（[06](../03-firmware-boot/06-variable-service.md) の 5 章）。PCI の装置ではないので、`device` は入れない。`failed` か `ended` より前に、1 回だけ出す。VM は終わり、リセットもできない |
-| `warning` | `save_not_finished`、`bars_not_assigned`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back`、`long_stop`、`uefi_variables_delayed`、`uefi_variables_note` など、`control::Event` の名前 | ほかの警告 |
+| `device_failed` | `uefi_variables` | UEFI 変数が故障した（[06](../03-firmware-boot/06-variable-service.md) の 5 章）。PCI の装置ではないので、`device` は入れない。`failed` か `ended` より前に出す。**接続ごとに 1 回**なので、リセットで変数の処理につなぎ直した VM では、もう一度出ることがある。リセットできるかは、`GetStatus` の `can_restart` で調べる |
+| `warning` | `save_not_finished`、`bars_not_assigned`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back`、`long_stop`、`uefi_variables_delayed`、`uefi_variables_note`、`uefi_variables_not_renewable` など、`control::Event` の名前 | ほかの警告 |
 
 - 停止に関わるイベント（`started`、`paused`、`resumed`、`pause_reasons_changed`）には、変わった後の `pause_reasons` の全体を入れる。空なら、止まっていない。
 - `long_stop` は、VM を動かすたびに、そのことを知らせるイベントの後に出す。再開では `resumed` → `long_stop`、復元では `started` → `long_stop` の順になる（`control::Event` では、再開が `Resumed` → `LongStop`、復元が `Restored` → `NewGenerationId`（新しい値があるとき）→ `Started` → `LongStop`）。`message` の秒数は、切り上げた整数である。
@@ -573,6 +573,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - `bars_not_assigned` は、ファームウェアから使える番地を割り当てられなかった BAR をまとめて 1 つのイベントで知らせる（[S-F4](../03-firmware-boot/01-behavior.md)）。すべてが同じ装置の BAR なら `device` を入れる。複数の装置なら入れず、`message` にスロットの番号を書く。BAR が多いと、`message` の長さの上限で、小さい BAR が省かれる。
 - `uefi_variables_delayed` は、ゲストが UEFI 変数を頻繁に変えたので、変数の処理が書き込みを待たせたことを示す。1 分に 1 回までとし、リセットしても数え直さない。
 - `uefi_variables_note` は、変数の処理が `Activate` の応答に付けた、利用者への文である。断ったときは、その理由が入る。文は TiVisor が確かめたものではないので、`message` でもそのことを示す。文字列を解釈して、動作を決めてはならない。
+- `uefi_variables_not_renewable` は、変数の処理を起動し直せなくなったことを示す。`keep` が終わったか、回数を使い切ったときに、1 回だけ出す。VM は動き続けるが、次に変数の処理が故障すると、リセットを待たずに終わる。早めに VM を止めて起動し直す。
 - 装置のイベントは、`control::Event` と同じく、1 分に 1 回などに制限されている。**イベントがないことを、問題がないことの証明にしない。** いまの状態は `GetStatus` で分かる。
 - vCPU のスレッドの番号は、`started` に入れない。最大 255 個あり、バッファーが大きくなるためである。`GetStatus` で読む。[S-L3](../01-vm-execution/01-behavior.md) の「イベントで対応を知らせる」は、VMM の中の `control::Event` のことである。
 - **ゲストは、イベントが届くのを待たない。** vCPU を CPU に固定する管理側は、`--paused` で起動し、固定してから `Resume` する。ゲストのリセットの後は、固定する前に少し動く。
@@ -782,6 +783,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | | `Reset` | 終わらない。以後は実行中と同じ | | `resetting`、`running` |
 | 変数の処理の `Activate` を待つ間 | シグナル、`Terminate` | シグナルは 130、143、`Terminate` は 0。応答を待たずに終える。ゲストには頼まない。まだ何も動いておらず、後から応答が届いても動かさない | メイン | `ending`、`ended` |
 | | 応答がないか、断られた | 3。`Resume` で頼んだときは、`Resume` も失敗する | メイン | `ending`、`ended`、`error` |
+| 変数の処理につなぎ直す間（`Reset` の後、次の VM の前） | シグナル、`Terminate`、つなぎ直しの失敗 | 3。待たずに終える。途中で終わった時点ごとの記録は、[起動用の部品](../05-isolation/03-launcher.md)の 7.3 | メイン | `ending`、`ended`。`error` は `failed` から |
 | `--paused` で待つ間（一度も動いていない。保存した後を含む） | 変数の処理の故障 | 1。実行権の記録は元に戻す。保存した後なら、ID と `rolled-back` で復元できることを伝える | メイン | `ended`、`error` |
 | 動いていた VM を保存した後、一時停止中 | 変数の処理の故障 | 3。保存データは使えるので、動いていないと確かめられれば、ID を伝える | メイン | `ending`、`ended`、`error` |
 | 停止、再開の途中 | シグナル、`Terminate` | 実行中と同じ。操作は取り消す。止まったままなら、一時停止中と同じ | メイン | 実行中、一時停止中と同じ |
@@ -832,7 +834,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - **書き込みエラーで待つ要求があるまま終わると、その書き込みは失われる。** `Terminate` のほかは終了コードを変えず、`warning: data can be lost: ` で始まる行で、ディスクのスロットを知らせる。ゲストは結果を受け取っていないので、書けたとは思っていない。ゲストが書き込みの結果を待たずに電源を切ったときと、VM の異常で終わるときも、同じように知らせる。失敗した書き込みの再試行の結果が出る前に終わったときと、やり直し終える前にゲストがディスクをリセットしていたときも知らせる。この 2 つでは、`Terminate` でも終了コードを変えない。再試行の結果が出ていないことは、最後に成功した保存から VM が動いていなければ知らせない（どちらも表を参照）。
 - **シグナルを受けた後は、書き込みに失敗しても VM を止めない。** 期限までに必ず終わるためである。失敗した要求は残し、ディスクは新しい要求を取り出さない。ゲストの電源断がそのディスクへの書き込みを待てば、`--shutdown-timeout` の期限（既定は 30 秒）まで終わらず、期限が過ぎてから終わる。このときも上の警告を出す。
 - **停止、再開、保存の途中でシグナルを受けたら、その操作を取り消す。** 停止と、vCPU も装置もまだ動かしていない再開には `Ending` を返し、ジョブは `canceled` にする。もう動かし始めた再開は取り消さず、結果をそのまま返す。取り消した後に VM が動くなら、ゲストに電源を切るよう頼む。実行中に始めた保存を取り消したときも、VM は動き続けるので、ゲストに頼む。頼むのは、保存が終わってからになる。`--shutdown-timeout` の時間は、シグナルを受けた時から数える。止まったままなら、すぐ終える。取り消しは `MachineHandle::cancel_operations` で行う。VM が動くか止まったままかを、取り消すのと同じロックの中で決めるので、シグナルのスレッドは操作の終わりを待たない。以後、その VM の停止、再開、保存は、始めても取り消される。電源ボタンとリセットは、`Interruption` のロックの中で、シグナルを受けていないことを確かめてから行う。
-- 変数を保存する VM では、変数の処理が故障したら、`--failure-timeout` を付けていても待たずに終わる。リセットしても、新しい接続を作れないためである（[UEFI 変数の処理の設計](../03-firmware-boot/06-variable-service.md)の 5.3）。変数の処理を起動し直せるようにする版では、待てるようにする（[起動用の部品](../05-isolation/03-launcher.md)の 7.1。提案）。
+- 変数を保存する VM では、変数の処理が故障したら、`--failure-timeout` を付けていても待たずに終わる。リセットしても、新しい接続を作れないためである（[UEFI 変数の処理の設計](../03-firmware-boot/06-variable-service.md)の 5.3）。`renew-fd=` があり、変数の処理を起動し直せるときだけ、ほかの異常と同じように待つ（[起動用の部品](../05-isolation/03-launcher.md)の 7.1）。
 - **電源断を待つ間に VM が異常になったら、`--failure-timeout` を待たずに、すぐ終える。** 終了コードは 3 とする。電源断を待つスレッドが、異常を見つけたら VM を終わらせる。
 - 「異常」の状態で最初のシグナルを受けたときも、すぐ終え、3 とする。
 

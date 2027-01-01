@@ -207,7 +207,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `virtio-nic`（NIC に 1 つずつ） | `virtio` と同じ | 自分の tap への `readv` と `writev` |
 | `disk` | `preadv2`、`pwritev2`、`fdatasync`（保存のためのものも。第 3 回の S-J8 と S-J9）、`fallocate` | ブロックデバイスでは `ioctl`（`BLKDISCARD`） |
 | `nic` | | `ioctl`（`TUNSETOFFLOAD`）。復元した VM では、ヘッダーの大きさを設定する `TUNSETVNETHDRSZ` も使う |
-| `variables`（UEFI の変数を保存する VM だけ） | `sendto`、`recvmsg`（通信の相手である `tivisor-variables` との接続）、`poll`、`read`（長さ 8） | |
+| `variables`（UEFI の変数を保存する VM だけ） | `sendto`、`recvmsg`（通信の相手である `tivisor-variables` との接続）、`poll`、`read`（長さ 8）。`renew-fd=` があれば、`getsockopt`（`SO_DOMAIN`、`SO_TYPE`） | |
 | `interrupt-timer` | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） | |
 | `hotplug`（ホットプラグ用のポートがある VM だけ） | スレッドを作る `clone3` と `clone`、`prctl`、`seccomp` | `fdatasync` と、`hotplug-check` の呼び出しは、自分では使わず、作るスレッドに引き継ぐ |
 | `hotplug-cleanup`（外した装置ごとに 1 つ。片付けの間だけ） | `fdatasync`（外したディスクのファイルだけ）、`close` | |
@@ -285,7 +285,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `api-close`、`ram` | 共通の一覧だけ |
 | `console` | 共通の一覧に、`Allowed::add_serial_input`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）を足す。シリアルの入力をゲストに渡すだけで、ソケットには触れない |
 | `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。`tgkill` のシグナルは、SIGUSR1 と、`signals` に終了を頼む SIGUSR2 である。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |
-| `variables` | 送信は `sendto` だけで、`MSG_NOSIGNAL` と `MSG_DONTWAIT` が付き、宛先がないとき。受信は `recvmsg` で、記述子は受け取らない。`poll` の記述子は 2 つまで。`read` は自分を起こす eventfd だけ。変数の処理が乗っ取られていることがあるので、割り込みも vCPU の停止も、このスレッドには行わせない |
+| `variables` | 送信は `sendto` だけで、`MSG_NOSIGNAL` と `MSG_DONTWAIT` が付き、宛先がないとき。受信は `recvmsg` で、記述子は受け取らない。`poll` の記述子は 2 つまで。例外は `renew-fd=` がある VM で、`keep` との接続からだけ、新しい接続を 1 つ受け取る。このため、`MSG_CMSG_CLOEXEC` 付きの `recvmsg`、3 つまでの `poll`、受け取った物の種類を調べる `getsockopt` を足す。接続を作る `socket`、`connect`、`sendmsg` は足さない。`read` は自分を起こす eventfd だけ。変数の処理が乗っ取られていることがあるので、割り込みも vCPU の停止も、このスレッドには行わせない |
 | `api-operation` | `api-control` の一覧から SIGUSR2 を除いたもの（停止と再開。#149）に、保存（#76）で使う `fstat`、`fcntl`（`F_GETFL`）、`ftruncate`、`pwrite64`、`fsync`、`lseek`、`pread64`、`ioctl`（`KVM_GET_CLOCK`）を足す。`fstat` は、C ライブラリの `fstat()` が版によって `newfstatat` を呼ぶとされるので、`SYS_fstat` を直接呼ぶ（`open_file.rs`） |
 
 ### 4.4 フィルターの負担
@@ -552,7 +552,7 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 - **開いたファイルが同じなら、ロックは二重使用を防がない。** 1 つの記述子の複製を 2 つの VMM に渡すと、どちらもロックに成功する。防ぐのは起動する側の責任とする。
 - `O_DIRECT`、`O_NONBLOCK`、ロックは、開いたファイルに付く。起動に失敗しても、起動した側の複製に残る。ゲストから見えるものではないので、終了コード 1（この起動は何も変えていない）はそのまま使う。同じ記述子で、もう一度起動できる。動いている VM への追加が、失敗したか取り消されたときも、同じように残ることがある（[ホットプラグの設計](../04-devices/07-hotplug.md)の 3.1）。
 - ブロックデバイスの `O_EXCL` は後から付けられず、VMM では付け忘れが分からない。開く側の責任とする。
-- **番号の検査：** 3 以上とする。`fd=` どうし（`--variables-with` も含む）、`--api-fd`、`/dev/fd/N` の間で同じ番号を使えば、引数の誤り（終了コード 2）にする。`/dev/fd/N` どうしの重複は断らない。
+- **番号の検査：** 3 以上とする。`fd=` どうし（`--variables-with` の `renew-fd=` と `fd=` も含む）、`--api-fd`、`/dev/fd/N` の間で同じ番号を使えば、引数の誤り（終了コード 2）にする。`/dev/fd/N` どうしの重複は断らない。
 - **記述子の検査（終了コード 1）：** 開いていること、`O_PATH` でないこと、種類、アクセス権、`O_APPEND` がないこと。tap は、インターフェースが決まっていること、`IFF_TAP` と `IFF_VNET_HDR` があることも調べる。`IFF_NO_PI` は検査しない。付け忘れると、VM は起動するが通信できないので、必ず付けることを文書に書く。
 - **同じものの検査：** 少なくとも片方が `fd=` のディスクの組を、装置番号と inode（ブロックデバイスは装置の番号）で比べ、同じなら断る。片方だけが読み取り専用でも断る。両方が読み取り専用なら許す。ファイル名どうしは、開くときのロックで分かるので比べない。ロックだけでは、同じ記述子の複製を見つけられないためである。tap は `kcmp` で比べる。使えなければ、警告して続ける。
 - 検査はパスを使わないライブラリの関数（`Disk::receive`、`Nic::receive`）にあり、装置の追加（#34）でも使う。直接割り当て（#321）も、`fd=N` を最後に書く形にする。

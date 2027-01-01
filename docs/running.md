@@ -211,6 +211,7 @@ A program that starts `tivisor` can open the files itself and pass the descripto
 | Information about the firmware | `--firmware-info /dev/fd/N`. Without this argument, TiVisor does not check the kind of a firmware image that it gets as `/dev/fd/N`, because it does not know where the `.info` file is | reading |
 | Disk | `--disk-with OPTIONS,fd=N` instead of `file=FILE`, for example `--disk-with read-only,fd=5` | reading and writing, or only reading with `read-only`. Not with `O_APPEND` |
 | Network interface | `--nic-with mac=MAC,mtu=MTU,fd=N`. All three are necessary, and `fd=` is the last | reading and writing. `TUNSETIFF` is already done, with `IFF_TAP`, `IFF_NO_PI` and `IFF_VNET_HDR`. Each tap is only for one network interface |
+| [UEFI variables](uefi-variables.md) | `--variables-with fd=N`, or `--variables-with renew-fd=M,fd=N` | connected UNIX sockets of the kind `SOCK_SEQPACKET`. `M` goes to `tivisor-variables keep` |
 | Saved VM, only for `restore` | `--saved-with ram-fd=M,state-fd=N` instead of the directory, with the files `ram` and `state`. The order does not matter | only reading. They have to be regular files, and two different ones |
 
 - `N` in `fd=N`, `--api-fd N` and `--saved-with` is at least 3, and no other argument can use the same number, also not as `/dev/fd/N`. Otherwise the exit code is 2. Several files can be the same `/dev/fd/N`. If the descriptor is not open, or is the wrong kind of file, the exit code is 1 and the message has the reason. This only finds mistakes: TiVisor has to trust whoever starts it.
