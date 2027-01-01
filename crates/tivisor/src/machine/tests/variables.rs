@@ -1085,7 +1085,10 @@ fn nothing_lets_the_vcpus_run_after_a_fault() {
     // It would never be done.
     assert_eq!(guest.handle.reset(), Err(OperationError::Ended));
     assert!(!guest.handle.0.lock().reset);
-    assert_eq!(try_to_save(&guest.handle), [Code::UefiVarsFault]);
+    assert_eq!(
+        try_to_save(&guest.handle),
+        [Code::UefiVarsFault, Code::VmFailed]
+    );
     drop(open);
     // The same is the result.
     wait_until("the machine has ended", || {

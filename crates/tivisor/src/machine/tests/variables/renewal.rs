@@ -208,7 +208,12 @@ fn a_reset_gets_another_process() {
             guest.handle.status().variables,
             Some(Health::Failed(_))
         ));
-        let events = guest.faults();
+        // The events come later than the state.
+        let mut events = Vec::new();
+        wait_until("the failure is told", || {
+            events.extend(guest.faults());
+            matches!(events.last(), Some(Event::Failed { .. }))
+        });
         assert!(
             matches!(
                 events[..],
@@ -689,12 +694,23 @@ fn the_last_process_is_told() {
     let guest = with_keep().start();
     guest.assert_works();
     guest.fail(None);
-    guest.faults();
     let (service, socket) = guest.renew(0);
     guest.assert_works();
+    // The events come later than the state.
+    let mut faults = Vec::new();
     wait_until("the operator knows it", || {
-        guest.faults() == [Event::VariablesNotRenewable]
+        faults.extend(guest.faults());
+        faults.contains(&Event::VariablesNotRenewable)
     });
+    let [failures @ .., Event::VariablesNotRenewable] = &faults[..] else {
+        panic!("{faults:?}");
+    };
+    let is_right =
+        |event: &Event| matches!(event, Event::VariablesFailed { .. } | Event::Failed { .. });
+    assert!(
+        !failures.is_empty() && failures.iter().all(is_right),
+        "{faults:?}"
+    );
     // SAFETY: this call only needs a descriptor.
     unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) };
     assert_over(&guest);
@@ -796,7 +812,12 @@ fn an_answer_to_the_last_vm_stays_there() {
         let of_guest = requests.iter().filter(|r| matches!(r, Request::Guest(_)));
         // A vCPU can read an order twice, and then sends two requests.
         assert!(sent >= 3);
-        assert_eq!(of_guest.count() as u64, sent);
+        let received = of_guest.count() as u64;
+        // The end of the machine can cancel the last one before it is sent. There is never one more.
+        assert!(
+            received == sent || received + 1 == sent,
+            "{received} of {sent}"
+        );
     }
 }
 

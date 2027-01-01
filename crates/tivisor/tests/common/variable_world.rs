@@ -481,6 +481,9 @@ impl<S: Store> World<S> {
                     started
                         .renew_variables(&store, reopened, last.clone())
                         .unwrap();
+                    // As with any reset: the disks are the same, so the guest gets no other ID.
+                    let id = started.record().contents().generation_id;
+                    assert_eq!(id, record.generation_id);
                     if step == ResetStep::Recorded {
                         break;
                     }

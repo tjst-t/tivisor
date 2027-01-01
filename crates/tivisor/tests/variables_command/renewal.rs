@@ -294,6 +294,8 @@ fn check(newest: u64, at: At, by: By, has: Has) {
     };
     assert_eq!(contents.usage, usage, "{all}");
     assert_eq!(contents.owner, before.contents().owner, "{all}");
+    let id = before.contents().generation_id;
+    assert_eq!(contents.generation_id, id, "{all}");
     if by != By::Kill {
         assert_eq!(status.code(), Some(if is_normal { 0 } else { 3 }), "{all}");
         let messages = &errors[before_the_end..];

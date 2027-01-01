@@ -113,18 +113,28 @@ impl Processes {
         last
     }
 
+    /// Does this with the VM, which must succeed.
+    #[track_caller]
+    fn ask(&self, command: &str) {
+        let (code, _, errors) = run_to_end(tivisor().args([command, "--api"]).arg(&self.api));
+        assert_eq!(code, Some(0), "{command}: {errors}");
+    }
+
     fn reset(&self) -> (Option<i32>, String) {
         let mut reset = tivisor();
         let (code, _, errors) = run_to_end(reset.args(["reset", "--api"]).arg(&self.api));
         (code, errors)
     }
 
-    /// Kills the process and resets the VM. Everything must work again.
+    /// Kills the process and resets the VM. Everything must work again. The VM is paused before, because
+    /// it cannot wait for the operator while the guest restarts.
     #[track_caller]
     fn renew(&mut self) {
+        self.ask("pause");
         let old = self.kill_serve();
         self.wait_for_any(&[State::Failed]);
         assert_eq!(self.reset(), (Some(0), String::new()));
+        self.ask("resume");
         self.wait_for_any(&[State::Works]);
         assert!(!is_running(old));
         assert_ne!(self.serve(), old);
@@ -142,6 +152,9 @@ impl Processes {
 
 /// The VM continues with what was confirmed, whatever the moment of the failure is. Sometimes the new
 /// process fails at once too, and sometimes the VMM ends. Then another start continues.
+///
+/// This is about the variables. It depends on chance how often the VMM ends in which way, so the test only
+/// prints that. `every_end_of_a_renewal_is_as_in_the_table` of `tivisor` checks each way at each step.
 #[test]
 #[ignore = "needs the firmware and minutes"]
 fn linux_continues_after_a_reset_with_another_process() {
@@ -238,10 +251,12 @@ fn linux_continues_after_a_reset_with_another_process() {
         }
         assert!(fs::File::open(&vm.store).unwrap().try_lock().is_ok());
     }
-    println!("worked again, was killed, ended for the operator, ended with an error: {counts:?}");
-    // The third is rare, because a renewal takes longer than the delay.
-    let [works, killed, _, errors] = counts;
-    assert!(rounds < 20 || [works, killed, errors].iter().all(|&count| count > 0));
+    let [works, killed, asked, errors] = counts;
+    println!(
+        "{rounds} failures: {works} times the VM worked again, and the VMM ended {killed} times by force, \
+         {asked} times with the exit code 0 and {errors} times with 3"
+    );
+    assert!(rounds < 20 || works > 0);
 }
 
 /// The firmware and the guest find the same after a reset and after another start of all processes.
@@ -250,11 +265,23 @@ fn linux_continues_after_a_reset_with_another_process() {
 fn a_reset_gives_the_same_variables_as_another_start() {
     let mut vm = Vm::with_keep();
     for delay in [0, 700, 2500] {
-        let mut processes = vm.start("continues", false);
-        processes.wait_for_step(0);
-        thread::sleep(Duration::from_millis(delay));
-        processes.kill_serve();
-        processes.wait_for_any(&[State::Failed]);
+        let mut attempts = 0;
+        let mut processes = loop {
+            let mut processes = vm.start("continues", false);
+            processes.wait_for_step(0);
+            thread::sleep(Duration::from_millis(delay));
+            processes.kill_serve();
+            if processes.wait_for_any(&[State::Failed, State::Ended]) == State::Failed {
+                break processes;
+            }
+            // The guest was restarting, and then there is no VM that could wait.
+            let (code, _, errors) = processes.vmm.wait();
+            println!("{errors}");
+            assert_eq!(code, Some(3), "{errors}");
+            processes.service.wait();
+            attempts += 1;
+            assert!(attempts < 5);
+        };
         let before = vm.copy();
         let from = processes.vmm.output().len();
         assert_eq!(processes.reset(), (Some(0), String::new()));
