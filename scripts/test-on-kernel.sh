@@ -101,6 +101,7 @@ clean() {
 }
 trap clean EXIT
 # `timeout` sends its signal twice. The second one must not end this before everything is removed.
+trap 'trap "" HUP INT TERM; exit 129' HUP
 trap 'trap "" HUP INT TERM; exit 130' INT
 trap 'trap "" HUP INT TERM; exit 143' TERM
 
