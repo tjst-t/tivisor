@@ -202,7 +202,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `console` | 共通だけ | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。割り込みを使うゲストに文字を渡すとき |
 | `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
-| メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`。TSC をスケーリングする VM では `KVM_RUN` も。ゲストの状態を書く前に 1 回だけで、ゲストは動かさない。S-T3） | NIC があれば、tap を調べる `ioctl`（`TUNGETIFF`）。ディスクがあれば、内容を比べる `preadv2`（第 3 回の S-J9） |
+| メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`。TSC をスケーリングする VM では `KVM_RUN` も。復元ではゲストの状態を書く前、リセットではブートの内容を書く前に、vCPU ごとに 1 回だけで、ゲストは動かさない。S-T3） | NIC があれば、tap を調べる `ioctl`（`TUNGETIFF`）。ディスクがあれば、内容を比べる `preadv2`（第 3 回の S-J9） |
 | `ram`（最大 7 つ。`--memory-allocation` の `prepared`、`hugetlb-2m`、`hugetlb-1g` で、VM を作る間だけ） | 共通だけ。RAM の確保は `madvise` | |
 | `virtio`（ディスクと乱数の装置に 1 つずつ） | `epoll_wait`（自分の epoll だけ）、`ioctl`（自分の VM への `KVM_SIGNAL_MSI` だけ） | |
 | `virtio-nic`（NIC に 1 つずつ） | `virtio` と同じ | 自分の tap への `readv` と `writev` |
@@ -216,7 +216,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `signals` | `rt_sigtimedwait`、`getpid`、`tgkill`（SIGUSR1）、`exit_group`、`ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。`--api` のときは `lstat` と `unlink`（2.2） | |
 | `output`（2 つ） | `write` と `poll`（標準出力か標準エラー） | |
 | `backtraces` | 共通だけ。一覧を付ける前に、関数名を調べる（3.1） | |
-| `first-run`（TSC をスケーリングする VM の復元だけ。vCPU を動かす前の短い間） | `getpid`、`tgkill`（SIGUSR1。メインの `KVM_RUN` が 30 秒で終わらないとき） | |
+| `first-run`（TSC をスケーリングする VM の復元と、そのリセットだけ。vCPU を動かす前の短い間） | `getpid`、`tgkill`（SIGUSR1。メインの `KVM_RUN` が 30 秒で終わらないとき） | |
 
 - **一覧から 1 つずつ外して、テストが失敗することを確かめた。** 次のものは外しても失敗しないが、残す。
   - `clock_gettime`：時刻を vDSO で読めないホストで使う。テストのホストでは読める。
@@ -224,7 +224,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
   - `sched_getaffinity`：C ライブラリが CPU の数を調べる。スレッドの開始のときにも使う。
   - `statx`（`EACCES` を返す）：標準ライブラリが関数名を調べるときに使う（記録に出ている）。いまの版では、先に `openat` が失敗するので届かない。
 - **`rseq` と `set_robust_list` は、どの一覧からも外さない（#171）。** 記録では、一覧を付ける前のスレッドの開始だけに出た。しかし、後から作るスレッドは、プロセス全体の一覧を引き継いで始まる。プロセス全体の一覧からどちらか 1 つを外すと、起動中に SIGSYS で終わった（glibc 2.39）。乗っ取られたプロセスにできることは、プロセス全体の一覧で決まる（4.2）。そのため、スレッドごとの一覧だけから外しても、安全性は上がらない。
-- **復元の `ioctl` は、復元で始めた VM だけに許可する。** 新しく起動した VM のプロセスは、これらを一度も使わない。`KVM_SET_TSC_KHZ` は、復元した VM のリセットでも使う（S-L3）。どの操作もメインスレッドだけが行い、`vcpu-N` の一覧には入れない。
+- **復元の `ioctl` は、復元で始めた VM だけに許可する。** 新しく起動した VM のプロセスは、これらを一度も使わない。`KVM_SET_TSC_KHZ` は、復元した VM のリセットでも使う（S-L3）。TSC をスケーリングする VM では、ほかの操作もリセットで使う。空の vCPU を 1 回動かした後に、元の状態を書き戻すためである（S-T3）。どの操作もメインスレッドだけが行い、`vcpu-N` の一覧には入れない。
 - **`TUNSETVNETHDRSZ` も、復元で始めた VM だけに許可する。** 新しく起動した VM では、制限の前に `Nic::new` が設定を終えている。`nic` の一覧に入れるのは、スレッドを作るときに、まだ設定していない tap だけである。復元した VM をリセットした後の `nic` には、設定が済んでいれば入らない。
 - ファイルの大きさは、`SYS_fstat` を直接呼んで調べる。標準ライブラリの `metadata()` と、C ライブラリの `fstat` は、パスも渡せる別の呼び出しを使うことがある。
 - `signals` が `process::exit` を呼んだときに、メインスレッドも終了処理をしていると、標準ライブラリは `pause` で待つ。許可していないと、正常な終了が SIGSYS に変わる。
@@ -278,7 +278,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 |---|---|
 | `vcpu-N` | VM の作成、スレッドの作成、`memfd_create`、記述子を渡す `mmap` は使えない。`KVM_RUN` を最初に調べる |
 | `interrupt-timer`、`signals`、`output`、`backtraces` | どれも短い。`output` の `write` と `poll` は、受け取り側の記述子と、1 つの記述子を期限なしで待つ形に限る |
-| `first-run` | 共通の一覧に、`getpid` と、SIGUSR1 を送る `tgkill` だけを足す。復元のときに、メインの `KVM_RUN` が終わらなければ止める（第 1 回の S-T3） |
+| `first-run` | 共通の一覧に、`getpid` と、SIGUSR1 を送る `tgkill` だけを足す。復元とリセットのときに、メインの `KVM_RUN` が終わらなければ止める（第 1 回の S-T3） |
 | `virtio`、`virtio-nic`、`disk`、`nic` | 前からの一覧を使う。装置ごとにスレッドを分けたとき（#331）に、`virtio` の一覧の記述子を、その装置のものに限った（D-35）。`nic` には、復元した VM に限り `TUNSETVNETHDRSZ` を足す（#85、#243） |
 | `hotplug` | 共通の一覧に、スレッドを作る呼び出しと `fdatasync` を足す（[ホットプラグの設計](../04-devices/07-hotplug.md)の 8.4）。作ったスレッドは、これより多くを使えない。ディスクを使えないプロセスでは、`fdatasync` を入れない。装置の追加を許可したプロセスでは、`hotplug-check` の呼び出しも足す |
 | `hotplug-cleanup` | 共通の一覧に、書き出すファイルへの `fdatasync` だけを足す |

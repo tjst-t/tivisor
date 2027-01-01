@@ -236,6 +236,11 @@ The argument `--memory-allocation` can still change, like the others.
 
 The warning `the vCPUs do not share one clock, so the time of the guest can go back` means that KVM cannot give all vCPUs the same clock. This is the case if the host does not use the TSC as its clock, for example because it is a VM itself: `cat /sys/devices/system/clocksource/clocksource0/current_clocksource` shows `tsc` on a suitable host. The VM runs anyway, and Ubuntu 24.04 started, was saved and was restored on such a host. But programs in the guest can fail if they expect that time never goes back, so use such a host only for tests.
 
+If the guest uses `kvm-clock` and turns on a CPU for the first time long after its start, for example because Linux was started with `maxcpus=`, its time can change a little at that moment, and it can also go back. How much depends on the host and on the time since the start, the last reset or the restore: on one host it was less than a nanosecond for each second, on others up to 79. On one of them, programs saw the time go back by 26 microseconds when a CPU was turned on 10 minutes after the start. This is not solved. In Linux, `cat /sys/devices/system/clocksource/clocksource0/current_clocksource` shows the clock. There are two ways to avoid the change:
+
+- Use `tsc`. Linux 6.8 chooses it by itself unless the command line says `clocksource=kvm-clock`.
+- Let Linux start all CPUs when it boots, so without `maxcpus=`. You can turn them off and on again later.
+
 ## Output
 
 The serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed while the VM runs, or a write fails, for example because of a full disk or `ulimit -f`, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader of the serial port. After a signal or `tivisor terminate`, this wait also ends when the reader has taken nothing for 1 second, which TiVisor sees in units of up to 4096 bytes. The process then waits up to 2 seconds for the reader of the messages. If the standard output is already closed when `tivisor` starts (`>&-`), the output disappears without a warning.
