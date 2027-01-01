@@ -102,6 +102,7 @@ The design comes from studying what existing VMMs do, and implementing only the 
 | Firmware and boot | [`03-firmware-boot/`](docs/spec/03-firmware-boot/) |
 | PCI Express, virtio, serial port | [`04-devices/`](docs/spec/04-devices/) |
 | Isolation of the process, and what it protects | [`05-isolation/`](docs/spec/05-isolation/) |
+| Live migration (proposal, not implemented) | [`07-migration/`](docs/spec/07-migration/) |
 
 The name combines Ti (titanium, strong and light) with *hypervisor*. It is unrelated to the ARM research hypervisor "T-Visor".
 

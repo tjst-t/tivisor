@@ -14,7 +14,7 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 | 2 | ファームウェアと起動の信頼性 | 仕様書と設計案が完成（[03-firmware-boot](03-firmware-boot/README.md)）。レビュー反映済み。一部は QEMU で確認 |
 | 3 | 装置の土台とストレージ、ネットワーク | PCI Express、MSI-X、virtio、ホットプラグの仕様書と設計案が完成（[04-devices](04-devices/README.md)）。実機で確かめた結果は、設計案の 5 章にある。AHCI、NVMe、CD-ROM は第 4 回で調べる |
 | 4 | 画面と操作、ゲストとの連携 | 未着手 |
-| 5 | 管理、隔離、移行、更新 | 管理 API の設計案の初版（[design.md](02-management-api/design.md)）と、1 台の VMM の API の設計（[02-vmm-socket.md](02-management-api/02-vmm-socket.md)）、[プロセスの隔離](05-isolation/README.md)の設計案あり。解析は未着手 |
+| 5 | 管理、隔離、移行、更新 | 管理 API の設計案の初版（[design.md](02-management-api/design.md)）と、1 台の VMM の API の設計（[02-vmm-socket.md](02-management-api/02-vmm-socket.md)）、[プロセスの隔離](05-isolation/README.md)の設計案、[ライブマイグレーション](07-migration/README.md)の設計案（提案、実装前）あり。解析は未着手 |
 | 6 | デバイスの直接割り当てと機密 VM | 直接割り当ては、仕様と設計案あり（[06-device-assignment](06-device-assignment/README.md)。提案で、実際の装置では確かめていない）。解析は行わず、公開文書だけから書いた。入れ子の仮想化と機密 VM は未着手 |
 
 ## 2. 機能の一覧
@@ -77,7 +77,7 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 | libvirt 互換層 | 後期（優先度を下げると決定済み） | VMM の外に置く。いま動かしたい具体的なソフトはない |
 | プロセスの隔離（権限の削減、seccomp、名前空間） | 必須 | セキュリティの中心 |
 | 資源の制限と NUMA、CPU の固定 | 必須 | 性能の安定 |
-| ライブマイグレーション | 必須 | ホストの保守。経路の暗号化と、TPM などの秘密の移動も含む |
+| ライブマイグレーション | 必須 | ホストの保守。最初の版は、共有ディスクを使う Linux の VM だけとする案（[D-78](07-migration/01-design.md)）。経路の暗号化は、VMM の外（ssh など）に任せる案。UEFI 変数と TPM の秘密の移動は、その後に足す |
 | VMM の無停止更新 | 後期 | 脆弱性の修正を VM を止めずに当てる |
 | スナップショットからの複製 | 後期 | TPM の鍵などの重複を解く。複製をゲストに知らせる VM Generation ID は初期に入れる |
 | 監視（統計、イベント、ログ、追跡） | 必須 | 運用と課金 |

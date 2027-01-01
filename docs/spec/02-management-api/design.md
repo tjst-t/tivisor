@@ -224,7 +224,7 @@ TiVisor で VM を作り、動かし、調べ、移すための API を、既存
 | `device_detached` | 強制の取り外しで切り離した装置が、まだゲストから見えている（S-H3） | 操作が要る | 両方 | 装置 | ゲストが取り外しに応じると解消する。応じなければ、VM をリセットする |
 | `tpm_command_not_finished` | 実行中の TPM のコマンドが、移行で待つ上限を超えた（S-P2） | 一時的 | 移行 | `tpm` | 完了を待って、移行をやり直す。繰り返し失敗するなら、VM を終了し、別のホストで起動する |
 | `ownership_record_unavailable` | 実行権の記録を読めない（D-20） | 一時的 | 移行 | なし | 記録の保存先の復旧を待つ。**それまで VM を終了しない。** 記録を読めない間は、どのホストでも起動できない |
-| `handover_unknown` | 移行の結果か、相手側の終了を確かめられず、VM を止めている（S-L4、S-R3）。移行元と移行先の両方が返す | 操作が要る | 両方 | なし | 記録を読み直し、S-R3 の条件に従って、どちらで続けるかを管理側が決める。決まるまで、通常の再開は受け付けない |
+| `handover_unknown` | 移行の結果か、相手側の終了を確かめられず、VM を止めている（S-L4、S-R3）。移行元と移行先の両方が返す | 操作が要る | 両方 | なし | 最初の版では、移行元だけが返す。確かめることと操作は、[ライブマイグレーションの設計](../07-migration/01-design.md)の 6 章（提案）。共有の記録ができたら、記録を読み直し、S-R3 の条件に従って、どちらで続けるかを管理側が決める。決まるまで、通常の再開は受け付けない |
 | `failed_io_held` | エラーで止めた要求が残っている（S-J5）。`since` は、最初に止めた時刻 | 操作が要る | 両方 | ディスク | ストレージの原因を直して再開する。または VM をリセットし、残した要求を捨てる |
 | `tpm_fault` | TPM が故障している（S-P2、D-21） | 操作が要る | 両方 | `tpm` | VM をリセットする。vCPU の開始前の故障では、起動か復元をやり直す |
 | `uefi_vars_fault` | UEFI 変数が故障している（S-F7、D-21） | 操作が要る | 両方 | なし | 変数の処理を起動し直せるときは、リセットするか終了する。つなぎ直しの途中なら、待つか終了する。起動し直せないときは、VM は自動で終わるので、原因を調べてから、起動か復元をやり直す。**このときのリセットは必ず断るので、対処に含めない**（[起動用の部品](../05-isolation/03-launcher.md)の 7.5） |
@@ -264,7 +264,7 @@ TiVisor で VM を作り、動かし、調べ、移すための API を、既存
 
 **管理デーモンなしで使う場合：** VMM の API で、その VM の `blockers` を同じ形式で読める。実行権の記録を除き、判定は VMM が行い、管理デーモンは集めるだけなので、結果は変わらない。記録を読めるかは、記録を扱う外側のプロセスが確かめる。
 
-**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown`、`uefi_vars_fault`、`device_detached` の 9 つである。ほかは、原因になる装置や機能を作るときに足す。
+**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。移行のために足す理由（`ownership_record_required`、`variables_not_movable`、`rollback_registered`）は、[ライブマイグレーションの設計](../07-migration/01-design.md)の 2 章に提案した。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown`、`uefi_vars_fault`、`device_detached` の 9 つである。ほかは、原因になる装置や機能を作るときに足す。
 
 ## 7. ストレージを助ける機能
 
