@@ -842,7 +842,7 @@ fn the_longest_advance_is_converted() {
         result,
         Err(ClockError::TooLarge("power management timer"))
     ));
-    // No VM can have these.
+    // No VM can have these, except a scaled one with 1 kHz.
     for khz in [[HOST, 0], [0, HOST], [1, HOST]] {
         for advance in [0, MAX_TIME] {
             let result = saved_clocks(0, 0, khz).check(advance);
@@ -851,6 +851,23 @@ fn the_longest_advance_is_converted() {
                 "{khz:?}"
             );
         }
+    }
+}
+
+/// Without scaling, the TSC goes as fast as the one of the host, although the guest was told another
+/// frequency. This does not need a host whose clock is the TSC.
+#[test]
+fn a_frequency_that_is_not_corrected_does_not_change_the_advance() {
+    const HOST: u32 = 3_092_673;
+    const ADVANCE: u64 = 600_000_000_000;
+    for guest in [HOST - 300, HOST, HOST + 300] {
+        let state = ClockState {
+            tsc_was_scaled: false,
+            ..saved_clocks(0, 0, [guest, HOST])
+        };
+        // Only the rounding of the multiplier, which is below 1 of 2^31.
+        let (set, _) = state.check(ADVANCE).unwrap();
+        assert!((ADVANCE - 280..=ADVANCE).contains(&set), "{guest}: {set}");
     }
 }
 

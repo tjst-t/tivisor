@@ -527,6 +527,8 @@ impl VmBuilder {
     ///
     /// Differences up to 250 ppm are accepted without a correction (S-T2). The result tells
     /// about them. This fails if the guest cannot get the frequency.
+    ///
+    /// A VM with 1 kHz cannot be restored ([`ClockError::Impossible`]).
     pub fn set_tsc_khz(&mut self, khz: u32) -> Result<TscFrequency, ClockError> {
         let vm = &self.resources.open.fd;
         let mut frequency = self.resources.lock_tsc_frequency();

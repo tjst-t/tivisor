@@ -915,8 +915,8 @@ pub(crate) fn read(
     Ok((state, moment))
 }
 
-/// Sets all clocks to the time `advance` after the saved values ([`ClockState::check`]), before any vCPU has run (step 5 of
-/// S-L2). They go on from here, although the vCPUs do not run yet.
+/// Sets all clocks to the time `advance` after the saved values ([`ClockState::check`]), before any
+/// vCPU has run (step 5 of S-L2). They go on from here, although the vCPUs do not run yet.
 ///
 /// Returns whether the vCPUs will share one clock, a time at which the clocks already had the
 /// saved values or more, and how far from the same moment they can be, in nanoseconds.
