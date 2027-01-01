@@ -9,6 +9,29 @@ tivisor: warning: --ownership "DIR/record": the VM has ended with an error; the 
 tivisor: the VM was restarted 1 times
 tivisor: error: the VM cannot continue: the UEFI variables cannot be used any more: the process for them has failed, and a new one could not be prepared
 
+# The new process ends at Open
+tivisor: error: cannot use the UEFI variables after the reset: --ownership "DIR/record": cannot use the UEFI variables: the other process has closed the connection
+tivisor: warning: if the store is newer than the ownership record, the record can be an older copy. The disks are newer than it then, and the saved data that it names must not be used
+tivisor: ownership record: variables 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:0000000000000001-0000000000000001:010101010101010101010101010101010101010101010101010101010101010101; the VM is that of this process; no saved data
+tivisor: connection: --variables-with renew-fd=951,fd=950. The store is the directory that this tivisor-variables was started with
+tivisor: note: do not start or restore this VM before you know which of its disks, store, ownership record and saved data are the newest, and never set newer ones back so that they fit to older ones
+tivisor: hint: "If TiVisor refuses to start a VM" in docs/uefi-variables.md has the steps
+tivisor: warning: --ownership "DIR/record": the VM has ended with an error; the record can now say that the VM was not stopped properly. The next tivisor run then warns, and tivisor restore refuses saved data of this VM with --ownership-claim continues
+tivisor: the VM was restarted 1 times
+tivisor: error: the VM cannot continue: the UEFI variables cannot be used any more: the process for them has failed, and then the new one too: the other process has closed the connection
+
+# The new process ends at Prepare
+tivisor: error: cannot use the UEFI variables after the reset: cannot use the UEFI variables: the other process has closed the connection
+tivisor: warning: --ownership "DIR/record": the VM has ended with an error; the record can now say that the VM was not stopped properly. The next tivisor run then warns, and tivisor restore refuses saved data of this VM with --ownership-claim continues
+tivisor: the VM was restarted 1 times
+tivisor: error: the VM cannot continue: the UEFI variables cannot be used any more: the process for them has failed, and then the new one too: the other process has closed the connection
+
+# The new process ends at Activate
+tivisor: warning: message from the process with the UEFI variables, not checked by TiVisor: "a note about the preparation"
+tivisor: warning: --ownership "DIR/record": the VM has ended with an error; the record can now say that the VM was not stopped properly. The next tivisor run then warns, and tivisor restore refuses saved data of this VM with --ownership-claim continues
+tivisor: the VM was restarted 1 times
+tivisor: error: the VM cannot continue: the UEFI variables cannot be used any more: the process for them has failed, and then the new one too: the other process has closed the connection
+
 # The store has only older variables
 tivisor: error: cannot use the UEFI variables after the reset: --ownership "DIR/record": the UEFI variables in the store are older than those of the ownership record
 tivisor: ownership record: variables 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:0000000000000001-0000000000000001:010101010101010101010101010101010101010101010101010101010101010101; the VM is that of this process; no saved data

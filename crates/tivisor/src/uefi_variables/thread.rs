@@ -69,6 +69,9 @@ pub enum VariablesFault {
     ///
     /// [`Machine::renew_variables_with`]: crate::machine::Machine::renew_variables_with
     NotReopened,
+    /// The last process has failed, and then the connection to the new one, before it could use the
+    /// variables.
+    NewConnection(Fault),
 }
 
 impl fmt::Display for VariablesFault {
@@ -87,6 +90,10 @@ impl fmt::Display for VariablesFault {
                     "the process for them has failed, and there is no new one: {error}"
                 )
             }
+            Self::NewConnection(fault) => write!(
+                f,
+                "the process for them has failed, and then the new one too: {fault}"
+            ),
             Self::NotReopened => write!(
                 f,
                 "the process for them has failed, and a new one could not be prepared"

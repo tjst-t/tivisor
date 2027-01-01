@@ -80,7 +80,8 @@ impl State {
     /// See [`super::MachineStatus::variables_can_restart`].
     pub(super) fn variables_can_restart(&self) -> bool {
         match self.after_variables_fault() {
-            None => self.variables_are_renewable && !self.failures_are_final,
+            // As in `recovery_after_fault`: before the process has begun, a fault ends the machine.
+            None => self.can_renew_variables() && !self.failures_are_final,
             Some(after) => after != AfterFault::Ends,
         }
     }
@@ -116,7 +117,11 @@ impl State {
     /// The renewal has failed. The first reason counts. If somebody wants the end, it was only given up.
     pub(super) fn renewal_has_failed(&mut self, fault: VariablesFault) {
         if self.renews_variables() && !self.end {
-            self.variables_fault = Some(fault);
+            // Otherwise, this would look like the failure before the reset.
+            self.variables_fault = Some(match fault {
+                VariablesFault::Connection(fault) => VariablesFault::NewConnection(fault),
+                other => other,
+            });
             self.recovery = Recovery::None;
         }
     }

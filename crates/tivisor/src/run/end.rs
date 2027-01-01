@@ -464,6 +464,18 @@ impl Interruption {
         ownership::End::Failed(saved.or(only_begun.map(LastState::NothingRan)))
     }
 
+    /// The record could not get the UEFI variables of the next VM.
+    pub(super) fn not_renewed(&mut self, error: &str, is_by_others: bool, messages: &Output) {
+        messages.message(&format!(
+            "error: cannot use the UEFI variables after the reset: {error}"
+        ));
+        if is_by_others {
+            // They can have run the VM, so nobody knows any more whether the disks fit to the saved data.
+            // That matters for a restored VM whose variables have failed before anything of it has run.
+            self.given = None;
+        }
+    }
+
     /// The ID of the saved data of this VM if it was restored, but nothing of it has continued except
     /// that the other process was asked to use its UEFI variables. The disks are still as they were, and
     /// the record accepts these data again if [`Started::accepts_again`](
@@ -962,7 +974,12 @@ pub(super) fn reopen_variables(
     gives_up: &dyn Fn() -> bool,
 ) -> Result<Generation, NotReopened> {
     let fail = |error: String| {
-        if !gives_up() {
+        // Not `gives_up`: that is also true if the new process has failed, and the user has to learn that.
+        let is_canceled = {
+            let interruption = lock(interruption);
+            interruption.is_over() || interruption.cause.is_some()
+        };
+        if !is_canceled {
             messages.message(&format!(
                 "error: cannot use the UEFI variables after the reset: {error}"
             ));
@@ -994,15 +1011,9 @@ pub(super) fn reopen_variables(
     #[cfg(test)]
     super::defects::before_record(interruption);
     // Also if somebody has asked for the end meanwhile: nobody else tells what is wrong with the record.
-    let fails = |error: String, is_by_others: bool| {
+    let fails = |error: String, is_by_others| {
         let mut interruption = lock(interruption);
-        messages.message(&format!(
-            "error: cannot use the UEFI variables after the reset: {error}"
-        ));
-        if is_by_others {
-            // Nobody knows any more whether the disks fit to them.
-            interruption.given = None;
-        }
+        interruption.not_renewed(&error, is_by_others, messages);
         interruption
     };
     let written = ownership.renew(renewal, reopened, prepared.clone(), fails);

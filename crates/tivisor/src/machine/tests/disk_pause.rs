@@ -45,7 +45,7 @@ const BOTH: PauseReasons = PauseReasons {
 };
 
 /// A disk whose writes fail when the test wants it.
-struct FakeDisk {
+pub(super) struct FakeDisk {
     function: Function,
     reporter: OnceLock<FailureReporter>,
     /// It keeps a request that has failed. As with a real one, whoever changes this has the lock until
@@ -62,7 +62,7 @@ struct FakeDisk {
 }
 
 impl FakeDisk {
-    fn new(is_full: &Arc<AtomicBool>) -> Arc<Self> {
+    pub(super) fn new(is_full: &Arc<AtomicBool>) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             function: Function::new(),
             reporter: OnceLock::new(),
@@ -75,7 +75,7 @@ impl FakeDisk {
         })
     }
 
-    fn fail(&self) {
+    pub(super) fn fail(&self) {
         let mut waits = self.waits.lock().unwrap();
         *waits = true;
         let reporter = self.reporter.get().unwrap();

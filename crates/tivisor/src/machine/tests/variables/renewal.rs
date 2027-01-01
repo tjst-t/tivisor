@@ -403,7 +403,7 @@ fn a_renewal_that_fails_ends_the_machine() {
             Case::Keep(error) => fault == VariablesFault::NotRenewed(error),
             Case::Process(Until::Activate, Then::Refuses) => fault == VariablesFault::Refused,
             Case::Process(_, Then::Refuses) => fault == VariablesFault::NotReopened,
-            Case::Process(..) => fault == VariablesFault::Connection(Fault::Closed),
+            Case::Process(..) => fault == VariablesFault::NewConnection(Fault::Closed),
         };
         assert!(is_right, "{case:?}: {fault:?}");
         assert_eq!(guest.orders.reads.load(SeqCst), reads, "{case:?}");
@@ -566,6 +566,128 @@ fn no_saved_data_belong_to_a_renewal() {
         assert_eq!(is_unchanged, !resets);
         guest.end();
     }
+}
+
+/// After the renewal, nothing remains of the fault: the VM can be saved, those data are its last state, and
+/// the end is an ordinary one.
+#[test]
+fn the_fault_is_forgotten_after_a_renewal() {
+    let guest = with_keep().start();
+    guest.assert_works();
+    guest.fail(None);
+    let (service, _) = guest.renew(3);
+    guest.assert_works();
+    guest.finish_requests();
+    let snapshot = Snapshot::new(&guest.handle);
+    assert!(guest.handle.is_unchanged_since(snapshot.moment));
+    guest.handle.end();
+    assert_requested(&guest.result);
+    assert!(guest.handle.is_unchanged_since(snapshot.moment));
+    guest.end();
+    service.end();
+}
+
+/// A disk waits for the operator when the variables fail. As after every reset, the next VM knows nothing of
+/// that.
+#[test]
+fn a_disk_that_waits_does_not_stop_a_renewal() {
+    let newest = Arc::new(Mutex::new(Weak::new()));
+    let guest = Options {
+        disk: Some(Arc::clone(&newest)),
+        ..with_keep()
+    }
+    .start();
+    let disk = || newest.lock().unwrap().upgrade().unwrap();
+    guest.assert_works();
+    guest.order(IDLE);
+    let mut process: Option<(Service, OwnedFd)> = None;
+    for _ in 0..2 {
+        disk().fail();
+        wait_until("the disk waits", || {
+            guest.handle.status().pause_reasons == PauseReasons::DISK_ERROR
+        });
+        assert_eq!(guest.handle.failed_writes().waiting.len(), 1);
+        guest.fail(process.as_ref().map(|(_, socket)| socket));
+        guest.is_waiting();
+        let next = guest.renew(3);
+        if let Some((service, _)) = process.replace(next) {
+            service.end();
+        }
+        guest.assert_works();
+        guest.order(IDLE);
+        let status = guest.handle.status();
+        assert_eq!(status.state, VmState::Running);
+        assert!(status.pause_reasons.is_empty(), "{status:?}");
+        assert_eq!(guest.handle.failed_writes(), FailedWrites::default());
+    }
+    guest.handle.end();
+    assert_requested(&guest.result);
+    guest.end();
+    process.unwrap().0.end();
+}
+
+/// The process ends during a save. Nobody gets half a save, and the next VM can be saved.
+#[test]
+fn a_save_during_the_fault_fails_and_the_next_one_works() {
+    let guest = Options {
+        script: Box::new(|request, _, reply| match request {
+            Request::Save => vec![Step::End],
+            _ => answer(reply),
+        }),
+        ..with_keep()
+    }
+    .start();
+    guest.assert_works();
+    guest.finish_requests();
+    let [state, ram] = [(); 2].map(|()| memory_file());
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    let result = guest.handle.save(&files, TIMEOUT, &|| false);
+    assert!(result.is_err(), "{result:?}");
+    wait_until("the VM has failed", || {
+        guest.handle.state() == VmState::Failed
+    });
+    guest.orders.is_active.store(false, SeqCst);
+    guest.is_waiting();
+    let (service, _) = guest.renew(3);
+    guest.assert_works();
+    guest.finish_requests();
+    let snapshot = Snapshot::new(&guest.handle);
+    assert!(guest.handle.is_unchanged_since(snapshot.moment));
+    guest.handle.end();
+    assert_requested(&guest.result);
+    guest.end();
+    service.end();
+}
+
+/// Before the process has begun to use the variables, its failure ends the machine at once.
+#[test]
+fn nobody_hears_that_a_reset_helps_before_the_start() {
+    let guest = Options {
+        is_paused: true,
+        ..with_keep()
+    }
+    .start();
+    wait_until("the VM waits", || guest.handle.state() == VmState::Paused);
+    assert!(!guest.handle.status().variables_can_restart);
+    guest.handle.resume(TIMEOUT).unwrap();
+    guest.assert_works();
+    assert!(guest.handle.status().variables_can_restart);
+    guest.handle.end();
+    assert_requested(&guest.result);
+    guest.end();
+
+    let guest = Options {
+        is_paused: true,
+        ..with_keep()
+    }
+    .start();
+    wait_until("the VM waits", || guest.handle.state() == VmState::Paused);
+    guest.cut();
+    assert_over(&guest);
+    guest.end();
 }
 
 /// The time for a reset is over, but the operator has asked for it before.
@@ -840,10 +962,13 @@ fn a_restored_vm_gets_another_process() {
     .start();
     guest.assert_works();
     guest.fail(None);
+    // It has run, so nobody may say that the saved data still fit to the disks.
+    assert!(!guest.handle.has_only_begun_variables());
     let (service, _) = guest.renew(3);
     guest.assert_works();
     guest.handle.end();
     assert_requested(&guest.result);
+    assert!(!guest.handle.has_only_begun_variables());
     guest.end();
     service.end();
 }

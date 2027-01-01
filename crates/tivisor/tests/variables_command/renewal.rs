@@ -125,6 +125,8 @@ enum By {
     KeepEnds,
     /// The process with the variables.
     Fault(Fault),
+    /// The process with the variables does not answer.
+    Silence,
     /// The record stays locked.
     Lock,
     Term,
@@ -163,6 +165,7 @@ const CASES: &[(At, By, Has)] = &[
     //
     (Asked("Open"), By::Fault(Refuses), Old),
     (Asked("Open"), By::Fault(Ends), Old),
+    (Asked("Open"), By::Silence, Old),
     (Asked("Open"), By::Term, Old),
     (Asked("Open"), By::TwoSignals, Old),
     (Asked("Open"), By::Terminate, Old),
@@ -210,6 +213,8 @@ fn every_end_of_a_renewal_is_as_in_the_table() {
 fn check(newest: u64, at: At, by: By, has: Has) {
     let mut running = Running::new();
     running.fail();
+    // Some ends begin as soon as the request is there.
+    let before_the_end = running.process.errors.text().len();
     let before = running.vm.record();
     let new = generation(if newest == 1 { 1 } else { newest + 1 });
     let (wanted, fault) = match (at, by) {
@@ -245,7 +250,6 @@ fn check(newest: u64, at: At, by: By, has: Has) {
         }
         Again => running.process.wait_for_output("++"),
     }
-    let before_the_end = running.process.errors.text().len();
 
     let process = &mut running.process;
     match by {
@@ -254,7 +258,7 @@ fn check(newest: u64, at: At, by: By, has: Has) {
         By::NotStarted => running.answer(Restart::NotStarted, 4),
         By::KeepEnds => running.keep.close(),
         // The process does it, and the lock is kept until the end.
-        By::Fault(_) | By::Lock => {}
+        By::Fault(_) | By::Silence | By::Lock => {}
         By::Term => process.signal(libc::SIGTERM),
         By::TwoSignals => {
             process.signal(libc::SIGTERM);
@@ -345,6 +349,13 @@ fn the_messages_about_a_renewal_are_known() {
     let mut running = Running::new();
     fails(&mut running, script("Open", Refuses).0);
     assert!(add("The new process does not open the store", running));
+
+    // The last process has closed its connection too. The user has to see that this is about another one.
+    for at in ["Open", "Prepare", "Activate"] {
+        let mut running = Running::new();
+        fails(&mut running, script(at, Ends).0);
+        add(&format!("The new process ends at {at}"), running);
+    }
 
     // Another store, or an older one.
     let mut running = Running::new();

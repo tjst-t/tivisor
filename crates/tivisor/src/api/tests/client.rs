@@ -115,6 +115,14 @@ Last event:     5
     let text = receive_status(&reply, Format::Text).unwrap();
     let line = "UEFI variables: failed, but a reset can start their process again: b";
     assert!(text.contains(line), "{text}");
+    // Somebody has done that already.
+    let Vm::Created(vm) = &mut status.vm else {
+        unreachable!("it is above");
+    };
+    vm.activity = Some(Activity::Resetting);
+    let reply = answer_question(Question::Status, "00ff", &status).unwrap();
+    let text = receive_status(&reply, Format::Text).unwrap();
+    assert!(text.contains("UEFI variables: failed, b"), "{text}");
 
     // All that is there without a VM.
     status.vm = Vm::Creating;

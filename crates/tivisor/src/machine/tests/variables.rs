@@ -2,12 +2,14 @@
 //! `06-variable-service.md`).
 
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use tivisor_common::sha256::sha256;
 use tivisor_common::variables::{Client, Hello, Image, Recorded, Timeouts};
 
+use super::disk_pause::FakeDisk;
 use super::hook::{self, Point};
 use super::pause::{assert_requested, wait_until};
 use super::restore::memory_file;
@@ -433,6 +435,8 @@ struct Options {
     saved: Option<Snapshot>,
     /// Another process for the variables can be started.
     has_keep: bool,
+    /// Gets a disk of each VM.
+    disk: Option<Arc<Mutex<Weak<FakeDisk>>>>,
 }
 
 impl Default for Options {
@@ -450,6 +454,7 @@ impl Default for Options {
             end_timeout: None,
             saved: None,
             has_keep: false,
+            disk: None,
         }
     }
 }
@@ -546,6 +551,11 @@ impl Options {
             }
             root.add(5, Arc::new(Witness::new(&for_guest)))?;
             editor.add_ports(PORT, 1, Arc::clone(&for_guest) as _)?;
+            if let Some(newest) = &self.disk {
+                let disk = FakeDisk::new(&Arc::default());
+                *newest.lock().unwrap() = Arc::downgrade(&disk);
+                root.add(7, disk)?;
+            }
             if self.has_keep {
                 root.add_hotplug_port(6, vec![])?;
             }

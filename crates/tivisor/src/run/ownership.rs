@@ -1179,10 +1179,11 @@ impl Ownership {
         }
     }
 
-    /// What another process with the UEFI variables needs to know after a reset.
+    /// What another process with the UEFI variables needs to know after a reset, and the generation with
+    /// which the end has to compare the last one.
     pub(super) fn recorded(&self) -> Option<Recorded> {
         match &*self.lock() {
-            Stage::Running(in_use) => {
+            Stage::Running(in_use) | Stage::Ending(Some(in_use)) => {
                 let contents = in_use.started.record().contents();
                 Some(Recorded {
                     owner: contents.owner.number,
@@ -2839,6 +2840,104 @@ mod tests {
             vm.1.end(wait, || end, &vm.2);
             vm.is(Usage::Stopped, false);
             assert!(!vm.1.is_in_use());
+        }
+    }
+
+    /// A restored VM whose variables have failed before anything of it has run: its saved data fit to the
+    /// disks, but not if somebody else can have run the VM.
+    #[test]
+    fn a_renewal_that_others_prevent_ends_the_advice_about_the_saved_data() {
+        type Change = fn(&Vm);
+        let cases: [(&str, Change, bool); 4] = [
+            (
+                "owner",
+                |vm| vm.change(|contents| contents.owner.number += 1),
+                true,
+            ),
+            (
+                "usage",
+                |vm| vm.change(|contents| contents.usage = Usage::Stopped),
+                true,
+            ),
+            (
+                "removed",
+                |vm| fs::remove_file(vm.0.join("record")).unwrap(),
+                true,
+            ),
+            ("blocked", Vm::block, false),
+        ];
+        for (name, change, is_by_others) in cases {
+            let name = format!("not-renewed-{name}");
+            let (vm, ready, reader) = Vm::restored_with_variables(&name, Claim::Continues);
+            vm.begin(ready);
+            let id = SavedId::random().unwrap();
+            let mut interruption = Interruption::default();
+            interruption.given = Some(id);
+            let interruption = Mutex::new(interruption);
+            // Newer than the record.
+            let mut newer = set_back().prepared;
+            newer.number.sequence += 1;
+            let found = FoundVariables {
+                candidate: Some(set_back().prepared),
+                is_from_restore: false,
+                store: VariableStore::default().with_newest(set_back().prepared),
+                source: String::new(),
+            };
+            let Ok(reopened) = vm.1.reopen(found) else {
+                panic!("the store only has to be newer");
+            };
+            let renewal = vm.1.announce_renewal().unwrap();
+            change(&vm);
+            let fails = |error: String, is_by_others| {
+                let mut interruption = end::lock(&interruption);
+                interruption.not_renewed(&error, is_by_others, &vm.2);
+                interruption
+            };
+            vm.1.renew(renewal, reopened, newer, fails).unwrap_err();
+            let given = interruption.lock().unwrap().given;
+            assert_eq!(given, (!is_by_others).then_some(id), "{name}");
+            // Then nothing follows at the end.
+            assert_eq!(vm.1.is_in_use(), !is_by_others, "{name}");
+            let text = vm.messages(reader);
+            let error = "error: cannot use the UEFI variables after the reset: --ownership";
+            assert_eq!(text.matches(error).count(), 1, "{text}");
+            assert!(!is_advised(&text, Some(LastState::Given), false), "{text}");
+        }
+    }
+
+    /// Each renewal has its own time, however long the last one or the start was ago. Somebody else
+    /// changes the record for a moment.
+    #[test]
+    fn every_renewal_can_wait_for_the_record() {
+        let (vm, ready, _reader) = Vm::restored_with_variables("renewals", Claim::Continues);
+        vm.begin(ready);
+        let before = set_back().before.unwrap();
+        for _ in 0..2 {
+            let found = FoundVariables {
+                candidate: Some(before.clone()),
+                is_from_restore: false,
+                store: VariableStore::default().with_newest(before.clone()),
+                source: String::new(),
+            };
+            let Ok(reopened) = vm.1.reopen(found) else {
+                panic!("it is the same store");
+            };
+            let Renewal(mut in_use) = vm.1.announce_renewal().unwrap();
+            // The time of the last one is over.
+            in_use.store = in_use.store.with_deadline(Instant::now());
+            let other = fs::File::open(vm.0.join("lock")).unwrap();
+            other.lock().unwrap();
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(other);
+            });
+            let fails = |error, _| panic!("{error}");
+            let used = before.clone();
+            vm.1.renew(Renewal(in_use), reopened, used.clone(), fails)
+                .unwrap();
+            other.join().unwrap();
+            assert_eq!(vm.contents().generations.variables, Some(used));
+            vm.is(Usage::InUse, true);
         }
     }
 

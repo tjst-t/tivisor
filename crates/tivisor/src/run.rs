@@ -1794,21 +1794,17 @@ fn run_vm(
     };
     // As the machine, this keeps its lock until the process ends if anything can be left.
     let waiting = ManuallyDrop::new(Arc::new(Mutex::new(ready)));
-    // The generation of this start, if the VM keeps its UEFI variables.
-    let generation = Arc::new(Mutex::new(None));
     // Everything else that can fail before the VM runs is done.
     let begin = {
         let (service, handle) = (variables.clone(), handle.clone());
         let interruption = Arc::clone(interruption);
         let waiting = Arc::clone(&*waiting);
-        let generation = Arc::clone(&generation);
         let messages = messages.clone();
         move || {
             if let Some(service) = &service {
                 let prepared = end::prepare_variables(&interruption, &waiting, service)?;
                 if let Some(prepared) = prepared {
-                    handle.use_variables(prepared.clone());
-                    *lock(&generation) = Some(prepared);
+                    handle.use_variables(prepared);
                 }
             }
             end::begin_record(&interruption, &waiting, &messages)
@@ -1832,11 +1828,8 @@ fn run_vm(
     if let Some(service) = &variables {
         let (service, messages) = (service.clone(), messages.clone());
         let interruption = Arc::clone(interruption);
-        let generation = Arc::clone(&generation);
         machine.renew_variables_with(Box::new(move |_, gives_up| {
-            let reopened = end::reopen_variables(&interruption, &service, &messages, gives_up)?;
-            *lock(&generation) = Some(reopened.clone());
-            Ok(reopened)
+            end::reopen_variables(&interruption, &service, &messages, gives_up)
         }));
     }
     #[cfg(test)]
@@ -1868,7 +1861,10 @@ fn run_vm(
         let timeout = deadline.saturating_duration_since(Instant::now());
         let result = machine.wait_until_unused(timeout);
         result.map_err(|e| format!("something of the VM is left: {e}"))?;
-        let generation = lock(&generation).clone();
+        // That of the last start or renewal.
+        let generation = ownership
+            .recorded()
+            .and_then(|recorded| recorded.generation);
         let (Some(service), Some(generation)) = (&variables, &generation) else {
             return Ok(None);
         };

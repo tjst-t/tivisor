@@ -37,7 +37,9 @@ type Device (id: string, slot: int, state: string, error: ?string)
 # state: one of active, failed
 # error: why they have failed
 # can_restart: whether Reset can bring them back after a failure. Otherwise the VM ends then, and a reset
-# is refused.
+# is refused. This is false before the VM has run for the first time. Even if it is true, the VM ends if
+# they fail while it restarts, for example because the guest has reset itself: there is no VM then that
+# could wait.
 type UefiVariables (state: string, error: ?string, can_restart: bool)
 
 # Why the VM cannot be saved or migrated. See 6.4 in design.md.

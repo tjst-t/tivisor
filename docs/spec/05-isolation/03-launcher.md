@@ -595,7 +595,7 @@ G は記録にある世代、N は `Prepare` の後に使う世代とする。�
 | スレッド | 制御用のソケットを使うのは、`variables` だけとする |
 | システムコールの一覧 | 送信（`sendto`）、受信（`recvmsg`）、`poll` は、いまの `variables` の一覧にある。受け取ったソケットの種類を調べる `getsockopt` を、`renew-fd=` のある VM だけに足す。`recvmsg` に付けるフラグは `MSG_DONTWAIT` と `MSG_CMSG_CLOEXEC` で、後のほうが、いまの一覧にない（`restart::add_client_calls` が両方を足す）。`poll` の対象が 3 つになる。`socket`、`connect`、`sendmsg` は足さない |
 | `variables` の動作 | 制御用のソケットも監視する。**VM が終わるまで、こちらからは閉じない**（6.2）。`keep` が終わって相手側が閉じたら、起動し直せなくなったことを、警告のイベント（`uefi_variables_not_renewable`）で 1 回だけ知らせる。残りの回数が 0 になったときも同じである。VM は続ける |
-| `GetStatus` | `uefi_variables` に、起動し直せるか（`can_restart`）を足す。`keep` が終わるか、残りの回数が 0 になったら false にする。`--failure-timeout` がないときも false である |
+| `GetStatus` | `uefi_variables` に、起動し直せるか（`can_restart`）を足す。`keep` が終わるか、残りの回数が 0 になったら false にする。`--failure-timeout` がないときと、最初の `Activate` が済む前も false である |
 | `uefi_vars_fault` の対処（`actions`） | リセットを受け付けるときだけ、`reset` と `terminate`。つなぎ直しの途中は、`wait` と `terminate`。起動し直せないときは、いまのまま（`retry_start`） |
 | `uefi_vars_fault` と `vm_failed` | **一緒に返さない例外をやめる。** ただし、起動し直せないときは、`vm_failed` の対処から `reset` を除く。例外の目的は、必ず断られるリセットを勧めないことだったためである |
 | `device_failed`（`uefi_variables`） | 接続ごとに 1 回出す。つなぎ直した後に、また故障することがあるためである |

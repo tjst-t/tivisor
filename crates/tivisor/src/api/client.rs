@@ -784,11 +784,13 @@ fn utc(ms: u64) -> String {
 /// Describes the type `Status` of the definition for a human.
 fn describe_status(status: &mut Members) -> Result<String, InvalidParameter> {
     let mut lines = Vec::new();
+    let mut is_reset = false;
     let mut add = |name: &str, value: &str| lines.push(format!("{name:<16}{}", printable(value)));
     let (boot, sequence) = status.object("summary", |summary| {
         add("State:", &summary.required::<String>("state")?);
         if let Some(activity) = summary.optional::<String>("activity")? {
             add("Activity:", &activity);
+            is_reset = activity == "resetting";
         }
         let reasons = summary.optional::<Vec<String>>("pause_reasons")?;
         if let Some(reasons) = reasons.filter(|reasons| !reasons.is_empty()) {
@@ -846,7 +848,8 @@ fn describe_status(status: &mut Members) -> Result<String, InvalidParameter> {
         let error = variables.optional::<String>("error")?;
         let can_restart = variables.optional::<bool>("can_restart")?;
         Ok::<_, InvalidParameter>(match error {
-            Some(error) if can_restart == Some(true) => {
+            // During the reset, nobody has to do it again.
+            Some(error) if can_restart == Some(true) && !is_reset => {
                 format!("{state}, but a reset can start their process again: {error}")
             }
             Some(error) => format!("{state}, {error}"),

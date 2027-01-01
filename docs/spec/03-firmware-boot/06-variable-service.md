@@ -193,11 +193,12 @@ Hello → Open →（Load）→ Prepare →（Save / Reset）→ Activate → Re
 
 `tivisor run`（#344）と `tivisor restore`（#345）に、次の引数がある。復元では、変数の処理を `--for-restore` で起動する（7.4）。変数を保存する VM の保存データと、この引数の有無が合わなければ、終了コード 1 で断り、直し方を示す。
 
-`--variables-with (fd=N | socket=PATH)`
+`--variables-with ([renew-fd=M,]fd=N | socket=PATH)`
 
 | 指定 | 内容 |
 |---|---|
 | `fd=N` | 接続済みのソケットの番号。起動用の部品（#174）が使う。書き方は `--disk-with` の `fd=N`（#173）にそろえ、必ず最後に書く |
+| `renew-fd=M,fd=N` | `fd=N` に、`tivisor-variables keep` との制御用のソケットの番号を足したもの。変数の処理が故障した VM を、リセットで新しい変数の処理につなぎ直せる（[起動用の部品](../05-isolation/03-launcher.md)の 7 章）。`--failure-timeout` も要る。なければ警告して続け、故障した VM は待たずに終わる。`socket=PATH` とは一緒に使えない |
 | `socket=PATH` | 変数の処理が待ち受けているソケット。VMM が、制限をかける前に接続する。systemd の設定例と、手での起動に使う |
 
 設定を足すときは、`--disk-with` と同じように、`fd=` か `socket=` の前に書く形にする。故障の後の続行（5.3）を後の版で足すときも、この形を使う。
