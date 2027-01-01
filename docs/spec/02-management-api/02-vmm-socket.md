@@ -630,7 +630,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | #18 | `SetBootOrder(devices, once)` | すぐ。次のリセットから効く | UEFI の機種だけ |
 | #18 | `ChangeMedium(device, medium_descriptor, request_id)`、`EjectMedium(device, force, request_id)` | すぐ。ゲストが取り出しを禁止していれば `GuestNotReady` | CD-ROM の装置が前提 |
 | 画面 | 画面を作るときに決める | | シリアルは 6.6 に移した |
-| 後の版 | `SendNmi`、移行、統計、ディスクの帯域制限、静止点 | | |
+| 後の版 | `SendNmi`、移行、統計、静止点 | | |
 
 - ディスクの記述子は、[D-36](../04-devices/03-design.md) のとおり、`O_APPEND` がなく、読み書きの権限が指定と一致することを確かめる。`O_DIRECT` と OFD ロックは VMM が付ける。起動のときの `fd=N` と同じ検査を使う（[隔離の設計](../05-isolation/02-design.md)の 5.3）。
 - 媒体は、読み取り専用で開いた通常のファイルかブロックデバイスだけを受け付ける。

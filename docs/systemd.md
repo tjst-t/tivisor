@@ -263,6 +263,32 @@ The same values are enough for `--memory-allocation hugetlb-2m` and `hugetlb-1g`
 
 **CPU time:** `CPUQuota=` limits the vCPUs together with the threads for disks, the network and the API. With 100% for each vCPU, a guest that uses all its vCPUs and its disks gets a little less than the full vCPUs. A smaller value slows the VM down.
 
+**Disk speed:** TiVisor itself does not limit it, so one guest can use all that the storage of the host can do. systemd can set limits for each device, in `vm.conf`. This example is for 100 MB/s and 1,000 operations per second in each direction:
+
+```
+[Service]
+IOReadBandwidthMax=/dev/vg0/vm1 100M
+IOWriteBandwidthMax=/dev/vg0/vm1 100M
+IOReadIOPSMax=/dev/vg0/vm1 1000
+IOWriteIOPSMax=/dev/vg0/vm1 1000
+```
+
+- **The limit is for a block device, not for a file.** With a file instead of `/dev/vg0/vm1`, it is for the whole disk or volume that has the file system, and all disks of the VM there share it. If the disks of a VM need different limits, give each a block device of its own, for example an LVM volume, and write the lines for each of them. A partition is not enough: its limit is the one of the whole disk.
+- **It does nothing if there is no block device on this host,** for example for files on NFS. Set the limit in the storage system then.
+- To change it while the VM runs: `sudo systemctl set-property --runtime tivisor@vm1 "IOWriteBandwidthMax=/dev/vg0/vm1 20M"`. After `continue`, the name of the service is `tivisor-restore@vm1`. This ends with the service, so change `vm.conf` too.
+- **Do not set it too low.** A save and a restart of the guest wait until the host has finished what it has begun. If that takes more than 30 seconds, the save can fail, and a restart ends the VM (exit code 3). Add the `io-threads` of all disks that share a limit, 8 for each by default. Any guest can then finish in time with these values or more:
+
+  | For every 8 `io-threads` | Least value |
+  |---|---|
+  | Reads, and writes to a file | 2.5 MB/s |
+  | Writes to a block device. The guest can ask for large areas of zeros there, which count in full | 20 MB/s |
+  | Operations per second | 100 |
+
+- **Saving counts too,** if the saved data are on the same device. The VM does not run during that time: 10 GiB at 100 MB/s take nearly 2 minutes. Set a higher limit for this time, as above, or use another device for the saved data.
+- A large request counts as several operations. `discard` counts as an operation, but not for the bandwidth.
+
+These settings are the `io.max` of cgroup v2, which you can also use without systemd. The user of the VM cannot change them.
+
 **Threads:** `TasksMax=1024` is enough for the largest VM, also with the most `io-threads`. If you have set a smaller limit yourself, compare it with [the number of threads](running.md#threads) that your VM needs. If the limit is too small, the VM does not start, or ends when the guest restarts.
 
 ## Other disks, and the network

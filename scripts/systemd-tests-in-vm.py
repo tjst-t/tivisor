@@ -1829,6 +1829,31 @@ def others():
     check("the same, except for the commands", texts[0] == texts[1], texts)
 
 
+def disk_speed():
+    say("== limits for the speed of disks")
+    [lines] = re.findall(r"(?m)^((?:IO\w+Max=.*\n)+)", (SOURCE / "systemd.md").read_text())
+    [change] = re.findall(r"`(sudo systemctl set-property [^`]*)`", (SOURCE / "systemd.md").read_text())
+    example = "/dev/vg0/vm1"
+    file = str(small.directory / "disk.raw")
+    for vm, path, device in ((block, BLOCK, os.path.realpath(BLOCK)), (small, file, "/dev/vda")):
+        vm.add("zz-limit.conf", "[Service]\n" + lines.replace(example, path))
+        result = start(vm.unit)
+        check("the VM starts", result.returncode == 0, result.stderr, vm.why())
+        number = os.stat(device).st_rdev
+        device = f"{os.major(number)}:{os.minor(number)}"
+
+        def limit(vm=vm):
+            return (vm.group() / "io.max").read_text()
+
+        expected = f"{device} rbps=100000000 wbps=100000000 riops=1000 wiops=1000\n"
+        check(f"the documented limits for {path}", limit() == expected, limit(), lines)
+        code, text = Shell(HOME).run(change.replace(example, path).replace("vm1", vm.name))
+        check("the documented change", code == 0 and f"{device} rbps=100000000 wbps=20000000 " in limit(),
+              text, limit())
+        must("systemctl", "stop", vm.unit)
+        vm.remove("zz-limit.conf")
+
+
 def links():
     say("== links and other places")
     saved, restored = small.directory / "saved", small.directory / "restored"
@@ -1967,7 +1992,7 @@ def wrong_place():
 PHASES = [
     [install, restrictions, normal, limits, save_and_leave, new_machine_id],
     [restore_fails],
-    [ownership, no_space, restore, process_left, guide, others, links, wrong_place],
+    [ownership, no_space, restore, process_left, guide, others, disk_speed, links, wrong_place],
 ]
 
 
