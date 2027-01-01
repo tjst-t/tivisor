@@ -46,7 +46,8 @@ pub enum Code {
     DeviceDetached,
     /// The TPM has failed (S-P2, D-21).
     TpmFault,
-    /// The UEFI variables have failed (S-F7, D-21). The VM ends, and cannot be reset.
+    /// The UEFI variables have failed (S-F7, D-21). The VM ends. It can only be reset if another process
+    /// can be started for them.
     UefiVarsFault,
     /// The VM is in the state [`VmState::Failed`], or will be when it has ended.
     VmFailed,
@@ -204,7 +205,8 @@ impl Code {
         }
     }
 
-    /// What can be done about this. The first one is what to try first.
+    /// What can usually be done about this. The first one is what to try first. [`Blocker::remedies`] can
+    /// be others.
     pub fn remedies(self) -> &'static [Remedy] {
         use Remedy::*;
         match self {
@@ -218,7 +220,7 @@ impl Code {
             Self::FailedIoHeld => &[CheckStorage, Resume, Reset],
             Self::DeviceDetached => &[Wait, Reset, Terminate],
             Self::TpmFault => &[Reset, RetryStart],
-            // No reset, because the process cannot get another connection yet (#174).
+            // No reset, unless there can be another process for them.
             Self::UefiVarsFault => &[RetryStart],
             Self::VmFailed => &[Reset, Terminate],
             Self::VmNotResumed => &[Resume, Discard],
@@ -274,7 +276,7 @@ impl Remedy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Blocker {
-    /// The reason. It also tells the kind, the operations and the remedies.
+    /// The reason. It also tells the kind and the operations.
     pub code: Code,
     /// The PCI slot of the device. `None` if this is about the whole VM.
     pub slot: Option<PciSlot>,
@@ -282,6 +284,31 @@ pub struct Blocker {
     /// could last have gone back to its queue. `None` if it is not known, or if it was so from the
     /// start.
     pub since: Option<Instant>,
+    /// What can be done about it now. The first one is what to try first.
+    pub remedies: &'static [Remedy],
+}
+
+impl Blocker {
+    /// With the remedies that it usually has.
+    pub(crate) fn new(code: Code, slot: Option<PciSlot>, since: Option<Instant>) -> Self {
+        Self {
+            code,
+            slot,
+            since,
+            remedies: code.remedies(),
+        }
+    }
+}
+
+/// What can follow after the UEFI variables have failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterFault {
+    /// The machine ends, and refuses a reset.
+    Ends,
+    /// It waits for a reset, which starts another process for them.
+    CanBeReset,
+    /// That has begun.
+    IsReset,
 }
 
 /// What the rules need to know about a VM.
@@ -293,8 +320,8 @@ pub(crate) struct Facts {
     /// When the operation began that is not finished. An operation that asks for itself leaves
     /// itself out.
     pub(crate) busy_since: Option<Instant>,
-    /// Whether the UEFI variables have failed.
-    pub(crate) variables_have_failed: bool,
+    /// If the UEFI variables have failed.
+    pub(crate) variables_fault: Option<AfterFault>,
     /// Whether the clocks cannot be saved. False while there is no VM.
     pub(crate) tsc_is_unknown: bool,
     /// Empty while there is no VM, for example during a reset.
@@ -321,19 +348,35 @@ impl Facts {
         let by_state = match self.state {
             // There is nothing to save or to migrate.
             VmState::NotStarted | VmState::Ended => return Vec::new(),
-            // Alone, because a reset is what to do about a failed VM, and this refuses that.
-            _ if self.variables_have_failed => Some(Code::UefiVarsFault),
-            VmState::Prepared => Some(Code::VmNotResumed),
+            // The VM is as good as gone, and another one follows.
+            _ if self.variables_fault == Some(AfterFault::IsReset) => None,
             VmState::Failed => Some(Code::VmFailed),
+            // Nobody can resume it.
+            _ if self.variables_fault.is_some() => None,
+            VmState::Prepared => Some(Code::VmNotResumed),
             VmState::Running | VmState::Paused => None,
         };
-        let of_vm = |code, since| Blocker {
-            code,
-            slot: None,
-            since,
-        };
+        let of_vm = |code, since| Blocker::new(code, None, since);
         let mut blockers = Vec::new();
-        blockers.extend(by_state.map(|code| of_vm(code, self.state_since)));
+        blockers.extend(self.variables_fault.map(|after| Blocker {
+            remedies: match after {
+                AfterFault::Ends => Code::UefiVarsFault.remedies(),
+                AfterFault::CanBeReset => &[Remedy::Reset, Remedy::Terminate],
+                AfterFault::IsReset => &[Remedy::Wait, Remedy::Terminate],
+            },
+            ..of_vm(Code::UefiVarsFault, self.state_since)
+        }));
+        blockers.extend(by_state.map(|code| {
+            let blocker = of_vm(code, self.state_since);
+            match self.variables_fault {
+                // It would be refused.
+                Some(AfterFault::Ends) if code == Code::VmFailed => Blocker {
+                    remedies: &[Remedy::Terminate],
+                    ..blocker
+                },
+                _ => blocker,
+            }
+        }));
         blockers.extend(self.busy_since.map(|since| of_vm(Code::Busy, Some(since))));
         let tsc = Code::TscFrequencyUnknown;
         blockers.extend(self.tsc_is_unknown.then(|| of_vm(tsc, None)));
@@ -342,20 +385,20 @@ impl Facts {
             let since = device.oldest_io;
             if since.is_some_and(|since| now.saturating_duration_since(since) > io_limit) {
                 let code = Code::IoNotFinished;
-                blockers.push(Blocker { code, slot, since });
+                blockers.push(Blocker::new(code, slot, since));
             }
             if let since @ Some(_) = device.failed_io {
                 let code = Code::FailedIoHeld;
-                blockers.push(Blocker { code, slot, since });
+                blockers.push(Blocker::new(code, slot, since));
             }
             if let since @ Some(_) = device.detached {
                 let code = Code::DeviceDetached;
-                blockers.push(Blocker { code, slot, since });
+                blockers.push(Blocker::new(code, slot, since));
             }
             if !device.is_saveable {
                 let code = Code::DeviceStateNotSaveable;
                 let since = None;
-                blockers.push(Blocker { code, slot, since });
+                blockers.push(Blocker::new(code, slot, since));
             }
         }
         blockers
@@ -374,7 +417,7 @@ mod tests {
             state,
             state_since: None,
             busy_since: None,
-            variables_have_failed: false,
+            variables_fault: None,
             tsc_is_unknown: false,
             devices: Vec::new(),
         }
@@ -391,7 +434,7 @@ mod tests {
     }
 
     fn blocker(code: Code, slot: Option<PciSlot>, since: Option<Instant>) -> Blocker {
-        Blocker { code, slot, since }
+        Blocker::new(code, slot, since)
     }
 
     /// The table in 6.4, with the remedies that exist.
@@ -469,6 +512,46 @@ mod tests {
                 exists && !state.allows(Action::Save),
                 "{state:?}"
             );
+        }
+    }
+
+    /// Only what would be accepted is a remedy.
+    #[test]
+    fn a_fault_of_the_variables_tells_whether_a_reset_helps() {
+        use AfterFault::*;
+        use VmState::*;
+        for (state, after, expected) in [
+            (Running, Ends, "uefi_vars_fault: retry_start"),
+            (Prepared, Ends, "uefi_vars_fault: retry_start"),
+            (
+                Failed,
+                Ends,
+                "uefi_vars_fault: retry_start, vm_failed: terminate",
+            ),
+            (
+                Failed,
+                CanBeReset,
+                "uefi_vars_fault: reset terminate, vm_failed: reset terminate",
+            ),
+            (Running, CanBeReset, "uefi_vars_fault: reset terminate"),
+            (Running, IsReset, "uefi_vars_fault: wait terminate"),
+            (Failed, IsReset, "uefi_vars_fault: wait terminate"),
+            (Ended, Ends, ""),
+        ] {
+            let since = Some(Instant::now());
+            let facts = Facts {
+                variables_fault: Some(after),
+                state_since: since,
+                ..facts(state)
+            };
+            let blockers = facts.blockers(IO_LIMIT, Instant::now());
+            assert!(blockers.iter().all(|b| b.since == since));
+            let text = blockers.iter().map(|b| {
+                let remedies: Vec<_> = b.remedies.iter().map(|r| r.name()).collect();
+                format!("{}: {}", b.code.name(), remedies.join(" "))
+            });
+            let text: Vec<_> = text.collect();
+            assert_eq!(text.join(", "), expected, "{state:?} {after:?}");
         }
     }
 

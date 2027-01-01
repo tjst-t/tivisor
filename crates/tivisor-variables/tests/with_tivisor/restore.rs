@@ -22,7 +22,7 @@ const NEW_STORE: &[&str] = &["--for-restore", "--new-store"];
 impl Vm {
     /// Saves the running VM to this directory, and ends it. Returns the output of the guest.
     #[track_caller]
-    fn save(&self, processes: Processes, to: &str) -> String {
+    pub(super) fn save(&self, processes: Processes, to: &str) -> String {
         let mut save = tivisor();
         save.args(["save", "--terminate", "--api"])
             .arg(&processes.api);
@@ -43,7 +43,7 @@ impl Vm {
         SavedState::read_from_file(&file).unwrap()
     }
 
-    fn restore(&self, from: &str, claim: &str, arguments: &[&str]) -> Processes {
+    pub(super) fn restore(&self, from: &str, claim: &str, arguments: &[&str]) -> Processes {
         self.start_with(self.restore_command(from), claim, arguments, false)
     }
 
@@ -55,7 +55,7 @@ impl Vm {
 
     /// The restore is refused, and changes nothing.
     #[track_caller]
-    fn is_restore_refused(&self, from: &str, claim: &str, expected: &str) {
+    pub(super) fn is_restore_refused(&self, from: &str, claim: &str, expected: &str) {
         let before = (self.record(), files(&self.store));
         let processes = self.restore(from, claim, FOR_RESTORE);
         let (code, output, errors) = processes.vmm.wait();
@@ -67,7 +67,7 @@ impl Vm {
     }
 
     /// Both are small, so each case can have its own copy.
-    fn set_back(&self, copy: &Copy) {
+    pub(super) fn set_back(&self, copy: &Copy) {
         for (directory, files) in [
             (&self.store, &copy.store),
             (&self.path("record"), &copy.record),
@@ -82,7 +82,7 @@ impl Vm {
         }
     }
 
-    fn copy(&self) -> Copy {
+    pub(super) fn copy(&self) -> Copy {
         Copy {
             store: files(&self.store),
             record: files(&self.path("record")),
@@ -134,7 +134,7 @@ impl Processes {
 }
 
 /// The files of the store and of the record at one moment.
-struct Copy {
+pub(super) struct Copy {
     store: Vec<(PathBuf, Vec<u8>)>,
     record: Vec<(PathBuf, Vec<u8>)>,
 }

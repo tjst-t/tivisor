@@ -107,6 +107,14 @@ Boot:           2
 Last event:     5
 ";
     assert_eq!(text, expected);
+    let Vm::Created(vm) = &mut status.vm else {
+        unreachable!("it is above");
+    };
+    vm.variables_can_restart = true;
+    let reply = answer_question(Question::Status, "00ff", &status).unwrap();
+    let text = receive_status(&reply, Format::Text).unwrap();
+    let line = "UEFI variables: failed, but a reset can start their process again: b";
+    assert!(text.contains(line), "{text}");
 
     // All that is there without a VM.
     status.vm = Vm::Creating;

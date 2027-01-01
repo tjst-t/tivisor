@@ -673,6 +673,9 @@ pub struct MachineStatus {
     /// Whether the UEFI variables can be used, if another process keeps them
     /// ([`Firmware::variables`]). It is never [`Health::Waits`].
     pub variables: Option<Health>,
+    /// Whether the operator can reset the VM after the UEFI variables have failed
+    /// ([`Machine::renew_variables_with`]), as far as that is known now.
+    pub variables_can_restart: bool,
     /// The resets until now.
     pub resets: ResetStatistics,
     /// Why the VM has failed, is about to, or has ended.
@@ -1454,6 +1457,7 @@ impl Shared {
                 None => Health::Works,
                 Some(fault) => Health::Failed(fault.to_string()),
             }),
+            variables_can_restart: state.variables_can_restart(),
             resets: state.statistics.clone(),
             error: state.known_result().and_then(Result::err),
         };
@@ -1469,7 +1473,7 @@ impl Shared {
                 state: state.vm_state(),
                 state_since: None,
                 busy_since: state.operating.as_ref().map(|o| o.since),
-                variables_have_failed: state.variables_fault.is_some(),
+                variables_fault: state.after_variables_fault(),
                 tsc_is_unknown: false,
                 devices: Vec::new(),
             };
@@ -2449,6 +2453,13 @@ impl MachineHandle {
     /// the end, the other process was not even asked to begin.
     pub fn variables_have_failed(&self) -> bool {
         self.0.lock().variables_fault.is_some()
+    }
+
+    /// Whether a reset waits for another process that keeps the UEFI variables
+    /// ([`Machine::renew_variables_with`]). [`Self::result`] is an error then, and only
+    /// [`Machine::run`] can still change that.
+    pub fn renews_variables(&self) -> bool {
+        self.0.lock().renews_variables()
     }
 
     /// Whether a guest was ever started. If not, an error of [`Machine::run`] means that the

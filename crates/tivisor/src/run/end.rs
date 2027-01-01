@@ -14,6 +14,7 @@
 //! backtraces in between. That can take long, and a signal ends it.
 
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::thread::JoinHandleExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process;
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
 use tivisor::device_names::DeviceNames;
 use tivisor::isolation::IsolationStatus;
-use tivisor::machine::{ChangedSinceSave, End, FailedWrites, MachineHandle, VmState};
+use tivisor::machine::{ChangedSinceSave, End, FailedWrites, MachineHandle, NotReopened, VmState};
 use tivisor::pci::PciSlot;
 use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
@@ -51,6 +52,8 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the process waits for the end of a save that is canceled.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long another process with the UEFI variables can take after a reset until it has opened the store.
+const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the power button is tried again, and how late the end of that time can be noticed.
 const POWER_OFF_INTERVAL: Duration = Duration::from_millis(100);
 /// The same signal within this time is not a second one. `timeout`, for example, sends each
@@ -184,6 +187,9 @@ pub(super) struct Interruption {
     pub(super) ownership: Ownership,
     /// For an end before there is a VM.
     pub(super) if_not_run: Option<IfNotRun>,
+    /// The connection to `tivisor-variables keep`, which has to stay open until the process ends
+    /// ([`super::variables::Arguments::connect_renewal`]).
+    pub(super) keep: Option<OwnedFd>,
     /// The thread for signals, which never ends before the process.
     signals: Option<JoinHandle<()>>,
 }
@@ -214,6 +220,7 @@ impl Default for Interruption {
             console: None,
             ownership: Ownership::default(),
             if_not_run: None,
+            keep: None,
             signals: None,
         }
     }
@@ -586,7 +593,8 @@ impl Interruption {
         if let Some(result) = machine.result()
             && result != Ok(End::Requested)
         {
-            let has_failed = machine.state() == VmState::Failed;
+            // Neither has a VM whose reset waits for another process with the UEFI variables.
+            let has_failed = machine.state() == VmState::Failed || machine.renews_variables();
             // Or somebody could still reset a VM that has failed.
             machine.end();
             if has_failed && self.cause.is_none() {
@@ -938,6 +946,67 @@ pub(super) fn prepare_variables(
         Err(_) if is_over() => Ok(None),
         Err(e) => Err(ready.not_begun(e)),
     }
+}
+
+/// Does the same as at the start, for the next VM after the process with the UEFI variables has failed,
+/// and another one has taken over (7.2 in `docs/spec/05-isolation/03-launcher.md`). `service` uses that one
+/// already. Nothing of the last VM is left. Returns the generation that the record has, which the VM can
+/// now begin to use.
+///
+/// If `gives_up` is true, somebody has asked for the end, and the caller tells that. After any other error,
+/// the user has got the reason, and the VM ends. **No message says what to do**, as for a start.
+pub(super) fn reopen_variables(
+    interruption: &Mutex<Interruption>,
+    service: &Service,
+    messages: &Output,
+    gives_up: &dyn Fn() -> bool,
+) -> Result<Generation, NotReopened> {
+    let fail = |error: String| {
+        if !gives_up() {
+            messages.message(&format!(
+                "error: cannot use the UEFI variables after the reset: {error}"
+            ));
+        }
+        NotReopened
+    };
+    let ownership = lock(interruption).ownership.clone();
+    let found = {
+        let recorded = ownership.recorded();
+        let recorded = recorded.ok_or_else(|| fail(ownership::NO_RECORD.into()))?;
+        let service = service.until(Instant::now() + limit(OPENING_TIMEOUT));
+        service.greet(gives_up).map_err(fail)?;
+        let found = service.open(recorded, None, gives_up);
+        found.map_err(|e| fail(ownership.refused_by_store(&e, service.source())))?
+    };
+    let reopened = ownership.reopen(found);
+    let reopened = reopened.map_err(|e| fail(e.to_string()))?;
+    let prepared = service.prepare(reopened.is_new(), gives_up).map_err(fail)?;
+    let renewal = {
+        let interruption = lock(interruption);
+        let is_over = interruption.is_over() || interruption.cause.is_some();
+        // Nobody writes anything after it is decided that the VM ends.
+        if is_over || interruption.has_panicked() {
+            return Err(NotReopened);
+        }
+        ownership.announce_renewal()
+    };
+    let renewal = renewal.ok_or_else(|| fail(ownership::NO_RECORD.into()))?;
+    #[cfg(test)]
+    super::defects::before_record(interruption);
+    // Also if somebody has asked for the end meanwhile: nobody else tells what is wrong with the record.
+    let fails = |error: String, is_by_others: bool| {
+        let mut interruption = lock(interruption);
+        messages.message(&format!(
+            "error: cannot use the UEFI variables after the reset: {error}"
+        ));
+        if is_by_others {
+            // Nobody knows any more whether the disks fit to them.
+            interruption.given = None;
+        }
+        interruption
+    };
+    let written = ownership.renew(renewal, reopened, prepared.clone(), fails);
+    written.map(|()| prepared).map_err(|()| NotReopened)
 }
 
 /// Writes that the VM is in use, unless it is decided already how the process ends. If somebody has

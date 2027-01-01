@@ -869,12 +869,12 @@ impl Started {
     /// `found` and `variables` are what that one has found, as in [`StartRequest`].
     ///
     /// The rules are those of a start that continues, whatever was claimed at the start of this VM: since
-    /// then, only this VM has used the store.
+    /// then, only this VM has used the store. The error has the request that was refused, for a message.
     pub fn reopen_variables(
         &self,
         found: Option<Generation>,
         variables: VariableStore,
-    ) -> Result<ReopenedVariables, Refusal> {
+    ) -> Result<ReopenedVariables, Box<(Refusal, StartRequest)>> {
         let contents = self.record.contents();
         let request = StartRequest {
             host: contents.owner.host.clone(),
@@ -892,11 +892,19 @@ impl Started {
             unverified: Unverified::Start,
             new_generation_id: contents.generation_id,
         };
-        let start = decide(Some(&self.record), &request)?;
-        Ok(ReopenedVariables {
-            found,
-            at_start: start.variables,
-        })
+        match decide(Some(&self.record), &request) {
+            Ok(start) => Ok(ReopenedVariables {
+                found,
+                at_start: start.variables,
+            }),
+            Err(mut refusal) => {
+                if let Refusal::Problems(report, _) = &mut refusal {
+                    // The VM is that of this process.
+                    report.problems.unverified = false;
+                }
+                Err(Box::new((refusal, request)))
+            }
+        }
     }
 
     /// Writes which UEFI variables the VM uses from now on, after they are on the disk. The record still

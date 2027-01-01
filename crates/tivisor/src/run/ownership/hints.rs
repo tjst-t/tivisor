@@ -36,6 +36,10 @@ pub(super) fn missing(keeps_variables: bool) -> String {
     }
 }
 
+/// Whether the VM of the record is the one of this process. It is then in use as it should be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IsRunning(pub(super) bool);
+
 /// The message for the user. `record` is the one that was read for this start, and `source` is the
 /// argument for the process with the UEFI variables, if the VM keeps them.
 pub(super) fn describe(
@@ -54,6 +58,7 @@ pub(super) fn describe(
             store,
             record.map(Record::contents),
             source,
+            IsRunning(false),
         ),
         None => match record.and_then(|r| r.contents().generations.variables.as_ref()) {
             Some(recorded) => without_connection(refusal, request, recorded),
@@ -91,11 +96,35 @@ fn headline(refusal: &Refusal) -> String {
 
 /// The same if the process with the UEFI variables has refused before the record could. `error` is from
 /// that process, so nobody has checked it, and nothing here depends on it.
-pub(super) fn refused_by_store(error: &str, record: &Contents, source: &str) -> String {
-    let (record, connection) = (of_record(record), connection(source));
+pub(super) fn refused_by_store(
+    error: &str,
+    record: &Contents,
+    source: &str,
+    is_running: IsRunning,
+) -> String {
+    let (record, connection) = (of_record(record, is_running), connection(source));
     format!(
         "{error}\nwarning: {IF_NEWER}\nownership record: {record}\n{connection}\nnote: {NOTE}\n\
          hint: {STEPS}"
+    )
+}
+
+/// The same after a reset, if another process keeps the UEFI variables now. The VM has run until the
+/// reset, or was ready for that.
+pub(super) fn after_reset(
+    refusal: &Refusal,
+    request: &StartRequest,
+    record: &Contents,
+    source: &str,
+) -> String {
+    let store = request.variables.clone().unwrap_or_default();
+    with_variables(
+        refusal,
+        request,
+        &store,
+        Some(record),
+        source,
+        IsRunning(true),
     )
 }
 
@@ -116,6 +145,7 @@ fn with_variables(
     store: &VariableStore,
     record: Option<&Contents>,
     source: &str,
+    is_running: IsRunning,
 ) -> String {
     let mut lines = vec![headline(refusal)];
     if let Some(record) = record {
@@ -124,7 +154,10 @@ fn with_variables(
             all.into_iter()
                 .map(|one| format!("warning: {}", warning(one))),
         );
-        lines.push(format!("ownership record: {}", of_record(record)));
+        lines.push(format!(
+            "ownership record: {}",
+            of_record(record, is_running)
+        ));
         lines.push(format!("store: {}", of_store(request, store)));
     } else {
         lines.push("store: not examined, because there is no ownership record".into());
@@ -162,7 +195,7 @@ fn warning(evidence: Evidence) -> &'static str {
     }
 }
 
-fn of_record(record: &Contents) -> String {
+fn of_record(record: &Contents, is_running: IsRunning) -> String {
     let Contents {
         owner: _,
         generations,
@@ -180,6 +213,7 @@ fn of_record(record: &Contents) -> String {
         text += &format!("; TPM {tpm}");
     }
     text += match usage {
+        Usage::InUse if is_running == IsRunning(true) => "; the VM is that of this process",
         Usage::Stopped => "; the VM was stopped",
         Usage::InUse => "; the VM was not stopped properly after its last start",
     };
@@ -700,7 +734,7 @@ note: do not start or restore this VM before you know which of its disks, store,
 saved data are the newest, and never set newer ones back so that they fit to older ones
 hint: \"If TiVisor refuses to start a VM\" in docs/uefi-variables.md has the steps";
         assert_eq!(
-            refused_by_store("the reason", &case.record, SOURCE),
+            refused_by_store("the reason", &case.record, SOURCE, IsRunning(false)),
             expected
         );
     }

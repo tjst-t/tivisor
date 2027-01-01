@@ -250,10 +250,13 @@ impl Status {
                         .object(|to| write_device(&name.id, *slot, health, to));
                 }
             });
-            if let Some(health) = vm.and_then(|vm| vm.variables.as_ref()) {
-                status
-                    .member("uefi_variables")
-                    .object(|variables| write_health(health, variables));
+            if let Some((vm, health)) = vm.and_then(|vm| Some((vm, vm.variables.as_ref()?))) {
+                status.member("uefi_variables").object(|variables| {
+                    write_health(health, variables);
+                    variables
+                        .member("can_restart")
+                        .boolean(vm.variables_can_restart);
+                });
             }
             status
                 .member("resets")
@@ -301,7 +304,11 @@ pub(super) fn write_blockers(
         u64::try_from(since_epoch.as_millis()).ok()
     };
     to.array(|array| {
-        for &Blocker { code, slot, since } in blockers {
+        for blocker in blockers {
+            let &Blocker {
+                code, slot, since, ..
+            } = blocker;
+            let remedies = blocker.remedies;
             array.element().object(|blocker| {
                 blocker.member("code").string(code.name());
                 blocker.member("kind").string(code.kind().name());
@@ -322,7 +329,7 @@ pub(super) fn write_blockers(
                 }
                 blocker.member("actions").array(|actions| {
                     let cancel = job.map(|_| &Remedy::CancelJob);
-                    for remedy in code.remedies().iter().chain(cancel) {
+                    for remedy in remedies.iter().chain(cancel) {
                         actions.element().string(remedy.name());
                     }
                 });

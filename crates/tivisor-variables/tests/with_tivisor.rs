@@ -30,10 +30,14 @@ use tivisor_common::variables::{
 mod common;
 #[path = "../../tivisor/tests/common/boot.rs"]
 mod boot;
+#[path = "common/children.rs"]
+mod children;
 #[path = "../../tivisor/tests/common/directory.rs"]
 mod directory;
 #[path = "../../tivisor/tests/common/efi.rs"]
 mod efi;
+#[path = "with_tivisor/keep.rs"]
+mod keep;
 #[path = "../../tivisor/tests/common/pass.rs"]
 mod pass;
 #[path = "common/requests.rs"]
@@ -56,6 +60,7 @@ use variable_peer::pair;
 const TIMEOUT: Duration = Duration::from_secs(300);
 /// The number of the connection in the new processes.
 const CONNECTION: i32 = 950;
+const CONTROL: i32 = 951;
 /// The GUID of the variables that UEFI itself defines.
 const GLOBAL: [u8; 16] = [
     0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
@@ -100,6 +105,8 @@ struct Vm {
     stops_at: Option<(u16, Sender<()>)>,
     /// Of `tivisor` and of `tivisor-variables`. By default, that of the test.
     users: Option<[u32; 2]>,
+    /// The process with the variables is a child of `keep`, and can be replaced.
+    has_keep: bool,
 }
 
 impl Vm {
@@ -126,6 +133,7 @@ impl Vm {
             delay: Duration::ZERO,
             stops_at: None,
             users: None,
+            has_keep: false,
             files,
         };
         let generation = vm.create_store("store");
@@ -203,7 +211,8 @@ impl Vm {
         has_name: bool,
     ) -> Processes {
         let mut service = Command::new(env!("CARGO_BIN_EXE_tivisor-variables"));
-        service.arg("serve").arg(&self.store).args(arguments);
+        service.arg(if self.has_keep { "keep" } else { "serve" });
+        service.arg(&self.store).args(arguments);
         vmm.arg("--disk").arg(self.path("empty"));
         vmm.arg("--disk").arg(self.path("linux"));
         vmm.arg("--ownership").arg(self.path("record"));
@@ -221,7 +230,20 @@ impl Vm {
             service.uid(variables).gid(variables);
         }
         let ends = pair();
-        if has_name {
+        let control = pair();
+        if self.has_keep {
+            assert!(!has_name);
+            service.args(["--fd", &CONNECTION.to_string()]);
+            service.args(["--control-fd", &CONTROL.to_string()]);
+            vmm.arg("--failure-timeout=600");
+            vmm.arg(format!(
+                "--variables-with=renew-fd={CONTROL},fd={CONNECTION}"
+            ));
+            pass(&mut service, &ends.0, CONNECTION);
+            pass(&mut service, &control.0, CONTROL);
+            pass(&mut vmm, &ends.1, CONNECTION);
+            pass(&mut vmm, &control.1, CONTROL);
+        } else if has_name {
             let socket = self.path("variables");
             let _ = fs::remove_file(&socket);
             // SAFETY: the call has no operands.
@@ -252,7 +274,7 @@ impl Vm {
             api,
         };
         // Each process notices when the other one has gone.
-        drop((ends, others));
+        drop((ends, others, control));
         processes
     }
 
@@ -263,6 +285,15 @@ impl Vm {
 
     /// The same, when the VM has come to this phase.
     fn ask_in(&self, last: Phase, requests: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        self.ask_with(last, |call| requests.into_iter().map(call).collect())
+    }
+
+    /// The same, with requests that depend on the replies.
+    fn ask_with<T>(
+        &self,
+        last: Phase,
+        ask: impl FnOnce(&mut dyn FnMut(Vec<u8>) -> Vec<u8>) -> T,
+    ) -> T {
         let (own, other) = pair();
         let mut service = Command::new(env!("CARGO_BIN_EXE_tivisor-variables"));
         service.arg("serve").arg(&self.store);
@@ -289,14 +320,13 @@ impl Vm {
                 break;
             }
         }
-        let requests = requests.into_iter().map(|request| {
+        let replies = ask(&mut |request| {
             let request = GuestRequest::new(request).unwrap();
             match call(Request::Guest(request)) {
                 Reply::Guest(reply) => reply,
                 other => panic!("{other:?}"),
             }
         });
-        let replies = requests.collect();
         let Reply::Finished(Some(last)) = call(Request::Finish) else {
             panic!("there is no last generation");
         };

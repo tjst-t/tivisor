@@ -10,6 +10,9 @@
 //! 4. The machine lets the other process use it, just before anything of the VM runs.
 //! 5. [`Service::finish`], when nothing of the VM is left. The record then gets the last generation.
 //!
+//! If the process fails and `renew-fd=` is given, a reset repeats all of it with another process, without
+//! [`Service::load`] and with the record of the VM that has just ended ([`super::end::reopen_variables`]).
+//!
 //! **The other process is not trusted.** What it says is never the reason to tell the user that
 //! something is as before.
 
@@ -26,6 +29,7 @@ use tivisor::api::MAX_PATH;
 use tivisor::ownership::VariableStore;
 use tivisor::uefi_variables::Variables;
 use tivisor_common::generation::{Generation, Reason};
+use tivisor_common::variables::restart::RestartClient;
 use tivisor_common::variables::{
     Client, Hello, Image, Note, Opened, Recorded, Reply, Request, Saved, Timeouts,
 };
@@ -47,6 +51,10 @@ const CONNECT_INTERVAL: Duration = Duration::from_millis(20);
 /// What this version cannot do yet, for every start.
 pub(super) const IS_EXPERIMENTAL: &str = "warning: --variables-with is experimental: there is no way yet to \
     set the keys for Secure Boot";
+
+/// If nobody can reset a VM that has failed.
+pub(super) const RENEWAL_IS_UNUSED: &str = "warning: renew-fd= of --variables-with is not used, because \
+    only a reset uses it, and without --failure-timeout, the VM ends as soon as its UEFI variables fail";
 
 /// Why the process does not start with `--isolation off`.
 pub(super) const NEEDS_ISOLATION: &str = "--variables-with cannot be used with --isolation off: a guest \
@@ -78,7 +86,11 @@ pub(super) fn check_other_arguments(boot: &Boot, has_record: bool) -> Result<(),
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Arguments {
     /// An inherited socket that is connected.
-    Descriptor(RawFd),
+    Descriptor {
+        number: RawFd,
+        /// Another one, at which `tivisor-variables keep` starts the process again after a failure.
+        renew: Option<RawFd>,
+    },
     /// Where the other process waits for one connection.
     Socket(PathBuf),
 }
@@ -87,7 +99,14 @@ pub(super) enum Arguments {
 impl fmt::Display for Arguments {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Descriptor(number) => write!(f, "{NAME} fd={number}"),
+            Self::Descriptor {
+                number,
+                renew: None,
+            } => write!(f, "{NAME} fd={number}"),
+            Self::Descriptor {
+                number,
+                renew: Some(renew),
+            } => write!(f, "{NAME} renew-fd={renew},fd={number}"),
             Self::Socket(path) => write!(f, "{NAME} socket={path:?}"),
         }
     }
@@ -97,15 +116,35 @@ impl Arguments {
     /// The error is a message for the user.
     pub(super) fn parse(value: &OsStr) -> Result<Self, String> {
         let bytes = value.as_bytes();
-        if let Some(number) = bytes.strip_prefix(b"fd=") {
-            return received::parse_number(number)
-                .map(Self::Descriptor)
-                .ok_or(format!(
-                    "{NAME} needs the number of a descriptor after fd=, from 3 on, not {value:?}"
+        let number = |text, name| {
+            received::parse_number(text).ok_or(format!(
+                "{NAME} needs the number of a descriptor after {name}, from 3 on, not {value:?}"
+            ))
+        };
+        if let Some(text) = bytes.strip_prefix(b"fd=") {
+            return Ok(Self::Descriptor {
+                number: number(text, "fd=")?,
+                renew: None,
+            });
+        }
+        if let Some(text) = bytes.strip_prefix(b"renew-fd=") {
+            let comma = text.iter().position(|byte| *byte == b',');
+            let (renew, rest) = text.split_at(comma.unwrap_or(text.len()));
+            let renew = number(renew, "renew-fd=")?;
+            let Some(text) = rest.strip_prefix(b",fd=") else {
+                return Err(format!(
+                    "{NAME} needs fd=N after renew-fd={renew}, not {value:?}"
                 ));
+            };
+            return Ok(Self::Descriptor {
+                number: number(text, "fd=")?,
+                renew: Some(renew),
+            });
         }
         let Some(path) = bytes.strip_prefix(b"socket=") else {
-            return Err(format!("{NAME} is fd=N or socket=PATH, not {value:?}"));
+            return Err(format!(
+                "{NAME} is fd=N, renew-fd=M,fd=N or socket=PATH, not {value:?}"
+            ));
         };
         if path.is_empty() || path.len() > MAX_PATH {
             return Err(format!(
@@ -117,12 +156,39 @@ impl Arguments {
         ))
     }
 
-    /// The inherited descriptor, which has to stay open.
-    pub(super) fn descriptor(&self) -> Option<RawFd> {
+    /// The inherited descriptors, which have to stay open.
+    pub(super) fn descriptors(&self) -> impl Iterator<Item = RawFd> {
+        let (number, renew) = match self {
+            Self::Descriptor { number, renew } => (Some(*number), *renew),
+            Self::Socket(_) => (None, None),
+        };
+        number.into_iter().chain(renew)
+    }
+
+    /// The one of `tivisor-variables keep`.
+    pub(super) fn renewal(&self) -> Option<RawFd> {
         match self {
-            Self::Descriptor(number) => Some(*number),
+            Self::Descriptor { renew, .. } => *renew,
             Self::Socket(_) => None,
         }
+    }
+
+    /// Uses the connection to `tivisor-variables keep`. Whoever calls this has to keep the second
+    /// descriptor until the process ends, also if nobody uses the first one: `keep` takes it for the end
+    /// of the process if the connection is closed, and then kills the process with the variables. The
+    /// error is a message for the user.
+    pub(super) fn connect_renewal(
+        &self,
+        inherited: &[OwnedFd],
+    ) -> Result<Option<(RestartClient, OwnedFd)>, String> {
+        let Some(number) = self.renewal() else {
+            return Ok(None);
+        };
+        let failed = |e: io::Error| format!("cannot use renew-fd= of {self}: {e}");
+        let socket = received::duplicate(inherited, number).map_err(failed)?;
+        let kept = socket.try_clone().map_err(failed)?;
+        let client = RestartClient::new(socket).map_err(failed)?;
+        Ok(Some((client, kept)))
     }
 
     /// Connects to the other process, but sends nothing. `is_over` means that nobody wants the VM any
@@ -134,7 +200,7 @@ impl Arguments {
         messages: &Output,
     ) -> Result<Client, String> {
         let socket = match self {
-            Self::Descriptor(number) => received::duplicate(inherited, *number),
+            Self::Descriptor { number, .. } => received::duplicate(inherited, *number),
             Self::Socket(path) => connect_patiently(path.as_os_str(), is_over),
         };
         let failed = |e: io::Error| format!("cannot use {self}: {e}");
@@ -228,22 +294,35 @@ pub(super) struct Service {
     messages: Output,
     /// How the user has named the other process.
     source: String,
+    /// When nobody waits for an answer any longer, besides the time for each of them.
+    deadline: Option<Instant>,
 }
 
 impl Service {
-    /// Creates the thread for the connection that `arguments` have made.
+    /// Creates the thread for the connection that `arguments` have made. With `restarts`, a reset can get
+    /// another one.
     pub(super) fn start(
         client: Client,
+        restarts: Option<RestartClient>,
         arguments: &Arguments,
         messages: Output,
     ) -> Result<Self, String> {
-        let variables = Variables::start(client)
+        let variables = Variables::start_with(client, restarts)
             .map_err(|e| format!("cannot start the thread for the UEFI variables: {e}"))?;
         Ok(Self {
             variables,
             messages,
             source: arguments.to_string(),
+            deadline: None,
         })
+    }
+
+    /// The same, with the time that all steps have together.
+    pub(super) fn until(&self, deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..self.clone()
+        }
     }
 
     /// The argument for the other process.
@@ -268,7 +347,7 @@ impl Service {
         hint: &str,
         is_over: impl Fn() -> bool,
     ) -> Result<Reply, String> {
-        match self.variables.call(request, None, is_over) {
+        match self.variables.call(request, self.deadline, is_over) {
             Ok(Reply::Refused(refusal)) => {
                 let note = match refusal.note.is_empty() {
                     true => String::new(),
@@ -364,7 +443,11 @@ impl Service {
     }
 
     /// Returns the generation for this start. With `creates`, it is a new one.
-    fn prepare(&self, creates: bool, is_over: impl Fn() -> bool) -> Result<Generation, String> {
+    pub(super) fn prepare(
+        &self,
+        creates: bool,
+        is_over: impl Fn() -> bool,
+    ) -> Result<Generation, String> {
         match self.ask(Request::Prepare { creates }, is_over)? {
             Reply::Prepared { generation, note } => {
                 self.tell(&note);
@@ -439,18 +522,45 @@ mod tests {
     #[test]
     fn the_value_is_a_descriptor_or_a_path() {
         let parse = |text: &str| Arguments::parse(OsStr::new(text));
-        assert_eq!(parse("fd=7"), Ok(Arguments::Descriptor(7)));
+        let descriptor = |number, renew| Ok(Arguments::Descriptor { number, renew });
+        assert_eq!(parse("fd=7"), descriptor(7, None));
+        assert_eq!(parse("renew-fd=8,fd=7"), descriptor(7, Some(8)));
         assert_eq!(parse("socket=a,b"), Ok(Arguments::Socket("a,b".into())));
         let longest = "x".repeat(MAX_PATH);
         assert!(parse(&format!("socket={longest}")).is_ok());
         let too_long = format!("socket={longest}x");
         for wrong in [
-            "", "7", "fd=", "fd=2", "fd=+7", "fd=7,", "socket=", "path=a", "FD=7", &too_long,
+            "",
+            "7",
+            "fd=",
+            "fd=2",
+            "fd=+7",
+            "fd=7,",
+            "socket=",
+            "path=a",
+            "FD=7",
+            "renew-fd=8",
+            "renew-fd=8,",
+            "renew-fd=,fd=7",
+            "renew-fd=2,fd=7",
+            "renew-fd=8,fd=2",
+            "renew-fd=8,fd=7,",
+            "renew-fd=8,socket=a",
+            "fd=7,renew-fd=8",
+            &too_long,
         ] {
             assert!(parse(wrong).is_err(), "{wrong}");
         }
-        assert_eq!(parse("fd=7").unwrap().descriptor(), Some(7));
-        assert_eq!(parse("socket=a").unwrap().descriptor(), None);
+        for (value, descriptors) in [
+            ("fd=7", &[7][..]),
+            ("renew-fd=8,fd=7", &[7, 8]),
+            ("socket=a", &[]),
+        ] {
+            let arguments = parse(value).unwrap();
+            let found: Vec<_> = arguments.descriptors().collect();
+            assert_eq!(found, descriptors);
+            assert_eq!(arguments.renewal(), descriptors.get(1).copied());
+        }
     }
 
     /// The path comes from the command line, but whoever has made that can have got it from somebody else.

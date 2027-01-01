@@ -233,11 +233,7 @@ fn fs_text(file: &File) -> String {
 fn each_state_allows_a_save_or_not() {
     use VmState::{Ended, Failed, NotStarted, Paused, Prepared, Running};
     let blocked = |status: Status, code| Status {
-        blockers: vec![Blocker {
-            code,
-            slot: None,
-            since: None,
-        }],
+        blockers: vec![Blocker::new(code, None, None)],
         ..status
     };
     let shutting_down = Status {
@@ -425,11 +421,7 @@ fn a_save_that_fails_or_is_canceled_tells_why() {
         slot: 2.into(),
         since: None,
     };
-    let blocker = Blocker {
-        code: Code::FailedIoHeld,
-        slot: Some(2.into()),
-        since: None,
-    };
+    let blocker = Blocker::new(Code::FailedIoHeld, Some(2.into()), None);
     let not_flushed = SaveError::Flush {
         slot: 2.into(),
         error: "bad".into(),
@@ -780,11 +772,11 @@ fn a_job_keeps_the_names_of_its_devices() {
     });
     assert_eq!(error(&answering, &with_two(SAVE, "b"), two_files()), None);
     *model.save.lock().unwrap() = Box::new(move |_, _, _| {
-        Err(SaveError::Blocked(vec![Blocker {
-            code: Code::FailedIoHeld,
-            slot: Some(slots[0]),
-            since: None,
-        }]))
+        Err(SaveError::Blocked(vec![Blocker::new(
+            Code::FailedIoHeld,
+            Some(slots[0]),
+            None,
+        )]))
     });
     assert_eq!(error(&answering, &with_two(SAVE, "c"), two_files()), None);
     let first = "job-1 a succeeded 0 67108864 0 disks/disk0 disks/disk0 1 2";
@@ -1078,11 +1070,11 @@ fn too_many_jobs_are_refused() {
 #[test]
 fn the_list_of_the_largest_jobs_fits() {
     let jobs = crate::api::Jobs::default();
-    let blocker = Blocker {
-        code: Code::DeviceStateNotSaveable,
-        slot: Some(31.into()),
-        since: Some(Instant::now()),
-    };
+    let blocker = Blocker::new(
+        Code::DeviceStateNotSaveable,
+        Some(31.into()),
+        Some(Instant::now()),
+    );
     let names = DeviceNames::default();
     names.add(31.into(), "disks/disk31");
     for _ in 0..MAX_JOBS {

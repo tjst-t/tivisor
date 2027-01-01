@@ -10,10 +10,14 @@
 //! 3. [`Ready::begin`] writes that the VM is in use, when nothing else is left to do before it runs.
 //! 4. [`InUse::end`] writes how it has ended, before the process tells that to anybody.
 //!
+//! In between, [`Ownership::renew`] writes the UEFI variables of the next VM if another process keeps them
+//! after a reset.
+//!
 //! Only the main thread reads and writes the record. The thread for signals waits for the last step,
 //! but not forever.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -21,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use tivisor::ownership::{
     self, Cause, Claim, Current, FileStore, Generation, Generations, HostId, OwnershipError,
-    Prepared, Record, ReplacedVariables, RestoredFrom, Rollback, RunLock, StartRequest, Started,
-    StoreError, Unverified, Usage, VariableStore, VariablesAtStart,
+    Prepared, Record, Refusal, ReopenedVariables, ReplacedVariables, RestoredFrom, Rollback,
+    RunLock, StartRequest, Started, StoreError, Unverified, Usage, VariableStore, VariablesAtStart,
 };
 use tivisor::saved::SavedId;
 use tivisor::vmgenid::{GenerationId, OnRestore};
@@ -33,9 +37,14 @@ use crate::output::Output;
 
 mod hints;
 
+use hints::IsRunning;
+
 /// How long the process waits at its end, for the I/O that the host has not finished, and for others
 /// that change the record. A disk that takes nothing for longer can still delay it.
 const END_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a reset waits for others that change the record (7.2 in `docs/spec/05-isolation/03-launcher.md`).
+const RENEWAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// These saved data do not have the last state of the VM, or that is not known.
 const SET_BACK: &str = "the memory in saved data only fits to the disks from the same moment. \
@@ -446,7 +455,8 @@ impl Reading {
     pub(super) fn refused_by_store(&self, error: &str, source: &str) -> String {
         match self.current.record() {
             Some(record) => {
-                let error = hints::refused_by_store(error, record.contents(), source);
+                let error =
+                    hints::refused_by_store(error, record.contents(), source, IsRunning(false));
                 format!("--ownership {:?}: {error}", self.path)
             }
             None => error.into(),
@@ -885,6 +895,19 @@ impl End {
     }
 }
 
+/// Why the UEFI variables that another process has found cannot be used after a reset. The record is as
+/// before.
+pub(super) struct NotReopened(String);
+
+impl fmt::Display for NotReopened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The main thread has taken the record to write the UEFI variables of the next VM.
+pub(super) struct Renewal(InUse);
+
 /// The record says that the VM is in use. This has the lock.
 pub(super) struct InUse {
     path: PathBuf,
@@ -1074,6 +1097,8 @@ enum Stage {
     /// The main thread writes that the VM is in use.
     Beginning,
     Running(InUse),
+    /// The main thread writes the UEFI variables of the next VM. Nothing of the last one is left.
+    Renewing,
     /// The main thread writes how the VM has ended. It has taken the content as soon as nothing of the
     /// VM is left.
     Ending(Option<InUse>),
@@ -1152,6 +1177,111 @@ impl Ownership {
                 Err(failure.error)
             }
         }
+    }
+
+    /// What another process with the UEFI variables needs to know after a reset.
+    pub(super) fn recorded(&self) -> Option<Recorded> {
+        match &*self.lock() {
+            Stage::Running(in_use) => {
+                let contents = in_use.started.record().contents();
+                Some(Recorded {
+                    owner: contents.owner.number,
+                    generation: contents.generations.variables.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The message for the user if that process does not open the store for this record. `error` tells
+    /// why.
+    pub(super) fn refused_by_store(&self, error: &str, source: &str) -> String {
+        match &*self.lock() {
+            Stage::Running(in_use) => {
+                let contents = in_use.started.record().contents();
+                let error = hints::refused_by_store(error, contents, source, IsRunning(true));
+                format!("--ownership {:?}: {error}", in_use.path)
+            }
+            _ => error.into(),
+        }
+    }
+
+    /// Decides whether the next VM can use the variables that the process has found. This reads and
+    /// writes nothing.
+    pub(super) fn reopen(&self, found: FoundVariables) -> Result<ReopenedVariables, NotReopened> {
+        let stage = self.lock();
+        let Stage::Running(in_use) = &*stage else {
+            return Err(NotReopened(NO_RECORD.into()));
+        };
+        let started = &in_use.started;
+        let reopened = started.reopen_variables(found.candidate, found.store);
+        reopened.map_err(|refused| {
+            let (refusal, request) = *refused;
+            let contents = started.record().contents();
+            let error = hints::after_reset(&refusal, &request, contents, &found.source);
+            NotReopened(format!("--ownership {:?}: {error}", in_use.path))
+        })
+    }
+
+    /// Takes the record for [`Self::renew`], which has to follow.
+    ///
+    /// Whoever calls this has the lock with which the end of the process is decided, as for
+    /// [`Self::announce`].
+    pub(super) fn announce_renewal(&self) -> Option<Renewal> {
+        let mut stage = self.lock();
+        match std::mem::replace(&mut *stage, Stage::Renewing) {
+            Stage::Running(in_use) => Some(Renewal(in_use)),
+            other => {
+                *stage = other;
+                None
+            }
+        }
+    }
+
+    /// Writes which UEFI variables the next VM uses. The record still says that the VM is in use, also
+    /// after an error.
+    ///
+    /// `fails` gets the message for an error, and whether somebody else has changed the record. They can
+    /// have run the VM, so nobody may be told then which saved data fit to the disks. As for
+    /// [`Self::begin`], what it returns is kept until the stage tells the error.
+    pub(super) fn renew<T>(
+        &self,
+        renewal: Renewal,
+        reopened: ReopenedVariables,
+        prepared: Generation,
+        fails: impl FnOnce(String, bool) -> T,
+    ) -> Result<(), ()> {
+        let Renewal(mut in_use) = renewal;
+        #[cfg(test)]
+        tests::reach(tests::Moment::Renews);
+        // The end sets another one.
+        let deadline = Instant::now() + limit(RENEWAL_TIMEOUT);
+        in_use.store = in_use.store.with_deadline(deadline);
+        let (started, store) = (&mut in_use.started, &in_use.store);
+        let Err(e) = started.renew_variables(store, reopened, prepared) else {
+            self.set(Stage::Running(in_use));
+            return Ok(());
+        };
+        let path = &in_use.path;
+        let is_mistake = matches!(e, OwnershipError::Refused(Refusal::WrongVariables(_)));
+        let is_by_others = is_change_by_others(&e) && !is_mistake;
+        let error = match (is_by_others, e.is_removed(), self.is_told()) {
+            (true, false, false) => format!("{e}; {CHANGED}"),
+            (true, false, true) => format!("{e}; {CHANGED_LATER}"),
+            (true, true, false) => format!("{e}; {REMOVED}"),
+            (true, true, true) => format!("{e}; {REMOVED_LATER}"),
+            (false, ..) => e.to_string(),
+        };
+        let kept = fails(format!("--ownership {path:?}: {error}"), is_by_others);
+        // Otherwise, the end tells what follows for the record and the saved data.
+        self.set(match is_by_others {
+            true => Stage::Over {
+                _lock: Some(in_use.started),
+            },
+            false => Stage::Running(in_use),
+        });
+        drop(kept);
+        Err(())
     }
 
     /// Writes how the VM has ended. `wait` waits until nothing of the VM is left, but only until the
@@ -1257,7 +1387,7 @@ impl Ownership {
             Stage::Running(in_use) | Stage::Ending(Some(in_use)) => Some(in_use.started),
             Stage::Over { _lock } => _lock,
             // The panic has dropped it. Nothing of the VM is there yet, or any more.
-            Stage::Unused | Stage::Beginning | Stage::Ending(None) => None,
+            Stage::Unused | Stage::Beginning | Stage::Renewing | Stage::Ending(None) => None,
         };
         *stage = Stage::Over { _lock: lock };
         drop(stage);
@@ -1320,6 +1450,9 @@ impl Ownership {
     }
 }
 
+/// Nobody can get here without one.
+pub(super) const NO_RECORD: &str = "TiVisor has a defect: a VM with UEFI variables has no record";
+
 /// How long the threads wait at the end.
 pub(super) fn patience() -> Duration {
     #[cfg(test)]
@@ -1331,7 +1464,7 @@ pub(super) fn patience() -> Duration {
 
 fn is_in_use(stage: &Stage) -> bool {
     match stage {
-        Stage::Beginning | Stage::Running(_) | Stage::Ending(_) => true,
+        Stage::Beginning | Stage::Running(_) | Stage::Renewing | Stage::Ending(_) => true,
         Stage::Unused | Stage::Over { .. } => false,
     }
 }
@@ -1359,7 +1492,7 @@ mod tests {
     use tivisor::host::Host;
     use tivisor::machine::Machine;
     use tivisor::ownership::{
-        Contents, GenerationNumber, Owner, Record, RecordStore, Refusal, StoreId, Usage,
+        Contents, GenerationNumber, Owner, Record, RecordStore, StoreId, Usage,
     };
 
     use super::super::defects::prepared::config;
@@ -1378,6 +1511,8 @@ mod tests {
         Fails,
         /// The stage tells it.
         HasFailed,
+        /// The UEFI variables after a reset are not written yet.
+        Renews,
         /// The thread for signals is about to warn.
         Warns,
     }

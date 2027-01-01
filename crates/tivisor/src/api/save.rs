@@ -153,11 +153,7 @@ pub(super) fn reasons(blockers: &[Blocker], is_busy: bool) -> Vec<Blocker> {
     let prevents = |b: &&Blocker| b.code.operations().contains(&Operation::Save);
     let mut reasons: Vec<_> = blockers.iter().filter(prevents).copied().collect();
     if is_busy && !reasons.iter().any(|b| b.code == Code::Busy) {
-        reasons.push(Blocker {
-            code: Code::Busy,
-            slot: None,
-            since: None,
-        });
+        reasons.push(Blocker::new(Code::Busy, None, None));
     }
     reasons
 }

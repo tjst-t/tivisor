@@ -135,6 +135,7 @@ pub(super) fn running() -> MachineStatus {
         }],
         devices: vec![(1.into(), Health::Works)],
         variables: None,
+        variables_can_restart: false,
         resets: ResetStatistics::default(),
         error: None,
     }
@@ -222,11 +223,7 @@ fn largest() -> Status {
         sequence: u64::MAX,
         job: Some(u64::MAX),
         blockers: blockers
-            .map(|(code, slot)| Blocker {
-                code,
-                slot,
-                since: Some(Instant::now()),
-            })
+            .map(|(code, slot)| Blocker::new(code, slot, Some(Instant::now())))
             .collect(),
         ram: u64::MAX,
         names: (1..32)
@@ -581,6 +578,7 @@ fn the_status_has_the_details() {
             (31.into(), Health::Waits("full".into())),
         ],
         variables: Some(Health::Failed("gone".into())),
+        variables_can_restart: true,
         resets: ResetStatistics {
             count: 3,
             last: Some(ResetReason::TripleFault),
@@ -615,6 +613,7 @@ fn the_status_has_the_details() {
         ("devices.3", None),
         ("uefi_variables.state", Some(text("failed"))),
         ("uefi_variables.error", Some(text("gone"))),
+        ("uefi_variables.can_restart", Some(Value::Boolean(true))),
         ("resets.count", Some(Value::Integer(3))),
         ("resets.last_reason", Some(text("triple_fault"))),
         ("resets.last_triple_fault", Some(text("vCPU 0: rip 1"))),
@@ -644,7 +643,7 @@ fn the_status_has_the_details() {
 fn the_status_has_the_reasons_against_a_save() {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.unwrap().as_millis() as i64;
-    let blocker = |code, slot, since| Blocker { code, slot, since };
+    let blocker = |code, slot, since| Blocker::new(code, slot, since);
     let ago = Instant::now().checked_sub(Duration::from_secs(60));
     let mut status = status(Vm::Created(running()));
     status.names.push((2.into(), "disks/disk0".into()));

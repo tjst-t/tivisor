@@ -12,7 +12,7 @@ use super::hook::{self, Point};
 use super::pause::{assert_requested, wait_until};
 use super::restore::memory_file;
 use super::*;
-use crate::blockers::{Code, IO_LIMIT};
+use crate::blockers::{Blocker, Code, IO_LIMIT, Remedy};
 use crate::bus::{ConfigChange, Device};
 use crate::clock::GuestTime;
 use crate::config_space::{ConfigSpace, Decoding, Identity};
@@ -1466,7 +1466,7 @@ fn try_to_save(handle: &MachineHandle) -> Vec<Code> {
 
 /// A reset would be refused, so nothing says that it helps.
 #[test]
-fn the_fault_is_the_only_reason_for_the_operator() {
+fn nobody_hears_that_a_reset_helps_without_keep() {
     let (at_point, is_there) = channel();
     let (go, wait) = channel::<()>();
     let guest = Options {
@@ -1486,9 +1486,10 @@ fn the_fault_is_the_only_reason_for_the_operator() {
     guest.cut();
     is_there.recv_timeout(TIMEOUT).unwrap();
     let blockers = guest.handle.blockers(IO_LIMIT);
-    let codes: Vec<_> = blockers.iter().map(|b| b.code).collect();
-    assert_eq!(codes[0], Code::UefiVarsFault, "{codes:?}");
-    assert!(!codes.contains(&Code::VmFailed), "{codes:?}");
+    assert_eq!(blockers[0].code, Code::UefiVarsFault, "{blockers:?}");
+    let has_reset = |b: &Blocker| b.remedies.contains(&Remedy::Reset);
+    assert!(!blockers.iter().any(has_reset), "{blockers:?}");
+    assert!(!guest.handle.status().variables_can_restart);
     assert_eq!(guest.handle.reset(), Err(OperationError::Ended));
     go.send(()).unwrap();
     guest.assert_failed();

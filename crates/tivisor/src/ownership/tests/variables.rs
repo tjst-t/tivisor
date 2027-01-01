@@ -1662,7 +1662,9 @@ mod with_files {
             (Some(elsewhere(9)), Reason::OtherStore),
         ] {
             let refused = started.reopen_variables(found.clone(), VariableStore::default());
-            assert_eq!(super::reason(&refused.unwrap_err()), reason, "{found:?}");
+            let (refusal, request) = *refused.unwrap_err();
+            assert_eq!(super::reason(&refusal), reason, "{found:?}");
+            assert_eq!(request.found.variables, found);
         }
         for (found, wrong) in [
             (recorded.clone(), vec![sha256(3, 8, 1), sha256(3, 7, 2)]),

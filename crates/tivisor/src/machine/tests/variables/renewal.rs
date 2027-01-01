@@ -4,6 +4,7 @@ use tivisor_common::variables::restart::{Answer, Restart, RestartClient, Restart
 use tivisor_common::variables::{Note, Outcome, Refusal};
 
 use super::*;
+use crate::blockers::Remedy;
 use crate::hotplug::Wanted;
 use crate::machine::renewal::{NotReopened, Recovery};
 use crate::machine::tests::device_changes::{Walker, Wishes, check_made};
@@ -277,6 +278,58 @@ fn a_reset_gets_another_process() {
     assert_eq!(resets, 1);
 }
 
+/// The operator learns what would be accepted now.
+#[test]
+fn the_status_tells_whether_a_reset_helps() {
+    let guest = with_keep().start();
+    guest.assert_works();
+    let blockers = || {
+        let blockers = guest.handle.blockers(IO_LIMIT).into_iter();
+        let blockers = blockers.map(|b| (b.code, b.remedies.to_vec()));
+        blockers.collect::<Vec<_>>()
+    };
+    assert_eq!(blockers(), []);
+    assert!(guest.handle.status().variables_can_restart);
+
+    guest.fail(None);
+    let reset = vec![Remedy::Reset, Remedy::Terminate];
+    let both = [
+        (Code::UefiVarsFault, reset.clone()),
+        (Code::VmFailed, reset.clone()),
+    ];
+    assert_eq!(blockers(), both);
+    assert!(guest.handle.status().variables_can_restart);
+    assert!(!guest.handle.renews_variables());
+
+    guest.handle.reset().unwrap();
+    guest.keep.wait_for_request();
+    let wait = vec![Remedy::Wait, Remedy::Terminate];
+    assert_eq!(blockers(), [(Code::UefiVarsFault, wait)]);
+    let status = guest.handle.status();
+    assert!(status.variables_can_restart);
+    assert!(matches!(status.variables, Some(Health::Failed(_))));
+    assert_eq!(status.activity, Some(Activity::Resetting));
+    assert!(guest.handle.renews_variables());
+    assert!(matches!(guest.handle.result(), Some(Err(_))));
+
+    let process = guest.start_process(0, None);
+    wait_until("the next VM runs", || {
+        !guest.handle.status().vcpus.is_empty()
+    });
+    assert_eq!(blockers(), []);
+    assert!(!guest.handle.renews_variables());
+    guest.assert_works();
+
+    // Nobody can get another process any more.
+    guest.keep.end();
+    wait_until("the VMM notices it", || {
+        !guest.handle.status().variables_can_restart
+    });
+    guest.handle.end();
+    assert_requested(&guest.result);
+    drop(process);
+}
+
 /// Each step can fail, and the process can be too slow, or the operator can end the VM meanwhile. The
 /// machine always ends, no guest runs, and the operator cannot try it again.
 #[test]
@@ -465,6 +518,13 @@ fn a_fault_before_the_end_of_the_vm_does_not_stop_its_reset() {
     });
     guest.orders.is_active.store(false, SeqCst);
     assert!(!guest.keep.is_asked());
+    let after: Vec<_> = guest
+        .handle
+        .blockers(IO_LIMIT)
+        .iter()
+        .map(|b| b.remedies[0])
+        .collect();
+    assert_eq!(after[0], Remedy::Wait);
     drop(open);
     guest.keep.wait_for_request();
     let (_service, _socket) = guest.start_process(3, None);

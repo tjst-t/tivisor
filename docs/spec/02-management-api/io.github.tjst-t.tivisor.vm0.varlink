@@ -36,7 +36,9 @@ type Device (id: string, slot: int, state: string, error: ?string)
 
 # state: one of active, failed
 # error: why they have failed
-type UefiVariables (state: string, error: ?string)
+# can_restart: whether Reset can bring them back after a failure. Otherwise the VM ends then, and a reset
+# is refused.
+type UefiVariables (state: string, error: ?string, can_restart: bool)
 
 # Why the VM cannot be saved or migrated. See 6.4 in design.md.
 # kind: only temporary, needs_action, configuration
@@ -66,8 +68,7 @@ type Isolation (enabled: bool, seccomp: string, landlock: string, error: ?string
 
 # vcpus and devices: empty while there is no VM, and while its vCPUs end
 # ram_bytes: 0 as long as it is unknown, because the process still has to read the saved VM
-# uefi_variables: null unless another process keeps the UEFI variables of the VM. If they have failed, the
-# VM ends, and a reset is refused.
+# uefi_variables: null unless another process keeps the UEFI variables of the VM
 # blockers: why the VM cannot be saved or migrated now. An empty list promises nothing: Save checks
 # again, and refuses while the VM is created, reset or ended.
 # error: why the VM is failed, or has ended after a failure. It can already be there with ending.

@@ -21,6 +21,7 @@ const NOTHING: Parts = Parts {
     new_nics: false,
     restore: false,
     variables: false,
+    renews_variables: false,
     api: false,
     remove_socket: false,
     ownership: None,
@@ -32,6 +33,7 @@ const EVERYTHING: Parts = Parts {
     new_nics: false,
     restore: true,
     variables: true,
+    renews_variables: false,
     api: true,
     remove_socket: true,
     ownership: None,
@@ -114,6 +116,12 @@ fn the_lists_of_the_process_are_known() {
         });
         lists::check(title, &calls_of_the_process(parts), &[]);
     }
+    let list = calls_of_the_process(Parts {
+        variables: true,
+        renews_variables: true,
+        ..NOTHING
+    });
+    lists::check("process with keep", &list, &[]);
 }
 
 /// No thread can get to another file, process or program, or to the network.

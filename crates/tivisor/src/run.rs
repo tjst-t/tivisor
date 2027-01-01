@@ -602,11 +602,20 @@ impl Arguments {
         let disks = self.disks.iter().filter_map(DiskArgument::descriptor);
         let nics = self.nics.iter().filter_map(NicArgument::descriptor);
         let variables = self.variables.as_ref();
-        let variables = variables.and_then(variables::Arguments::descriptor);
+        let variables = variables.into_iter().flat_map(|v| v.descriptors());
         let sockets = socket.into_iter().chain(variables);
         let saved = self.saved().into_iter();
         let saved = saved.flat_map(|saved| saved.files.descriptors());
         sockets.chain(disks).chain(nics).chain(saved)
+    }
+
+    /// Whether a reset can get another process for the UEFI variables after a failure.
+    fn renews_variables(&self) -> bool {
+        let renewal = self
+            .variables
+            .as_ref()
+            .and_then(variables::Arguments::renewal);
+        renewal.is_some() && !self.failure_timeout.is_zero()
     }
 
     /// Refuses a descriptor that is used for two things. Two paths can mean the same one. The error is a
@@ -1057,7 +1066,8 @@ fn report_events(messages: Output, failure_timeout: Duration) -> impl FnMut(u64,
                 format!("error: {}", warning_text(&event).unwrap_or_default())
             }
             Event::VariablesFailed { error } => {
-                format!("error: the UEFI variables have failed, so the VM ends: {error}")
+                // What follows is in the next message: the VM ends, or waits for a reset.
+                format!("error: the UEFI variables have failed: {error}")
             }
             // Every other event needs a text. If somebody forgets that, the user still learns it.
             event => {
@@ -1246,6 +1256,14 @@ fn create(
     let connection = arguments.variables.as_ref();
     let connection = connection.map(|variables| variables.connect(inherited, is_over, &messages));
     let connection = connection.transpose()?;
+    let renewal = arguments.variables.as_ref();
+    let renewal = renewal.map(|variables| variables.connect_renewal(inherited));
+    let (mut restarts, keep) = renewal.transpose()?.flatten().unzip();
+    lock(interruption).keep = keep;
+    if !arguments.renews_variables() {
+        // Nobody could ask for it.
+        restarts = None;
+    }
     // The disks, the taps and the connection have descriptors of their own.
     drop(files);
     backtraces.wait_until_ready().map_err(|e| e.to_string())?;
@@ -1295,7 +1313,8 @@ fn create(
             if let (BootSource::Firmware(firmware), Some(info)) = (&mut boot, &image_info) {
                 if let Some((connection, from)) = connection.zip(arguments.variables.as_ref()) {
                     info.check_with_variables(&firmware.image)?;
-                    let started = variables::Service::start(connection, from, messages.clone())?;
+                    let messages = messages.clone();
+                    let started = variables::Service::start(connection, restarts, from, messages)?;
                     started.greet(is_over)?;
                     firmware.variables = Some(started.variables());
                     firmware.info = info.data().into();
@@ -1336,7 +1355,8 @@ fn create(
             };
             lock(interruption).given = Some(state.id);
             if let Some((connection, from)) = connection.zip(arguments.variables.as_ref()) {
-                let started = variables::Service::start(connection, from, messages.clone())?;
+                let messages = messages.clone();
+                let started = variables::Service::start(connection, restarts, from, messages)?;
                 started.greet(is_over)?;
                 service = Some(started);
             }
@@ -1487,6 +1507,7 @@ fn begin_isolation(
         new_nics: false,
         restore: arguments.saved().is_some(),
         variables: arguments.variables.is_some(),
+        renews_variables: arguments.renews_variables(),
         ownership: ownership.map(ownership::Opened::store),
     })
 }
@@ -1626,8 +1647,15 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>, inherited: Vec
             .variables
             .as_ref()
             .map(|_| variables::IS_EXPERIMENTAL);
+        let renewal = arguments
+            .variables
+            .as_ref()
+            .and_then(variables::Arguments::renewal);
+        let is_unused = renewal.is_some() && !arguments.renews_variables();
+        let is_unused = is_unused.then_some(variables::RENEWAL_IS_UNUSED);
         let warnings = warnings.into_iter().chain(uuid_warning(arguments));
-        for warning in warnings.chain(is_experimental.map(String::from)) {
+        let of_variables = is_experimental.into_iter().chain(is_unused);
+        for warning in warnings.chain(of_variables.map(String::from)) {
             messages.message(&warning);
         }
         let backtraces = panics::report_to(messages.clone())?;
@@ -1800,6 +1828,16 @@ fn run_vm(
             interruption.decide(Outcome::not_created(without_advice(&e)));
         }
         return;
+    }
+    if let Some(service) = &variables {
+        let (service, messages) = (service.clone(), messages.clone());
+        let interruption = Arc::clone(interruption);
+        let generation = Arc::clone(&generation);
+        machine.renew_variables_with(Box::new(move |_, gives_up| {
+            let reopened = end::reopen_variables(&interruption, &service, &messages, gives_up)?;
+            *lock(&generation) = Some(reopened.clone());
+            Ok(reopened)
+        }));
     }
     #[cfg(test)]
     defects::before_start(interruption);

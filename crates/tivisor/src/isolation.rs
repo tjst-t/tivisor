@@ -51,6 +51,9 @@ pub struct Uses<'a> {
     pub restore: bool,
     /// Another process keeps the UEFI variables ([`crate::uefi_variables`]).
     pub variables: bool,
+    /// Yet another one can start it again ([`Variables::start_with`](
+    /// crate::uefi_variables::Variables::start_with)).
+    pub renews_variables: bool,
     /// The ownership record, which the main thread reads and replaces while the VM exists. This needs
     /// a host that can restrict the files: see [`Isolation::landlock_error`].
     pub ownership: Option<&'a FileStore>,
@@ -65,6 +68,7 @@ struct Parts {
     new_nics: bool,
     restore: bool,
     variables: bool,
+    renews_variables: bool,
     api: bool,
     /// Whether the file of the socket is removed at the end.
     remove_socket: bool,
@@ -82,6 +86,7 @@ impl Parts {
             new_nics: uses.new_nics,
             restore: uses.restore,
             variables: uses.variables,
+            renews_variables: uses.renews_variables,
             api: uses.api || uses.socket.is_some(),
             remove_socket: uses.socket.is_some(),
             ownership: uses.ownership.map(|store| store.directory().as_raw_fd()),
@@ -497,7 +502,7 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
         }
     }
     if parts.variables {
-        crate::uefi_variables::add_calls(&mut allowed, false);
+        crate::uefi_variables::add_calls(&mut allowed, parts.renews_variables);
     }
     if parts.api {
         crate::api::add_calls(&mut allowed);

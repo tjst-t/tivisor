@@ -15,6 +15,7 @@ use tivisor_common::generation::Generation;
 
 use super::activation::Activation;
 use super::{Machine, Phase, Shared, State};
+use crate::blockers::AfterFault;
 use crate::uefi_variables::{RenewError, Variables, VariablesFault};
 
 /// How long `keep` has for another process (7.2). It can need some time to end the last one.
@@ -64,6 +65,26 @@ impl State {
         self.variables_are_renewable && has_begun
     }
 
+    /// What follows if the variables have failed.
+    pub(super) fn after_variables_fault(&self) -> Option<AfterFault> {
+        self.variables_fault?;
+        Some(if self.is_too_late_for_reset() {
+            AfterFault::Ends
+        } else if self.reset || self.renews_variables() {
+            AfterFault::IsReset
+        } else {
+            AfterFault::CanBeReset
+        })
+    }
+
+    /// See [`super::MachineStatus::variables_can_restart`].
+    pub(super) fn variables_can_restart(&self) -> bool {
+        match self.after_variables_fault() {
+            None => self.variables_are_renewable && !self.failures_are_final,
+            Some(after) => after != AfterFault::Ends,
+        }
+    }
+
     /// Whether the variables have failed, and a reset cannot help.
     pub(super) fn has_final_fault(&self) -> bool {
         self.variables_fault.is_some() && self.recovery == Recovery::None
@@ -101,16 +122,11 @@ impl State {
     }
 
     /// The only place that removes a fault: the process at this connection has confirmed that it uses the
-    /// variables. Returns false if the machine has to end, or if the new process has failed too.
-    fn variables_are_back(&mut self) -> bool {
-        let is_back = self.renews_variables() && self.activation == Activation::Done;
-        if self.end || !is_back {
-            return false;
-        }
+    /// variables, and [`Self::gives_up`] is false with the same lock.
+    fn variables_are_back(&mut self) {
         self.variables_fault = None;
         self.ends_by_variables = false;
         self.recovery = Recovery::None;
-        true
     }
 }
 
@@ -131,7 +147,8 @@ impl Shared {
             if state.gives_up() {
                 return false;
             }
-            if state.variables_are_back() {
+            if state.activation == Activation::Done {
+                state.variables_are_back();
                 return true;
             }
             let wait = self.changed.wait(state);

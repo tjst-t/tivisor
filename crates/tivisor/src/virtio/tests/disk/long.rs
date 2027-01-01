@@ -243,7 +243,7 @@ fn prevents_a_save(machine: &Machine, limit: Duration, now: Instant) -> bool {
         state: VmState::Running,
         state_since: None,
         busy_since: None,
-        variables_have_failed: false,
+        variables_fault: None,
         tsc_is_unknown: false,
         devices: vec![DeviceFacts {
             detached: None,

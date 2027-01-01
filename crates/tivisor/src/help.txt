@@ -76,14 +76,16 @@ Arguments:
                       says that this kind of image cannot start in this VM, TiVisor refuses
                       it. This finds a wrong file, but does not protect the image: whoever
                       can change it can change both
-  --variables-with fd=N|socket=PATH
+  --variables-with [renew-fd=M,]fd=N|socket=PATH
                       Experimental: keep the UEFI variables of the VM (optional). Another
                       process, tivisor-variables serve, has them, and this is the connection to
                       it: a connected socket that TiVisor inherits as the descriptor N, or the
                       path of the socket of that process. Needs --firmware with the image that
                       scripts/build-firmware.sh variables builds, its file with the information,
                       --ownership, and a host with Landlock. There is no way yet to set the keys
-                      for Secure Boot.
+                      for Secure Boot. renew-fd=M, before fd=N, is the connection to
+                      tivisor-variables keep, which then starts the process: if it fails, the
+                      command reset gets another one. This also needs --failure-timeout.
   --cpus N            Number of vCPUs, from 1 to 255
   --memory-mib N      RAM in MiB
   --memory-allocation on-demand|prepared|hugetlb-2m|hugetlb-1g
@@ -302,7 +304,7 @@ Arguments. For "as for run", see tivisor run --help:
                       tells more.
                       Put nothing else in DIR: the process can change and delete everything below
                       it, also after a guest has taken it over.
-  --variables-with fd=N|socket=PATH
+  --variables-with [renew-fd=M,]fd=N|socket=PATH
                       Experimental, and only for a VM that was started with it, which cannot be
                       restored without it. As for run, but tivisor-variables serve has to be started
                       with --for-restore, and no image is necessary. With rolled-back, the VM gets

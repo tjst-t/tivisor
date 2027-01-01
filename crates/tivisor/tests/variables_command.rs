@@ -5,7 +5,7 @@
 //! `variable_peer.rs` plays the process with the UEFI variables, so that it can refuse, say nothing or
 //! go away at every moment. The tests of `tivisor-variables` use the real one.
 //!
-//! [`restore`] is the same for `tivisor restore` (7.3).
+//! [`restore`] is the same for `tivisor restore` (7.3), and [`renewal`] for a reset after a failure.
 //!
 //! Whether a guest has run is never concluded from the exit code. The guest writes a letter to its serial
 //! port as soon as it runs.
@@ -33,6 +33,8 @@ mod common;
 mod directory;
 #[path = "common/pass.rs"]
 mod pass;
+#[path = "variables_command/renewal.rs"]
+mod renewal;
 #[path = "variables_command/restore.rs"]
 mod restore;
 #[path = "../../tivisor-common/tests/common/variable_peer.rs"]
@@ -409,10 +411,22 @@ const REASON: &str = "the reason of the test";
 
 /// The script, what it waits for, and the names of the requests when they come.
 fn script(at: &'static str, fault: Fault) -> (Script, Sender<()>, Receiver<&'static str>) {
+    script_with(generation(1), at, fault)
+}
+
+/// The same for a store whose newest variables are these.
+fn script_with(
+    newest: Generation,
+    at: &'static str,
+    fault: Fault,
+) -> (Script, Sender<()>, Receiver<&'static str>) {
     let (go_on, waits) = channel();
     let mut waits = Some(waits);
     let (reached, moments) = channel();
-    let mut usual = Usual::default();
+    let mut usual = Usual {
+        generation: newest,
+        ..Usual::default()
+    };
     let script = move |request: &Request, _: u64| {
         let name = name(request);
         let _ = reached.send(name);

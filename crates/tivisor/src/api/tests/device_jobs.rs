@@ -609,11 +609,7 @@ fn the_error_of_a_change_names_its_device() {
     let (model, answering) = running_vm();
     let (slot, now) = (Some(PciSlot::from(2)), Instant::now());
     let running = model.jobs.begin_change(new(1, None), 0, now).unwrap();
-    let blocker = Blocker {
-        code: Code::FailedIoHeld,
-        slot,
-        since: None,
-    };
+    let blocker = Blocker::new(Code::FailedIoHeld, slot, None);
     let error = JobError {
         slot,
         blockers: vec![blocker; 97],
@@ -802,11 +798,7 @@ fn largest(length: usize, fails: bool) -> Jobs {
             true => SaveEnded::Failed(JobError {
                 slot: Some(1.into()),
                 blockers: vec![
-                    Blocker {
-                        code: Code::DeviceStateNotSaveable,
-                        slot: Some(1.into()),
-                        since: Some(now),
-                    };
+                    Blocker::new(Code::DeviceStateNotSaveable, Some(1.into()), Some(now));
                     97
                 ],
                 ..JobError::new("OperationBlocked", Retry::AfterChange, &*message)
@@ -833,11 +825,7 @@ fn largest(length: usize, fails: bool) -> Jobs {
             unknown: Some(u64::MAX),
         };
         jobs.set_written(job.number, written);
-        let blocker = Blocker {
-            code: Code::DeviceStateNotSaveable,
-            slot: Some(1.into()),
-            since: Some(now),
-        };
+        let blocker = Blocker::new(Code::DeviceStateNotSaveable, Some(1.into()), Some(now));
         let error = JobError {
             slot: Some(1.into()),
             blockers: vec![blocker; 97],

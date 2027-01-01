@@ -844,7 +844,11 @@ fn describe_status(status: &mut Members) -> Result<String, InvalidParameter> {
     let variables = status.optional_object("uefi_variables", |variables| {
         let state: String = variables.required("state")?;
         let error = variables.optional::<String>("error")?;
+        let can_restart = variables.optional::<bool>("can_restart")?;
         Ok::<_, InvalidParameter>(match error {
+            Some(error) if can_restart == Some(true) => {
+                format!("{state}, but a reset can start their process again: {error}")
+            }
             Some(error) => format!("{state}, {error}"),
             None => state,
         })

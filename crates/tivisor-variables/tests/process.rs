@@ -16,6 +16,8 @@ use tivisor_common::variables::{
     Saved, Timeouts,
 };
 
+#[path = "common/children.rs"]
+mod children;
 #[path = "process/keep.rs"]
 mod keep;
 #[path = "common/requests.rs"]

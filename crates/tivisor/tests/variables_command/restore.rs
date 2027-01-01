@@ -11,13 +11,13 @@ const STILL_USABLE: &str = "this attempt has not run the guest, and has left the
 const DO_NOT_REPEAT: &str = "do not restore the same saved data again";
 
 /// A VM that was saved while its guest printed dots.
-struct Saved {
-    vm: Vm,
+pub(super) struct Saved {
+    pub(super) vm: Vm,
     id: String,
 }
 
 impl Saved {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let vm = Vm::new();
         let mut process = vm.start(vm.command("continues"), script("", Fault::None).0);
         process.wait_for_output("+");
@@ -39,7 +39,7 @@ impl Saved {
     }
 
     /// Without the connection.
-    fn command(&self, claim: &str) -> Command {
+    pub(super) fn command(&self, claim: &str) -> Command {
         let mut command = tivisor(&[&"restore", &self.vm.path("saved")]);
         command.arg("--disk").arg(self.vm.path("disk"));
         command.arg("--ownership").arg(self.vm.path("record"));
