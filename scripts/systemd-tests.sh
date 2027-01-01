@@ -10,7 +10,7 @@
 #
 # The "host" is a VM with Debian 13 (Linux 6.12, systemd 257), so nothing changes on this host, and
 # this needs no privileges. TiVisor runs in that VM, which needs nested virtualization. The VM has
-# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 25 minutes for each kind, a
+# no network. It needs 8 GiB of memory, at most 5 GiB for temporary files, about 25 minutes for each kind, a
 # download of 420 MB the first time, scripts/fetch-test-kernel.sh, scripts/build-firmware.sh (for
 # "variables" also `scripts/build-firmware.sh variables`), and QEMU. The script does not start if other
 # tools are missing.
@@ -18,8 +18,10 @@
 # scripts/systemd-tests-in-vm.py has the tests, and scripts/systemd-variables-tests-in-vm.py those for
 # "variables". The exit code is 0 only if all of them have
 # succeeded. The logs stay in .tmp/systemd-tests/. Settings in the environment:
-#   QEMU        the program, by default qemu-system-x86_64
-#   TEST_LIMIT  seconds for everything, by default 3600
+#   QEMU            the program, by default qemu-system-x86_64
+#   TEST_DIRECTORY  for the disks of the VM and other temporary files, by default .tmp/systemd-tests/.
+#                   /dev/shm puts them into memory. The downloaded image and the logs stay in .tmp/
+#   TEST_LIMIT      seconds for everything, by default 3600
 set -eu
 
 fail() {
@@ -63,7 +65,7 @@ cat /sys/module/kvm_*/parameters/nested 2>/dev/null | grep -qi '^[y1]' ||
 store=$root/.tmp/systemd-tests
 logs=$store/$(date +%Y%m%d-%H%M%S)-$kind-$$
 mkdir -p "$logs"
-work=$(mktemp -d "$store/work.XXXXXX")
+work=$(mktemp -d "${TEST_DIRECTORY:-$store}/systemd-tests.XXXXXX")
 vm=
 clean() {
     # A second signal does not stop this, and not `rm` either.
@@ -75,9 +77,10 @@ clean() {
     rm -rf "$work"
 }
 trap clean EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# `timeout` sends its signal twice. The second one must not end this before everything is removed.
+trap 'trap "" HUP INT TERM; exit 129' HUP
+trap 'trap "" HUP INT TERM; exit 130' INT
+trap 'trap "" HUP INT TERM; exit 143' TERM
 
 matches() {
     echo "$checksum  $1" | sha512sum --check --status 2>/dev/null

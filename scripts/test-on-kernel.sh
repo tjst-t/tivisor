@@ -100,8 +100,9 @@ clean() {
     rm -rf "$work"
 }
 trap clean EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# `timeout` sends its signal twice. The second one must not end this before everything is removed.
+trap 'trap "" HUP INT TERM; exit 130' INT
+trap 'trap "" HUP INT TERM; exit 143' TERM
 
 # The kernel. The package is only unpacked, none of its scripts run.
 store=$root/.tmp/host-kernels

@@ -136,10 +136,10 @@ The [units for systemd](systemd.md) are tested in a VM with Debian 13, so the ho
 
 ```sh
 scripts/build-firmware.sh variables   # only once, for the VMs that keep their UEFI variables
-scripts/systemd-tests.sh              # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB in .tmp/
+scripts/systemd-tests.sh              # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB of disk space
 ```
 
-`scripts/systemd-tests.sh plain` tests only the VMs of `tivisor@.service`, and `scripts/systemd-tests.sh variables` only those of `tivisor-launch@.service`. After changes to `tivisor-launch`, to `tivisor-variables`, or to the order of a start or a restore with variables, run the second one.
+`scripts/systemd-tests.sh plain` tests only the VMs of `tivisor@.service`, and `scripts/systemd-tests.sh variables` only those of `tivisor-launch@.service`. After changes to `tivisor-launch`, to `tivisor-variables`, or to the order of a start or a restore with variables, run the second one. Both put their temporary files below `.tmp/`; `TEST_DIRECTORY=/dev/shm` puts them into memory instead.
 
 To run the tests with the KVM of another version of Linux, in a VM on this host:
 
