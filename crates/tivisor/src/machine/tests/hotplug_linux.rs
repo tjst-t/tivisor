@@ -475,10 +475,17 @@ impl Linux {
         }
     }
 
+    /// When this returns, nothing of the devices is left.
+    ///
+    /// The end of a VM does not wait for the threads that do the I/O of its disks (D-37). They keep the
+    /// file of their disk until they end, which can be a moment later. Whoever wants to use the disk for
+    /// something else waits with [`Machine::wait_until_unused`], so this does too. It fails if one of them
+    /// does not end.
     #[track_caller]
     fn end(self) {
         self.check();
-        self.running.end();
+        let mut machine = self.running.end();
+        machine.wait_until_unused(TIMEOUT).unwrap();
     }
 }
 

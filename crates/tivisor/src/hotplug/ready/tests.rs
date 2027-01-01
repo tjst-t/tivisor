@@ -3,6 +3,8 @@
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::address_map::AddressMap;
@@ -344,5 +346,11 @@ fn every_vm_gets_its_own_device() {
         }
     }
     drop((disk, nic));
-    assert_eq!(files.len(), 0);
+    // The threads for the I/O of a disk end a moment after their device and its VM (D-37). They have none
+    // to wait for here.
+    let start = Instant::now();
+    while files.len() != 0 {
+        assert!(start.elapsed() < Duration::from_secs(60), "{files:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
 }

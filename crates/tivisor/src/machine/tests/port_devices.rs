@@ -632,7 +632,8 @@ fn a_job_ends_when_the_guest_takes_too_long() {
     steps.expect_end(Step::Failed(Failure::GuestNotStarted));
     assert!(start.elapsed() >= SHORT);
     wait_until_unlocked(&file);
-    assert_eq!(machine.files.len(), 1);
+    // The lock ends with the file, and the registration right after that, on another thread.
+    wait_until("only the first disk is there", || machine.files.len() == 1);
 
     machine.allow_event();
     machine.expect_devices(&[(FIRST, "first")]);
@@ -828,7 +829,10 @@ fn the_end_of_the_vm_ends_the_jobs() {
             let late = machine.handle().remove_device(FIRST, LONG, listener);
             let expected = OperationError::NotAllowed(VmState::Failed);
             assert!(matches!(late, Err(NotRequested::Vm(e)) if e == expected));
-            assert_eq!(machine.files.len(), 1 + usize::from(is_ready));
+            // The registration ends after the lock, on another thread.
+            wait_until("only these files are open", || {
+                machine.files.len() == 1 + usize::from(is_ready)
+            });
             let random = &machine.guest.choice.random;
             random.clear_poison();
             *random.lock().unwrap() = Box::new(crate::device_state::random_numbers(7));
