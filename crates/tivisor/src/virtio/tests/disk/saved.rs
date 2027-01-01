@@ -144,6 +144,10 @@ fn any_number_of_threads_continues_with_the_requests_that_went_back() {
         // Those that wait need no thread, so this has one again.
         driver.receive(COUNT, READ, 0, 512);
         assert_eq!(driver.wait(), (COUNT, OK, 513));
+        // One that came only after the first flush would get its own.
+        wait_until("the writes that need the next flush", || {
+            machine.functions[0].waiting_for_flush_for_test() == usize::from(COUNT) - 1
+        });
         let queue = driver.queue;
         let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
         // The first flush was for one of them.
