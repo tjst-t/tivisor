@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Instant;
@@ -16,6 +17,19 @@ use crate::seccomp::tests::THREADS_LEFT;
 use crate::topology::Topology;
 use crate::vcpu_state::{LapicState, RestoreError, RestoredVcpus, TimedVcpus, VcpuState};
 use crate::vm::{Vm, VmBuilder};
+
+thread_local! {
+    /// What happens when this thread has let a vCPU run in a reset, before it writes the state back.
+    pub(crate) static ON_VISIT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn visited() {
+    ON_VISIT.with_borrow_mut(|act| {
+        if let Some(act) = act {
+            act();
+        }
+    });
+}
 
 const KHZ: u32 = 2_900_000;
 const RAM: u64 = 2 << 20;
@@ -322,6 +336,30 @@ fn a_visit_leaves_new_vcpus_as_they_were() {
     let mp_states: Vec<_> = with.iter().map(|(state, _)| state.mp_state).collect();
     assert_eq!(mp_states[0], KVM_MP_STATE_RUNNABLE);
     assert_eq!(mp_states[1..], [KVM_MP_STATE_UNINITIALIZED; 3]);
+}
+
+/// If a new kernel changes something that is not written back, the reset fails.
+#[test]
+fn a_visit_that_changes_a_vcpu_is_an_error() {
+    let vm = builder(1).build();
+    let vcpu = &vm.create_vcpus().unwrap()[0];
+    let before = vcpu.state().unwrap();
+    assert_eq!(before.tsc_deadline, 0);
+    assert_eq!(write_back(vcpu, &before), Ok(()));
+    let check = |change: &dyn Fn(&mut VcpuState), expected: &str| {
+        let mut before = before.clone();
+        change(&mut before);
+        let error = write_back(vcpu, &before).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    };
+    let change_lapic = |state: &mut VcpuState| {
+        let mut bytes = *state.lapic.as_bytes();
+        bytes[0x80] = 0x20; // the task priority
+        state.lapic = LapicState::from_bytes(bytes);
+    };
+    check(&change_lapic, "LAPIC");
+    check(&|state| state.msrs[0].value ^= 1, "MSR");
+    check(&|state| state.tsc_deadline = 1, "deadline");
 }
 
 /// Otherwise, the time is of no use, or the clock is not better for it.

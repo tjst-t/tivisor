@@ -133,15 +133,27 @@ fn visit_one(vcpu: &mut Vcpu, address: u64) -> Result<(), FirstRunError> {
     let before = vcpu.state();
     let before = before.map_err(|e| FirstRunError::Prepare(e.to_string()))?;
     vcpu.run_nowhere(address)?;
+    #[cfg(test)]
+    tests::visited();
     write_back(vcpu, &before).map_err(|e| FirstRunError::Restore(e.to_string()))
 }
 
-/// Writes everything that the run can change, and compares the rest too.
-fn write_back(vcpu: &Vcpu, state: &VcpuState) -> Result<(), StateError> {
-    write_registers(vcpu, state)?;
-    write_events(vcpu, state)?;
-    vcpu.state()?.check_kept(state)
+/// Writes everything that the run was seen to change, and then compares the state.
+///
+/// This leaves out the same as a restore does ([`VcpuState::check_kept`]), but for the deadline of the
+/// timer. None of it matters for a new vCPU: its timer does not run, so nothing is left of it, KVM
+/// calculates the processor priority from registers that are compared, and the TSC goes on as it does
+/// without a run. Nothing here writes the offset of the TSC.
+fn write_back(vcpu: &Vcpu, before: &VcpuState) -> Result<(), StateError> {
+    write_registers(vcpu, before)?;
+    write_events(vcpu, before)?;
+    let now = vcpu.state()?;
+    now.check_kept(before)?;
+    if now.tsc_deadline != before.tsc_deadline {
+        return Err(StateError::Changed("deadline of the timer"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

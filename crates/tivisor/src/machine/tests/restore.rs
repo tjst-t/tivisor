@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use super::hook::{self, Point};
@@ -12,6 +13,7 @@ use crate::restore::{Restored, VmNotRestored};
 use crate::save::SaveFiles;
 use crate::saved::SavedState;
 use crate::seccomp::tests::THREADS_LEFT;
+use crate::vcpu_state::first_run::tests::ON_VISIT;
 use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -614,14 +616,17 @@ fn a_machine_can_be_used_again_after_a_reset() {
     }
 }
 
-/// The saved VM with another TSC frequency. `None` if this host cannot scale the TSC.
+/// The saved VM with another TSC frequency, and with other features if `change` changes them. `None` if
+/// this host cannot scale the TSC.
 fn restoring_scaled(
+    change: impl FnOnce(&mut SavedState),
     failure_timeout: Duration,
     mut on_event: impl FnMut(&Event) + Send + 'static,
 ) -> Option<(Machine, Text)> {
     let (mut state, ram) = saved_vm();
     let clocks = &mut state.contents.clocks;
     (clocks.tsc_khz, clocks.tsc_was_scaled) = (2_900_000, true);
+    change(&mut state);
     let text = Text::default();
     let mut config = letters_config(&text);
     config.failure_timeout = failure_timeout;
@@ -648,17 +653,21 @@ fn restoring_scaled(
 #[test]
 fn a_reset_fails_if_the_vcpus_cannot_run_before_the_guest() {
     let mut resets = 0;
-    let restoring = restoring_scaled(TIMEOUT, move |event| match event {
-        Event::Reset(_) => {
-            resets += 1;
-            if resets == 1 {
-                // The next VM gets `interrupt-timer`, and not `first-run`.
-                THREADS_LEFT.set(1);
+    let restoring = restoring_scaled(
+        |_| (),
+        TIMEOUT,
+        move |event| match event {
+            Event::Reset(_) => {
+                resets += 1;
+                if resets == 1 {
+                    // The next VM gets `interrupt-timer`, and not `first-run`.
+                    THREADS_LEFT.set(1);
+                }
             }
-        }
-        Event::Failed { .. } => THREADS_LEFT.set(usize::MAX),
-        _ => {}
-    });
+            Event::Failed { .. } => THREADS_LEFT.set(usize::MAX),
+            _ => {}
+        },
+    );
     let Some((machine, text)) = restoring else {
         return;
     };
@@ -679,16 +688,26 @@ fn a_reset_fails_if_the_vcpus_cannot_run_before_the_guest() {
     assert_requested(&result);
 }
 
-/// Nobody waits longer for the end because of these runs, and no guest starts.
+/// These runs do not look for the end, but the VM ends after them, and its guest never starts.
 #[test]
-fn a_vm_ends_although_its_vcpus_run_before_the_guest() {
+fn a_vm_that_has_to_end_while_its_vcpus_run_before_the_guest_ends() {
     let handle = Arc::new(Mutex::new(None::<MachineHandle>));
-    let for_event = Arc::clone(&handle);
-    let restoring = restoring_scaled(Duration::ZERO, move |event| {
-        if matches!(event, Event::Reset(_)) {
-            for_event.lock().unwrap().take().unwrap().end();
-        }
-    });
+    let visits = Arc::new(AtomicUsize::new(0));
+    let (for_event, for_visit) = (Arc::clone(&handle), Arc::clone(&visits));
+    let restoring = restoring_scaled(
+        |_| (),
+        Duration::ZERO,
+        move |event| {
+            if matches!(event, Event::Reset(_)) {
+                let handle = for_event.lock().unwrap().take().unwrap();
+                let visits = Arc::clone(&for_visit);
+                ON_VISIT.set(Some(Box::new(move || {
+                    visits.fetch_add(1, Ordering::SeqCst);
+                    handle.end();
+                })));
+            }
+        },
+    );
     let Some((machine, text)) = restoring else {
         return;
     };
@@ -699,7 +718,42 @@ fn a_vm_ends_although_its_vcpus_run_before_the_guest() {
     // The answer depends on which of them comes first.
     let _ = own.reset();
     assert_requested(&result);
+    assert_eq!(visits.load(Ordering::SeqCst), 1);
     assert_eq!(text.starts(), 0);
+}
+
+/// KVM does not let some of them change after a run. Here, their values are not those that a new vCPU
+/// has anyway.
+#[test]
+fn a_reset_writes_the_saved_features_before_the_vcpus_run() {
+    const ARCH_CAPABILITIES: u32 = 0x10a;
+    let mut is_changed = false;
+    let change = |state: &mut SavedState| {
+        for vcpu in &mut state.contents.vcpus {
+            let mut msrs = vcpu.msrs.iter_mut();
+            let msr = msrs.find(|msr| msr.index == ARCH_CAPABILITIES && msr.value != 0);
+            if let Some(msr) = msr {
+                msr.value &= msr.value - 1;
+                is_changed = true;
+            }
+        }
+    };
+    let Some((machine, text)) = restoring_scaled(change, Duration::ZERO, |_| ()) else {
+        return;
+    };
+    if !is_changed {
+        eprintln!("NOT TESTED, this host has no such features");
+    }
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the saved guest runs", || text.len() > 10);
+    assert!(handle.reset().is_ok());
+    wait_until("a new guest runs", || {
+        text.starts() == 1 || result.try_recv().is_ok()
+    });
+    assert_eq!(text.starts(), 1, "the reset has failed");
+    handle.end();
+    assert_requested(&result);
 }
 
 /// The saved guest has done something, so another start is like one after a power off.
