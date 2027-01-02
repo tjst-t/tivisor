@@ -2117,7 +2117,8 @@ fn a_vm_that_ends_or_has_failed() {
             continue;
         }
         let child = host.spawn(&["continue", "vm1"]);
-        thread::sleep(Duration::from_millis(300));
+        // It has looked at the VM several times, and waits.
+        host.wait_for_sleeps(10);
         assert_eq!(host.all(), before, "{state}");
         host.crash_vm();
         let done = end(child);

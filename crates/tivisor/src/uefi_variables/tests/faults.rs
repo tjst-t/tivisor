@@ -119,25 +119,37 @@ fn the_notice_is_over_before_the_wait() {
     setup.end(service);
 }
 
+/// The notice begins, and is not over before the test wants it.
+fn slow_notice(setup: &Setup) -> (Receiver<()>, Sender<()>) {
+    let (sender, begun) = channel();
+    let (end, ends) = channel();
+    let ends = Mutex::new(ends);
+    setup.variables.on_notice(move |_| {
+        sender.send(()).unwrap();
+        ends.lock().unwrap().recv_timeout(LONG).unwrap();
+    });
+    (begun, end)
+}
+
+/// A request that does not wait for the notice is over in this time, except on a very busy computer.
+const WATCH: Duration = Duration::from_millis(200);
+
 /// Also if the vCPU asks while the notice is on its way.
 #[test]
 fn a_request_after_a_fault_waits_for_the_notice() {
     let (setup, service) = Setup::new(Timeouts::USUAL, |_, _, _| vec![Step::End]);
-    let is_over = Arc::new(AtomicBool::new(false));
-    let for_notice = Arc::clone(&is_over);
-    let (sender, begun) = channel();
-    setup.variables.on_notice(move |_| {
-        sender.send(()).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        for_notice.store(true, Ordering::SeqCst);
-    });
+    let (begun, end) = slow_notice(&setup);
     assert!(setup.begin(&variable(3, &[])));
     begun.recv_timeout(LONG).unwrap();
     let next = setup.next_device(40);
     assert!(command(&next, 2));
-    assert!(!is_over.load(Ordering::SeqCst));
-    assert_eq!(next.wait(|| false), Waited::Failed);
-    assert!(is_over.load(Ordering::SeqCst));
+    thread::scope(|scope| {
+        let waits = scope.spawn(|| next.wait(|| false));
+        thread::sleep(WATCH);
+        assert!(!waits.is_finished());
+        end.send(()).unwrap();
+        assert_eq!(waits.join().unwrap(), Waited::Failed);
+    });
     assert_eq!(setup.device.wait(|| false), Waited::Failed);
     setup.end(service);
 }
@@ -145,22 +157,26 @@ fn a_request_after_a_fault_waits_for_the_notice() {
 /// Also if the request waits behind one of the VMM.
 #[test]
 fn a_request_that_has_not_begun_waits_for_the_notice() {
-    let (setup, service) = Setup::new(Timeouts::USUAL, |_, _, _| {
-        vec![Step::Wait(Duration::from_millis(300)), Step::End]
+    let (sender, received) = channel();
+    let (fail, fails) = channel();
+    let mut fails = Some(fails);
+    let (setup, service) = Setup::new(Timeouts::USUAL, move |request, _, _| {
+        assert_eq!(request, &Request::Reset);
+        sender.send(()).unwrap();
+        vec![Step::WaitFor(fails.take().unwrap()), Step::End]
     });
-    let is_over = Arc::new(AtomicBool::new(false));
-    let for_notice = Arc::clone(&is_over);
-    setup.variables.on_notice(move |_| {
-        thread::sleep(Duration::from_millis(200));
-        for_notice.store(true, Ordering::SeqCst);
-    });
+    let (begun, end) = slow_notice(&setup);
     thread::scope(|scope| {
         let reset = scope.spawn(|| setup.variables.call(Request::Reset, None, || false));
-        thread::sleep(Duration::from_millis(100));
+        received.recv_timeout(LONG).unwrap();
         assert!(setup.begin(&variable(3, &[])));
-        assert!(!is_over.load(Ordering::SeqCst));
-        assert_eq!(setup.device.wait(|| false), Waited::Failed);
-        assert!(is_over.load(Ordering::SeqCst));
+        let waits = scope.spawn(|| setup.device.wait(|| false));
+        fail.send(()).unwrap();
+        begun.recv_timeout(LONG).unwrap();
+        thread::sleep(WATCH);
+        assert!(!waits.is_finished());
+        end.send(()).unwrap();
+        assert_eq!(waits.join().unwrap(), Waited::Failed);
         assert!(matches!(reset.join().unwrap(), Err(CallError::Failed(_))));
     });
     setup.end(service);

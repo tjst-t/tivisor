@@ -1,8 +1,11 @@
 //! A reset after the process with the UEFI variables has failed (7.3 in
 //! `docs/spec/05-isolation/03-launcher.md`). The test plays `tivisor-variables keep` too.
 
-use std::io::{BufRead, BufReader, Write};
+use std::ffi::CString;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 
 use tivisor_common::variables::restart::{Answer, Restart, RestartServer};
 
@@ -211,6 +214,31 @@ fn every_end_of_a_renewal_is_as_in_the_table() {
     });
 }
 
+/// Tells when somebody opens a file.
+struct OpenWatch(fs::File);
+
+impl OpenWatch {
+    fn new(path: &Path) -> Self {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: this call has no pointers.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: the descriptor is new, so nobody else owns it.
+        let events = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the path ends with a zero.
+        let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) };
+        assert!(watch >= 0, "{}", io::Error::last_os_error());
+        Self(events.into())
+    }
+
+    fn wait(mut self) {
+        // Without an event, reading is an error.
+        wait_until("the file is opened", || {
+            self.0.read(&mut [0; 4096]).is_ok_and(|len| len > 0)
+        });
+    }
+}
+
 /// With `newest`, the last process has written variables that the record does not know. The VM then gets a
 /// new generation.
 fn check(newest: u64, at: At, by: By, has: Has) {
@@ -229,13 +257,15 @@ fn check(newest: u64, at: At, by: By, has: Has) {
     let wait_for = |wanted| {
         while moments.recv_timeout(TIMEOUT).expect("the request comes") != wanted {}
     };
-    let mut lock = None;
+    let (mut lock, mut opened) = (None, None);
     if at != At::Waits {
         running.reset();
     }
     if at == InRecord {
         let file = fs::File::open(running.vm.path("record").join("lock")).unwrap();
         file.lock().unwrap();
+        // Only the VMM opens it from now on, and it does that just before it waits for the lock.
+        opened = Some(OpenWatch::new(&running.vm.path("record").join("lock")));
         lock = Some(file);
     }
     if !matches!(at, At::Waits | Keep) {
@@ -246,10 +276,8 @@ fn check(newest: u64, at: At, by: By, has: Has) {
         Asked(name) => wait_for(name),
         InRecord => {
             wait_for("Prepare");
-            // Nothing tells that the VMM waits for the lock. If it does not yet, this is the same as an
-            // end that comes a little earlier.
             running.process.wait_for_message(PREPARED);
-            thread::sleep(Duration::from_millis(300));
+            opened.take().unwrap().wait();
         }
         Again => running.process.wait_for_output("++"),
     }

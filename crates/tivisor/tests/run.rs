@@ -2505,9 +2505,16 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
             status.contains(r#""state":"paused","pause_reasons":["disk_error"]"#)
         };
         wait_until("the disk pauses the VM", is_paused);
-        thread::sleep(Duration::from_millis(500));
+        // What it has printed before can still be on its way.
+        let prints_nothing = (0..10).any(|_| {
+            let before = text().len();
+            thread::sleep(Duration::from_millis(500));
+            text().len() == before
+        });
+        assert!(prints_nothing, "the guest runs");
+        // On a busy host, a guest that runs can also be silent for a moment.
         let before = text().len();
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_secs(1));
         assert_eq!(text().len(), before, "the guest runs");
         let (retried, _, errors) = client(&["resume", "--retry-disks"]);
         assert_eq!(retried, Some(3), "{errors}");

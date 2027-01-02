@@ -1231,30 +1231,40 @@ fn a_signal_during_a_resume_ends_the_pause_for_a_disk() {
 fn a_pause_for_a_disk_takes_no_time_from_a_guest_that_gets_a_device() {
     const LIMIT: Duration = Duration::from_secs(2);
     const PORT: u8 = 20;
-    let hotplug = HotplugConfig {
-        ports: vec![(PORT, None)],
-        ..HotplugConfig::default()
-    };
-    let names = hotplug.names.clone();
-    let guest = Guest::start_with(|config| config.hotplug = hotplug, |_| {});
-    let (listener, steps) = Steps::new();
-    let device = disk(new_file(), false);
-    let name = names.reserve("new");
-    let result = guest.handle.add_device(PORT, device, name, LIMIT, listener);
-    assert!(result.is_ok());
-    steps.expect_phases(&[JobPhase::Checking, JobPhase::WaitingForOs]);
-    // The pause cannot be complete, because a vCPU waits for this.
-    let busy = guest.choice.random.lock().unwrap();
-    guest.disk(0).fail();
-    wait_until("the disk wants a pause", || {
-        guest.handle.0.lock().disk_hold == Hold::Wanted
+    // On a busy host, the time of the guest can be over before the pause. Then this has shown nothing.
+    let was_in_time = (0..10).any(|_| {
+        let hotplug = HotplugConfig {
+            ports: vec![(PORT, None)],
+            ..HotplugConfig::default()
+        };
+        let names = hotplug.names.clone();
+        let guest = Guest::start_with(|config| config.hotplug = hotplug, |_| {});
+        let (listener, steps) = Steps::new();
+        let device = disk(new_file(), false);
+        let name = names.reserve("new");
+        let start = Instant::now();
+        let result = guest.handle.add_device(PORT, device, name, LIMIT, listener);
+        assert!(result.is_ok());
+        steps.expect_phases(&[JobPhase::Checking, JobPhase::WaitingForOs]);
+        // The pause cannot be complete, because a vCPU waits for this.
+        let busy = guest.choice.random.lock().unwrap();
+        guest.disk(0).fail();
+        wait_until("the disk wants a pause", || {
+            guest.handle.0.lock().disk_hold == Hold::Wanted
+        });
+        let is_in_time = start.elapsed() < LIMIT;
+        if is_in_time {
+            // Nothing may happen in this time.
+            thread::sleep(LIMIT + Duration::from_millis(500));
+            steps.expect_nothing();
+        }
+        // There is no reason any more, so the VM goes on by itself.
+        guest.disk(0).reset();
+        drop(busy);
+        steps.expect_end(Step::Failed(Failure::GuestNotStarted));
+        guest.handle.end();
+        assert_requested(&guest.result);
+        is_in_time
     });
-    thread::sleep(LIMIT + Duration::from_millis(500));
-    steps.expect_nothing();
-    // There is no reason any more, so the VM goes on by itself.
-    guest.disk(0).reset();
-    drop(busy);
-    steps.expect_end(Step::Failed(Failure::GuestNotStarted));
-    guest.handle.end();
-    assert_requested(&guest.result);
+    assert!(was_in_time);
 }

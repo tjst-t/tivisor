@@ -329,9 +329,9 @@ fn a_bug_does_not_change_when_waits_for_io_end() {
                 });
                 panicked.recv_timeout(TIMEOUT).unwrap();
                 if has_io {
+                    wait_until("the failure", || has_failed(&machine));
                     std::thread::sleep(WATCH);
                     assert!(!wait.is_finished());
-                    assert!(has_failed(&machine));
                     state.finish_one();
                 }
                 wait.join().unwrap();

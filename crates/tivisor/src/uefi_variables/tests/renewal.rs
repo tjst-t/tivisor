@@ -1,5 +1,6 @@
 //! A new connection after a fault, with `RestartServer` as `tivisor-variables keep`.
 
+use std::cell::RefCell;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 
@@ -59,6 +60,14 @@ impl Setup {
 
     fn renew(&self) -> Result<u64, RenewError> {
         self.variables.renew(limit(), || false)
+    }
+
+    /// The same, but nobody waits any more as soon as `keep` has the request.
+    fn give_up(&self, keep: &mut Keep) {
+        let keep = RefCell::new(keep);
+        let is_asked = || keep.borrow_mut().0.is_asked().unwrap();
+        let canceled = self.variables.renew(limit(), is_asked);
+        assert_eq!(canceled, Err(RenewError::Canceled));
     }
 
     fn is_told(&self, notice: Notice) {
@@ -197,7 +206,8 @@ fn a_failed_renewal_changes_nothing() {
         setup.fail(1);
         service.end();
         let limit = match name {
-            "no answer" => Duration::from_millis(300),
+            // Long enough for the request.
+            "no answer" => Duration::from_secs(2),
             _ => LONG,
         };
         thread::scope(|scope| {
@@ -258,18 +268,19 @@ fn nobody_asks_twice() {
     let (setup, service, mut keep) = setup();
     setup.fail(1);
     service.end();
-    let start = Instant::now();
-    let is_canceled = || start.elapsed() > Duration::from_millis(100);
-    let canceled = setup.variables.renew(limit(), is_canceled);
-    assert_eq!(canceled, Err(RenewError::Canceled));
-    keep.is_asked();
+    setup.give_up(&mut keep);
     let variables = &setup.variables;
     thread::scope(|scope| {
-        let renew = || variables.renew(limit(), || false);
-        let first = scope.spawn(renew);
-        thread::sleep(Duration::from_millis(100));
+        let (sender, waits) = channel();
+        let first = scope.spawn(move || {
+            variables.renew(limit(), || {
+                let _ = sender.send(());
+                false
+            })
+        });
+        waits.recv_timeout(LONG).unwrap();
         // Another one takes its place.
-        let second = scope.spawn(renew);
+        let second = scope.spawn(|| variables.renew(limit(), || false));
         while !first.is_finished() {
             thread::sleep(Duration::from_millis(1));
         }
@@ -289,11 +300,7 @@ fn a_connection_that_nobody_wants_is_closed() {
         let (setup, service, mut keep) = setup();
         setup.fail(1);
         service.end();
-        let start = Instant::now();
-        let is_canceled = || start.elapsed() > Duration::from_millis(50);
-        let canceled = setup.variables.renew(limit(), is_canceled);
-        assert_eq!(canceled, Err(RenewError::Canceled));
-        keep.is_asked();
+        setup.give_up(&mut keep);
         let (ours, theirs) = pair();
         let setup = (!is_dropped).then_some(setup);
         // The thread may have ended by now.
@@ -337,10 +344,11 @@ fn if_both_end_together_the_fault_comes_last() {
     let client = RestartClient::new(ours).unwrap();
     let (setup, service) = Setup::with(Timeouts::USUAL, Some(client), script);
     let (sender, notices) = channel();
+    let service = Mutex::new(Some(service));
     setup.variables.on_notice(move |notice| {
         if notice == Notice::Delayed {
             // So the thread finds the end of both without a wait.
-            thread::sleep(Duration::from_millis(200));
+            service.lock().unwrap().take().unwrap().end();
             drop(keep.lock().unwrap().take());
         }
         sender.send(notice).unwrap();
@@ -350,7 +358,6 @@ fn if_both_end_together_the_fault_comes_last() {
     let gone = notices.iter().position(|n| *n == Notice::NotRenewable);
     let failed = matches!(notices.last(), Some(Notice::Failed { .. }));
     assert!(gone.is_some() && failed, "{notices:?}");
-    setup.end(service);
 }
 
 /// The thread does not wait for a reset that nobody can want any more.

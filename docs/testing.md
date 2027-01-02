@@ -226,3 +226,20 @@ TIVISOR_MEASURE=1 TEST_MEMORY_GIB=26 TEST_CPUS=16 TEST_NAME=memory::huge_pages::
 Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](https://github.com/tjst-t/tivisor/blob/main/crates/tivisor/tests/common/measure.rs).
 
 To measure the speed of disks and network interfaces, see the start of [`measure-io.py`](https://github.com/tjst-t/tivisor/blob/main/scripts/measure-io.py). The results so far are in [06-queues.md](spec/04-devices/06-queues.md) (Japanese).
+
+## Waiting in tests
+
+A test must not sleep for a fixed time and then assume that something has happened. On a busy host, a process, a thread or a vCPU can need seconds for what usually takes a millisecond, and then the test fails although TiVisor is right, or it succeeds without having tested anything. Wait for one of these, with a limit of a minute or more:
+
+- A state that the program under test has reached, for example `"activity":"ending"` in `tivisor status`.
+- A message that only the program under test writes, and only then. If the same message has come before, count them.
+- A call that it makes to a fake program or a hook of the test, if nothing else shows that it waits already.
+
+The condition must come from the program under test, and not from the test itself, or it is also true if the program is wrong.
+
+A fixed time is right in these cases:
+
+- The test shows that something does not happen. First wait as above until it could happen, and only then look for a moment. On a busy host, this can miss a mistake, but it does not fail.
+- The time is what the test is about, or it only repeats a look.
+
+If TiVisor itself has a limit, such as the 5 seconds for the ownership record at the end, the test can be too slow to come before it. Then measure the time, and repeat the test if it was too slow. Do not accept the other result.

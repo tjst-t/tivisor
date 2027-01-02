@@ -752,22 +752,41 @@ fn nobody_hears_that_a_reset_helps_before_the_start() {
 /// The time for a reset is over, but the operator has asked for it before.
 #[test]
 fn the_time_for_a_reset_ends_with_the_reset() {
-    let guest = Options {
-        failure_timeout: Duration::from_secs(1),
-        ..with_keep()
-    }
-    .start();
-    guest.assert_works();
-    guest.fail(None);
-    guest.handle.reset().unwrap();
-    guest.keep.wait_for_request();
-    thread::sleep(Duration::from_secs(2));
-    let (service, _) = guest.start_process(3, None);
-    guest.assert_works();
-    guest.handle.end();
-    assert_requested(&guest.result);
-    guest.end();
-    service.end();
+    const LIMIT: Duration = Duration::from_secs(1);
+    // On a busy host, the reset can come too late. Then this has shown nothing.
+    let was_in_time = (0..10).any(|_| {
+        let guest = Options {
+            failure_timeout: LIMIT,
+            ..with_keep()
+        }
+        .start();
+        guest.assert_works();
+        guest.order(IDLE);
+        let start = Instant::now();
+        guest.cut();
+        wait_until("the VM has failed", || {
+            matches!(guest.handle.state(), VmState::Failed | VmState::Ended)
+        });
+        guest.orders.is_active.store(false, SeqCst);
+        let result = guest.handle.reset();
+        if result.is_err() {
+            assert!(start.elapsed() >= LIMIT, "{result:?}");
+            assert_over(&guest);
+            guest.end();
+            return false;
+        }
+        guest.keep.wait_for_request();
+        // Nothing may happen in this time.
+        thread::sleep(LIMIT * 2);
+        let (service, _) = guest.start_process(3, None);
+        guest.assert_works();
+        guest.handle.end();
+        assert_requested(&guest.result);
+        guest.end();
+        service.end();
+        true
+    });
+    assert!(was_in_time);
 }
 
 /// The VM has failed already. A reset replaces that VM, and the process too.

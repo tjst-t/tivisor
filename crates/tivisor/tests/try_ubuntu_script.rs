@@ -4,12 +4,13 @@
 //! docs/try-ubuntu.md for that.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,7 @@ tivisor)
         : >api/socket
         while [ -e "$root" ] && [ ! -e "$root/off" ]; do /usr/bin/sleep 0.02; done
         ;;
-    status) [ ! -e "$root/no-answer" ] ;;
+    status) echo status >>"$root/asked"; [ ! -e "$root/no-answer" ] ;;
     console) echo "console of the VM" ;;
     esac
     ;;
@@ -76,6 +77,7 @@ ssh)
     shift 3
     echo "in the guest: $*"
     ;;
+flock) echo "$*" >>"$root/locks"; exec /usr/bin/flock "$@" ;;
 # Not the short time of the script, so that a wait for something that never comes is over soon.
 sleep) /usr/bin/sleep 0.02 ;;
 esac
@@ -84,23 +86,39 @@ esac
 struct Host(Directory);
 
 /// A command, and everything that it has started.
-struct Started(Child);
+struct Started {
+    child: Child,
+    errors: Arc<Mutex<String>>,
+    reader: Option<thread::JoinHandle<()>>,
+}
 
 impl Drop for Started {
     fn drop(&mut self) {
         self.signal(libc::SIGKILL);
-        let _ = self.0.wait();
+        let _ = self.child.wait();
     }
 }
 
 impl Started {
     fn signal(&self, signal: libc::c_int) {
         // SAFETY: this only sends a signal to the process group of the child, which was not waited for.
-        unsafe { libc::kill(-(self.0.id() as libc::pid_t), signal) };
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) };
     }
 
     fn has_ended(&mut self) -> bool {
-        self.0.try_wait().unwrap().is_some()
+        self.child.try_wait().unwrap().is_some()
+    }
+
+    /// Waits until it has said that it waits for the VM.
+    #[track_caller]
+    fn waits(&mut self) {
+        let start = Instant::now();
+        while *self.errors.lock().unwrap() != WAITS {
+            let errors = self.errors.lock().unwrap().clone();
+            assert!(!self.has_ended(), "it has ended: {errors}");
+            assert!(start.elapsed() < Duration::from_secs(60), "{errors}");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The exit code, the output and the errors.
@@ -110,12 +128,12 @@ impl Started {
             assert!(start.elapsed() < Duration::from_secs(60), "it does not end");
             thread::sleep(Duration::from_millis(5));
         }
-        let code = self.0.wait().unwrap().code();
-        let (mut output, mut errors) = (String::new(), String::new());
-        let mut stdout = self.0.stdout.take().unwrap();
+        let code = self.child.wait().unwrap().code();
+        let mut output = String::new();
+        let mut stdout = self.child.stdout.take().unwrap();
         stdout.read_to_string(&mut output).unwrap();
-        let mut stderr = self.0.stderr.take().unwrap();
-        stderr.read_to_string(&mut errors).unwrap();
+        self.reader.take().unwrap().join().unwrap();
+        let errors = self.errors.lock().unwrap().clone();
         (code, output, errors)
     }
 }
@@ -173,6 +191,7 @@ impl Host {
             "socat",
             "ssh",
             "sleep",
+            "flock",
         ] {
             symlink("../bin/tivisor", host.path("programs").join(name)).unwrap();
         }
@@ -207,13 +226,38 @@ impl Host {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        Started(command.spawn().unwrap())
+        let mut child = command.spawn().unwrap();
+        let errors = Arc::<Mutex<String>>::default();
+        let all = Arc::clone(&errors);
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let reader = thread::spawn(move || {
+            for line in stderr.lines() {
+                *all.lock().unwrap() += &(line.unwrap() + "\n");
+            }
+        });
+        Started {
+            child,
+            errors,
+            reader: Some(reader),
+        }
     }
 
     fn run(&self, arguments: &[&str]) -> (Option<i32>, String, String) {
         self.spawn(arguments).end()
     }
 
+    /// Waits until the programs have written so many lines to this file.
+    #[track_caller]
+    fn wait_for_lines(&self, name: &str, count: usize) {
+        self.wait(name);
+        let start = Instant::now();
+        while fs::read_to_string(self.path(name)).unwrap().lines().count() < count {
+            assert!(start.elapsed() < Duration::from_secs(60), "{name}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[track_caller]
     fn wait(&self, name: &str) {
         let start = Instant::now();
         while !self.path(name).exists() {
@@ -252,6 +296,7 @@ fn a_start_while_others_look_whether_the_vm_runs() {
         let host = Host::new();
         let held = host.hold(lock);
         let mut vm = host.spawn(&["start", "--direct"]);
+        host.wait_for_lines("locks", if lock == "lock" { 2 } else { 1 });
         thread::sleep(Duration::from_millis(400));
         assert!(!vm.has_ended(), "{:?}", vm.end());
         drop(held);
@@ -292,10 +337,7 @@ fn sockets_of_an_earlier_vm() {
     // A new start has not removed them yet.
     let start = host.lock("start.lock", libc::LOCK_EX);
     let mut waiting = ["ssh", "console"].map(|command| host.spawn(&[command]));
-    thread::sleep(Duration::from_millis(300));
-    for command in &mut waiting {
-        assert!(!command.has_ended());
-    }
+    waiting.iter_mut().for_each(Started::waits);
     drop(start);
     for command in waiting {
         let expected = format!("{WAITS}{NOT_RUNNING}");
@@ -331,6 +373,8 @@ fn a_vm_that_is_saved_while_a_start_waits() {
     let host = Host::new();
     let held = host.hold("lock");
     let vm = host.spawn(&["start", "--direct"]);
+    // It waits for the second lock.
+    host.wait_for_lines("locks", 2);
     thread::sleep(Duration::from_millis(400));
     fs::create_dir(host.file("saved")).unwrap();
     drop(held);
@@ -350,14 +394,13 @@ fn many_logins_at_the_same_time_as_a_start() {
         host.set("block", "");
         let vm = host.spawn(&["start", "--direct"]);
         // From here on, the start has the lock.
-        while fs::read_to_string(host.path("log")).unwrap().is_empty() {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let logins: Vec<_> = (0..6)
+        host.wait_for_lines("log", 1);
+        let mut logins: Vec<_> = (0..6)
             .map(|_| host.spawn(&["ssh", "uname", "-a"]))
             .collect();
-        let console = host.spawn(&["console"]);
-        thread::sleep(Duration::from_millis(300));
+        let mut console = host.spawn(&["console"]);
+        logins.iter_mut().for_each(Started::waits);
+        console.waits();
         host.remove("block");
         for login in logins {
             let (code, output, errors) = login.end();
@@ -383,12 +426,11 @@ fn a_start_that_fails_ends_the_wait() {
     host.set("block", "");
     host.set("no-download", "");
     let vm = host.spawn(&["start", "--direct"]);
-    while fs::read_to_string(host.path("log")).unwrap().is_empty() {
-        thread::sleep(Duration::from_millis(5));
-    }
-    let interrupted = host.spawn(&["ssh"]);
-    let waiting = [host.spawn(&["ssh"]), host.spawn(&["console"])];
-    thread::sleep(Duration::from_millis(300));
+    host.wait_for_lines("log", 1);
+    let mut interrupted = host.spawn(&["ssh"]);
+    let mut waiting = [host.spawn(&["ssh"]), host.spawn(&["console"])];
+    interrupted.waits();
+    waiting.iter_mut().for_each(Started::waits);
     let start = Instant::now();
     interrupted.signal(libc::SIGINT);
     let (code, _, errors) = interrupted.end();
@@ -420,7 +462,9 @@ fn the_console_waits_until_the_vm_answers() {
     host.set("no-answer", "");
     let _vm = host.start();
     let mut console = host.spawn(&["console"]);
-    thread::sleep(Duration::from_millis(600));
+    console.waits();
+    // It asks several times.
+    host.wait_for_lines("asked", 3);
     assert!(!console.has_ended(), "{:?}", console.end());
     // The socket for SSH is another one.
     assert_eq!(host.run(&["ssh", "uname"]).0, Some(0));
@@ -436,8 +480,9 @@ fn the_console_does_not_wait_for_a_vm_that_has_ended() {
     let host = Host::new();
     host.set("no-answer", "");
     let vm = host.start();
-    let console = host.spawn(&["console"]);
-    thread::sleep(Duration::from_millis(600));
+    let mut console = host.spawn(&["console"]);
+    console.waits();
+    host.wait_for_lines("asked", 3);
     let start = Instant::now();
     host.set("off", "");
     let (code, output, errors) = console.end();

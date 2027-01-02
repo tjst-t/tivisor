@@ -919,6 +919,7 @@ fn wait_for_status(process: &Process, expected: &str) {
 #[test]
 fn a_restored_vm_that_waits_can_be_restored_again() {
     const PREPARED: &str = r#""state":"prepared""#;
+    // For the start of the process.
     const LIMIT: Duration = Duration::from_secs(5);
     let vm = Vm::new();
     let mut first = Process::start(vm.run("continues"));
@@ -952,9 +953,10 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
     assert_eq!(vm.store().read().unwrap(), before);
 
     // The time until somebody resumes it counts too.
-    let limit = LIMIT.as_secs().to_string();
-    let too_late = restore(&["--time=real", "--max-stopped-seconds", &limit]);
-    thread::sleep((LIMIT + Duration::from_secs(1)).saturating_sub(saved_at.elapsed()));
+    let limit = (saved_at.elapsed() + LIMIT).as_secs();
+    let max = limit.to_string();
+    let too_late = restore(&["--time=real", "--max-stopped-seconds", &max]);
+    thread::sleep(Duration::from_secs(limit + 1).saturating_sub(saved_at.elapsed()));
     let (code, errors) = run_to_end(tivisor("resume").arg("--api").arg(too_late.socket()));
     assert_eq!(code, Some(1), "{errors}");
     assert!(errors.contains("StartFailed"), "{errors}");
@@ -1210,6 +1212,41 @@ fn a_vm_does_not_need_its_record_while_it_runs() {
     assert!(!path.exists());
 }
 
+/// The record of a VM that somebody else keeps for a moment, but not for longer than the process waits
+/// for it.
+struct Held {
+    lock: File,
+    since: Instant,
+}
+
+impl Held {
+    fn new(vm: &Vm) -> Self {
+        let lock = File::open(vm.record_path().join("lock")).unwrap();
+        lock.try_lock().unwrap();
+        Self {
+            lock,
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether the process must still wait after another second. Otherwise, the computer was too busy to
+    /// tell anything.
+    fn is_early_after_a_second(&self, events: &Bytes) -> bool {
+        thread::sleep(Duration::from_secs(1));
+        let text = events.text();
+        // After the look, or it can have ended between the two.
+        let is_early = self.since.elapsed() < Duration::from_secs(5);
+        assert!(!is_early || !text.contains(ENDED), "{text}");
+        is_early
+    }
+
+    /// The same when the process can have it.
+    fn end(self) -> bool {
+        self.lock.unlock().unwrap();
+        self.since.elapsed() < Duration::from_secs(5)
+    }
+}
+
 /// Somebody else who changes the record does not end. The process waits for a time, and then ends as
 /// it would have ended without a record.
 #[test]
@@ -1228,45 +1265,55 @@ fn the_end_does_not_wait_forever_for_the_record() {
 
     // A signal does not make this shorter, or the record would say something else than what a client
     // has been told. It counts as the end by the guest, which was first.
-    let mut process = Process::start(vm.run("continues"));
-    process.wait_for("+");
-    other.try_lock().unwrap();
-    let events = events_of(&process.socket());
-    process.send(POWER_OFF);
-    thread::sleep(Duration::from_secs(1));
-    process.signal(libc::SIGTERM);
-    thread::sleep(Duration::from_secs(1));
-    assert!(!events.text().contains(ENDED), "{}", events.text());
-    other.unlock().unwrap();
-    let (code, _, errors) = process.wait();
-    assert_eq!(code, Some(0), "{errors}");
-    assert_eq!(vm.record().usage, Usage::Stopped);
-    wait_until("the last event", || events.text().contains(ENDED));
+    let waits = || {
+        let mut process = Process::start(vm.run("continues"));
+        process.wait_for("+");
+        let events = events_of(&process.socket());
+        let held = Held::new(&vm);
+        process.send(POWER_OFF);
+        wait_for_status(&process, r#""activity":"ending""#);
+        process.signal(libc::SIGTERM);
+        if !held.is_early_after_a_second(&events) || !held.end() {
+            process.kill();
+            return false;
+        }
+        let (code, _, errors) = process.wait();
+        assert_eq!(code, Some(0), "{errors}");
+        assert_eq!(vm.record().usage, Usage::Stopped);
+        wait_until("the last event", || events.text().contains(ENDED));
+        true
+    };
+    assert!((0..10).any(|_| waits()), "the computer is too busy");
 }
 
 /// The same if a further signal ends the VM, and not the main thread.
 #[test]
 fn the_last_event_waits_for_the_record_after_a_second_signal() {
     let vm = Vm::new();
-    // The guest does not react to the power button, and gets time because of the disk.
-    let mut command = vm.run("continues");
-    command.arg("--disk").arg(vm.disk());
-    let mut process = Process::start(command);
-    process.wait_for("+");
-    let events = events_of(&process.socket());
-    let other = File::open(vm.record_path().join("lock")).unwrap();
-    other.try_lock().unwrap();
-    process.signal(libc::SIGTERM);
-    wait_until("the request", || events.text().contains("shutting_down"));
-    process.signal(libc::SIGINT);
-    thread::sleep(Duration::from_secs(2));
-    assert!(!events.text().contains(ENDED), "{}", events.text());
-    other.unlock().unwrap();
-    wait_until("the last event", || events.text().contains(ENDED));
-    assert_eq!(vm.record().usage, Usage::Stopped);
-    let (code, _, errors) = process.wait();
-    assert_eq!(code, Some(143), "{errors}");
-    assert_eq!(events.text().matches("SIGTERM ended the VM").count(), 1);
+    let disk = vm.disk();
+    let waits = || {
+        // The guest does not react to the power button, and gets time because of the disk.
+        let mut command = vm.run("continues");
+        command.arg("--disk").arg(&disk);
+        let mut process = Process::start(command);
+        process.wait_for("+");
+        let events = events_of(&process.socket());
+        process.signal(libc::SIGTERM);
+        wait_until("the request", || events.text().contains("shutting_down"));
+        let held = Held::new(&vm);
+        process.signal(libc::SIGINT);
+        if !held.is_early_after_a_second(&events) || !held.end() {
+            process.kill();
+            return false;
+        }
+        wait_until("the last event", || events.text().contains(ENDED));
+        assert_eq!(vm.record().usage, Usage::Stopped);
+        let (code, _, errors) = process.wait();
+        assert_eq!(code, Some(143), "{errors}");
+        assert_eq!(events.text().matches("SIGTERM ended the VM").count(), 1);
+        true
+    };
+    assert!((0..10).any(|_| waits()), "the computer is too busy");
 }
 
 // Sends more than the process keeps, and turns the power off.

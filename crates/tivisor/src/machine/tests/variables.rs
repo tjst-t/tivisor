@@ -801,10 +801,13 @@ fn the_wait_does_not_grow_with_the_vcpus() {
         assert_eq!(guest.done(), 0);
         thread::scope(|scope| {
             let pause = scope.spawn(|| guest.handle.pause(TIMEOUT));
-            // Before this, the vCPU that gets the reply could send another request.
-            wait_until("the vCPUs have to pause", || {
-                let state = guest.handle.0.lock();
-                state.announced_vcpus().unwrap().has_to_pause()
+            // Before this, the vCPU that gets the reply, or one that waits for its turn, could send another
+            // request.
+            wait_until("only the vCPU with the request is not paused", || {
+                let threads = guest.handle.0.lock().announced_vcpus().cloned().unwrap();
+                let paused = threads.wait_until_paused(Some(Instant::now()));
+                threads.has_to_pause()
+                    && matches!(paused, Err(ThreadsError::NoAnswer(ids)) if ids.len() == 1)
             });
             thread::sleep(Duration::from_millis(300));
             assert!(!pause.is_finished(), "{vcpus}");
