@@ -20,7 +20,7 @@
 # succeeded. The logs stay in .tmp/systemd-tests/. Settings in the environment:
 #   QEMU            the program, by default qemu-system-x86_64
 #   TEST_DIRECTORY  for the disks of the VM and other temporary files, by default .tmp/systemd-tests/.
-#                   /dev/shm puts them into memory. The downloaded image and the logs stay in .tmp/
+#                   Not /dev/shm, which would take the memory of the host. The downloaded image and the logs stay in .tmp/
 #   TEST_LIMIT      seconds for everything, by default 3600
 set -eu
 

@@ -18,7 +18,7 @@
 #   TEST_CPUS        CPUs of the VM, by default 32
 #   TEST_MEMORY_GIB  memory of the VM, by default 32
 #   TEST_DIRECTORY   for the disk of the VM and other temporary files, by default .tmp/. All tests need
-#                    up to 6 GB there. /dev/shm puts them into memory
+#                    up to 6 GB there. Not /dev/shm, which would take the memory of the host
 #   TEST_LIMIT       seconds for each file of tests, by default 3600
 #   TEST_NAME        run only the test with this full name
 #   TEST_AS_ROOT     run the tests as root in the VM, for those that say NOT TESTED otherwise:

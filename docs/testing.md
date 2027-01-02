@@ -51,17 +51,7 @@ The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` 
 
 Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.
 
-If the disk has little space but the host has much free memory, the results of the builds can be on a tmpfs. Only replace these two directories, and only when nothing is built or tested, because `target/tmp` has the disks of some tests and has to stay on the disk. Use another directory for each working tree:
-
-```sh
-cargo clean
-mkdir -p -m 700 /dev/shm/tivisor-build-NAME
-mkdir -p /dev/shm/tivisor-build-NAME/debug /dev/shm/tivisor-build-NAME/release target
-ln -s /dev/shm/tivisor-build-NAME/debug target/debug
-ln -s /dev/shm/tivisor-build-NAME/release target/release
-```
-
-At the end, run `cargo clean` and also delete `/dev/shm/tivisor-build-NAME`: `cargo clean` only removes the links, and the files would keep their memory. The unit tests of the disks (`disk_file.rs`, `virtio/tests/disk*.rs` and others) create their disks next to the test program, so with these links they test a tmpfs. After a change to the disks, also run them with a normal `target` directory.
+Do not put the results of the builds, or the files of the tests, on a tmpfs such as `/dev/shm`. They need more than 10 GB for each working tree, and keep that memory until somebody deletes them, so other programs on the host can be killed. To need less space on the disk, build with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`.
 
 The tests that compare large PCI BARs with the firmware need a CPU with at least 46 physical address bits, and support for 1 GiB pages. With less, they test only what is possible, and say `NOT TESTED`, which `cargo test` hides. After changes to `bars.rs` or to the firmware, run them on such a host, also with many more random VMs than usual. This takes about 40 minutes:
 
@@ -139,7 +129,7 @@ scripts/build-firmware.sh variables   # only once, for the VMs that keep their U
 scripts/systemd-tests.sh              # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB of disk space
 ```
 
-`scripts/systemd-tests.sh plain` tests only the VMs of `tivisor@.service`, and `scripts/systemd-tests.sh variables` only those of `tivisor-launch@.service`. After changes to `tivisor-launch`, to `tivisor-variables`, or to the order of a start or a restore with variables, run the second one. Both put their temporary files below `.tmp/`; `TEST_DIRECTORY=/dev/shm` puts them into memory instead.
+`scripts/systemd-tests.sh plain` tests only the VMs of `tivisor@.service`, and `scripts/systemd-tests.sh variables` only those of `tivisor-launch@.service`. After changes to `tivisor-launch`, to `tivisor-variables`, or to the order of a start or a restore with variables, run the second one. Both put their temporary files below `.tmp/`, or in `TEST_DIRECTORY` if it is set.
 
 To run the tests with the KVM of another version of Linux, in a VM on this host:
 
@@ -148,7 +138,7 @@ scripts/test-on-kernel.sh 6.12         # what `cargo test` runs, without the doc
 scripts/test-on-kernel.sh 6.18 clock   # long tests, named as for long-tests.sh
 ```
 
-All tests need up to 6 GB of disk space in `.tmp/` until they end. On a host with little disk space and much memory, `TEST_DIRECTORY=/dev/shm` puts these files into memory.
+All tests need up to 6 GB of disk space in `.tmp/` until they end. `TEST_DIRECTORY` puts them on another disk.
 
 One test needs root to become other users. Elsewhere, it succeeds without testing anything, and only says `NOT TESTED`, which `cargo test` hides without `-- --nocapture`. So run it in that VM after changes to `--api-user` or `--api-fd`:
 
