@@ -1220,6 +1220,15 @@ impl VirtioPci {
             .collect()
     }
 
+    /// Whether the VM stops the device, and whether the host takes its file back. Both are true from the
+    /// beginning, also while the device still waits for its I/O.
+    #[cfg(test)]
+    pub(super) fn stops_for_test(&self) -> (bool, bool) {
+        let engine = self.core.engine.lock();
+        let by_vm = !matches!(engine.pause, Pause::Off);
+        (by_vm, !matches!(engine.detach, Detach::No))
+    }
+
     /// Does what the device thread does after a signal, until there is nothing more to do.
     #[cfg(test)]
     pub(super) fn run_for_test(&self) {

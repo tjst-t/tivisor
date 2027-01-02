@@ -22,13 +22,26 @@ impl Test {
 
     /// As the ACPI code of the guest. Returns when the guest cannot find the device any more.
     fn give_back(&self) {
+        self.ask_to_remove();
+        assert!(!self.is_there());
+    }
+
+    fn ask_to_remove(&self) {
         let change = self
             .machine
             .bus()
             .port_write(REMOVE, &(1u32 << SLOT).to_le_bytes());
         assert!(change.is_some(), "there is no device");
         self.machine.finish(change);
-        assert!(!self.is_there());
+    }
+
+    /// Returns when the VM stops the device, if `by_vm`, and the host takes its file back, if `by_host`.
+    #[track_caller]
+    fn wait_for_stops(&self, by_vm: bool, by_host: bool) {
+        let device = &self.machine.functions[0];
+        wait_until("the device stops", || {
+            device.stops_for_test() == (by_vm, by_host)
+        });
     }
 
     /// Whether the guest is asked for the device.
@@ -370,68 +383,106 @@ fn a_detached_disk_cannot_continue() {
 #[test]
 fn the_guest_is_faster_than_the_io() {
     for ends_at_once in [false, true] {
-        let host = FakeHost::new(DIRECT);
-        let disk = host.disk(options());
-        let file = disk.file_for_test();
-        let mut test = Test::with_disk(&disk);
-        drop(disk);
-        let _unblock = unblock_at_the_end(&host);
-        let mut driver = Driver::new(test.machine.first(), FLUSH_FEATURE);
-        host.block();
-        driver.send(0, WRITE, 0, &[1; 512]);
-        wait_until("the I/O", || host.lock().blocked == 1);
-        let result = test.begin(Wanted::Detach(3 * WATCH));
-        test.is_not_over(&result);
-        let mut by_guest = None;
-        if ends_at_once {
-            let (change, removed) = test.change(Wanted::Remove);
-            *test.requests.by_guest.lock().unwrap() = Some(change);
-            by_guest = Some(removed);
-            // The control thread is busy until both have happened.
-            let (go_on, wait) = channel::<()>();
-            let act: Box<dyn FnOnce() + Send> = Box::new(move || {
-                let _ = wait.recv_timeout(TIMEOUT);
-            });
-            *test.requests.before_changes.lock().unwrap() = Some(act);
-            test.machine.handle.look_at_device_changes();
-            let bus = test.machine.bus();
-            let change = bus.port_write(REMOVE, &(1u32 << SLOT).to_le_bytes());
-            let handle = test.machine.handle.clone();
-            let request = std::thread::spawn(move || handle.request(change.unwrap()));
-            std::thread::sleep(WATCH);
-            host.unblock();
-            let device = &test.machine.functions[0];
-            wait_until("the end of the I/O", || device.oldest_io().is_none());
-            go_on.send(()).unwrap();
-            assert_eq!(request.join().unwrap(), Outcome::Done);
-        } else {
-            test.give_back();
-            // The time is over, but there is no device that could continue.
-            std::thread::sleep(3 * WATCH);
-            test.is_not_over(&result);
-            host.unblock();
+        let mut limit = 3 * WATCH;
+        while !the_guest_gives_the_disk_back(ends_at_once, limit) {
+            println!("the host was too slow for {limit:?}");
+            limit *= 2;
+            assert!(limit < TIMEOUT, "the host is too slow");
         }
-        assert!(!test.is_there());
-        test.machine.functions.clear();
-        let end = result.recv_timeout(TIMEOUT).unwrap();
-        let (removed, is_detached) = match &end {
-            End::Detached(removed) if ends_at_once => (removed, true),
-            End::Removed(removed) => (removed, false),
-            _ => panic!("{end:?}"),
-        };
-        assert_eq!(removed.flushed, Flushed::Done);
-        // Only a device that is still there needs another change.
-        if let Some(result) = by_guest.filter(|_| is_detached) {
-            test.check(&result, &Flushed::NotNeeded, 0, 0);
-        }
-        let detached = test.requests.detached.lock().unwrap().len();
-        assert_eq!(detached, usize::from(is_detached));
-        let unused = test.requests.by_guest.lock().unwrap().take();
-        assert_eq!(unused.is_some(), ends_at_once && !is_detached);
-        assert_eq!(file.strong_count(), 0);
-        assert_eq!(host.durable(), host.content());
-        test.machine.end();
     }
+}
+
+/// Returns false if the time of the change was over before the guest could do it, which tells nothing.
+fn the_guest_gives_the_disk_back(ends_at_once: bool, limit: Duration) -> bool {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let file = disk.file_for_test();
+    let mut test = Test::with_disk(&disk);
+    drop(disk);
+    let _unblock = unblock_at_the_end(&host);
+    let mut driver = Driver::new(test.machine.first(), FLUSH_FEATURE);
+    host.block();
+    driver.send(0, WRITE, 0, &[1; 512]);
+    wait_until("the I/O", || host.lock().blocked == 1);
+    let mut by_guest = None;
+    let result;
+    if ends_at_once {
+        result = test.detach();
+        test.wait_for_stops(false, true);
+        let (change, removed) = test.change(Wanted::Remove);
+        *test.requests.by_guest.lock().unwrap() = Some(change);
+        by_guest = Some(removed);
+        // The control thread is busy until both have happened.
+        let (go_on, wait) = channel::<()>();
+        let act: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = wait.recv_timeout(TIMEOUT);
+        });
+        *test.requests.before_changes.lock().unwrap() = Some(act);
+        test.machine.handle.look_at_device_changes();
+        let bus = test.machine.bus();
+        let change = bus.port_write(REMOVE, &(1u32 << SLOT).to_le_bytes());
+        let handle = test.machine.handle.clone();
+        let request = std::thread::spawn(move || handle.request(change.unwrap()));
+        std::thread::sleep(WATCH);
+        host.unblock();
+        let device = &test.machine.functions[0];
+        wait_until("the end of the I/O", || device.oldest_io().is_none());
+        go_on.send(()).unwrap();
+        assert_eq!(request.join().unwrap(), Outcome::Done);
+        assert!(!test.is_there());
+    } else {
+        let start = Instant::now();
+        let is_too_late = || start.elapsed() >= limit;
+        result = test.begin(Wanted::Detach(limit));
+        let has_ended = || {
+            let Ok(end) = result.try_recv() else {
+                return false;
+            };
+            assert!(is_too_late(), "the change has ended too early: {end:?}");
+            true
+        };
+        let mut is_over = false;
+        wait_until("the change has begun", || {
+            is_over = has_ended();
+            is_over || test.machine.functions[0].stops_for_test() == (false, true)
+        });
+        if !is_over {
+            std::thread::sleep(WATCH);
+            is_over = has_ended();
+        }
+        if is_over {
+            return false;
+        }
+        test.ask_to_remove();
+        if test.is_there() {
+            assert!(is_too_late(), "the guest cannot give the device back");
+            return false;
+        }
+        // The time is over, but there is no device that could continue.
+        std::thread::sleep(limit);
+        test.is_not_over(&result);
+        host.unblock();
+    }
+    test.machine.functions.clear();
+    let end = result.recv_timeout(TIMEOUT).unwrap();
+    let (removed, is_detached) = match &end {
+        End::Detached(removed) if ends_at_once => (removed, true),
+        End::Removed(removed) => (removed, false),
+        _ => panic!("{end:?}"),
+    };
+    assert_eq!(removed.flushed, Flushed::Done);
+    // Only a device that is still there needs another change.
+    if let Some(result) = by_guest.filter(|_| is_detached) {
+        test.check(&result, &Flushed::NotNeeded, 0, 0);
+    }
+    let detached = test.requests.detached.lock().unwrap().len();
+    assert_eq!(detached, usize::from(is_detached));
+    let unused = test.requests.by_guest.lock().unwrap().take();
+    assert_eq!(unused.is_some(), ends_at_once && !is_detached);
+    assert_eq!(file.strong_count(), 0);
+    assert_eq!(host.durable(), host.content());
+    test.machine.end();
+    true
 }
 
 /// The guest gives the device back while the file is not closed yet. The two changes end separately, and
@@ -638,13 +689,15 @@ fn a_stop_and_a_detach_do_not_end_each_other() {
             let stop = || scope.spawn(|| devices.lock().unwrap().stop(TIMEOUT));
             let (stop, result) = if stop_first {
                 let stop = stop();
-                std::thread::sleep(WATCH);
+                test.wait_for_stops(true, false);
                 (stop, test.detach())
             } else {
                 let result = test.detach();
-                test.is_not_over(&result);
+                test.wait_for_stops(false, true);
                 (stop(), result)
             };
+            // Otherwise the I/O could end before the second one has begun.
+            test.wait_for_stops(true, true);
             test.is_not_over(&result);
             assert!(!stop.is_finished());
             if is_canceled {
