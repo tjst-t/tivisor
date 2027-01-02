@@ -1016,7 +1016,7 @@ struct FileKind {
 
 const PATHS: [(&str, u64); 26] = [
     ("two requests with descriptors", 50),
-    ("the end of a saved VM during another save", 10),
+    ("the end of a saved VM during another save", 4),
     ("close: not a message", 300),
     ("an error of the service", 2000),
     ("no reply to an error", 50),
