@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
+use std::os::fd::FromRawFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
@@ -87,20 +88,82 @@ fn both_settings_of_the_host_matter() {
     assert!(!settings_allow("", ""));
 }
 
+/// Asks the kernel for so many 2 MiB pages of a shared memory at the same time, in the same way as the
+/// product would, but without its code. Returns whether it gave all of them.
+///
+/// `/proc/buddyinfo` does not answer this: the kernel takes the pages from one NUMA node, and it can also
+/// make some when it is asked.
+fn host_has_huge_pages(allocation: RamAllocation, blocks: usize) -> bool {
+    let error = io::Error::last_os_error;
+    // SAFETY: the name is a valid string.
+    let fd = unsafe { libc::memfd_create(c"probe".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0, "{}", error());
+    // SAFETY: it is new and has no other owner.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let len = blocks * HUGE_PAGE;
+    file.set_len(len as u64).unwrap();
+    let map = |address: *mut libc::c_void, len, protection, flags, fd| {
+        // SAFETY: the address is free to choose, or inside of a range that nobody else uses.
+        let address = unsafe { libc::mmap(address, len, protection, flags, fd, 0) };
+        assert_ne!(address, libc::MAP_FAILED, "{}", error());
+        address
+    };
+    // The place of the file is aligned in a range with one block more.
+    let reserved = len + HUGE_PAGE;
+    let free = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+    let range = map(std::ptr::null_mut(), reserved, libc::PROT_NONE, free, -1);
+    let start = range.map_addr(|address| address.next_multiple_of(HUGE_PAGE));
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    map(start, len, access, libc::MAP_SHARED | libc::MAP_FIXED, fd);
+    let advise = |advice| {
+        // SAFETY: the range was just mapped.
+        unsafe { libc::madvise(start, len, advice) == 0 }
+    };
+    // Without support for it, the host has none.
+    let mut has_all = advise(libc::MADV_HUGEPAGE);
+    for page in (0..len).step_by(PAGE) {
+        // SAFETY: it is inside of the range.
+        unsafe { start.cast::<u8>().add(page).write_volatile(1) };
+    }
+    if allocation == RamAllocation::Prepared {
+        has_all &= advise(libc::MADV_COLLAPSE);
+    }
+    has_all &= smaps_of(start.addr(), len).1 == len;
+    // SAFETY: nothing uses the range any more.
+    assert_eq!(unsafe { libc::munmap(range, reserved) }, 0, "{}", error());
+    has_all
+}
+
+/// If the host gave its pages so often and the product never got them, it is the fault of the product. Less
+/// often can be chance.
+const OFTEN: u32 = 10;
+
 /// Creates RAM until everything that is checked is in 2 MiB pages.
 ///
-/// The host can run out of free ones for a moment. That is no fault of this program, so it
-/// is tried again, and the message tells the difference.
+/// The host can run out of free ones, also for a long time. That is no fault of this program, so it is
+/// tried again, and at the end there is no result: the caller then returns. To know the difference, this
+/// asks the host for as many pages after each attempt. If it has them, the test fails.
 #[track_caller]
-pub(crate) fn create_huge<T>(mut create: impl FnMut() -> (T, RamStatus)) -> (T, RamStatus) {
+pub(crate) fn create_huge<T>(create: impl FnMut() -> (T, RamStatus)) -> Option<(T, RamStatus)> {
+    let result = create_huge_if(create, host_has_huge_pages, Duration::from_secs(300));
+    let show = |why| println!("NOT TESTED, the host has no free 2 MiB pages: {why}");
+    result.map_err(show).ok()
+}
+
+#[track_caller]
+fn create_huge_if<T>(
+    mut create: impl FnMut() -> (T, RamStatus),
+    mut host_has: impl FnMut(RamAllocation, usize) -> bool,
+    limit: Duration,
+) -> Result<(T, RamStatus), String> {
     let start = Instant::now();
-    let mut attempts = 0;
+    let [mut attempts, mut given] = [0; 2];
     loop {
         attempts += 1;
         let (ram, status) = create();
         if status.check_passed() {
             println!("the RAM is in 2 MiB pages after {attempts} attempts");
-            return (ram, status);
+            return Ok((ram, status));
         }
         drop(ram);
         assert_eq!(status.unknown, 0, "wrong: {status:?}");
@@ -111,12 +174,47 @@ pub(crate) fn create_huge<T>(mut create: impl FnMut() -> (T, RamStatus)) -> (T, 
         let shortage = |error: &String| errors.iter().any(|e| error.ends_with(e));
         let shortage = status.error.as_ref().is_none_or(shortage);
         assert!(shortage, "wrong: {status:?}");
-        assert!(
-            start.elapsed() < Duration::from_secs(300),
-            "NOT TESTED, the host has no free 2 MiB pages (see /proc/buddyinfo): {status:?}"
-        );
+        let blocks = (status.checked as usize).div_ceil(HUGE_PAGE);
+        given += u32::from(host_has(status.allocation, blocks));
+        if start.elapsed() > limit && attempts >= 2 * OFTEN {
+            let counts = format!("{given} of {attempts} times, the host had {blocks} free ones");
+            assert!(given < OFTEN, "wrong, no 2 MiB pages: {counts}: {status:?}");
+            return Err(format!("{counts}: {status:?}"));
+        }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// What the tests above do if they get no 2 MiB pages, which hardly any host shows.
+#[test]
+fn only_a_host_without_huge_pages_is_an_excuse() {
+    let status = |checked_huge, error: Option<&str>| RamStatus {
+        checked: 3 * HUGE_PAGE as u64,
+        checked_huge,
+        error: error.map(Into::into),
+        ..RamStatus::default()
+    };
+    let no_memory = Some("Cannot allocate memory (os error 12)");
+    // Whether it fails.
+    let run = |statuses: [RamStatus; 2], has_pages: bool| {
+        let mut statuses = statuses.into_iter().cycle();
+        let create = || ((), statuses.next().unwrap());
+        let host_has = |_, blocks| {
+            assert_eq!(blocks, 3);
+            has_pages
+        };
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            create_huge_if(create, host_has, Duration::ZERO).is_ok()
+        }));
+        result.map_err(drop)
+    };
+    let failed = || status(0, no_memory);
+    assert_eq!(run([failed(), failed()], false), Ok(false));
+    assert_eq!(run([failed(), status(0, None)], true), Err(()));
+    let good = status(3 * HUGE_PAGE as u64, None);
+    assert_eq!(run([failed(), good], true), Ok(true));
+    let other = status(0, Some("Invalid argument (os error 22)"));
+    assert_eq!(run([failed(), other], false), Err(()));
 }
 
 fn pagemap() -> io::Result<File> {
@@ -151,7 +249,10 @@ fn memory(ranges: &[(usize, usize)]) -> GuestMemory {
 
 /// Bytes of a mapping that are allocated, and those in 2 MiB pages, as `smaps` shows them.
 fn smaps(mapping: &Mapping) -> (usize, usize) {
-    let start = mapping.host.as_ptr().addr();
+    smaps_of(mapping.host.as_ptr().addr(), mapping.len)
+}
+
+fn smaps_of(start: usize, len: usize) -> (usize, usize) {
     let text = fs::read_to_string("/proc/self/smaps").unwrap();
     let (mut inside, mut allocated, mut huge) = (false, 0, 0);
     for line in text.lines() {
@@ -172,7 +273,7 @@ fn smaps(mapping: &Mapping) -> (usize, usize) {
                     continue;
                 };
                 if let Ok(from) = usize::from_str_radix(from, 16) {
-                    inside = (start..start + mapping.len).contains(&from);
+                    inside = (start..start + len).contains(&from);
                 }
             }
         }
@@ -232,11 +333,13 @@ fn whole_blocks_are_inside() {
 fn prepared_ram_is_in_huge_pages() {
     // 3 whole blocks, and parts at both ends.
     let layout = [(MIB, 5 * MIB + 0x1000), (17 * MIB, 3 * MIB)];
-    let (ram, status) = create_huge(|| {
+    let Some((ram, status)) = create_huge(|| {
         let ram = memory(&layout);
         let status = prepare_ram(&ram, RamAllocation::Prepared, &|| false).unwrap();
         (ram, status)
-    });
+    }) else {
+        return;
+    };
     assert_eq!(status.checked, 3 * HUGE_PAGE as u64);
     assert_eq!(status.error, None);
     let (allocated, huge) = smaps(&ram.mapping);
@@ -266,10 +369,13 @@ fn ram_on_demand_depends_on_the_host() {
         (ram, status)
     };
     let allowed = shmem_thp_is_allowed();
-    let (ram, status) = if allowed {
+    let created = if allowed {
         create_huge(create)
     } else {
-        create()
+        Some(create())
+    };
+    let Some((ram, status)) = created else {
+        return;
     };
     assert_eq!(status.allocation, RamAllocation::OnDemand);
     assert_eq!(status.checked, HUGE_PAGE as u64);
@@ -306,7 +412,7 @@ fn ram_without_a_whole_block_needs_no_huge_page() {
 #[cfg_attr(miri, ignore = "Miri has no memfd")]
 fn huge_pages_are_counted_one_by_one() {
     const BLOCKS: usize = 7;
-    let (ram, _) = create_huge(|| {
+    let Some((ram, _)) = create_huge(|| {
         let ram = memory(&[(0, BLOCKS * HUGE_PAGE)]);
         let mut status = RamStatus {
             allocation: RamAllocation::Prepared,
@@ -318,12 +424,14 @@ fn huge_pages_are_counted_one_by_one() {
             populate(&advise, range.clone()).unwrap();
             let mut combine = |block| advise(block, libc::MADV_COLLAPSE);
             if let Err(e) = combine_block(range, &mut combine) {
-                status.checked = 1;
+                status.checked = 3 * HUGE_PAGE as u64;
                 status.error = Some(e.to_string());
             }
         }
         (ram, status)
-    });
+    }) else {
+        return;
+    };
     let mapping = &ram.mapping;
     let count = |range| count_huge(mapping, range) / HUGE_PAGE;
     assert_eq!(count(0..mapping.len), 3);

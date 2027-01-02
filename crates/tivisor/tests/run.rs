@@ -2185,6 +2185,30 @@ machine_code!(
     "14: .ascii \"n=00000\\n\"",
 );
 
+// The start of a program. Another process, which needs no disk, prints a `~` all the time, and the first
+// one goes on with the code after this.
+machine_code!(
+    tick,
+    "mov eax, 57", // fork
+    "syscall",
+    "test eax, eax",
+    "jnz 3f",
+    "push 20000000", // 20 ms, after 0 seconds
+    "push 0",
+    "2: mov eax, 35", // nanosleep
+    "mov rdi, rsp",
+    "xor esi, esi",
+    "syscall",
+    "mov eax, 1", // write
+    "mov edi, 1",
+    "lea rsi, [rip + 4f]",
+    "mov edx, 1",
+    "syscall",
+    "jmp 2b",
+    "4: .ascii \"~\"",
+    "3:",
+);
+
 /// Files in units of 512 bytes with direct I/O. The directory for temporary files can be on a
 /// file system without that, so these are next to the results of the build.
 fn disk_directory() -> Directory {
@@ -2415,6 +2439,9 @@ fn linux_does_not_notice_that_the_host_could_not_write() {
 /// Linux writes until the host cannot do that any more. It does not get an error, and nothing is
 /// lost, whether the VM continues or ends. The disk is in the given directory, whose file system is
 /// small if the test should fill it.
+///
+/// Another program of the guest prints all the time and uses no disk. So the guest is only silent while its
+/// vCPUs stand, and not because it waits for the disk.
 fn check_failing_disk(directory: &Directory, is_small: bool) {
     let ballast = directory.0.join("ballast");
     let files = &disk_directory();
@@ -2422,7 +2449,7 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
     // A small journal, so that the disk itself fits.
     root_disk::create(
         files,
-        record_init(),
+        &[tick(), record_init()].concat(),
         &disk,
         &["-b", "1024", "-J", "size=1"],
         "16M",
@@ -2468,7 +2495,9 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
                 }
             }
         });
-        let text = || String::from_utf8_lossy(&printed.lock().unwrap()).into_owned();
+        let all_text = || String::from_utf8_lossy(&printed.lock().unwrap()).into_owned();
+        let ticks = || all_text().matches('~').count();
+        let text = || all_text().replace('~', "");
         // The kernel can print a message in the middle of a line of the program.
         let records = || {
             let output = program_output(&text());
@@ -2495,6 +2524,7 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
         // What the guest saw as written in the last run is there.
         let (found, _) = records().unwrap();
         assert!(found >= expected, "{found} of {expected}");
+        wait_until("the other program prints", || ticks() > 0);
 
         match &writes {
             Some(writes) => writes.fail(error),
@@ -2507,15 +2537,15 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
         wait_until("the disk pauses the VM", is_paused);
         // What it has printed before can still be on its way.
         let prints_nothing = (0..10).any(|_| {
-            let before = text().len();
+            let before = all_text().len();
             thread::sleep(Duration::from_millis(500));
-            text().len() == before
+            all_text().len() == before
         });
         assert!(prints_nothing, "the guest runs");
         // On a busy host, a guest that runs can also be silent for a moment.
-        let before = text().len();
+        let before = all_text().len();
         thread::sleep(Duration::from_secs(1));
-        assert_eq!(text().len(), before, "the guest runs");
+        assert_eq!(all_text().len(), before, "the guest runs");
         let (retried, _, errors) = client(&["resume", "--retry-disks"]);
         assert_eq!(retried, Some(3), "{errors}");
         assert!(
@@ -2535,11 +2565,13 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
         assert!(is_paused());
         if code == 0 {
             let (_, new) = records().unwrap();
+            let before = ticks();
             let resumed = client(&["resume", "--retry-disks"]);
             assert_eq!(resumed, (Some(0), String::new(), String::new()));
             wait_until("the guest writes again", || {
                 records().unwrap().1 >= new + 50
             });
+            wait_until("the other program prints again", || ticks() > before);
         }
         match end {
             "terminate" => assert_eq!(client(&["terminate"]).0, Some(0)),

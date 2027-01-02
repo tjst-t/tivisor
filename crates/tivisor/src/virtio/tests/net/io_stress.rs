@@ -78,6 +78,18 @@ enum Phase {
     Stands,
 }
 
+/// Whether the next flush stays until somebody saves the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushHold {
+    No,
+    Wanted,
+    /// It waits now.
+    Waits,
+}
+
+/// How long an I/O takes at most in each of its two parts while the VM is saved, if it is slow.
+const SLOW: Duration = Duration::from_millis(5);
+
 /// The disk. After a save, another VM can continue with a copy.
 #[derive(Debug, Clone)]
 struct Medium {
@@ -92,9 +104,12 @@ struct Medium {
     /// Whether the I/O takes longer than the pause of the vCPUs while the VM is saved. So often some
     /// has not ended when the device stops, and other requests wait for it.
     is_slow: bool,
+    /// At least [`SLOW`], and longer if the last save needed much time to pause the vCPUs.
+    slow: Duration,
     /// When each read and write ended since the save began. A flush can be that of the save.
     ended: Vec<Instant>,
     is_flushing: bool,
+    hold: FlushHold,
     /// How often the guest has told that flushes have ended.
     flushes: u64,
     mistakes: Vec<String>,
@@ -112,8 +127,10 @@ impl Drive {
             later: BTreeSet::new(),
             phase: Phase::Runs,
             is_slow: false,
+            slow: SLOW,
             ended: Vec::new(),
             is_flushing: false,
+            hold: FlushHold::No,
             flushes: 0,
             mistakes: Vec::new(),
             random: Random::new(seed),
@@ -127,6 +144,7 @@ impl Drive {
     fn set_phase(&self, phase: Phase) {
         let medium = &mut *self.lock();
         medium.phase = phase;
+        medium.hold = FlushHold::No;
         if phase == Phase::IsSaved {
             medium.is_slow = medium.is_flushing || medium.random.below(2) == 0;
             medium.ended.clear();
@@ -182,14 +200,13 @@ impl Drive {
     fn wait(&self) {
         let mut medium = self.lock();
         let is_slow = medium.is_slow && medium.phase == Phase::IsSaved;
-        let random = &mut medium.random;
-        let most = match random.below(32) {
-            _ if is_slow => 5_000_000,
+        let most = match medium.random.below(32) {
+            _ if is_slow => medium.slow.as_nanos() as u64,
             0..16 => return,
             16..31 => 100_000,
             _ => 2_000_000,
         };
-        let time = Duration::from_nanos(random.below(most));
+        let time = Duration::from_nanos(medium.random.below(most));
         drop(medium);
         thread::sleep(time);
     }
@@ -289,8 +306,14 @@ impl Storage for Drive {
         let content = {
             let medium = &mut *self.lock();
             medium.is_flushing = true;
+            if medium.hold == FlushHold::Wanted {
+                medium.hold = FlushHold::Waits;
+            }
             medium.content.clone()
         };
+        while self.lock().hold == FlushHold::Waits {
+            thread::sleep(Duration::from_micros(100));
+        }
         self.perform(|medium| medium.durable = content);
         self.lock().is_flushing = false;
         Ok(())
@@ -439,6 +462,8 @@ struct Link {
     sent_at: Instant,
     /// Until then, nobody takes the frames of the guest.
     is_busy_until: Instant,
+    /// The same without a limit.
+    is_held: bool,
 }
 
 impl Link {
@@ -456,7 +481,7 @@ impl Link {
     fn work(&mut self) {
         /// The guest can send more all the time.
         const MOST: usize = 64;
-        if Instant::now() < self.is_busy_until {
+        if self.is_held || Instant::now() < self.is_busy_until {
             return;
         }
         let _ = (0..MOST).try_for_each(|_| self.take().then_some(()));
@@ -497,6 +522,7 @@ impl Wire {
             peer,
             sent_at: now,
             is_busy_until: now,
+            is_held: false,
         }));
         let ends = Arc::new(AtomicBool::new(false));
         let (work, stop) = (Arc::clone(&link), Arc::clone(&ends));
@@ -522,6 +548,7 @@ impl Wire {
     /// Takes all frames of a VM that has been saved. Another VM can continue from here.
     fn peer_after_save(&self, files: &Files) -> Peer {
         let link = &mut *self.link.lock().unwrap();
+        link.is_held = false;
         while link.take() {}
         let ram = &files.0[1];
         link.peer.delivered = stress_io::last_delivered(|address| {
@@ -530,6 +557,11 @@ impl Wire {
             u64::from_le_bytes(number)
         });
         link.peer.clone()
+    }
+
+    /// Nobody takes the frames of the guest before [`Self::peer_after_save`].
+    fn hold(&self) {
+        self.link.lock().unwrap().is_held = true;
     }
 
     /// Nobody takes the frames of the guest for longer than a save needs to stop it.
@@ -886,8 +918,13 @@ impl Running {
     fn save_and_note(&self, files: &Files, notes: &mut Notes) -> SavedState {
         let start = Instant::now();
         let (state, pause) = self.save(files);
-        let ended = &self.drive.lock().ended;
-        let ended = ended.iter().filter(|time| **time > start + pause).count();
+        let medium = &mut *self.drive.lock();
+        medium.slow = SLOW.max(4 * pause).min(Duration::from_millis(500));
+        let ended = medium
+            .ended
+            .iter()
+            .filter(|time| **time > start + pause)
+            .count();
         notes.saves_with_io += u64::from(ended > 0);
         notes.saves_with_full += u64::from(self.noted.is_full.load(Ordering::SeqCst));
         let functions = &state.contents.pci.functions;
@@ -987,18 +1024,38 @@ fn move_often(xapic: bool, moves: u64, is_long: bool, seed: u64) {
         thread::sleep(Duration::from_nanos(random.below(300_000)));
         if random.below(2) == 0 {
             // Other flushes wait for this one, and go back to the queue if the device stops now.
-            // With few CPUs, this takes longer. The test needs some saves that have found one.
-            let is_rare = 10 * notes.saves_with_put_back < number;
-            let limit = Instant::now() + Duration::from_millis(if is_rare { 100 } else { 5 });
-            while !vm.drive.lock().is_flushing && Instant::now() < limit {
-                thread::yield_now();
+            // With few CPUs, it has often ended before that. So if this is rare, it waits for the save.
+            if 10 * notes.saves_with_put_back < number {
+                vm.drive.lock().hold = FlushHold::Wanted;
+                let wait = Instant::now();
+                while vm.drive.lock().hold != FlushHold::Waits {
+                    if wait.elapsed() > TIMEOUT {
+                        vm.fail("the guest, which has to flush,");
+                    }
+                    thread::yield_now();
+                }
+            } else {
+                let limit = Instant::now() + Duration::from_millis(5);
+                while !vm.drive.lock().is_flushing && Instant::now() < limit {
+                    thread::yield_now();
+                }
             }
         }
         if random.below(4) == 0 {
-            // Frames of the guest wait for the network. The same applies.
+            // Frames of the guest wait for the network. With few CPUs, the guest can need long until the
+            // socket is full, and the save until the guest stands. So if this is rare, nobody takes
+            // the frames in all that time. The guest sends more on its own, so this always ends.
             let is_rare = 10 * notes.saves_with_full < number;
-            let limit = Instant::now() + Duration::from_millis(if is_rare { 1000 } else { 5 });
-            while !vm.noted.is_full.load(Ordering::SeqCst) && Instant::now() < limit {
+            if is_rare {
+                vm.wire.hold();
+            }
+            let wait = Instant::now();
+            while !vm.noted.is_full.load(Ordering::SeqCst)
+                && (is_rare || wait.elapsed() < Duration::from_millis(5))
+            {
+                if wait.elapsed() > TIMEOUT {
+                    vm.fail("the guest, which has to fill the socket,");
+                }
                 vm.wire.make_busy();
                 thread::yield_now();
             }

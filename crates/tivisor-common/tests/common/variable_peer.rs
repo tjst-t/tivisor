@@ -10,7 +10,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tivisor_common::generation::{Generation, GenerationNumber, Reason, StoreId};
 use tivisor_common::variables::{
@@ -19,6 +19,9 @@ use tivisor_common::variables::{
 
 /// No test waits longer for a packet.
 const LIMIT: Duration = Duration::from_secs(20);
+/// How long the end of a connection can take. A test that has made a mistake possible fails then, and does
+/// not wait for ever. Nothing that works comes near it.
+const LONGEST: Duration = Duration::from_secs(60);
 
 /// Two connected sockets.
 pub fn pair() -> (OwnedFd, OwnedFd) {
@@ -276,7 +279,17 @@ impl Service {
     }
 
     /// Waits until the connection has ended. Returns why, and the requests after `Hello`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the other side keeps the connection for a minute.
+    #[track_caller]
     pub fn end(self) -> (Fault, Vec<Request>) {
+        let start = Instant::now();
+        while !self.thread.is_finished() {
+            assert!(start.elapsed() < LONGEST, "the connection does not end");
+            thread::sleep(Duration::from_millis(1));
+        }
         let fault = self.thread.join().unwrap();
         (fault, self.requests.into_iter().collect())
     }

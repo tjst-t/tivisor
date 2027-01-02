@@ -209,6 +209,8 @@ The kernel in that VM does not give 2 MiB pages for shared memory by default. `S
 SHMEM_ENABLED=advise TEST_NAME=memory::huge_pages::tests::ram_on_demand_depends_on_the_host scripts/test-on-kernel.sh 6.12
 ```
 
+Without free 2 MiB pages, some tests of that memory cannot check anything: `memory::huge_pages::tests::prepared_ram_is_in_huge_pages`, `huge_pages_are_counted_one_by_one` and `ram_on_demand_depends_on_the_host` in the same file, and `vm::tests::kvm_uses_the_2_mib_pages`. This happens on a host that has run for long. They try it for 5 minutes, and each time also ask the kernel for as many pages without the code of TiVisor. If the kernel gave them then, the test fails. Otherwise it says `NOT TESTED`, which `cargo test` hides, and succeeds. The VM of `scripts/test-on-kernel.sh` has just started and has free pages, so before a release, none of these may be among the tests that say `NOT TESTED` there. After a change to `huge_pages.rs`, run them on the host with `--nocapture`, and look for the same words.
+
 The tests of `--memory-allocation hugetlb-2m` and `hugetlb-1g` need pages that the host has reserved. Elsewhere, most of them say `NOT TESTED` and succeed. `HUGE_PAGES_2M` and `HUGE_PAGES_1G` reserve such pages, only in that VM, and root can also change their number and limit them with a cgroup:
 
 ```sh
@@ -243,3 +245,9 @@ A fixed time is right in these cases:
 - The time is what the test is about, or it only repeats a look.
 
 If TiVisor itself has a limit, such as the 5 seconds for the ownership record at the end, the test can be too slow to come before it. Then measure the time, and repeat the test if it was too slow. Do not accept the other result.
+
+Some tests need that two things happen at the same time, and count how often they did. With few CPUs, threads hardly ever run at the same time, so such a count can stay at 0. Do not lower the number, and do not only give it more time. Let the test make the situation, for example by holding a disk request or the frames of the network until the save has begun. Judge a thread that stands by the time since its own last step, and not by the time of the whole test. If one thread fails, the others have to end too. To try such a test on a slow host, run it on two CPUs, while other programs use them as well:
+
+```sh
+taskset -c 0,1 cargo test --lib io_goes_on_after_each_move -- --nocapture
+```

@@ -1018,7 +1018,9 @@ mod tests {
             assert_eq!(status.allocation, allocation);
             (vm, status)
         };
-        let (vm, _) = create_huge(|| create(RamAllocation::Prepared));
+        let Some((vm, _)) = create_huge(|| create(RamAllocation::Prepared)) else {
+            return;
+        };
         assert_eq!(huge_pages_of_the_guest(&vm), 2);
         // Nothing else combines pages.
         let (vm, _) = create(RamAllocation::OnDemand);

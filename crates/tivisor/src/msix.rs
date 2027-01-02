@@ -435,7 +435,7 @@ fn is_allowed(offset: u64, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -457,6 +457,10 @@ mod tests {
         data: 0x41,
     };
     const DEADLINE: Duration = Duration::from_secs(60);
+    /// The tests with many rounds end before this, however slow the host is. It is so long because the
+    /// threads get few CPUs there, and nothing else depends on it: a message that is lost is found after
+    /// [`DEADLINE`].
+    const LONGEST: Duration = Duration::from_secs(900);
 
     fn space() -> ConfigSpace {
         let mut space = ConfigSpace::new(&Identity::default());
@@ -967,9 +971,11 @@ mod tests {
     #[test]
     fn nothing_follows_after_the_pending_interrupts_are_discarded() {
         const ROUNDS: u32 = 20_000;
-        let sent = Arc::new(AtomicU32::new(0));
-        let sink = Arc::clone(&sent);
+        const LEAST: u32 = 100;
+        let [begun, sent] = [(); 2].map(|()| Arc::new(AtomicU32::new(0)));
+        let (begin, sink) = (Arc::clone(&begun), Arc::clone(&sent));
         let function = &Function::new(move |_| {
+            begin.fetch_add(1, Ordering::SeqCst);
             // Makes it likely that this overlaps with the other thread.
             thread::yield_now();
             sink.fetch_add(1, Ordering::SeqCst);
@@ -977,23 +983,40 @@ mod tests {
         function.msix.set_bus_master(true);
         function.set_control(true, true);
         function.mask(VECTOR, false);
-        let finished = &AtomicU32::new(0);
+        let (finish, finished) = mpsc::channel::<()>();
         let start = Instant::now();
         let [mut arrived, mut discarded] = [0; 2];
         thread::scope(|s| {
-            s.spawn(|| {
-                while finished.load(Ordering::SeqCst) == 0 && start.elapsed() < DEADLINE {
+            // Dropped before the scope waits for the thread, also after a panic.
+            let finish = finish;
+            s.spawn(move || {
+                while finished.try_recv() == Err(mpsc::TryRecvError::Empty) {
                     function.set_control(true, false);
                     function.set_control(true, true);
                     thread::yield_now();
                 }
             });
             let mut late = 0;
-            while (arrived < ROUNDS || discarded < ROUNDS) && start.elapsed() < DEADLINE {
+            // A slow host does fewer rounds, but enough of both.
+            while arrived.min(discarded) < ROUNDS && start.elapsed() < DEADLINE
+                || arrived.min(discarded) <= LEAST
+            {
+                let counts = (arrived, discarded);
+                assert!(start.elapsed() < LONGEST, "too few: {counts:?}");
                 let before = sent.load(Ordering::SeqCst);
+                let before_begin = begun.load(Ordering::SeqCst);
                 assert!(function.msix.request(VECTOR));
                 for _ in 0..(arrived + discarded) % 512 {
                     std::hint::spin_loop();
+                }
+                // With few CPUs, the other thread hardly ever runs just now. Then this waits until the
+                // message is on its way, which is the moment that matters.
+                if arrived < discarded {
+                    let wait = Instant::now();
+                    while begun.load(Ordering::SeqCst) == before_begin {
+                        assert!(wait.elapsed() < DEADLINE, "a message is lost");
+                        thread::yield_now();
+                    }
                 }
                 function.msix.discard_pending();
                 let after = sent.load(Ordering::SeqCst);
@@ -1007,11 +1030,10 @@ mod tests {
                     arrived += 1;
                 }
             }
-            finished.store(1, Ordering::SeqCst);
+            drop(finish);
             assert_eq!(late, 0, "after {arrived} arrived and {discarded} discarded");
         });
         println!("{arrived} arrived, {discarded} discarded");
-        assert!(arrived > 100 && discarded > 100, "{arrived} {discarded}");
     }
 
     #[test]
@@ -1141,6 +1163,14 @@ mod tests {
             data: AtomicU32,
             sent: AtomicU32,
         }
+        /// Tells the other threads about a panic, or they would go on until the limit.
+        struct Tell<'a>(&'a AtomicBool);
+        impl Drop for Tell<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_or(thread::panicking(), Ordering::SeqCst);
+            }
+        }
+        let has_failed = &AtomicBool::new(false);
         let sources: Arc<[Source; SOURCES]> = Arc::default();
         let wrong = Arc::new(AtomicU32::new(0));
         let (sink, wrong_sink) = (Arc::clone(&sources), Arc::clone(&wrong));
@@ -1162,11 +1192,14 @@ mod tests {
         let done = || {
             let changes = changed.iter().map(|c| c.load(Ordering::SeqCst)).min();
             let requests = requested.load(Ordering::SeqCst);
-            assert!(start.elapsed() < DEADLINE, "{requests} {changes:?}");
+            assert!(!has_failed.load(Ordering::SeqCst), "see the other thread");
+            assert!(start.elapsed() < LONGEST, "{requests} {changes:?}");
             requests >= REQUESTS && changes >= Some(CHANGES)
         };
         // Nothing may arrive between the return of `block` and `unblock`.
         let toggle = |i: usize, count: &dyn Fn() -> u32, block: &dyn Fn(), end: &dyn Fn()| {
+            let _tell = Tell(has_failed);
+            let mut without_yield = 0;
             while !done() {
                 block();
                 let before = count();
@@ -1177,7 +1210,17 @@ mod tests {
                 end();
                 assert_eq!(before, after);
                 changed[i].fetch_add(1, Ordering::SeqCst);
+                // If others need the CPU, each return takes many milliseconds. Then there are more changes
+                // before the next one, or the test would need a quarter of an hour.
+                if without_yield > 0 {
+                    without_yield -= 1;
+                    continue;
+                }
+                let begin = Instant::now();
                 thread::yield_now();
+                if begin.elapsed() > Duration::from_millis(1) {
+                    without_yield = 32;
+                }
             }
         };
         let counts = thread::scope(|s| {
@@ -1205,12 +1248,16 @@ mod tests {
                         toggle(2 + i, &|| sent(i), &block, &unblock);
                     });
                     s.spawn(move || {
+                        let _tell = Tell(has_failed);
                         let mut count = 0;
                         while !done() {
                             assert!(function.msix.request(vector));
                             count += 1;
+                            let wait = Instant::now();
                             while sent(i) < count {
-                                assert!(start.elapsed() < DEADLINE, "request {count} is lost");
+                                // This also looks for a failure.
+                                done();
+                                assert!(wait.elapsed() < DEADLINE, "request {count} is lost");
                                 thread::yield_now();
                             }
                             requested.fetch_add(1, Ordering::SeqCst);
