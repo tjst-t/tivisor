@@ -54,6 +54,11 @@ pub(in crate::machine) enum Point {
     MayDetach,
     /// It is decided that the device loses its files, and it still has them.
     DetachDecided,
+    /// The VM has ended while a device had to stop, and the control thread next decides whether the next VM has
+    /// it.
+    TakesFromEndedVm,
+    /// It has just decided that.
+    TakenFromEndedVm,
     /// A save has a VM whose vCPUs are paused, and next waits for the changes of its devices that have
     /// begun.
     WaitsForChanges,

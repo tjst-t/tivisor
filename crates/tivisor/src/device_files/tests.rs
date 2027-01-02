@@ -196,6 +196,7 @@ fn a_disk_is_in_use_until_its_close_is_done() {
         let files = DeviceFiles::default();
         let (file, mut other_side) = slow_to_close();
         files.add_disk(&file, one, false, 8).unwrap();
+        let watched = file.watch();
         let (reader, mut other_end) = std::io::pipe().unwrap();
         // The thread reaches the close after this.
         let closing = thread::spawn(move || {
@@ -209,6 +210,7 @@ fn a_disk_is_in_use_until_its_close_is_done() {
             thread::sleep(Duration::from_millis(5));
             let error = files.add_disk(&next, one, false, 8).unwrap_err();
             assert!(matches!(error, NotRegistered::SameDisk), "{error}");
+            assert!(watched.is_open());
             assert!(!closing.is_finished());
         }
         // Reads the rest until the end, or ends the connection with an error. Both end the close.
@@ -217,6 +219,7 @@ fn a_disk_is_in_use_until_its_close_is_done() {
         while matches!(other_side.read(&mut buffer), Ok(1..)) {}
         drop(other_side);
         closing.join().unwrap();
+        assert!(!watched.is_open());
         files.add_disk(&next, one, false, 8).unwrap();
         assert_eq!(files.len(), 1);
     });

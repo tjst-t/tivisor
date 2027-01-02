@@ -66,6 +66,10 @@ pub(crate) const CLOCK_CHECK_DELAY: Duration = Duration::from_secs(1);
 /// How long the I/O of a device may take until that is reported (D-37).
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A longer limit for a device that has to stop counts as this, about ten years. Nobody waits so long, and the
+/// clock can still add it.
+const LONGEST_DETACH: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
 /// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -216,13 +220,15 @@ impl ControlHandle {
         }
     }
 
-    /// The guest asks for a reset. When this returns, the control thread has the request, but it need not
-    /// have begun with it.
+    /// The guest asks for this. When this returns, the control thread has the request, but it need not have
+    /// begun with it.
     #[cfg(test)]
-    pub(crate) fn send_reset_for_test(&self) {
-        self.ending.begin_for_guest(ControlEnd::ResetRequested);
+    pub(crate) fn send_for_test(&self, change: ConfigChange) {
+        if change == ConfigChange::Reset {
+            self.ending.begin_for_guest(ControlEnd::ResetRequested);
+        }
         let (reply, _) = mpsc::channel();
-        let request = Request::Change(ConfigChange::Reset, reply);
+        let request = Request::Change(change, reply);
         self.requests.send(request).expect("the VM runs");
     }
 
@@ -1263,10 +1269,15 @@ pub(crate) trait DeviceChanges: Send {
     /// The device works as before.
     fn not_detached(&mut self, _port: u8, _reason: NotMade) {}
 
-    /// The VM has ended before the decision. Returns whether somebody has taken the change back before that,
-    /// so that the next VM has the device.
-    fn is_canceled(&mut self, _port: u8) -> bool {
-        false
+    /// The VM ends before [`Self::may_detach`] has decided about this device. This decides instead, so nobody can
+    /// take the change back any more.
+    fn take_from_ended_vm(&mut self, port: u8) -> FromEndedVm {
+        FromEndedVm::Gone(self.removed(port))
+    }
+
+    /// Whether the guest can still give a device back. Otherwise the end of the VM decides.
+    fn may_lose_devices(&mut self) -> bool {
+        true
     }
 
     /// The changes that have begun and that somebody wants to take back, since the last call.
@@ -1291,6 +1302,15 @@ pub(crate) enum MayDetach {
     Canceled,
     /// The VM is about to end, and that decides ([`Control::remove_detaching`]).
     VmEnds,
+}
+
+/// What happens to a device that had to stop when its VM ends.
+#[derive(Debug)]
+pub(crate) enum FromEndedVm {
+    /// Somebody has taken the change back before, so the next VM has the device.
+    Stays,
+    /// The next VM does not have it. This is what it would have got.
+    Gone(Option<Arc<PortDevice>>),
 }
 
 /// A device that is not in the list any more, but that somebody can still use.
@@ -1736,6 +1756,11 @@ impl Control {
         for port in hotplug_registers::slots(there) {
             // The guest was faster than the I/O. Then the device goes as usual.
             if let Some(index) = self.detaching.iter().position(|d| d.port == port) {
+                let changes = self.device_changes.as_mut();
+                if changes.is_some_and(|changes| !changes.may_lose_devices()) {
+                    // `remove_detaching` comes soon.
+                    continue;
+                }
                 let Detaching { reply, in_use, .. } = self.detaching.remove(index);
                 self.remove_device(port, reply, in_use)?;
                 continue;
@@ -1808,7 +1833,7 @@ impl Control {
                 port,
                 io: work.io.remove(0),
                 timeout,
-                until: Instant::now() + timeout,
+                until: Instant::now() + timeout.min(LONGEST_DETACH),
                 reply,
                 in_use,
             }),
@@ -1911,7 +1936,7 @@ impl Control {
 
     /// The VM ends, and the next one does not have these devices, so they go like the others that the VM
     /// has lost. Nobody uses them any more. But if somebody has taken the change back before that, the next VM
-    /// has the device.
+    /// has the device. The table decides both at once.
     fn remove_detaching(&mut self) {
         for detaching in std::mem::take(&mut self.detaching) {
             let Detaching {
@@ -1924,19 +1949,23 @@ impl Control {
                 continue;
             };
             let changes = self.device_changes.as_mut();
-            if changes.is_some_and(|changes| changes.is_canceled(port)) {
-                // Nothing of it has to continue.
-                let wanted = Wanted::Detach(Duration::ZERO);
-                let change = Change {
-                    port,
-                    wanted,
-                    reply,
-                    in_use,
-                };
-                self.refuse(change, NotMade::Canceled);
-                continue;
-            }
-            let ready = self.device_changes.as_mut().and_then(|c| c.removed(port));
+            let taken = changes.map(|changes| changes.take_from_ended_vm(port));
+            let ready = match taken {
+                Some(FromEndedVm::Stays) => {
+                    // Nothing of it has to continue.
+                    let wanted = Wanted::Detach(Duration::ZERO);
+                    let change = Change {
+                        port,
+                        wanted,
+                        reply,
+                        in_use,
+                    };
+                    self.refuse(change, NotMade::Canceled);
+                    continue;
+                }
+                Some(FromEndedVm::Gone(ready)) => ready,
+                None => None,
+            };
             if let Some(pci) = &self.editor.pci {
                 // The caller reports the errors, and only those of removed devices have no limit.
                 pci.device_failures().remove_device(slot);

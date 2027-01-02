@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use super::devices::Holder;
 use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared, State};
-use crate::control::{Control, DeviceChanges, Event, MayDetach};
+use crate::control::{Control, DeviceChanges, Event, FromEndedVm, MayDetach};
 use crate::devices::{NotStopped, Unfinished};
 use crate::hotplug::{
     Change, Cleaner, End, Gone, NotChanged, NotMade, PortDevice, PortInUse, Ports, RemovedDevice,
@@ -185,9 +185,16 @@ impl DeviceChanges for OfMachine {
         }
     }
 
-    fn is_canceled(&mut self, port: u8) -> bool {
+    fn take_from_ended_vm(&mut self, port: u8) -> FromEndedVm {
+        match self.shared.upgrade() {
+            Some(shared) => shared.take_from_ended_vm(port),
+            None => FromEndedVm::Gone(None),
+        }
+    }
+
+    fn may_lose_devices(&mut self) -> bool {
         let shared = self.shared.upgrade();
-        shared.is_some_and(|shared| shared.lock().canceled_ports().contains(&port))
+        shared.is_some_and(|shared| shared.lock().may_lose_devices())
     }
 
     fn detached(&mut self, port: u8) -> Option<Arc<PortDevice>> {

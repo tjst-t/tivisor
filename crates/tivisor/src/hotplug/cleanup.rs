@@ -76,8 +76,8 @@ pub(crate) trait OpenFile: Send {
     /// can take forever.
     fn close(&mut self) -> bool;
 
-    /// Gives up what keeps others from closing the file. From now on, [`Self::close`] returns true as soon as
-    /// nobody has it any more.
+    /// Gives up what keeps others from closing the file. From now on, [`Self::close`] also returns true when
+    /// one of them has closed it.
     fn leave_to_others(&mut self);
 
     /// The writes that are lost. This is complete when [`Self::close`] has returned true.
@@ -96,7 +96,9 @@ pub(crate) enum Reference<T> {
 pub(crate) struct IsShared;
 
 impl<T> Reference<T> {
-    /// Takes the value if this is the last reference. `None` if the value is gone.
+    /// Takes the value if this is the last reference. `None` if nobody can get it any more: this one has taken
+    /// it before, or somebody else was the last. **That one can still be dropping it**, so this does not tell
+    /// that a file in it is closed.
     pub(crate) fn take(&mut self) -> Result<Option<T>, IsShared> {
         match std::mem::replace(self, Self::Gone) {
             Self::Own(value) => match Arc::try_unwrap(value) {

@@ -26,7 +26,7 @@ use super::{
     BATCH, Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues,
     RegistersState, Signal, Turn, VirtioPci, blk,
 };
-use crate::device_files::DeviceFile;
+use crate::device_files::{DeviceFile, WatchedFile};
 use crate::hotplug::{FlushFailure, IsShared, LeftOpen, LostWrites, OpenFile, Reference};
 use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::received;
@@ -323,6 +323,8 @@ impl Interfaces {
 struct OpenNic {
     nic: Reference<Inner>,
     file: Option<Arc<DeviceFile>>,
+    /// As for a disk.
+    watched: Option<WatchedFile>,
 }
 
 impl OpenFile for OpenNic {
@@ -341,10 +343,13 @@ impl OpenFile for OpenNic {
             Ok(Some(inner)) => self.file = Some(inner.file),
             Err(IsShared) => return false,
         }
-        blk::close(&mut self.file)
+        blk::close(&mut self.file, self.watched.as_ref())
     }
 
     fn leave_to_others(&mut self) {
+        if let Reference::Own(nic) = &self.nic {
+            self.watched = Some(nic.file.watch());
+        }
         self.nic.leave_to_others();
     }
 
@@ -576,11 +581,18 @@ impl Nic {
         Ok(function)
     }
 
+    /// Whether anybody has the interface.
+    #[cfg(test)]
+    pub(crate) fn watch_for_test(&self) -> Weak<dyn std::any::Any + Send + Sync> {
+        Arc::downgrade(&self.0) as _
+    }
+
     /// What is left of the interface after its removal from a VM.
     pub(crate) fn left_open(&self) -> LeftOpen {
         LeftOpen::new(OpenNic {
             nic: Reference::Own(Arc::clone(&self.0)),
             file: None,
+            watched: None,
         })
     }
 

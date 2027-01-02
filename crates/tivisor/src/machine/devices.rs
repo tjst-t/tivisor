@@ -285,6 +285,9 @@ struct Chosen<D, R> {
     is_requested: bool,
 }
 
+/// The place where a device was, and what was there.
+type Taken<'a, D, R> = (&'a mut Place<D, R>, Chosen<D, R>);
+
 /// What somebody waits for, with a device that the VM has.
 enum Wait<R> {
     No,
@@ -447,6 +450,14 @@ pub(super) enum Holder {
 /// process with files and threads that a storage without answers never lets go.
 pub(crate) const MOST_UNSEEN: usize = 8;
 
+/// Somebody still has the file of an addition that nobody wants any more.
+#[derive(Debug)]
+struct Closing {
+    port: u8,
+    number: u64,
+    holder: Holder,
+}
+
 pub(super) struct Ports<D, R> {
     places: BTreeMap<u8, Place<D, R>>,
     /// The ports whose disk was there from the start and never went away. Only those can be in the
@@ -455,7 +466,7 @@ pub(super) struct Ports<D, R> {
     /// Counts the jobs and the devices.
     count: u64,
     /// The additions that nobody wants any more, whose files can be open.
-    closing: Vec<(u64, Holder)>,
+    closing: Vec<Closing>,
 }
 
 impl<D, R> Default for Ports<D, R> {
@@ -524,6 +535,17 @@ impl<D, R: Clone> Ports<D, R> {
     #[cfg(test)]
     pub(super) fn last_number_for_test(&self) -> u64 {
         self.count
+    }
+
+    /// Another reference to the device behind this port.
+    #[cfg(test)]
+    pub(super) fn device_for_test(&self, port: u8) -> Option<Arc<D>> {
+        match self.places.get(&port)? {
+            Place::Ready { device, .. } | Place::Chosen(Chosen { device, .. }) => {
+                Some(Arc::clone(device))
+            }
+            _ => None,
+        }
     }
 
     /// See [`MOST_UNSEEN`].
@@ -595,7 +617,11 @@ impl<D, R: Clone> Ports<D, R> {
             }
             Err(reason) => {
                 // Whoever has checked the file closes it after this.
-                self.closing.push((number, Holder::Check));
+                self.closing.push(Closing {
+                    port,
+                    number,
+                    holder: Holder::Check,
+                });
                 job.end(Step::Failed(Failure::NotCreated(reason)));
             }
         }
@@ -605,7 +631,8 @@ impl<D, R: Clone> Ports<D, R> {
     /// The file of an addition that nobody wants is closed, as far as this one had it. It can be called for
     /// every check, also if somebody has got the device. `result` is for who waits for it.
     pub(super) fn closed(&mut self, number: u64, holder: Holder, result: R) {
-        let Some(index) = self.closing.iter().position(|c| *c == (number, holder)) else {
+        let is_this = |c: &Closing| c.number == number && c.holder == holder;
+        let Some(index) = self.closing.iter().position(is_this) else {
             return;
         };
         self.closing.swap_remove(index);
@@ -626,11 +653,24 @@ impl<D, R: Clone> Ports<D, R> {
 
     /// Whether the file of this addition can still be open, although nobody wants it any more.
     pub(super) fn is_closing(&self, number: u64) -> bool {
-        self.closing.iter().any(|(n, _)| *n == number)
+        self.closing.iter().any(|closing| closing.number == number)
+    }
+
+    /// The ports of the additions whose file is or may be open, although no VM has it: it is checked, or nobody
+    /// wants it any more.
+    pub(super) fn with_open_additions(&self) -> impl Iterator<Item = u8> {
+        let places = self.places.iter();
+        let checked = places.filter(|(_, place)| matches!(place, Place::Checking { .. }));
+        let closing = self.closing.iter().map(|closing| closing.port);
+        checked.map(|(port, _)| *port).chain(closing)
     }
 
     fn unused(&mut self, port: u8, number: u64, device: Arc<D>) -> UnusedDevice<D> {
-        self.closing.push((number, Holder::CleanUp));
+        self.closing.push(Closing {
+            port,
+            number,
+            holder: Holder::CleanUp,
+        });
         UnusedDevice {
             port,
             number,
@@ -693,6 +733,14 @@ impl<D, R: Clone> Ports<D, R> {
                     _ => unreachable!("it was looked at"),
                 };
                 let added = addition.number;
+                if device.is_none() {
+                    // Before the listener, which can panic: the thread of the check still has the file.
+                    self.closing.push(Closing {
+                        port,
+                        number: added,
+                        holder: Holder::Check,
+                    });
+                }
                 addition.end(Step::Canceled);
                 // The check can hang, and nothing but the wait for it can be taken back then.
                 let phase = match device {
@@ -701,10 +749,7 @@ impl<D, R: Clone> Ports<D, R> {
                 };
                 let job = job(phase);
                 *place = Place::Closing { number: added, job };
-                match device {
-                    Some(device) => unused = Some(self.unused(port, added, device)),
-                    None => self.closing.push((added, Holder::Check)),
-                }
+                unused = device.map(|device| self.unused(port, added, device));
             }
             place => return Err(place.why_not_free().unwrap_or(Refusal::Empty)),
         }
@@ -729,12 +774,17 @@ impl<D, R: Clone> Ports<D, R> {
                     Place::Ready { device, job, .. } => (job, Some(device)),
                     _ => unreachable!("it was looked at"),
                 };
+                if device.is_none() {
+                    // As in `request_removal`.
+                    self.closing.push(Closing {
+                        port,
+                        number,
+                        holder: Holder::Check,
+                    });
+                }
                 job.end(Step::Canceled);
-                let Some(device) = device else {
-                    self.closing.push((number, Holder::Check));
-                    return (Cancel::Done, None);
-                };
-                return (Cancel::Done, Some(self.unused(port, number, device)));
+                let unused = device.map(|device| self.unused(port, number, device));
+                return (Cancel::Done, unused);
             }
             Place::Closing { job, .. } if job.phase != Phase::Destroying => {
                 match mem::replace(place, Place::Empty) {
@@ -904,8 +954,8 @@ impl<D, R: Clone> Ports<D, R> {
         is_new.then_some(&*chosen.device)
     }
 
-    /// The host could not create it. Returns it. The port is free, unless somebody waits for the removal.
-    pub(super) fn not_shown(&mut self, port: u8, reason: NotCreated) -> Option<UnusedDevice<D>> {
+    /// It did not get into the VM. Returns it. The port is free, unless somebody waits for the removal.
+    pub(super) fn not_shown(&mut self, port: u8, reason: Failure) -> Option<UnusedDevice<D>> {
         let place = self.places.get_mut(&port)?;
         if !matches!(place, Place::Chosen(chosen) if !chosen.was_shown) {
             return None;
@@ -921,7 +971,7 @@ impl<D, R: Clone> Ports<D, R> {
         };
         match wait {
             Wait::No => {}
-            Wait::Use(job) => job.end(Step::Failed(Failure::NotCreated(reason))),
+            Wait::Use(job) => job.end(Step::Failed(reason)),
             // Nobody has waited for the addition any more, and now there is nothing to take away.
             Wait::Removal { mut job, .. } | Wait::Detach { mut job, .. } => {
                 job.enter(Phase::Destroying);
@@ -960,25 +1010,34 @@ impl<D, R: Clone> Ports<D, R> {
     /// [`Self::files_closed`] follows. The port stays in use, also after that, until the guest gives the
     /// device back ([`Self::given_back`]) or the VM is over.
     pub(super) fn detached(&mut self, port: u8) -> Option<Arc<D>> {
-        let place = self.places.get_mut(&port)?;
-        let Place::Chosen(chosen) = place else {
-            return None;
-        };
+        let (place, mut chosen) = self.take_chosen(port)?;
         let mut job = chosen.wait.take();
         if let Some(job) = &mut job {
             job.enter(Phase::Destroying);
         }
-        let new = Place::Detached(Detached {
+        *place = Place::Detached(Detached {
             guest: GuestPart::Present,
             result: None,
             job,
             is_asked: true,
         });
-        let old = mem::replace(place, new);
-        self.from_start.remove(&port);
-        match old {
-            Place::Chosen(chosen) => Some(chosen.device),
-            _ => None,
+        Some(chosen.device)
+    }
+
+    /// The VM loses this device. Another disk behind this port must not take its place in the boot order, also
+    /// not the same one again. If a listener panics before the caller has set the new place, the port stays
+    /// stuck, and no other VM gets the device (4.3).
+    fn take_chosen(&mut self, port: u8) -> Option<Taken<'_, D, R>> {
+        let place = self.places.get_mut(&port)?;
+        match mem::replace(place, Place::Stuck) {
+            Place::Chosen(chosen) => {
+                self.from_start.remove(&port);
+                Some((place, chosen))
+            }
+            other => {
+                *place = other;
+                None
+            }
         }
     }
 
@@ -997,6 +1056,17 @@ impl<D, R: Clone> Ports<D, R> {
                 job.end(step);
             }
         }
+    }
+
+    /// The VM ends, and the device of [`Begin::Detach`] had to stop until now. Returns whether somebody has
+    /// taken that back. Then the job ends here, and the next VM has the device. Otherwise it does not get it, and
+    /// [`Self::given_back`] has to follow with the same lock.
+    pub(super) fn stays_after_vm(&mut self, port: u8) -> bool {
+        let is_canceled = self.canceled().any(|other| other == port);
+        if is_canceled && let Some(job) = self.chosen(port).and_then(|c| c.wait.take()) {
+            job.end(Step::Canceled);
+        }
+        is_canceled
     }
 
     /// The devices that have to continue because somebody has taken [`Begin::Detach`] back.
@@ -1044,11 +1114,8 @@ impl<D, R: Clone> Ports<D, R> {
     }
 
     fn leave(&mut self, port: u8) -> Option<Arc<D>> {
-        let place = self.places.get_mut(&port)?;
-        let Place::Chosen(chosen) = place else {
-            return None;
-        };
-        let job = match mem::replace(&mut chosen.wait, Wait::No) {
+        let (place, chosen) = self.take_chosen(port)?;
+        let job = match chosen.wait {
             Wait::No => None,
             Wait::Use(job) => {
                 job.end(Step::Failed(Failure::RemovedByGuest));
@@ -1059,13 +1126,8 @@ impl<D, R: Clone> Ports<D, R> {
                 Some(job)
             }
         };
-        let old = mem::replace(place, Place::Leaving { job });
-        // Another disk behind this port must not take its place, also not the same one again.
-        self.from_start.remove(&port);
-        match old {
-            Place::Chosen(chosen) => Some(chosen.device),
-            _ => None,
-        }
+        *place = Place::Leaving { job };
+        Some(chosen.device)
     }
 
     /// Whether the port is free as soon as this part has ended. It is for what has to happen before that.
@@ -1277,7 +1339,13 @@ impl<D, R: Clone> Ports<D, R> {
     ///
     /// All jobs end, except for those that only wait for a file that nobody uses any more: the clean-up goes
     /// on, and the failure changes nothing about it. Those of devices that the guest has given back do end.
+    ///
+    /// Whoever has taken a change back before this still learns that.
     pub(super) fn vm_failed(&mut self) -> Unused<D> {
+        let canceled: Vec<u8> = self.canceled().collect();
+        for port in canceled {
+            self.stays_after_vm(port);
+        }
         self.end_jobs(false, || Step::Failed(Failure::VmFailed))
     }
 
@@ -1292,7 +1360,11 @@ impl<D, R: Clone> Ports<D, R> {
             let (next, job, device) = match mem::replace(place, Place::Empty) {
                 Place::Empty => continue,
                 Place::Checking { job } => {
-                    self.closing.push((job.number, Holder::Check));
+                    self.closing.push(Closing {
+                        port: *port,
+                        number: job.number,
+                        holder: Holder::Check,
+                    });
                     (Place::Empty, Some(job), None)
                 }
                 Place::Ready { device, job, .. } => {

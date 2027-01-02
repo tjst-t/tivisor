@@ -3316,14 +3316,14 @@ impl Machine {
                 }
             }
         }
-        // The files of removed devices can be open for longer.
+        // The files of removed devices can be open for longer, and those of devices that no VM has got.
         let left = timeout.saturating_sub(start.elapsed());
-        let is_closed = || self.shared.lock().changes.with_files().is_empty();
+        let is_closed = || self.shared.lock().ports_with_files().is_empty();
         match self.shared.wait_until_gone(is_closed, left, false) {
             Wait::Gone => Ok(()),
             Wait::Ended | Wait::TimedOut => {
                 let state = self.shared.lock();
-                let ports = state.changes.with_files().into_iter();
+                let ports = state.ports_with_files().into_iter();
                 let slots = ports.map(|port| PciSlot::behind_port(port, 0)).collect();
                 Err(MachineError::IoNotFinished { slots })
             }

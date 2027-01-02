@@ -10,7 +10,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::received;
 use crate::virtio::{FileIdentity, MOST_IO_THREADS};
@@ -26,6 +26,28 @@ pub(crate) struct DeviceFile {
     /// forever. A test watches this.
     file: OwnedFd,
     registration: OnceLock<Registration>,
+    /// The last field, so that whoever watches it learns that everything above is done.
+    is_open: Arc<()>,
+}
+
+/// Tells when a file is closed, without a reference to it.
+///
+/// That nobody has a [`DeviceFile`] any more does not tell that: whoever had the last reference can still be
+/// in the `close`, which can take forever.
+#[derive(Debug)]
+pub(crate) struct WatchedFile(Weak<()>);
+
+impl WatchedFile {
+    /// If this returns false, the file is closed, and its registration has ended.
+    pub(crate) fn is_open(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl DeviceFile {
+    pub(crate) fn watch(&self) -> WatchedFile {
+        WatchedFile(Arc::downgrade(&self.is_open))
+    }
 }
 
 impl From<OwnedFd> for DeviceFile {
@@ -34,6 +56,7 @@ impl From<OwnedFd> for DeviceFile {
         Self {
             file,
             registration: OnceLock::new(),
+            is_open: Arc::new(()),
         }
     }
 }

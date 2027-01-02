@@ -8,13 +8,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use super::*;
 use crate::bus::ConfigChange;
 use crate::config_space::Decoding;
+use crate::device_names::DeviceNames;
 use crate::host_work::UnfinishedIo;
+use crate::hotplug::ready_tests::new_file;
 use crate::hotplug::{
-    FlushFailure, Flushed, Gone, LeftOpen, LostWrites, OpenFile, PortInUse, Reference, Removed,
+    FlushFailure, Flushed, Gone, LeftOpen, LostWrites, OpenFile, PortDevice, PortInUse,
+    ReadyDevice, Reference, Removed,
 };
 use crate::lists;
 use crate::pci::{IoCompletion, PciFunction, Saveable, SlowOperations, StopCompletion};
 use crate::seccomp::tests::THREADS_LEFT;
+use crate::virtio::tests::net::unused_nic;
+use crate::virtio::{Disk, DiskOptions};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to watch something that must not happen.
@@ -674,10 +679,70 @@ fn only_the_last_reference_gets_the_value() {
     let value = Arc::new(2);
     let mut last = Reference::Own(Arc::clone(&value));
     last.leave_to_others();
-    // Asking changes nothing: who believes that the value is gone also believes that its file is closed.
+    // Asking changes nothing.
     for _ in 0..2 {
         assert!(last.take().is_err());
     }
     drop(value);
     assert!(matches!(last.take(), Ok(None)));
+}
+
+/// Two clean-ups have the same real device, and one of them cannot end its `close`. The other one must not
+/// tell that the file is closed, although nobody can get it any more.
+#[test]
+fn nobody_says_that_a_file_is_closed_while_another_one_closes_it() {
+    for is_disk in [true, false] {
+        println!("disk: {is_disk}");
+        let files = DeviceFiles::default();
+        let (ready, device) = if is_disk {
+            let disk = Disk::new(direct(new_file()), DiskOptions::default()).unwrap();
+            let device = disk.watch_for_test();
+            (ReadyDevice::from_disk(disk, &files), device)
+        } else {
+            let nic = unused_nic();
+            let device = nic.watch_for_test();
+            (ReadyDevice::from_nic(nic, true, &files), device)
+        };
+        let ready = Arc::new(PortDevice {
+            ready: ready.unwrap(),
+            name: DeviceNames::default().reserve("one"),
+        });
+        let test = Test::new();
+        // Nobody can close the file now.
+        let held = files.hold_for_test();
+        for port in [6, 7] {
+            let ports = Arc::downgrade(&test.world) as Weak<dyn Ports>;
+            let in_use = PortInUse::discarded(port, None, ports);
+            let mut removed = RemovedDevice::new(Vec::new(), Instant::now(), in_use)
+                .with_ready(Some(Arc::clone(&ready)));
+            removed.report_at = None;
+            test.cleaner.clean(removed, channel().0);
+        }
+        drop(ready);
+        let end = Instant::now() + TIMEOUT;
+        while device.strong_count() != 0 {
+            assert!(Instant::now() < end, "nobody begins to close it");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The other one looks at least twice in this time.
+        thread::sleep(Duration::from_millis(1100));
+        for port in [6, 7] {
+            assert_eq!(test.world.count(port, Step::Discarded), 0, "{port}");
+        }
+        drop(held);
+        for port in [6, 7] {
+            test.world.wait_for(port, Step::Discarded);
+        }
+        assert_eq!(files.len(), 0);
+    }
+}
+
+fn direct(file: std::os::fd::OwnedFd) -> std::os::fd::OwnedFd {
+    // SAFETY: the descriptor is open.
+    let result = unsafe {
+        let flags = libc::O_RDWR | libc::O_DIRECT;
+        libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags)
+    };
+    assert_eq!(result, 0);
+    file
 }

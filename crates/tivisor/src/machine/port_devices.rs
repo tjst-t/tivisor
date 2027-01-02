@@ -28,7 +28,7 @@ use super::devices::{
 use super::{Action, DeviceError, Machine, MachineHandle, OperationError, Phase, Shared, State};
 use crate::address_map::PciWindows;
 use crate::bars::{self, BarsDoNotFit, Requirements};
-use crate::control::{IO_TIMEOUT, MayDetach};
+use crate::control::{FromEndedVm, IO_TIMEOUT, MayDetach};
 use crate::device_files::DeviceFiles;
 use crate::device_names::{DeviceId, DeviceNames};
 use crate::hotplug::{
@@ -425,6 +425,16 @@ impl State {
         }
     }
 
+    /// The ports of all files that the process has or may have, although no VM has their device. Whoever wants
+    /// to know whether the files are free has to ask this, and not only [`Changes::with_files`].
+    ///
+    /// [`Changes::with_files`]: crate::hotplug::Changes::with_files
+    pub(super) fn ports_with_files(&self) -> BTreeSet<u8> {
+        let mut ports = self.changes.with_files();
+        ports.extend(self.hotplug.ports.with_open_additions());
+        ports
+    }
+
     /// The VM has failed, so all jobs end, and nobody gets what no guest has seen.
     pub(super) fn ports_have_failed(&mut self) {
         let unused = self.hotplug.ports.vm_failed();
@@ -599,6 +609,7 @@ impl Shared {
     /// The device behind this port did not get into the VM.
     fn not_shown(&self, port: u8, reason: NotCreated) {
         let mut state = self.lock();
+        let reason = Failure::NotCreated(reason);
         let device = state.hotplug.ports.not_shown(port, reason);
         state.close_unused(device.into_iter().collect());
     }
@@ -625,16 +636,18 @@ impl Shared {
             return Some(functions);
         }
         // They keep the RAM. What they were made from can wait for the next VM.
-        let ready = match reason {
-            // This comes to all jobs soon. It needs a change of the memory of the VM that KVM refuses, so no
-            // test has it here.
-            NotMade::VmFailed => None,
-            reason => {
-                // Everything was checked before.
-                let reason = Cause::Defect.with(format_args!("the VM refuses it: {reason:?}"));
-                state.hotplug.ports.not_shown(port, reason)
-            }
+        let reason = match reason {
+            // All other jobs learn this soon. Nothing but a change of the memory of the VM that KVM refuses
+            // leads here.
+            NotMade::VmFailed => Failure::VmFailed,
+            // Everything was checked before.
+            reason => Failure::NotCreated(
+                Cause::Defect.with(format_args!("the VM refuses it: {reason:?}")),
+            ),
         };
+        // Together, so that one clean-up has all references. There is none if the VM has failed meanwhile for
+        // another reason: then another clean-up has it already.
+        let ready = state.hotplug.ports.not_shown(port, reason);
         state.discard(port, functions, ready);
         None
     }
@@ -659,6 +672,22 @@ impl Shared {
             super::tests::hook::reach(super::tests::hook::Point::DetachDecided);
         }
         decision
+    }
+
+    /// See [`DeviceChanges::take_from_ended_vm`](crate::control::DeviceChanges::take_from_ended_vm). With one
+    /// lock, so that whoever cancels the change learns what really happens.
+    pub(super) fn take_from_ended_vm(&self, port: u8) -> FromEndedVm {
+        #[cfg(test)]
+        super::tests::hook::reach(super::tests::hook::Point::TakesFromEndedVm);
+        let mut state = self.lock();
+        let result = match state.hotplug.ports.stays_after_vm(port) {
+            true => FromEndedVm::Stays,
+            false => FromEndedVm::Gone(state.take_from_table(port, devices::Ports::given_back)),
+        };
+        drop(state);
+        #[cfg(test)]
+        super::tests::hook::reach(super::tests::hook::Point::TakenFromEndedVm);
+        result
     }
 
     pub(super) fn not_stopped(&self, port: u8) {
@@ -710,7 +739,7 @@ impl Shared {
     }
 
     /// The result of a check. Returns the device if nobody wants it, and the caller closes it.
-    fn check_ended(
+    pub(super) fn check_ended(
         &self,
         port: u8,
         number: u64,
@@ -795,6 +824,9 @@ impl MachineHandle {
             if let Some(machine) = machine.upgrade() {
                 let mut state = machine.lock();
                 state.addition_is_closed(number, Holder::Check);
+                drop(state);
+                // As after every clean-up.
+                machine.changed.notify_all();
             }
         });
         // The result and the end wait for this lock.
@@ -936,6 +968,11 @@ impl HotplugState {
     /// Whether nobody waits for the result of a check.
     pub(super) fn has_no_check(&self) -> bool {
         self.checks.is_empty()
+    }
+
+    /// The table, to do a step of the control thread without it.
+    pub(super) fn ports_for_test(&mut self) -> &mut devices::Ports<PortDevice, Removed> {
+        &mut self.ports
     }
 
     /// As if the firmware of this VM could start from the disk behind this port.

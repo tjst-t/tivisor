@@ -170,6 +170,22 @@ impl TestMachine {
         }
     }
 
+    /// The receiver gets the machine when its last VM has ended.
+    fn returned(has_first: bool) -> (Self, Receiver<Machine>) {
+        let (sender, ended) = channel();
+        let run_and_return = move |mut machine: Machine| {
+            let (result, receiver) = channel();
+            std::thread::spawn(move || {
+                let _ = result.send(machine.run());
+                let _ = sender.send(machine);
+            });
+            receiver
+        };
+        let first = has_first.then(new_file);
+        let machine = Self::made_with(first, |_| {}, Guest::new_machine, run_and_return);
+        (machine, ended)
+    }
+
     /// Ends this VM and continues from its saved state, with these disks behind the two ports.
     fn restore(self, disks: [Option<&OwnedFd>; 2]) -> Self {
         let Self { guest, saved, .. } = self;
@@ -659,6 +675,8 @@ fn a_job_ends_when_the_guest_takes_too_long() {
     steps.expect_phases(&[Checking, WaitingForGuest]);
     steps.expect_end(Step::Failed(Failure::GuestDidNotRespond));
     assert!(start.elapsed() >= SHORT);
+    // On a busy host, the time can be over before the control thread has shown it.
+    wait_until("the device is there", || machine.names.all().len() == 2);
     machine.expect_devices(&[(FIRST, "first"), (SECOND, "late")]);
 
     for _ in 0..2 {
@@ -1029,17 +1047,7 @@ fn a_device_that_a_reset_takes_is_a_change_until_its_file_is_closed() {
 /// The disks can be used for something else when this has succeeded. A device that a reset took counts too.
 #[test]
 fn whoever_waits_for_the_disks_waits_for_the_removed_ones() {
-    let (sender, ended) = channel();
-    let run_and_return = move |mut machine: Machine| {
-        let (result, receiver) = channel();
-        std::thread::spawn(move || {
-            let _ = result.send(machine.run());
-            let _ = sender.send(machine);
-        });
-        receiver
-    };
-    let make = Guest::new_machine;
-    let machine = TestMachine::made_with(Some(new_file()), |_| {}, make, run_and_return);
+    let (machine, ended) = TestMachine::returned(true);
     let steps = machine.remove(FIRST, LONG);
     // The disk cannot end its registration.
     let files = machine.files.clone();

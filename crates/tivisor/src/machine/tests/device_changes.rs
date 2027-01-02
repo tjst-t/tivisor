@@ -2438,7 +2438,10 @@ fn a_refused_device_that_nobody_wants_delays_nothing() {
             let state = machine.handle().0.lock();
             Vec::from_iter(state.changes.with_files())
         };
-        wait_until("only this one is left", || with_files() == [port]);
+        // The device that the guest has given back can have the same port, and its clean-up takes time.
+        wait_until("only this one is left", || {
+            with_files() == [port] && machine.running().is_empty()
+        });
         machine.wait_for_control();
         assert_eq!(machine.running(), []);
         // Neither the port nor a save has to do with it.

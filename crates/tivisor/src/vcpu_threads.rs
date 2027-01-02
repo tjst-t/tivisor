@@ -778,11 +778,11 @@ impl ThreadsHandle {
         let _ = control.expect("the vCPUs do not end").request(change);
     }
 
-    /// See [`ControlHandle::send_reset_for_test`].
+    /// See [`ControlHandle::send_for_test`].
     #[cfg(test)]
-    pub(crate) fn send_reset_for_test(&self) {
+    pub(crate) fn send_for_test(&self, change: crate::bus::ConfigChange) {
         let control = self.0.lock().control.clone();
-        control.expect("the vCPUs do not end").send_reset_for_test();
+        control.expect("the vCPUs do not end").send_for_test(change);
     }
 
     /// See [`ControlHandle::look_at_device_changes`].

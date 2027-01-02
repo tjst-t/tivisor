@@ -56,8 +56,20 @@ struct JobFacts {
     kind: Kind,
     device: u32,
     steps: Steps,
+    /// What the time of the guest counts for. For an addition, this is the last reason why the device could not
+    /// come yet.
+    waits: Waits,
     /// What the document says. `None` while it goes on.
     expected: Option<Step<u32>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Waits {
+    /// For the operator, a check, the host or nothing.
+    No,
+    Now,
+    /// The same, and nothing changes that any more but the guest or the end of the VM.
+    UntilGuest,
 }
 
 /// The control thread has stopped a device, or is about to.
@@ -215,6 +227,7 @@ impl World {
             kind: Kind::Add,
             device: value,
             steps,
+            waits: Waits::No,
             expected: None,
         });
     }
@@ -263,8 +276,39 @@ impl World {
             },
             device: device.value,
             steps,
+            waits: match is_forced || is_held {
+                true => Waits::No,
+                false => Waits::Now,
+            },
             expected,
         });
+    }
+
+    /// Somebody looks at what has to wait (3.2 and 4.1). What waits only for the guest also does that while
+    /// the VM is paused.
+    fn looked(&mut self, is_held: bool, is_ready: bool) {
+        for job in &mut self.jobs {
+            if job.expected.is_some() || job.waits == Waits::UntilGuest {
+                continue;
+            }
+            let device = self.devices.iter().find(|d| d.value == job.device).unwrap();
+            let may_wait = match job.kind {
+                Kind::Add => device.is_checked && !device.is_unwanted,
+                Kind::Remove => !device.is_back && !device.is_unwanted,
+                Kind::Force => false,
+            };
+            if !may_wait || is_held {
+                job.waits = Waits::No;
+            } else if job.kind == Kind::Remove || !is_ready {
+                job.waits = Waits::Now;
+            }
+        }
+    }
+
+    fn waits_only_for_guest(&mut self, device: u32) {
+        if let Some(job) = self.job_of(device) {
+            job.waits = Waits::UntilGuest;
+        }
     }
 
     fn cancel(&mut self, job: usize) {
@@ -364,7 +408,9 @@ impl World {
     /// Only the control thread does this, while the VM runs.
     fn begin(&mut self) {
         let (is_held, is_ready) = (self.below(3) == 0, self.below(3) != 0);
-        for begun in self.table.begin(is_held, is_ready) {
+        let begun = self.table.begin(is_held, is_ready);
+        self.looked(is_held, is_ready);
+        for begun in begun {
             assert!(!is_held);
             match begun {
                 Begin::Show(port, device) => {
@@ -373,6 +419,7 @@ impl World {
                     let facts = self.device(value);
                     assert!(facts.is_checked && !facts.is_chosen && !facts.is_unwanted);
                     facts.is_chosen = true;
+                    self.waits_only_for_guest(value);
                     // Somebody can lose the patience in between.
                     if self.below(4) == 0
                         && let Some(job) = self.jobs.iter().position(|j| j.device == value)
@@ -393,6 +440,7 @@ impl World {
                     assert_eq!(self.job_of(device.value).unwrap().kind, Kind::Remove);
                     assert!(!device.is_back);
                     self.device(device.value).is_asked = true;
+                    self.waits_only_for_guest(device.value);
                 }
                 Begin::Detach(port, limit) => {
                     assert_eq!(limit, LIMIT);
@@ -419,10 +467,13 @@ impl World {
     }
 
     fn not_shown(&mut self, port: u8, value: u32) {
-        let reason = Cause::Host.with("no thread");
+        let reason = match self.below(2) {
+            0 => Failure::VmFailed,
+            _ => Failure::NotCreated(Cause::Host.with("no thread")),
+        };
         let unused = self.table.not_shown(port, reason.clone()).unwrap();
         if self.job_of(value).is_some_and(|job| job.kind == Kind::Add) {
-            self.end_job_of(value, Step::Failed(Failure::NotCreated(reason)));
+            self.end_job_of(value, Step::Failed(reason));
         }
         self.close(vec![unused], &[value]);
     }
@@ -536,7 +587,14 @@ impl World {
     /// The control thread of a VM that ends. The devices that had to stop go, except for those that somebody
     /// has taken back before.
     fn end_vm(&mut self) {
-        for stop in mem::take(&mut self.stops) {
+        while let Some(stop) = self.stops.last().copied() {
+            let job = self.jobs.iter().rposition(|job| job.device == stop.device);
+            // Somebody can take it back right before the decision, or too late.
+            let can_cancel = job.filter(|_| self.below(4) == 0);
+            if let Some(job) = can_cancel {
+                self.cancel(job);
+            }
+            let stop = self.stops.pop().unwrap_or(stop);
             let device = self.device(stop.device).clone();
             if stop.is_decided {
                 // The control thread had this to do first.
@@ -544,15 +602,18 @@ impl World {
                 assert_eq!(*taken, device.value);
                 self.device(stop.device).is_cut = true;
                 self.cleanups.push((stop.device, CleanUp::Files));
-            } else if stop.is_canceled {
-                let reason = Failure::NotRemoved("canceled".into());
-                self.table.not_detached(device.port, reason);
+            } else if self.table.stays_after_vm(device.port) {
+                assert!(stop.is_canceled);
                 self.end_job_of(stop.device, Step::Canceled);
             } else {
+                assert!(!stop.is_canceled);
                 let taken = self.table.given_back(device.port).unwrap();
                 assert_eq!(*taken, device.value);
                 self.device(stop.device).is_back = true;
                 self.cleanups.push((stop.device, CleanUp::Device));
+            }
+            if let Some(job) = job.filter(|_| self.below(4) == 0) {
+                self.cancel(job);
             }
         }
     }
@@ -584,7 +645,10 @@ impl World {
                 }
                 continue;
             }
-            self.device(value).is_chosen = true;
+            if !device.is_chosen {
+                self.device(value).is_chosen = true;
+                self.waits_only_for_guest(value);
+            }
             let job = self.job_of(value).map(|job| job.kind);
             if device.is_asked || matches!(job, Some(Kind::Remove | Kind::Force)) {
                 leave.push((port, value));
@@ -660,15 +724,22 @@ impl World {
             if self.jobs[index].expected.is_some() {
                 continue;
             }
-            let last = self.jobs[index].steps.lock().unwrap().last().cloned();
-            let value = self.jobs[index].device;
-            let failure = match last {
-                Some(Step::Phase(Phase::WaitingForOs)) => {
-                    to_close.push(value);
-                    Failure::GuestNotStarted
-                }
-                Some(Step::Phase(Phase::WaitingForGuest)) => Failure::GuestDidNotRespond,
-                _ => continue,
+            let JobFacts {
+                device,
+                kind,
+                waits,
+                ..
+            } = self.jobs[index];
+            let facts = self.device(device).clone();
+            // The guest has done its part, or nobody asks it any more.
+            if waits == Waits::No || facts.is_back || facts.is_unwanted {
+                continue;
+            }
+            let failure = if kind == Kind::Add && !facts.is_chosen {
+                to_close.push(device);
+                Failure::GuestNotStarted
+            } else {
+                Failure::GuestDidNotRespond
             };
             self.jobs[index].expected = Some(Step::Failed(failure));
         }
@@ -756,6 +827,7 @@ impl World {
             _ => {
                 let (is_held, is_ready) = (self.below(2) == 0, self.below(2) == 0);
                 self.table.look(is_held, is_ready);
+                self.looked(is_held, is_ready);
             }
         }
     }

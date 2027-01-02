@@ -240,6 +240,11 @@ impl<W> Changes<W> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn discarded_for_test(&self) -> &[u8] {
+        &self.discarded
+    }
+
     /// The ports of all devices that can still have open files although they are not in the list.
     pub(crate) fn with_files(&self) -> BTreeSet<u8> {
         self.running

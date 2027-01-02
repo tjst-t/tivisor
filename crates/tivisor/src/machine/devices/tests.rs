@@ -452,6 +452,7 @@ fn errors_of_the_host_end_only_this_change() {
     let steps = add(&mut table, 6, 2);
     begin(&mut table, false, true);
     let reason = Cause::Host.with("no thread");
+    let reason = Failure::NotCreated(reason);
     assert_eq!(table.not_shown(6, reason).map(|u| *u.device), Some(2));
     assert_eq!(take(&steps).last(), Some(&failed(Cause::Host, "no thread")));
     // The result of an old check is not the one of this one.
@@ -460,7 +461,7 @@ fn errors_of_the_host_end_only_this_change() {
     assert_eq!(table.check_ended(6, number, Ok(2)), Some(2));
     assert_eq!(take(&steps), [Step::Phase(Phase::Checking)]);
     // Nor does this take away one that the guest has.
-    assert!(table.not_shown(PORT, Cause::Host.with("")).is_none());
+    assert!(table.not_shown(PORT, Failure::VmFailed).is_none());
     assert_eq!(values(&table.next_vm().devices), [(PORT, 1)]);
 }
 
@@ -676,6 +677,54 @@ fn a_detach_can_be_canceled_until_the_decision() {
     assert_eq!(table.cancel(1).0, Cancel::TooLate);
 }
 
+/// The documents have these numbers: 3.1 in `07-hotplug.md`, and the table of all threads in 5.1 of
+/// `05-isolation/02-design.md`. Change them together.
+#[test]
+fn the_documents_have_the_limit_for_new_devices() {
+    const DEVICES: usize = 4 + 26;
+    const OTHERS: usize = 12 + 255 + 256 + 4 + 52 + 1 + 1 + 1 + 4 + 26;
+    assert_eq!(MOST_UNSEEN, 8);
+    let clean_ups = 2 * DEVICES + 2 * MOST_UNSEEN;
+    assert_eq!(clean_ups, 76);
+    assert_eq!(OTHERS + clean_ups, 688);
+}
+
+/// A device that was chosen counts until the guest can find it, because it can still go without that.
+#[test]
+fn a_chosen_device_counts_until_it_is_shown() {
+    let mut table = Table::new((0..10).map(|port| (port, None))).unwrap();
+    for port in 0..8 {
+        add(&mut table, port, port.into());
+    }
+    assert_eq!(table.next_number(8), Err(Refusal::TooMany));
+    assert_eq!(begin(&mut table, false, true).len(), 8);
+    assert_eq!(table.next_number(8), Err(Refusal::TooMany));
+    table.shown(0).unwrap();
+    add(&mut table, 8, 8);
+    assert_eq!(table.next_number(9), Err(Refusal::TooMany));
+}
+
+/// The ports whose files can be open although no VM has them.
+#[test]
+fn additions_without_a_vm_are_known_until_they_are_closed() {
+    let open = |table: &Table| table.with_open_additions().collect::<Vec<_>>();
+    let mut table = with_device();
+    assert_eq!(open(&table), []);
+    let number = table.request_device(6, LIMIT, listener().0).unwrap();
+    assert_eq!(open(&table), [6]);
+    table.vm_ends();
+    assert_eq!(open(&table), [6]);
+    table.closed(number, Holder::Check, 0);
+    assert_eq!(open(&table), []);
+    // One that waits for the guest is like those that the next VM gets. It changes when it has to go.
+    add(&mut table, 6, 2);
+    assert_eq!(open(&table), []);
+    let number = table.vm_failed().pop().unwrap().number;
+    assert_eq!(open(&table), [6]);
+    table.closed(number, Holder::CleanUp, 0);
+    assert_eq!(open(&table), []);
+}
+
 /// Otherwise somebody who adds disks of a storage without answers and takes them back could fill the process
 /// with open files.
 #[test]
@@ -748,4 +797,84 @@ fn a_panic_about_closed_files_also_stops_the_port() {
     let result = table.request_removal(PORT, false, LIMIT, panics(), false);
     result.unwrap();
     is_stuck(&mut table, &|table| table.closed(number, Holder::Check, 1));
+}
+
+/// A listener can also fail before the clean-up begins. No other VM gets a device that the last one has lost.
+#[test]
+fn a_panic_about_a_device_that_leaves_stops_the_port() {
+    let fails = |at: fn(&Step<u32>) -> bool| -> Listener<u32> {
+        Box::new(move |step| assert!(!at(&step), "a part of the test"))
+    };
+    let destroys = |step: &Step<u32>| *step == Step::Phase(Phase::Destroying);
+    let panics = |table: &mut Table, act: &dyn Fn(&mut Table)| {
+        let act = std::panic::AssertUnwindSafe(|| act(table));
+        assert!(std::panic::catch_unwind(act).is_err());
+    };
+    let is_stuck = |table: &mut Table| {
+        assert_eq!(table.next_number(PORT), Err(Refusal::Stuck));
+        assert!(table.next_vm().devices.is_empty());
+        assert!(table.devices().next().is_none());
+        assert!(!table.can_be_in_boot_order(PORT));
+    };
+    for is_forced in [false, true] {
+        let mut table = with_device();
+        let listener = fails(destroys);
+        let result = table.request_removal(PORT, is_forced, LIMIT, listener, false);
+        result.unwrap();
+        begin(&mut table, false, true);
+        if is_forced {
+            table.may_detach(PORT, true);
+            panics(&mut table, &|table| _ = table.detached(PORT));
+        } else {
+            panics(&mut table, &|table| _ = table.given_back(PORT));
+        }
+        is_stuck(&mut table);
+    }
+    // The guest gives a new device back.
+    let mut table = empty();
+    let is_failure = |step: &Step<u32>| matches!(step, Step::Failed(_));
+    let number = table.request_device(PORT, LIMIT, fails(is_failure));
+    let result = table.check_ended(PORT, number.unwrap(), Ok(1));
+    assert_eq!(result, None);
+    assert_eq!(begin(&mut table, false, true), [(PORT, Some(1))]);
+    table.shown(PORT).unwrap();
+    panics(&mut table, &|table| _ = table.given_back(PORT));
+    is_stuck(&mut table);
+}
+
+/// The port is free, but the thread of the check still has the file.
+#[test]
+fn a_panic_about_a_canceled_addition_forgets_no_file() {
+    for is_removal in [false, true] {
+        let mut table = empty();
+        let fails: Listener<u32> = Box::new(|step| assert_ne!(step, Step::Canceled));
+        let number = table.request_device(PORT, LIMIT, fails).unwrap();
+        let act = std::panic::AssertUnwindSafe(|| match is_removal {
+            true => {
+                let result = table.request_removal(PORT, true, LIMIT, listener().0, false);
+                result.unwrap();
+            }
+            false => _ = table.cancel(number),
+        });
+        assert!(std::panic::catch_unwind(act).is_err());
+        assert!(table.is_closing(number));
+        assert_eq!(table.check_ended(PORT, number, Ok(1)), Some(1));
+        table.closed(number, Holder::Check, 1);
+        assert!(!table.is_closing(number));
+        assert_eq!(table.next_number(PORT), Ok(number + 1));
+    }
+}
+
+/// The control thread could not even begin to let the device continue.
+#[test]
+fn a_failure_does_not_hide_that_a_change_was_taken_back() {
+    let mut table = with_device();
+    let (listener, steps) = listener();
+    let result = table.request_removal(PORT, true, LIMIT, listener, false);
+    begin(&mut table, false, true);
+    assert_eq!(table.cancel(result.unwrap().0).0, Cancel::Asked);
+    take(&steps);
+    table.vm_failed();
+    assert_eq!(take(&steps), [Step::Canceled]);
+    assert_eq!(table.next_vm().devices.len(), 1);
 }

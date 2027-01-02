@@ -26,7 +26,7 @@ use super::{
     Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues, RegistersState,
     Signal, Turn, VirtioPci,
 };
-use crate::device_files::DeviceFile;
+use crate::device_files::{DeviceFile, WatchedFile};
 use crate::host_work::WaitCause;
 use crate::hotplug::{FlushFailure, IsShared, LeftOpen, LostWrites, OpenFile, Reference};
 use crate::pci::{
@@ -434,6 +434,8 @@ impl Disks {
 struct OpenDisk {
     disk: Reference<Inner>,
     file: Option<Arc<DeviceFile>>,
+    /// After [`OpenFile::leave_to_others`]. Who has the file then is not known here.
+    watched: Option<WatchedFile>,
     lost: LostWrites,
 }
 
@@ -462,10 +464,13 @@ impl OpenFile for OpenDisk {
             }
             Err(IsShared) => return false,
         }
-        close(&mut self.file)
+        close(&mut self.file, self.watched.as_ref())
     }
 
     fn leave_to_others(&mut self) {
+        if let Reference::Own(disk) = &self.disk {
+            self.watched = Some(disk.file.watch());
+        }
         self.disk.leave_to_others();
     }
 
@@ -474,10 +479,11 @@ impl OpenFile for OpenDisk {
     }
 }
 
-/// Closes the file if this is the last reference to it, and returns whether that is done.
-pub(super) fn close(file: &mut Option<Arc<DeviceFile>>) -> bool {
+/// Closes the file if this is the last reference to it, and returns whether it is closed. `watched` is the
+/// same file if somebody else could have been the last.
+pub(super) fn close(file: &mut Option<Arc<DeviceFile>>, watched: Option<&WatchedFile>) -> bool {
     match file.take().map(Arc::try_unwrap) {
-        None => true,
+        None => !watched.is_some_and(WatchedFile::is_open),
         Some(Ok(last)) => {
             drop(last);
             true
@@ -653,11 +659,18 @@ impl Disk {
         })
     }
 
+    /// Whether anybody has the disk.
+    #[cfg(test)]
+    pub(crate) fn watch_for_test(&self) -> Weak<dyn std::any::Any + Send + Sync> {
+        Arc::downgrade(&self.0) as _
+    }
+
     /// What is left of the disk after its removal from a VM.
     pub(crate) fn left_open(&self) -> LeftOpen {
         LeftOpen::new(OpenDisk {
             disk: Reference::Own(Arc::clone(&self.0)),
             file: None,
+            watched: None,
             lost: LostWrites::default(),
         })
     }
