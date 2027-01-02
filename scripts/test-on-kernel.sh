@@ -255,7 +255,7 @@ cp -r crates/tivisor/tests/saved_formats "$image$root/crates/tivisor/tests/"
 }
 # The first ones after `setpriv` are for the script that builds the firmware, and the last lines for
 # those for systemd and Ubuntu.
-for program in sh cp mktemp sleep stty true timeout mke2fs setpriv \
+for program in sh awk cp mktemp sleep stty true timeout mke2fs setpriv \
     bash cut dirname env head nproc tail truncate wc \
     cat chmod chown cmp date flock grep id install ln ls mkdir mv readlink rm rmdir sed \
     basename setsid sha256sum stat sync tee touch tr; do
