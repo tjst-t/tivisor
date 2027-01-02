@@ -37,6 +37,8 @@ const MAX_QUEUES: [u16; 3] = [256, 256, 64];
 /// The device accepts a longer buffer for frames only if it has no other one (S-Q6), so it can drop
 /// frames that would fit.
 const LONG_BUFFER: u64 = 1 << 18;
+/// The device can refuse a command with more bytes than this, with those for the result.
+const LONG_COMMAND: u64 = 1 << 16;
 
 /// How often each of them has to happen in 100 cases.
 const PATHS: [(&str, u64); 20] = [
@@ -591,8 +593,10 @@ impl<'a> Guest<'a> {
             return Some(error);
         }
         let start = buffers.read(&self.ram, 0, len.min(10));
-        // Nobody says whether more bytes than the command needs are an error.
-        let results = |is_longer: bool| match is_longer {
+        // Nobody says whether more bytes than the command needs are an error. That is also true for a very
+        // long place for the result, because the length of all requests has a limit.
+        let is_long = len + buffers.writable_len() > LONG_COMMAND;
+        let results = |is_longer: bool| match is_longer || is_long {
             false => vec![control::OK],
             true => vec![control::OK, control::ERROR],
         };
