@@ -53,7 +53,7 @@ pub(crate) struct Medium {
     /// The kernel's number of the last thread that made a call.
     thread: libc::pid_t,
     /// What a read returns.
-    content: Vec<u8>,
+    pub(crate) content: Vec<u8>,
     /// What is left after a power failure.
     durable: Vec<u8>,
     /// All calls that began to have an effect.

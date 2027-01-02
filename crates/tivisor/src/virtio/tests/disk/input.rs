@@ -1,19 +1,25 @@
 //! Random requests to a disk, compared with a model that follows S-J2 and S-J3.
 //!
-//! In most steps, there is one request at a time. Then the status, the length, the whole content of
-//! the disk and the RAM, and what the host was asked to do must be exactly as in the model. In the
-//! others, many requests are there at once, or the guest also changes them while the device reads
-//! them. Then only what holds in every order is checked.
+//! In most steps, there is one request at a time. Then the status, the length, the content of the disk,
+//! the RAM of the request, the record of changed pages, and the ranges for which the host was asked
+//! must be as in the model. The device may ask for a range in several parts.
+//!
+//! In the others, many requests are there at once. The same is true for each of them, unless it
+//! shares a place in the RAM or on the disk with another one, which then can come first or later.
+//! Sometimes the guest also changes the requests while the device reads them. Then the device may do
+//! what the old or the new bytes say, but must not go beyond the disk and the buffers.
 //!
 //! The host is a fake one ([`FakeHost`]), which also panics if the disk uses it in a wrong way. The
 //! model has its own list of the kinds, the statuses and the limits below.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use super::*;
 use crate::input_tests::{Case, Length, Paths, Test, run};
 use crate::virtio::tests::input::{
-    Buffers, Part, Places, Ram, Ring, SMALL_PLACE, change_parts, cut, overlap, part, write_chain,
+    Buffers, Part, Places, Ram, Ring, SMALL_PLACE, change_parts, cut, find_overlaps, overlap, part,
+    write_chain,
 };
 
 const CAPACITY: u64 = SECTORS * 512;
@@ -28,7 +34,7 @@ const EVENT_INDEX_FEATURE: u64 = 1 << 29;
 const INDIRECT_FEATURE: u64 = 1 << 28;
 
 /// How often each of them has to happen in 100 cases. That is about a third of what happens.
-const PATHS: [(&str, u64); 29] = [
+const PATHS: [(&str, u64); 31] = [
     ("requests that were compared exactly", 900),
     ("READ succeeds", 120),
     ("WRITE succeeds", 90),
@@ -54,10 +60,12 @@ const PATHS: [(&str, u64); 29] = [
     ("an indirect table", 150),
     ("the other device works after a failure", 30),
     ("many requests at once", 200),
+    ("one of many requests was compared exactly", 400),
     ("all of many requests end", 100),
     ("the device stops with many requests", 15),
     ("a request is offered twice", 20),
     ("requests that change while the device reads them", 50),
+    ("a change of a request in progress", 5000),
 ];
 
 struct Properties {
@@ -69,6 +77,58 @@ struct Properties {
     can_zero: bool,
 }
 
+/// What the host is asked to do with a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Work {
+    Read,
+    Write,
+    Zero { unmap: bool },
+    Discard,
+}
+
+type Calls = Vec<(Work, Range<u64>)>;
+
+fn works(calls: &[Call]) -> Calls {
+    let works = calls.iter().filter_map(|call| {
+        let (work, start, len) = match *call {
+            Call::Read(start, len) => (Work::Read, start, len),
+            Call::Write(start, len) => (Work::Write, start, len),
+            Call::Zero(start, len, unmap) => (Work::Zero { unmap }, start, len),
+            Call::Discard(start, len) => (Work::Discard, start, len),
+            Call::Flush => return None,
+        };
+        Some((work, start..start + len))
+    });
+    works.collect()
+}
+
+/// The same ranges without overlaps, each as long as possible.
+fn join(mut calls: Calls) -> Calls {
+    calls.retain(|(_, range)| !range.is_empty());
+    calls.sort_by_key(|(work, range)| (*work, range.start));
+    let mut joined: Calls = Vec::new();
+    for (work, range) in calls {
+        match joined.last_mut() {
+            Some((last, before)) if *last == work && range.start <= before.end => {
+                before.end = before.end.max(range.end);
+            }
+            _ => joined.push((work, range)),
+        }
+    }
+    joined
+}
+
+/// Each call must be a part of something that a request wants.
+#[track_caller]
+fn check_parts(calls: &Calls, wanted: &Calls) {
+    for (work, range) in calls {
+        let fits = wanted
+            .iter()
+            .any(|(w, all)| w == work && all.start <= range.start && range.end <= all.end);
+        assert!(fits, "{work:?} {range:x?} is not a part of {wanted:x?}");
+    }
+}
+
 /// What the device has to answer.
 struct Answer {
     /// Any of these. There can be two reasons to refuse a request, and the specification does not
@@ -78,8 +138,8 @@ struct Answer {
     data: Vec<u8>,
     /// What changes on the disk after a success.
     change: Option<(u64, Vec<u8>)>,
-    /// What the host may be asked for after a success. Nothing else, and nothing after a failure.
-    calls: Vec<Range<u64>>,
+    /// What the host has to be asked for. After a failure, it may also be only a part.
+    calls: Calls,
     /// The name in [`PATHS`], if it is a special one.
     path: Option<&'static str>,
 }
@@ -153,7 +213,7 @@ impl Model {
                 };
                 Some(Answer {
                     data: content(&extent).to_vec(),
-                    calls: vec![extent],
+                    calls: vec![(Work::Read, extent)],
                     ..Answer::success()
                 })
             }
@@ -167,7 +227,7 @@ impl Model {
                 };
                 Some(Answer {
                     change: Some((extent.start, request.read(ram, 16, data_len))),
-                    calls: vec![extent],
+                    calls: vec![(Work::Write, extent)],
                     ..Answer::success()
                 })
             }
@@ -195,13 +255,21 @@ impl Model {
                     let path = "a change of a read-only disk fails";
                     return Some(Answer::refuse(&statuses, path));
                 }
+                // Another reason to refuse a request can be in one of the first ranges.
+                let len = (data_len / 16).min(most + 1) * 16;
+                let data = request.read(ram, 16, len);
                 if !data_len.is_multiple_of(16) || data_len / 16 > most {
-                    let can_have_flags = data_len >= 16;
-                    let statuses = [IO_ERROR, UNSUPPORTED];
-                    let statuses = &statuses[..1 + usize::from(can_have_flags)];
+                    let is_unknown = |range: &[u8]| {
+                        let found = u32::from_le_bytes(range[12..].try_into().unwrap());
+                        found & !flags != 0
+                    };
+                    let statuses = match data.chunks(16).any(is_unknown) {
+                        true => &[IO_ERROR, UNSUPPORTED][..],
+                        false => &[IO_ERROR],
+                    };
                     return Some(Answer::refuse(statuses, None));
                 }
-                let data = request.read(ram, 16, data_len);
+                let mut unmap = false;
                 let (mut extents, mut statuses) = (Vec::new(), Vec::new());
                 for range in data.chunks(16) {
                     let sector = u64::from_le_bytes(range[..8].try_into().unwrap());
@@ -210,6 +278,8 @@ impl Model {
                     if found & !flags != 0 {
                         statuses.push(UNSUPPORTED);
                     }
+                    // Without DISCARD, the guest must not be able to give up space.
+                    unmap = found & 1 != 0 && discard;
                     match self.extent(sector, u64::from(count) * 512) {
                         Some(extent) if count <= MAX_RANGE => extents.push(extent),
                         _ => statuses.push(IO_ERROR),
@@ -229,15 +299,20 @@ impl Model {
                     };
                     return Some(Answer {
                         statuses: vec![status],
-                        calls: extents,
+                        calls: extents.into_iter().map(|e| (Work::Discard, e)).collect(),
                         ..Answer::success()
                     });
                 }
                 let first = extents.first().cloned();
                 let change = first.map(|e| (e.start, vec![0; (e.end - e.start) as usize]));
+                // If the host cannot do that, the device writes zeros.
+                let zero = Work::Zero { unmap };
+                let works = [Some(zero), (!can_zero).then_some(Work::Write)];
+                let works = works.into_iter().flatten();
+                let calls = works.flat_map(|work| extents.iter().map(move |e| (work, e.clone())));
                 Some(Answer {
                     change,
-                    calls: extents,
+                    calls: calls.collect(),
                     ..Answer::success()
                 })
             }
@@ -247,6 +322,28 @@ impl Model {
             }
         }
     }
+}
+
+/// The device says how many bytes it has written from the start without a gap. After a failure, it may
+/// say less. `last` is the place of the status.
+#[track_caller]
+fn check_len(len: u32, answer: &Answer, status: u8, last: u64) {
+    let written = if status == OK {
+        answer.data.len() as u64
+    } else {
+        0
+    };
+    let without_gap = written + u64::from(written == last);
+    let len = u64::from(len);
+    assert!(len <= without_gap, "{len} of {without_gap} bytes");
+    assert!(status != OK || len == without_gap, "{len} of {without_gap}");
+}
+
+/// What a change of several requests does to the disk.
+struct Change<'a> {
+    owner: usize,
+    place: Range<usize>,
+    data: &'a [u8],
 }
 
 fn name(kind: u32) -> Option<&'static str> {
@@ -381,6 +478,7 @@ fn request(
     }
     let address = places.small(random, header.len() as u64);
     ram.write(address, &header);
+    places.headers.push((address, header.len() as u64));
     let len_of_header = header.len() as u32;
     let whole = Part {
         address,
@@ -393,6 +491,9 @@ fn request(
         if !data.is_empty() {
             let address = places.large(random, data.len() as u64);
             ram.write(address, &data);
+            if kind != WRITE {
+                places.headers.push((address, data.len() as u64));
+            }
             let whole = Part {
                 address,
                 len: data.len() as u32,
@@ -586,6 +687,7 @@ impl Guest<'_> {
             return self.expect_failure(random);
         }
         self.host.calls();
+        self.ram.forget_changes();
 
         let buffers = self.ring.parse(&self.ram, head, MAX_QUEUE);
         if let Some(buffers) = &buffers
@@ -625,39 +727,20 @@ impl Guest<'_> {
         );
 
         // What the host had to do.
-        let calls = self.host.calls();
-        let mut written = 0;
+        let calls = works(&self.host.calls());
+        check_parts(&calls, &answer.calls);
         if status == OK {
-            written = answer.data.len() as u64;
+            assert_eq!(join(calls), join(answer.calls.clone()));
             buffers.expect(&mut self.ram, 0, &answer.data);
             if let Some((start, data)) = &answer.change {
                 self.model.content[*start as usize..][..data.len()].copy_from_slice(data);
             }
         }
-        for call in &calls {
-            let (start, len) = match *call {
-                Call::Read(start, len) | Call::Write(start, len) => (start, len),
-                Call::Zero(start, len, _) | Call::Discard(start, len) => (start, len),
-                Call::Flush => continue,
-            };
-            let fits = answer
-                .calls
-                .iter()
-                .any(|c| c.start <= start && start + len <= c.end);
-            assert!(fits, "{call:?} is not a part of {:x?}", answer.calls);
-        }
         buffers.expect(&mut self.ram, last, &[status]);
-        // What was written from the start without a gap. Less is allowed after a failure.
-        let without_gap = written + u64::from(written == last);
-        assert!(
-            u64::from(len) <= without_gap,
-            "{len} of {without_gap} bytes"
-        );
-        if status == OK {
-            assert_eq!(u64::from(len), without_gap);
-        }
+        check_len(len, &answer, status, last);
         self.ring.expect_used(&mut self.ram, used, len);
         self.check(&buffers);
+        self.ram.check_changes(&[]);
 
         let content = self.host.content();
         assert!(
@@ -692,7 +775,7 @@ impl Guest<'_> {
             let result = if status == OK { "succeeds" } else { "fails" };
             self.paths.count(&format!("{kind} {result}"));
         }
-        let long = answer.calls.iter().any(|c| c.end - c.start > 8192);
+        let long = answer.calls.iter().any(|(_, c)| c.end - c.start > 8192);
         if long && self.host.lock().longest < 8192 {
             self.paths.count("the host does only a part at a time");
         }
@@ -730,17 +813,36 @@ impl Guest<'_> {
 
     fn accept_everything(&mut self, random: &mut Random) {
         self.device.reset();
-        self.host.calls();
-        if !self.model.properties.read_only {
-            self.model.content = self.host.content();
-        }
+        self.check_limits();
+        self.accept_content();
         self.ram.refresh_all();
         self.start(random);
+    }
+
+    /// Nobody knows what the device was asked for. But it was never beyond the end of the disk, or a
+    /// change of a disk for reading.
+    fn check_limits(&self) {
+        let read_only = self.model.properties.read_only;
+        for (work, range) in works(&self.host.calls()) {
+            assert!(range.end <= CAPACITY, "{work:?} {range:x?} is too far");
+            assert!(work == Work::Read || !read_only, "{work:?} {range:x?}");
+        }
+    }
+
+    /// The disk can have changed anywhere, if it may at all.
+    fn accept_content(&mut self) {
+        let content = self.host.content();
+        if self.model.properties.read_only {
+            assert!(content == self.model.content, "the disk has changed");
+        }
+        self.model.content = content;
     }
 
     /// Many requests at once.
     fn many(&mut self, random: &mut Random) {
         self.places.free = (0..self.ring.size).collect();
+        self.places.headers.clear();
+        self.places.tables.clear();
         let first = self.ring.next_available;
         let most = u64::from(self.ring.size).min(random.pick(&[2, 8, 40]));
         // Whether the device still has the first one when it finds the second one is not certain.
@@ -772,27 +874,40 @@ impl Guest<'_> {
                 (head, buffers, answer)
             })
             .collect();
-        let written: Vec<_> = requests
-            .iter()
-            .filter_map(|(_, buffers, answer)| Some((buffers.as_ref()?, answer.as_ref()?)))
-            .flat_map(|(buffers, answer)| places_to_write(buffers, answer))
-            .collect();
+        // The guest can change only what the requests mean, or also where their buffers are.
+        let scribbles = random.one_in(3);
+        let only_headers = random.one_in(2);
+        // What the device can write for each request. If the guest changes what it means, that is any
+        // of its buffers.
+        let mut written = Vec::new();
+        for (owner, (_, buffers, answer)) in requests.iter().enumerate() {
+            let (Some(buffers), Some(answer)) = (buffers, answer) else {
+                continue;
+            };
+            let places = match scribbles {
+                true => buffers.writable.clone(),
+                false => places_to_write(buffers, answer),
+            };
+            written.extend(places.into_iter().map(|(at, len)| (at, len, owner)));
+        }
+        let places: Vec<_> = written.iter().map(|&(at, len, _)| (at, len)).collect();
         // One can change what another one reads or means.
         let read = requests
             .iter()
             .filter_map(|(_, buffers, _)| buffers.as_ref());
         let read: Vec<_> = read.flat_map(|b| b.readable.iter().copied()).collect();
         let changes_requests = self.ring.overlaps(&read)
-            || self.ring.overlaps(&written)
-            || written
+            || self.ring.overlaps(&places)
+            || places
                 .iter()
                 .any(|&to| overlap(to, SMALL_PLACE) || read.iter().any(|&from| overlap(to, from)));
-        let scribbles = random.one_in(4);
         self.host.calls();
+        self.ram.forget_changes();
         self.ring.publish(&mut self.ram);
         self.device.notify(0);
+        let end = first.wrapping_add(count);
         if scribbles {
-            self.scribble(random);
+            self.scribble(random, end, only_headers);
             self.paths
                 .count("requests that change while the device reads them");
         }
@@ -800,8 +915,7 @@ impl Guest<'_> {
             self.paths.count("a request is offered twice");
         }
         self.paths.count("many requests at once");
-        let end = first.wrapping_add(count);
-        let is_certain = !changes_requests && !scribbles && !offers_twice;
+        let is_certain = !changes_requests && !offers_twice && (!scribbles || only_headers);
         let limit = Instant::now() + Duration::from_millis(2);
         self.wait(|| {
             self.ring.used_index(&self.ram) == end
@@ -822,50 +936,31 @@ impl Guest<'_> {
         } else {
             self.paths.count("all of many requests end");
         }
-        let done = self.ring.used_index(&self.ram).wrapping_sub(first);
-        assert!(done <= count, "{done} of {count}");
-        let mut left: Vec<_> = requests.iter().collect();
-        for i in 0..done {
+        // What it means for the other ones is not known, so accept what is there.
+        let shares_ram = find_overlaps(written.iter().copied());
+        self.ram.refresh_places(&places);
+        let used = self.ring.used_index(&self.ram).wrapping_sub(first);
+        assert!(used <= count, "{used} of {count}");
+        let mut left: Vec<_> = (0..requests.len()).collect();
+        let mut done = Vec::new();
+        for i in 0..used {
             let (head, len) = self.ring.used_entry(&self.ram, first.wrapping_add(i));
-            let found = left
-                .iter()
-                .position(|(known, ..)| u32::from(*known) == head);
-            let request = left.swap_remove(found.expect("only what was offered is returned"));
-            let (_, Some(buffers), Some(answer)) = request else {
-                panic!("the device has done a request that it must refuse");
-            };
-            let last = buffers.writable_len() - 1;
-            let (place, _) = part(&buffers.writable, last, 1).next().unwrap();
-            let others = written.iter().filter(|&&p| overlap(p, (place, 1))).count();
-            let mut status = [0];
-            self.ram.memory().read(place, &mut status).unwrap();
-            if others == 1 {
-                assert!(answer.statuses.contains(&status[0]), "{status:?}");
-            }
+            let is_it = |&index: &usize| u32::from(requests[index].0) == head;
+            let found = left.iter().position(is_it);
+            let index = left.swap_remove(found.expect("only what was offered is returned"));
             self.ring.expect_used(&mut self.ram, head, len);
+            done.push((index, len));
         }
-        // The RAM and the disk can only change where a request wants it.
-        for (address, len) in written {
-            self.ram.refresh(address, len);
+        if scribbles {
+            self.check_changed_requests(&requests, &done, &shares_ram);
+        } else {
+            self.check_requests(&requests, &done, &shares_ram);
         }
-        for (.., answer) in &requests {
-            let Some(Answer {
-                change: Some((start, data)),
-                ..
-            }) = answer
-            else {
-                continue;
-            };
-            let place = *start as usize..*start as usize + data.len();
-            self.model.content[place.clone()].copy_from_slice(&self.host.content()[place]);
-        }
-        let content = self.host.content();
-        assert!(
-            content == self.model.content,
-            "the content of the disk is wrong"
-        );
         self.ring.check(&self.ram);
-        self.host.calls();
+        for (_, buffers, _) in &requests {
+            self.check(buffers.as_ref().unwrap_or(&Buffers::default()));
+        }
+        self.ram.check_changes(&places);
         if has_stopped {
             self.start(random);
         } else {
@@ -873,13 +968,129 @@ impl Guest<'_> {
         }
     }
 
-    /// Changes what the device reads at this moment, two bytes at a time.
-    fn scribble(&mut self, random: &mut Random) {
-        let (small, _) = SMALL_PLACE;
-        for _ in 0..random.within(1..300) {
+    /// Nobody has changed the requests, so the only question is what they do to each other.
+    /// `done` has their indices and lengths.
+    fn check_requests(
+        &mut self,
+        requests: &[Request],
+        done: &[(usize, u32)],
+        shares_ram: &BTreeSet<usize>,
+    ) {
+        let answers = || {
+            (0..)
+                .zip(requests)
+                .filter_map(|(i, r)| Some((i, r.2.as_ref()?)))
+        };
+        let changes: Vec<_> = answers()
+            .filter_map(|(owner, answer)| {
+                let (start, data) = answer.change.as_ref()?;
+                let start = *start as usize;
+                Some(Change {
+                    owner,
+                    place: start..start + data.len(),
+                    data,
+                })
+            })
+            .collect();
+        let has_rival = |owner: usize, place: &Range<usize>| {
+            let others = changes.iter().filter(|change| change.owner != owner);
+            let mut places = others.map(|change| &change.place);
+            places.any(|other| other.start < place.end && place.start < other.end)
+        };
+
+        let calls = works(&self.host.calls());
+        let wanted = answers().flat_map(|(_, answer)| answer.calls.iter().cloned());
+        check_parts(&calls, &wanted.collect());
+        let calls = join(calls);
+        for &(index, len) in done {
+            let (_, Some(buffers), Some(answer)) = &requests[index] else {
+                panic!("the device has done a request that it must refuse");
+            };
+            if shares_ram.contains(&index) {
+                continue;
+            }
+            let (status, last) = self.status(buffers);
+            assert!(answer.statuses.contains(&status), "{status:?}");
+            buffers.expect(&mut self.ram, last, &[status]);
+            check_len(len, answer, status, last);
+            if status != OK {
+                continue;
+            }
+            check_parts(&join(answer.calls.clone()), &calls);
+            let extent = answer.calls.first();
+            let extent = extent.map_or(0..0, |(_, e)| e.start as usize..e.end as usize);
+            if !answer.data.is_empty() && has_rival(index, &extent) {
+                continue;
+            }
+            buffers.expect(&mut self.ram, 0, &answer.data);
+            self.paths
+                .count("one of many requests was compared exactly");
+        }
+
+        let (content, durable) = (self.host.content(), self.host.durable());
+        let mut expected = self.model.content.clone();
+        for Change { owner, place, data } in &changes {
+            let is = &content[place.clone()];
+            if has_rival(*owner, place) {
+                expected[place.clone()].copy_from_slice(is);
+            } else if done.iter().any(|(index, _)| index == owner) {
+                expected[place.clone()].copy_from_slice(data);
+                let is_durable = durable[place.clone()] == **data;
+                assert!(self.knows_flush || is_durable, "not durable");
+            } else {
+                // The device has stopped before or after it, or in the middle.
+                for (at, (&is, &new)) in place.clone().zip(is.iter().zip(*data)) {
+                    if is == new {
+                        expected[at] = new;
+                    }
+                }
+            }
+        }
+        assert!(content == expected, "the content of the disk is wrong");
+        self.model.content = content;
+    }
+
+    /// The guest has changed what the requests mean. Each one still has a status, and the device has
+    /// not written anything that is longer than its buffers.
+    fn check_changed_requests(
+        &mut self,
+        requests: &[Request],
+        done: &[(usize, u32)],
+        shares_ram: &BTreeSet<usize>,
+    ) {
+        for &(index, len) in done {
+            let (_, Some(buffers), Some(_)) = &requests[index] else {
+                panic!("the device has done a request that it must refuse");
+            };
+            assert!(u64::from(len) <= buffers.writable_len(), "{len}");
+            if !shares_ram.contains(&index) {
+                let (status, _) = self.status(buffers);
+                assert!([OK, IO_ERROR, UNSUPPORTED].contains(&status), "{status}");
+            }
+        }
+        self.check_limits();
+        self.accept_content();
+    }
+
+    /// The status of a request, and its place among the bytes to write.
+    fn status(&self, buffers: &Buffers) -> (u8, u64) {
+        let last = buffers.writable_len() - 1;
+        let (place, _) = part(&buffers.writable, last, 1).next().unwrap();
+        let mut status = [0];
+        self.ram.memory().read(place, &mut status).unwrap();
+        (status[0], last)
+    }
+
+    /// Changes what the device reads at this moment, two bytes at a time, until it has reached `end`.
+    /// Often the old bytes come back at once. So whoever reads them twice finds something else.
+    fn scribble(&mut self, random: &mut Random, end: u16, only_headers: bool) {
+        for turn in 0..3000 {
+            if self.ring.used_index(&self.ram) == end || turn % 32 == 0 && self.needs_reset() {
+                break;
+            }
             let (address, value) = match random.within(0..3) {
                 // The length, the flags or the next one of a descriptor in the ring.
-                0 => {
+                0 if !only_headers => {
                     let index = random.within(0..self.ring.size.into());
                     let field = random.pick(&[8, 10, 12, 14]);
                     (
@@ -887,14 +1098,46 @@ impl Guest<'_> {
                         random.within(0..0x1000),
                     )
                 }
-                // The kind or the sector of a header, or anything in a table.
-                1 => (small + random.within(0..0x2000) * 2, random.within(0..20)),
-                _ => (small + random.within(0..0x2000) * 2, random.next()),
+                1 if !only_headers && !self.places.tables.is_empty() => {
+                    let (table, len) = random.pick(&self.places.tables);
+                    (table + random.within(0..len / 2) * 2, random.next())
+                }
+                _ => {
+                    let (header, len) = random.pick(&self.places.headers);
+                    let odd = header % 2;
+                    let (header, len) = (header + odd, len.saturating_sub(odd));
+                    if len < 2 {
+                        continue;
+                    }
+                    let value = match random.within(0..4) {
+                        0 => u64::from(u16::MAX),
+                        1 => random.next(),
+                        _ => random.within(0..20),
+                    };
+                    // The kind, the sector, or the ranges after them.
+                    let place = match random.within(0..4) {
+                        0 => random.within(0..len / 2),
+                        1 => 0,
+                        _ => random.within(4..8),
+                    };
+                    (header + place.min(len / 2 - 1) * 2, value)
+                }
             };
-            self.ram.memory().guest_store_u16(address, value as u16);
+            let old = u16::from_le_bytes(self.ram.bytes(address));
+            self.ram.change(address, value as u16);
+            self.paths.count("a change of a request in progress");
+            if !random.one_in(4) {
+                for _ in 0..random.within(0..40) {
+                    std::hint::spin_loop();
+                }
+                self.ram.change(address, old);
+            }
         }
     }
 }
+
+/// The head, the buffers and the answer.
+type Request = (u16, Option<Buffers>, Option<Answer>);
 
 fn run_case(case: &Case, paths: &Paths) {
     let random = &mut case.random();

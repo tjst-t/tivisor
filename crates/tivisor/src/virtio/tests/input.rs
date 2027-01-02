@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 
 use super::*;
 use crate::input_tests::Case;
@@ -41,6 +42,8 @@ pub(super) struct Ram {
     pages: BTreeMap<u64, Box<[u8; PAGE as usize]>>,
     /// Two bytes at each of these addresses can change at any time.
     unstable: Vec<u64>,
+    /// What the device has written since the last look at the record of changed pages.
+    written: BTreeSet<u64>,
 }
 
 /// Copies what is really in the RAM. Without optimization, this is much faster than the function
@@ -68,7 +71,37 @@ impl Ram {
             memory: Arc::clone(memory),
             pages: BTreeMap::new(),
             unstable: Vec::new(),
+            written: BTreeSet::new(),
         }
+    }
+
+    /// Forgets which pages the device has changed until now.
+    pub(super) fn forget_changes(&mut self) {
+        self.written.clear();
+        self.memory.start_recording();
+        self.memory.take_changed_pages();
+    }
+
+    /// The record must have all pages that the device has written, and no others, except for those
+    /// with the places of `possible`.
+    #[track_caller]
+    pub(super) fn check_changes(&mut self, possible: &[(u64, u64)]) {
+        let mut recorded = BTreeSet::new();
+        for changed in self.memory.take_changed_pages() {
+            recorded.extend(changed.addresses().map(|address| address / PAGE));
+        }
+        let written = std::mem::take(&mut self.written);
+        let missing: Vec<_> = written.difference(&recorded).collect();
+        assert!(missing.is_empty(), "no record of the pages {missing:x?}");
+        let pages = |&(address, len): &(u64, u64)| match len {
+            0 => 0..0,
+            _ => address / PAGE..(address + len - 1) / PAGE + 1,
+        };
+        let mut possible: BTreeSet<_> = possible.iter().flat_map(pages).collect();
+        possible.extend(self.unstable.iter().map(|address| address / PAGE));
+        let others = recorded.difference(&written);
+        let others: Vec<_> = others.filter(|page| !possible.contains(page)).collect();
+        assert!(others.is_empty(), "the pages {others:x?} have not changed");
     }
 
     /// The device does not use any ring now.
@@ -110,6 +143,15 @@ impl Ram {
 
     /// The device has to write this.
     pub(super) fn expect(&mut self, address: u64, data: &[u8]) {
+        if !data.is_empty() {
+            let end = address + data.len() as u64;
+            self.written.extend(address / PAGE..end.div_ceil(PAGE));
+        }
+        self.keep(address, data);
+    }
+
+    /// From now on, this is there.
+    fn keep(&mut self, address: u64, data: &[u8]) {
         let mut done = 0;
         while done < data.len() {
             let at = address + done as u64;
@@ -124,7 +166,7 @@ impl Ram {
 
     /// The guest writes this.
     pub(super) fn write(&mut self, address: u64, data: &[u8]) {
-        self.expect(address, data);
+        self.keep(address, data);
         self.memory.guest_write(address, data);
     }
 
@@ -135,7 +177,35 @@ impl Ram {
         }
         let mut data = vec![0; len as usize];
         copy(&self.memory, address, &mut data);
-        self.expect(address, &data);
+        self.keep(address, &data);
+    }
+
+    /// The guest changes two bytes at once, which the device may be reading.
+    pub(super) fn change(&mut self, address: u64, value: u16) {
+        self.keep(address, &value.to_le_bytes());
+        self.memory.guest_store_u16(address, value);
+    }
+
+    /// The same for many places, which can be very long and overlap.
+    pub(super) fn refresh_places(&mut self, places: &[(u64, u64)]) {
+        let used = places.iter().filter(|(_, len)| *len > 0);
+        let mut places: Vec<_> = used.map(|&(at, len)| (at, at + len)).collect();
+        places.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in places {
+            match joined.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => joined.push((start, end)),
+            }
+        }
+        for page in self.resident() {
+            let (first, after) = (page * PAGE, (page + 1) * PAGE);
+            let index = joined.partition_point(|&(_, end)| end <= first);
+            for &(start, end) in joined[index..].iter().take_while(|place| place.0 < after) {
+                let start = start.max(first);
+                self.refresh(start, end.min(after) - start);
+            }
+        }
     }
 
     /// Accepts the whole RAM as it is.
@@ -147,15 +217,22 @@ impl Ram {
 
     /// The numbers of the pages that anybody has ever used. The others are zero.
     fn resident(&self) -> Vec<u64> {
-        let (range, host) = self.memory.host_addresses().next().unwrap();
-        let mut pages = vec![0u8; (range.len() / PAGE) as usize];
-        // SAFETY: the range is mapped as long as `memory` exists, and the vector has a byte for each
-        // of its pages.
-        let result =
-            unsafe { libc::mincore(host as *mut _, range.len() as usize, pages.as_mut_ptr()) };
-        assert_eq!(result, 0, "{}", io::Error::last_os_error());
-        let pages = (0..).zip(pages).filter(|(_, state)| state & 1 != 0);
-        pages.map(|(page, _)| page).collect()
+        let (file, placements) = self.memory.file();
+        assert!(matches!(placements[..], [(_, 0)]));
+        // Also finds what the host has moved to its swap space.
+        let seek = |from: u64, what| {
+            // SAFETY: the call has no memory operand.
+            let to = unsafe { libc::lseek(file.as_raw_fd(), from as libc::off_t, what) };
+            u64::try_from(to).ok()
+        };
+        let (mut pages, mut end) = (Vec::new(), 0);
+        while let Some(start) = seek(end, libc::SEEK_DATA) {
+            end = seek(start, libc::SEEK_HOLE).unwrap();
+            pages.extend(start / PAGE..end.div_ceil(PAGE));
+        }
+        let error = io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::ENXIO), "{error}");
+        pages
     }
 
     /// Checks the pages with these bytes.
@@ -283,10 +360,69 @@ pub(super) fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
     a.1 > 0 && b.1 > 0 && a.0 < b.0 + b.1 && b.0 < a.0 + a.1
 }
 
+/// The owners of places that overlap a place of another owner.
+pub(super) fn find_overlaps(
+    places: impl IntoIterator<Item = (u64, u64, usize)>,
+) -> BTreeSet<usize> {
+    let mut places: Vec<_> = places.into_iter().filter(|(_, len, _)| *len > 0).collect();
+    places.sort_unstable();
+    let mut found = BTreeSet::new();
+    // The largest end until now, and the largest one of another owner than that.
+    let mut ends: [(u64, usize); 2] = [(0, usize::MAX); 2];
+    for &(start, len, owner) in &places {
+        let end = start + len;
+        if ends.iter().any(|&(e, other)| other != owner && start < e) {
+            found.insert(owner);
+        }
+        if ends[0].1 == owner {
+            ends[0].0 = ends[0].0.max(end);
+        } else if end > ends[0].0 {
+            ends = [(end, owner), ends[0]];
+        } else if end > ends[1].0 {
+            ends[1] = (end, owner);
+        }
+    }
+    // For the one that begins first: the next one of somebody else.
+    let mut next: [(u64, usize); 2] = [(u64::MAX, usize::MAX); 2];
+    for &(start, len, owner) in places.iter().rev() {
+        if next
+            .iter()
+            .any(|&(s, other)| other != owner && s < start + len)
+        {
+            found.insert(owner);
+        }
+        if next[0].1 == owner {
+            next[0].0 = start;
+        } else {
+            next = [(start, owner), next[0]];
+        }
+    }
+    found
+}
+
+#[test]
+fn overlaps_are_found() {
+    let mut random = Random(1);
+    for _ in 0..2000 {
+        let count = random.within(0..8);
+        let place = |_| {
+            let [start, len, owner] = [20, 6, 4].map(|end| random.within(0..end));
+            (start, len, owner as usize)
+        };
+        let places: Vec<_> = (0..count).map(place).collect();
+        let is_bad = |&&(start, len, owner): &&(u64, u64, usize)| {
+            let others = places.iter().filter(|other| other.2 != owner);
+            others.clone().any(|o| overlap((start, len), (o.0, o.1)))
+        };
+        let expected = places.iter().filter(is_bad).map(|place| place.2).collect();
+        assert_eq!(find_overlaps(places.clone()), expected, "{places:?}");
+    }
+}
+
 impl Ring {
     /// As the device sees it after `enable_queue`, which has cleared its RAM.
     pub(super) fn new(queue: &DriverQueue, ram: &mut Ram) -> Self {
-        ram.expect(queue.ram, &[0; QUEUE_RAM as usize]);
+        ram.keep(queue.ram, &[0; QUEUE_RAM as usize]);
         // Whether the device wants notifications, without and with event indexes.
         let event = queue.used() + 4 + u64::from(queue.size) * 8;
         ram.unstable.extend([queue.used(), event]);
@@ -304,6 +440,11 @@ impl Ring {
     /// Where the first descriptor is.
     pub(super) fn descriptors(&self) -> u64 {
         self.descriptors
+    }
+
+    /// Where the device writes the requests that it has done.
+    pub(super) fn used_place(&self) -> (u64, u64) {
+        (self.used, 6 + 8 * u64::from(self.size))
     }
 
     pub(super) fn overlaps(&self, parts: &[(u64, u64)]) -> bool {
@@ -329,13 +470,13 @@ impl Ring {
     }
 
     pub(super) fn publish_index(&self, ram: &mut Ram, index: u16) {
-        ram.expect(self.available + 2, &index.to_le_bytes());
-        ram.memory.guest_store_u16(self.available + 2, index);
+        ram.change(self.available + 2, index);
     }
 
     /// Nobody knows what the device has written to the used ring since the last look at it.
     pub(super) fn refresh_used(&self, ram: &mut Ram) {
-        ram.refresh(self.used, 6 + 8 * u64::from(self.size));
+        let (address, len) = self.used_place();
+        ram.refresh(address, len);
     }
 
     /// The index that the device has written.
@@ -471,6 +612,10 @@ pub(super) struct Places {
     large: u64,
     /// The numbers of the descriptors in the ring that nothing uses.
     pub(super) free: Vec<u16>,
+    /// What the device has to check before it uses it: the headers and the ranges of requests, and
+    /// the indirect tables.
+    pub(super) headers: Vec<(u64, u64)>,
+    pub(super) tables: Vec<(u64, u64)>,
 }
 
 impl Places {
@@ -479,6 +624,8 @@ impl Places {
             small: SMALL.start,
             large: LARGE.start,
             free: Vec::new(),
+            headers: Vec::new(),
+            tables: Vec::new(),
         }
     }
 
@@ -672,6 +819,7 @@ pub(super) fn write_chain(
             // The table. Some entries of it are not used.
             let entries = inside as u64 + random.within(0..4);
             let table = places.small(random, entries * 16);
+            places.tables.push((table, entries * 16));
             // The first entry is always the first of the chain.
             let mut order: Vec<_> = (1..entries).collect();
             let mut inner = vec![0];

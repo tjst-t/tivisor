@@ -10,6 +10,8 @@
 //!   driver in an address are outside of the RAM, so it always knows which bytes may change.
 //! - Stopped devices do nothing at all, and a restored one has the same state as the saved one.
 //! - In the end, a good driver can use all devices.
+//! - In every second case, one of the disks has a good driver of its own all the time ([`Steady`]). Each of
+//!   its requests ends exactly once with the right data, also if the devices stop or the VM moves before.
 //!
 //! A seed gives the same accesses of each thread, but not the same order of the threads. So a failure
 //! can need many attempts until it happens again. The notes have the order of this time.
@@ -52,7 +54,7 @@ const FLUSH_FEATURE: u64 = 1 << 9;
 const PCI_CONFIG: u64 = 0xe000_0000;
 
 /// How often each of them has to happen in 100 cases.
-const PATHS: [(&str, u64); 11] = [
+const PATHS: [(&str, u64); 13] = [
     ("resets", 1000),
     ("changes of the command register", 1000),
     ("moves of a BAR", 300),
@@ -63,7 +65,9 @@ const PATHS: [(&str, u64); 11] = [
     ("stops", 400),
     ("stops that took too long", 5),
     ("restores", 50),
-    ("checks without the bus master", 100),
+    ("checks without the bus master", 30),
+    ("requests of the good driver", 5000),
+    ("requests of the good driver that move with the VM", 50),
 ];
 
 fn queue_ram(slot: u8, queue: u64) -> u64 {
@@ -148,6 +152,8 @@ struct Vcpu<'a> {
     /// Where the BARs were at the beginning.
     bars: [u64; 4],
     rings: &'a Rings,
+    /// The devices that it uses.
+    slots: &'a [u8],
 }
 
 /// What the vCPUs know about the queues. Without a lock, so that they make mistakes together.
@@ -167,7 +173,7 @@ impl Rings {
 
 impl Vcpu<'_> {
     fn act(&mut self, random: &mut Random) {
-        let slot = random.pick(&SLOTS);
+        let slot = random.pick(self.slots);
         let machine = self.machine;
         match random.within(0..100) {
             0 => {
@@ -198,12 +204,16 @@ impl Vcpu<'_> {
             }
             5 => {
                 // Also to the place of another one.
-                let bar = random.pick(&self.bars) + random.pick(&[0, 0, 0x10_0000]);
+                let bar = self.bars[usize::from(random.pick(self.slots) - SLOT)]
+                    + random.pick(&[0, 0, 0x10_0000]);
                 let bar = if random.one_in(8) {
                     u64::from(value(random))
                 } else {
                     bar
                 };
+                if self.hides_another(bar) {
+                    return;
+                }
                 self.case.note(|| format!("slot {slot}: BAR {bar:#x}"));
                 self.paths.count("moves of a BAR");
                 let [low, high] = [bar as u32, (bar >> 32) as u32];
@@ -213,6 +223,10 @@ impl Vcpu<'_> {
             6 => {
                 let register = random.within(0..0x100) & !3;
                 let value = value(random);
+                let is_bar = (0x10..0x18).contains(&register);
+                if is_bar && self.slots.len() < SLOTS.len() {
+                    return;
+                }
                 self.case
                     .note(|| format!("slot {slot}: config {register:#x} {value:#x}"));
                 let len = random.pick(&[1, 2, 4]);
@@ -244,6 +258,14 @@ impl Vcpu<'_> {
             }
             _ => self.offer(random, slot),
         }
+    }
+
+    /// Whether a BAR there would take the accesses of the good driver.
+    fn hides_another(&self, bar: u64) -> bool {
+        const LEN: u64 = 0x10_0000;
+        let others = SLOTS.iter().zip(self.bars);
+        let mut others = others.filter(|(slot, _)| !self.slots.contains(slot));
+        others.any(|(_, other)| bar < other + LEN && other < bar + LEN)
     }
 
     /// Without the bus master bit, no device uses the RAM or sends a message, whatever it is asked for.
@@ -430,6 +452,211 @@ impl Vcpu<'_> {
     }
 }
 
+/// A request of [`Steady`].
+#[derive(Debug, Clone, Copy)]
+struct Order {
+    number: u64,
+    sector: u64,
+    is_write: bool,
+}
+
+/// A good driver for [`OTHER_DISK`]. Nobody else uses this disk, and it has no errors.
+struct Steady {
+    ring: u64,
+    next_available: u16,
+    next_used: u16,
+    next_number: u64,
+    /// For each place with three descriptors.
+    orders: [Option<Order>; Self::ORDERS],
+    /// For each sector, the last write that has ended, and how many have.
+    last: [(u64, usize); Self::SECTORS],
+    /// What the host was asked for, in its order.
+    calls: Vec<Call>,
+}
+
+impl Steady {
+    const ORDERS: usize = 16;
+    const SECTORS: usize = 24;
+    const RING: u16 = 64;
+    const LEN: u64 = 512;
+
+    fn new(machine: &Machine, hosts: &Hosts) -> Self {
+        let device = machine.device(OTHER_DISK);
+        let queue = device.start_with(VERSION_1 | FLUSH_FEATURE, Self::RING);
+        // The content is that of the number 0.
+        let mut medium = hosts.disks[1].lock();
+        for sector in 0..Self::SECTORS as u64 {
+            let place = (sector * Self::LEN) as usize;
+            medium.content[place..][..Self::LEN as usize].copy_from_slice(&content(0, sector));
+        }
+        Self {
+            ring: queue.ram,
+            next_available: 0,
+            next_used: 0,
+            next_number: 1,
+            orders: [None; Self::ORDERS],
+            last: [(0, 0); Self::SECTORS],
+            calls: Vec::new(),
+        }
+    }
+
+    /// The header, the data and the status.
+    fn places(index: usize) -> [u64; 3] {
+        let start = TARGETS + part_of(OTHER_DISK) + index as u64 * 0x400;
+        [start, start + 0x100, start + 0x300]
+    }
+
+    fn open(&self) -> usize {
+        self.orders.iter().flatten().count()
+    }
+
+    fn act(&mut self, random: &mut Random, paths: &Paths, machine: &Machine) {
+        self.collect(paths, machine);
+        for _ in 0..random.within(0..6) {
+            self.offer(random, &machine.memory);
+        }
+        let index = self.ring + 0x4002;
+        machine.memory.guest_store_u16(index, self.next_available);
+        write_register(machine, OTHER_DISK, pci::NOTIFY, &[0, 0]);
+    }
+
+    fn offer(&mut self, random: &mut Random, memory: &GuestMemory) {
+        let Some(index) = self.orders.iter().position(Option::is_none) else {
+            return;
+        };
+        let sector = random.within(0..Self::SECTORS as u64);
+        // So it is clear what each request finds.
+        if self
+            .orders
+            .iter()
+            .flatten()
+            .any(|order| order.sector == sector)
+        {
+            return;
+        }
+        let order = Order {
+            number: self.next_number,
+            sector,
+            is_write: random.one_in(2),
+        };
+        self.next_number += 1;
+        let [header, data, status] = Self::places(index);
+        let mut bytes = [0; 16];
+        bytes[0] = order.is_write.into();
+        bytes[8..].copy_from_slice(&sector.to_le_bytes());
+        memory.guest_write(header, &bytes);
+        let before = match order.is_write {
+            true => content(order.number, sector),
+            false => vec![0xee; Self::LEN as usize],
+        };
+        memory.guest_write(data, &before);
+        memory.guest_write(status, &[0xff]);
+        let flags = if order.is_write { NEXT } else { NEXT | WRITE };
+        let first = index as u16 * 3;
+        for (i, (address, len, flags)) in [
+            (header, 16, NEXT),
+            (data, Self::LEN, flags),
+            (status, 1, WRITE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let number = first + i as u16;
+            let rest = len | u64::from(flags) << 32 | u64::from(number + 1) << 48;
+            let entry = self.ring + u64::from(number) * 16;
+            memory.guest_write(entry, &address.to_le_bytes());
+            memory.guest_write(entry + 8, &rest.to_le_bytes());
+        }
+        let slot = u64::from(self.next_available % Self::RING);
+        memory.guest_store_u16(self.ring + 0x4004 + slot * 2, first);
+        self.next_available = self.next_available.wrapping_add(1);
+        self.orders[index] = Some(order);
+    }
+
+    /// Each request ends once, with the right data.
+    fn collect(&mut self, paths: &Paths, machine: &Machine) {
+        let memory = &machine.memory;
+        let used = self.ring + 0x6000;
+        while memory.guest_load_u16(used + 2) != self.next_used {
+            let mut entry = [0; 8];
+            let slot = u64::from(self.next_used % Self::RING);
+            memory.read(used + 4 + slot * 8, &mut entry).unwrap();
+            self.next_used = self.next_used.wrapping_add(1);
+            let entry = u64::from_le_bytes(entry);
+            let (head, len) = (entry as u32, entry >> 32);
+            let index = head as usize / 3;
+            let order = self.orders.get_mut(index).and_then(Option::take);
+            let order = order.filter(|_| head % 3 == 0);
+            let order = order.expect("the disk has returned something that it did not have");
+            let [_, data, status] = Self::places(index);
+            let (mut is, mut result) = (vec![0; Self::LEN as usize], [0xff]);
+            memory.read(data, &mut is).unwrap();
+            memory.read(status, &mut result).unwrap();
+            assert_eq!(result, [0], "{order:?}");
+            let last = &mut self.last[order.sector as usize];
+            if order.is_write {
+                *last = (order.number, last.1 + 1);
+                assert_eq!(len, 1);
+            } else {
+                assert_eq!(len, Self::LEN + 1);
+            }
+            assert!(
+                is == content(last.0, order.sector),
+                "{order:?} has found other data"
+            );
+            paths.count("requests of the good driver");
+        }
+    }
+
+    /// The host has done each write once, and those that have not ended at most once.
+    fn check(&mut self, hosts: &Hosts) {
+        let host = &hosts.disks[1];
+        let content_now = host.content();
+        self.calls.extend(host.calls());
+        for sector in 0..Self::SECTORS as u64 {
+            let (last, count) = self.last[sector as usize];
+            let open = self
+                .orders
+                .iter()
+                .flatten()
+                .find(|order| order.sector == sector);
+            let open = open.filter(|order| order.is_write);
+            let write = Call::Write(sector * Self::LEN, Self::LEN);
+            let done = self.calls.iter().filter(|call| **call == write).count();
+            let most = count + usize::from(open.is_some());
+            assert!(
+                (count..=most).contains(&done),
+                "{done} of {count} writes of {sector}"
+            );
+            let number = match open {
+                Some(order) if done > count => order.number,
+                _ => last,
+            };
+            let place = (sector * Self::LEN) as usize;
+            let is = &content_now[place..][..Self::LEN as usize];
+            assert!(
+                is == content(number, sector),
+                "sector {sector} is not from write {number}"
+            );
+        }
+    }
+
+    /// Waits for everything that is still open.
+    fn finish(&mut self, paths: &Paths, machine: &Machine, hosts: &Hosts) {
+        wait_until("the requests of the good driver", || {
+            self.collect(paths, machine);
+            self.open() == 0
+        });
+        self.check(hosts);
+    }
+}
+
+/// What this request writes to this sector.
+fn content(number: u64, sector: u64) -> Vec<u8> {
+    let word = (number << 8 | sector).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    word.to_le_bytes().repeat(Steady::LEN as usize / 8)
+}
+
 /// The requests that the devices can find, written once.
 fn sources(random: &mut Random) -> Vec<u8> {
     let mut all = Vec::new();
@@ -501,17 +728,18 @@ fn check_ram(memory: &GuestMemory, sources: &[u8]) {
 }
 
 /// The host is slow sometimes, and has errors.
-fn disturb(random: &mut Random, hosts: &Hosts, tap: &FakeTap, nic: &Nic) {
-    let host = random.pick(&[0, 1]);
-    let host = &hosts.disks[host];
+fn disturb(random: &mut Random, hosts: &Hosts, tap: &FakeTap, nic: &Nic, is_steady: bool) {
+    let number = random.within(0..2) as usize;
+    let host = &hosts.disks[number];
+    let has_errors = number == 0 || !is_steady;
     match random.within(0..12) {
         0..3 => host.block(),
         3 => host.block_flushes(),
-        4 => {
+        4 if has_errors => {
             let errors = [Some(libc::EIO), Some(libc::ENOSPC), None];
             host.lock().errors.extend(errors);
         }
-        5 => host.lock().flush_errors.extend([libc::EIO]),
+        5 if has_errors => host.lock().flush_errors.extend([libc::EIO]),
         6 => tap.network().room = random.pick(&[0, 1, 100]),
         7 => {
             let refuses = random.one_in(2).then_some(libc::EIO);
@@ -578,7 +806,14 @@ fn restore(hosts: &Hosts, vm: Vm) -> Vm {
         nic,
         tap,
     } = vm;
-    let stopped = devices.stop(TIMEOUT).unwrap();
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The stop has begun then, mostly. So requests that wait for a thread move with the VM.
+            std::thread::sleep(Duration::from_millis(2));
+            hosts.disks[1].unblock();
+        });
+        devices.stop(TIMEOUT).unwrap()
+    });
     let saved = Saved::of(&machine);
     let ram = snapshot(&machine.memory);
     let (_, _, io) = machine.end_with_io();
@@ -611,6 +846,7 @@ fn disturb_all(
     hosts: &Hosts,
     bars: [u64; 4],
     rings: &Rings,
+    steady: Option<&mut Steady>,
 ) {
     let random_of = |thread| case.random_of(round << 8 | thread);
     let Vm {
@@ -620,6 +856,7 @@ fn disturb_all(
         tap,
     } = vm;
     let (machine, nic, tap) = (&*machine, &*nic, &**tap);
+    let (is_steady, slots) = (steady.is_some(), slots(steady.is_some()));
     // The vCPUs, and whoever stops them.
     let pause = RwLock::new(());
     let is_over = AtomicBool::new(false);
@@ -629,10 +866,24 @@ fn disturb_all(
         let host = || {
             let mut random = random_of(1);
             while !is_over.load(Ordering::SeqCst) {
-                disturb(&mut random, hosts, tap, nic);
+                disturb(&mut random, hosts, tap, nic, is_steady);
             }
         };
         name("host".into()).spawn_scoped(scope, host).unwrap();
+        if let Some(steady) = steady {
+            let (pause, is_over) = (&pause, &is_over);
+            let act = move || {
+                let mut random = random_of(5);
+                while !is_over.load(Ordering::SeqCst) {
+                    {
+                        let _running = pause.read().unwrap();
+                        steady.act(&mut random, paths, machine);
+                    }
+                    std::thread::sleep(Duration::from_micros(random.within(0..100)));
+                }
+            };
+            name("good".into()).spawn_scoped(scope, act).unwrap();
+        }
         let vcpus = [2, 3].map(|thread| {
             let pause = &pause;
             let act = move || {
@@ -643,6 +894,7 @@ fn disturb_all(
                     machine,
                     bars,
                     rings,
+                    slots,
                 };
                 for _ in 0..120 {
                     let _running = pause.read().unwrap();
@@ -680,6 +932,14 @@ fn disturb_all(
     });
 }
 
+/// The devices for the bad drivers.
+fn slots(is_steady: bool) -> &'static [u8] {
+    match is_steady {
+        true => &[RNG, DISK, NIC],
+        false => &SLOTS,
+    }
+}
+
 fn run_case(case: &Case, paths: &Paths) {
     let random = &mut case.random();
     let hosts = [512, 4].map(|memory| {
@@ -710,11 +970,26 @@ fn run_case(case: &Case, paths: &Paths) {
         tap,
     };
     let rings = Rings::default();
+    let is_steady = random.one_in(2);
+    let mut steady = is_steady.then(|| Steady::new(&vm.machine, &hosts));
     for (round, mut random) in case.steps(6) {
         case.note(|| format!("step {round}"));
-        disturb_all(case, paths, round, &mut vm, &hosts, bars, &rings);
+        let good = steady.as_mut();
+        disturb_all(case, paths, round, &mut vm, &hosts, bars, &rings, good);
         check_ram(&vm.machine.memory, &sources);
-        for host in &hosts.disks {
+        let moves = random.one_in(3);
+        if let Some(steady) = &mut steady {
+            if moves {
+                // More than the threads of the disk can do at once. All of them have to end.
+                hosts.disks[1].block();
+                for _ in 0..20 {
+                    steady.act(&mut random, paths, &vm.machine);
+                }
+            } else {
+                steady.finish(paths, &vm.machine, &hosts);
+            }
+        }
+        for host in &hosts.disks[..if is_steady { 1 } else { 2 }] {
             let calls = host.calls().len() as u64;
             paths.add("requests for a disk that the host has seen", calls);
             let mut medium = host.lock();
@@ -739,7 +1014,7 @@ fn run_case(case: &Case, paths: &Paths) {
         if numbers.iter().any(|&byte| byte != 0) {
             paths.count("random numbers");
         }
-        if random.one_in(2) {
+        if !is_steady && random.one_in(2) {
             case.note(|| "no bus master".into());
             let mut vcpu = Vcpu {
                 case,
@@ -747,15 +1022,24 @@ fn run_case(case: &Case, paths: &Paths) {
                 machine: &vm.machine,
                 bars,
                 rings: &rings,
+                slots: slots(is_steady),
             };
             vcpu.check_bus_master(&mut random);
             paths.count("checks without the bus master");
         }
-        if random.one_in(3) {
+        if moves {
             case.note(|| "the VM moves".into());
             paths.count("restores");
             vm = restore(&hosts, vm);
+            if let Some(steady) = &mut steady {
+                steady.collect(paths, &vm.machine);
+                let open = steady.open() as u64;
+                paths.add("requests of the good driver that move with the VM", open);
+            }
         }
+    }
+    if let Some(mut steady) = steady {
+        steady.finish(paths, &vm.machine, &hosts);
     }
     check_devices(case, vm, bars, &hosts);
 }

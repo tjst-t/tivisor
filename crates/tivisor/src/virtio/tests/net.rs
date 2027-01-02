@@ -3,6 +3,7 @@
 
 mod control;
 mod detach;
+mod guest_input;
 pub(crate) mod host_tap;
 mod input;
 mod io_stress;
