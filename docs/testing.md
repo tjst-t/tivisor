@@ -102,6 +102,8 @@ Some tests make large numbers of inputs that are nearly right, as a malicious gu
 | Registers, queues and the configuration space of an entropy device, two disks and a network interface, by two vCPUs at once, while the VM is stopped, continued, saved and restored | `virtio::tests::net::operations` | No access and no stop waits forever. The devices write only to their own buffers, and nothing while they are stopped or without the bus master bit. A restored device has the same state. At the end, a good driver can use all devices |
 | The ports and addresses of the devices that do not move (serial port, clock, power management, hotplug registers, firmware configuration, UEFI variables), and the configuration space, BARs and MSI-X of PCI devices, also behind ports | `input_tests::platform::random_accesses` | The result of each access, the RAM, the BARs that respond, the messages, and what the VMM is asked to do. A state that is saved and restored is the same |
 | The same by two vCPUs at once, while the host presses the power button or asks for a device | `input_tests::platform::two_vcpus` | No access panics or waits forever, and no DMA goes to other RAM. After that, a driver sets every register, and everything works again as specified |
+| Requests to the management API: JSON, parameters, file descriptors, connections, repeated requests, jobs, events and the end of the VM | `api::tests::input` | Each reply, what the VM is asked to do, which connections stay, and that every descriptor is closed |
+| The same to a real server, by six clients at once that can go away at any moment | `api::tests::input::threads` | Each question gets one reply of the right form, nobody waits forever, and no connection, descriptor or console stays in use |
 
 `cargo test` runs a short version with fixed seeds, and `scripts/long-tests.sh lib` a long one with new seeds. `TIVISOR_SECONDS` or `TIVISOR_CASES` changes how much each of them does:
 
@@ -120,10 +122,11 @@ The models do not share code with what they check, except for the following. A m
 - The offsets of the registers of a virtio device.
 - The disk of these tests has 128 KiB. So they do not notice whether the limit of 64 MiB for one range of DISCARD or WRITE_ZEROES works, because the end of the disk always comes first.
 - Two threads can change the offloads of a network interface and its frames at the same time. Then the test accepts any frames until the next reset.
-
 - What the configuration space has at the start, and the largest transfer of the firmware configuration (1 MiB).
 
 `input_tests::platform` does not compare the lines to the IOAPIC (serial port, clock, power management), nor the IOAPIC itself. The tests of these devices and `save_restore_stress` do. The control thread of the VMM is not a part of it: what an access makes it do is only compared, and resets and the end of the VM are not carried out.
+
+`api::tests::input` uses a VM of its own, which only says what it was asked. So it does not test the real operations, and the time of the connections is not the real one. It shares the types of the results, and a few small functions of the other tests of the API, with them. Its second test does not limit how often a client may ask. It does not look at the content of the replies, because nobody knows the order of the requests.
 
 With several threads (`operations` and `two_vcpus`), nobody knows which request the devices see first. So the test does not notice a request that is lost, done twice or answered wrongly, as long as the devices still work after a reset. The tests in `virtio` with fixed steps look for that, and so does `io_stress`, where a guest checks its own data while the VM moves.
 

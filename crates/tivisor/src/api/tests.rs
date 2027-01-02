@@ -29,6 +29,7 @@ mod console;
 mod descriptors;
 mod device_jobs;
 mod events;
+mod input;
 mod operations;
 mod save;
 mod stream;
