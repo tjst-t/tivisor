@@ -236,6 +236,7 @@ A test must not sleep for a fixed time and then assume that something has happen
 - A state that the program under test has reached, for example `"activity":"ending"` in `tivisor status`.
 - A message that only the program under test writes, and only then. If the same message has come before, count them.
 - A call that it makes to a fake program or a hook of the test, if nothing else shows that it waits already.
+- In the scripts that use a guest: a line that the guest prints when it is ready. A guest that counts or shows its prompt does not always react to its power button yet.
 
 The condition must come from the program under test, and not from the test itself, or it is also true if the program is wrong.
 

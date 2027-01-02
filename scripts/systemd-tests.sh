@@ -139,7 +139,9 @@ EOF
 chmod +x "$guest/init"
 (cd "$guest" && find . | cpio --quiet -o -H newc | gzip) >"$files/guest.cpio.gz"
 
-# The settings of the Debian guest in the VM: it counts, and says which boot it is.
+# The settings of the Debian guest in the VM: it counts, and says which boot it is. It says nothing before
+# it reacts to the power button, so the tests can stop it as soon as they have seen its first line. Without
+# a limit for the start of this service, because such a guest can need minutes.
 mkdir "$work/inner" "$work/outer"
 echo 'instance-id: inner' >"$work/inner/meta-data"
 cat >"$work/inner/network-config" <<'EOF'
@@ -154,7 +156,12 @@ cat >"$work/inner/user-data" <<'EOF'
 write_files:
   - path: /etc/systemd/system/count.service
     content: |
+      [Unit]
+      # The tests need what this one does at the end.
+      After=slow.service
       [Service]
+      TimeoutStartSec=infinity
+      ExecStartPre=/bin/sh -c 'until journalctl -b -o cat -u systemd-logind | grep -q "^Watching system buttons .*Power Button"; do sleep 0.5; done'
       ExecStart=/bin/sh -c 'n=0; while :; do n=$$((n+1)); echo "GUEST $$(cut -c1-8 /proc/sys/kernel/random/boot_id) $$n" >/dev/ttyS0; sleep 1; done'
       [Install]
       WantedBy=multi-user.target
@@ -172,8 +179,10 @@ write_files:
       [Install]
       WantedBy=multi-user.target
 runcmd:
-  - [systemctl, enable, --now, count.service, slow.service]
+  # The tests can reset the guest as soon as it counts, and it must count again after that.
+  - [systemctl, enable, count.service, slow.service]
   - [sync]
+  - [systemctl, start, --no-block, count.service, slow.service]
 EOF
 if [ "$kind" = variables ]; then
     # Each boot adds 1 to a UEFI variable, and says the number. The first bytes are its attributes. `tail`
@@ -181,7 +190,7 @@ if [ "$kind" = variables ]; then
     cat >"$work/variable" <<'EOF'
       ExecStartPre=/bin/sh -c 'f=/sys/firmware/efi/efivars/Boots-6b1f0f52-7a3e-4c53-8f0e-3b1c5b0f7a11; n=$$(cat $$f 2>/dev/null | tail -c +5); chattr -i $$f 2>/dev/null; n=$$((n+1)); printf "\\007\\000\\000\\000$$n" >$$f; echo "GUEST boots $$n" >/dev/ttyS0'
 EOF
-    sed -i "/path: .*count.service/,/\[Service\]/{/\[Service\]/r $work/variable
+    sed -i "/path: .*count.service/,/ExecStartPre=/{/ExecStartPre=/r $work/variable
 }" "$work/inner/user-data"
     grep -q 'GUEST boots' "$work/inner/user-data" || fail "the guest does not have the variable"
 fi

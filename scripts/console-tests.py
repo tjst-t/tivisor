@@ -68,7 +68,10 @@ class Console:
             self.tmux("-f", "/dev/null", "new-session", "-d", "-x", "100", "-y", "40")
             self.tmux("set-option", "-g", "escape-time", "0")
             self.tmux("respawn-pane", "-k", "env PS1='HOST> ' bash --norc --noprofile")
-            self.wait(r"HOST>$", 30)
+            # All that the pane gets. The screen can lose a message at once.
+            self.pane = directory + "/pane.log"
+            self.tmux("pipe-pane", f"cat >>'{self.pane}'")
+            self.wait(r"HOST>$")
             self.wait_for_api()
         except BaseException:
             self.end()
@@ -76,12 +79,11 @@ class Console:
 
     def wait_for_api(self):
         """The socket exists before it accepts connections, so this asks instead of looking for it."""
-        end = time.monotonic() + 30
-        while subprocess.run([TIVISOR, "status", "--api", self.api], capture_output=True,
-                             check=False).returncode != 0:
+        def answers():
             expect(self.vm.poll() is None, "the VM has not started")
-            expect(time.monotonic() < end, "the API does not answer")
-            time.sleep(0.1)
+            return subprocess.run([TIVISOR, "status", "--api", self.api], capture_output=True,
+                                  check=False).returncode == 0
+        until(answers, "answer of the API")
 
     def tmux(self, *arguments, data=None):
         environment = {k: v for k, v in os.environ.items() if k != "TMUX"}
@@ -99,19 +101,30 @@ class Console:
         lines = self.tmux("capture-pane", "-p").split("\n")
         return "\n".join(line.rstrip() for line in lines).rstrip("\n")
 
-    def wait(self, pattern, seconds=30):
-        """Waits until the screen contains the pattern, and returns the screen."""
-        end = time.monotonic() + seconds
-        while True:
-            screen = self.screen()
-            if re.search(pattern, screen):
-                return screen
-            if time.monotonic() > end:
-                raise Failed(f"no {pattern!r} within {seconds} seconds")
-            time.sleep(0.1)
+    def wait(self, pattern, seconds=120):
+        """Waits until the screen contains the pattern, and returns the screen. The time is only for a test
+        that fails, so a slow host needs no other one."""
+        return until(lambda: None if not re.search(pattern, screen := self.screen()) else screen,
+                     repr(pattern), seconds)
+
+    def wait_until_still(self, pattern):
+        """The same for the firmware. It draws its pages in parts, and nothing tells that it has ended, so
+        this waits until nothing has changed for a second, not even a color."""
+        def still():
+            before = self.tmux("capture-pane", "-p", "-e")
+            time.sleep(1)
+            return re.search(pattern, self.screen()) and before == self.tmux("capture-pane", "-p", "-e")
+        until(still, f"{pattern!r} on a screen that does not change")
+
+    def escape(self):
+        """Ends the insert mode of vim. Until vim has done that, it takes the next key as a part of this one."""
+        self.wait("-- INSERT --")
+        self.keys("Escape")
+        until(lambda: "-- INSERT --" not in self.screen(), "end of the insert mode")
 
     def keys(self, *names):
-        """Presses keys with the names of tmux, one after the other."""
+        """Presses keys with the names of tmux, one after the other. The short time between them is only
+        so that they come one by one, as from a person. No test needs it to be long enough for something."""
         for name in names:
             self.tmux("send-keys", name)
             time.sleep(0.05)
@@ -121,7 +134,7 @@ class Console:
         self.tmux("load-buffer", "-b", "typed", "-", data=text.encode())
         self.tmux("paste-buffer", "-d", "-r", "-b", "typed")
 
-    def run(self, command, seconds=30, prompt=PROMPT):
+    def run(self, command, seconds=120, prompt=PROMPT):
         """Runs a command in the guest, and returns the screen with its output."""
         # The prompt before the command looks like the one after it, so this waits for a number
         # that only the output has. `clear` removes the command.
@@ -133,14 +146,16 @@ class Console:
         return re.sub(end, r"\1", screen)
 
     def connect(self):
+        before = self.connections()
         self.type(f"clear; {TIVISOR} console --api {self.api}; echo LEFT $?")
         self.keys("Enter")
-        # The welcome is often gone at once, because the last output of the guest follows it.
-        end = time.monotonic() + 30
-        while "console --api" in self.screen():
-            expect(time.monotonic() < end, "the command does not start")
-            time.sleep(0.1)
-        time.sleep(1)
+        # Not on the screen, where the last output of the guest often replaces it at once.
+        until(lambda: self.connections() > before, "connection of tivisor console")
+
+    def connections(self):
+        """How often `tivisor console` has said that it is connected."""
+        with open(self.pane, "rb") as file:
+            return file.read().count(b"connected to the serial port")
 
     def leave(self):
         self.keys("C-]", "q")
@@ -158,7 +173,7 @@ class Console:
         self.wait(r"Password: *$")
         self.type(self.password)
         self.keys("Enter")
-        self.wait(PROMPT, 60)
+        self.wait(PROMPT, 300)
         # The guest assumes 80x24. The help of the console shows the command for the right size.
         self.keys("C-]", "?")
         size = re.search(r"stty rows \d+ cols \d+", self.wait(r"stty rows \d+ cols \d+"))[0]
@@ -181,7 +196,7 @@ class Console:
         self.moves += 1
         subprocess.run([TIVISOR, "save", "--api", self.api, saved, "--terminate"],
                        check=True, stdout=subprocess.DEVNULL, timeout=120)
-        expect(self.vm.wait(60) == 0, "wrong exit code of the saved VM")
+        expect(self.vm.wait(300) == 0, "wrong exit code of the saved VM")
         with open(self.log, "ab") as output, open(self.messages, "ab") as errors:
             self.vm = subprocess.Popen(
                 [TIVISOR, "restore", saved, "--api", self.api] + self.disks,
@@ -190,12 +205,11 @@ class Console:
                 stderr=errors,
                 start_new_session=True,
             )
-        end = time.monotonic() + 60
-        # The API answers earlier, while the VM still reads the files.
-        while self.restores() < self.moves:
+        def is_restored():
             expect(self.vm.poll() is None, "the VM is not restored")
-            expect(time.monotonic() < end, "the restore takes too long")
-            time.sleep(0.1)
+            return self.restores() >= self.moves
+        # The API answers earlier, while the VM still reads the files.
+        until(is_restored, "message about the restore")
         # Each one needs as much space as the RAM.
         shutil.rmtree(saved)
         self.connect()
@@ -203,11 +217,12 @@ class Console:
     def menu(self, how):
         """Restarts the VM, and stops at the menu of the boot loader."""
         how()
-        self.wait(MENU, 90)
-        # Any key stops the countdown.
-        self.keys("Down", "Up")
-        time.sleep(1)
-        expect("executed automatically" not in self.screen(), "the countdown goes on")
+        self.wait(MENU, 300)
+        # Any key stops the countdown. When the menu shows the effect of both, it has done that.
+        self.keys("Down")
+        self.wait(r"\*Advanced options")
+        self.keys("Up")
+        expect("executed automatically" not in self.wait(MENU), "the countdown goes on")
 
     def end(self):
         self.vm.kill()
@@ -223,6 +238,15 @@ def expect(condition, message):
         raise Failed(message)
 
 
+def until(condition, what, seconds=120):
+    """Waits until the condition is true, and returns what it has returned."""
+    end = time.monotonic() + seconds
+    while not (result := condition()):
+        expect(time.monotonic() < end, f"no {what} within {seconds} seconds")
+        time.sleep(0.1)
+    return result
+
+
 def first_login(vm):
     vm.connect()
     vm.login(300)
@@ -236,8 +260,8 @@ def first_login(vm):
     expect("ubuntu P" in vm.run("sudo passwd -S ubuntu"), "there is no password")
     # The second kernel for the part `older_kernel` is a copy, because there is no network.
     vm.run("cd /boot; for f in vmlinuz initrd.img; do"
-           " sudo cp $f-$(uname -r) $f-6.8.0-100-generic; done; cd", 60)
-    expect("DONE 0" in vm.run("sudo update-grub >/dev/null 2>&1; echo DONE $?; sync", 60),
+           " sudo cp $f-$(uname -r) $f-6.8.0-100-generic; done; cd", 300)
+    expect("DONE 0" in vm.run("sudo update-grub >/dev/null 2>&1; echo DONE $?; sync", 300),
            "update-grub failed")
 
 
@@ -253,12 +277,17 @@ def shell(vm):
     vm.type("e")
     vm.keys("Enter")
     vm.wait(r"true && echo abcde\nabcde\n")
-    # Ctrl+C and Ctrl+Z belong to the guest.
-    vm.type("sleep 1000")
-    vm.keys("Enter", "C-z")
-    vm.wait(r"Stopped +sleep 1000")
+    # Ctrl+C and Ctrl+Z belong to the guest. This program says when it has the terminal. Before that, bash
+    # would ignore them. The quotes are for the difference between the command and its output.
+    vm.type("""sh -c 'trap "echo BA""CK" CONT; echo G""O; while :; do sleep 1; done'""")
+    vm.keys("Enter")
+    vm.wait(r"\nGO$")
+    vm.keys("C-z")
+    vm.wait(r"Stopped +sh -c")
     vm.type("fg")
-    vm.keys("Enter", "C-c")
+    vm.keys("Enter")
+    vm.wait(r"\nBACK$")
+    vm.keys("C-c")
     vm.wait(r"\^C\n" + PROMPT)
     vm.type("clear; echo '日本語 ┌─┐ é'")
     vm.keys("BSpace")
@@ -274,7 +303,7 @@ def shell(vm):
 
 def editors(vm):
     # This service writes a line of spaces to the console when it ends, 30 seconds after the start.
-    vm.run("while systemctl -q is-active systemd-fsckd; do sleep 1; done", 60)
+    vm.run("while systemctl -q is-active systemd-fsckd; do sleep 1; done", 300)
     # The guest assumes a VT220, without the keys Home and End.
     vm.type("vim file.txt")
     vm.keys("Enter")
@@ -283,15 +312,13 @@ def editors(vm):
     vm.type("first line")
     vm.keys("Enter")
     vm.type("二行目X")
-    vm.keys("BSpace", "Up", "Escape")
-    time.sleep(1.5)
+    vm.keys("BSpace", "Up")
+    vm.escape()
     vm.type("IThe ")
-    vm.keys("Escape")
-    time.sleep(1.5)
+    vm.escape()
     vm.keys("Down")
     vm.type("A ok")
-    vm.keys("Escape")
-    time.sleep(1.5)
+    vm.escape()
     vm.wait(r"^The first line\n二行目 ok\n~")
     vm.type(":wq")
     vm.keys("Enter")
@@ -307,8 +334,7 @@ def editors(vm):
     vm.type("- ")
     vm.keys("End")
     vm.type("!")
-    vm.keys("Escape")
-    time.sleep(1.5)
+    vm.escape()
     vm.wait(r"^- The first line\.!\n二行目 ok\n~")
     vm.type(":q!")
     vm.keys("Enter")
@@ -345,12 +371,12 @@ def paste(vm):
     vm.run("rm -f pasted")
     vm.tmux("load-buffer", "-", data=lines.encode())
     vm.tmux("paste-buffer", "-p", "-r")
-    vm.wait("the guest does not read its input", 60)
+    vm.wait("the guest does not read its input", 300)
     vm.wait("the guest gets what you type again", 600)
     vm.keys("C-c")
-    vm.wait(r"\^C\n", 60)
+    vm.wait(r"\^C\n", 300)
     # The prompt is now above the messages, until the next command clears the screen.
-    expect("NOTHING" in vm.run("ls pasted 2>/dev/null || echo NOTHING", 60), "bash ran the text")
+    expect("NOTHING" in vm.run("ls pasted 2>/dev/null || echo NOTHING", 300), "bash ran the text")
     # A short one still works afterwards, and also waits for Enter.
     vm.tmux("load-buffer", "-", data=b"echo one; \\\necho two")
     vm.tmux("paste-buffer", "-p", "-r")
@@ -391,28 +417,32 @@ def edit(vm, how, text):
     vm.wait("setparams 'Ubuntu'")
     for _ in range(40):
         vm.keys("Down")
-        time.sleep(0.2)
-        # The line of the kernel is a long one. The cursor is where the text appears.
-        if re.search(r"linux\s+/vmlinuz(.|\n)*console=ttyS0", vm.screen()):
+        # The editor does not show where the cursor is, but a character appears there. When it does, the editor
+        # has done all that the keys before it mean.
+        vm.type("@")
+        line = re.search(r"@.*", vm.wait("@"))[0]
+        vm.keys("BSpace")
+        until(lambda: "@" not in vm.screen(), "line without the character")
+        # While the editor still draws this line again, one of the two can be wrong, but not both.
+        if re.search(r"@\s*linux\s|\s/vmlinuz", line):
             break
-    row = next(i for i, line in enumerate(vm.screen().split("\n")) if "/vmlinuz" in line)
-    for _ in range(40):
-        if int(vm.tmux("display-message", "-p", "#{cursor_y}")) >= row:
-            break
-        vm.keys("Down")
-        time.sleep(0.2)
+    else:
+        raise Failed("no line with the kernel")
     vm.keys("C-e")
     vm.type(f" {text}XY")
+
+    def line_ends_with(end):
+        line = re.sub(r"\\?│\n *│", "", vm.screen())
+        return re.search(rf"console=ttyS0 {re.escape(end)} *(│|$)", line)
+    until(lambda: line_ends_with(f"{text}XY"), "text in the line of the kernel")
     vm.keys("BSpace", "BSpace")
-    time.sleep(1)
-    screen = re.sub(r"\\?│\n *│", "", vm.screen())
-    expect(re.search(rf"console=ttyS0 {re.escape(text)} *(│|$)", screen), "wrong text in the line")
+    until(lambda: line_ends_with(text), "line without the last two characters")
     vm.keys("C-x")
 
 
 def rescue(vm):
     edit(vm, lambda: vm.command("reset"), "systemd.unit=rescue.target")
-    vm.wait(r"Press Enter for maintenance", 120)
+    vm.wait(r"Press Enter for maintenance", 300)
     vm.keys("Enter")
     vm.wait(ROOT_PROMPT)
     expect("rescue.target" in vm.run("cat /proc/cmdline", prompt=ROOT_PROMPT), "no such argument")
@@ -427,7 +457,7 @@ def rescue(vm):
 def forgotten_password(vm):
     edit(vm, lambda: vm.command("reset"), "init=/bin/bash")
     prompt = r"root@\(none\):/# *$"
-    vm.wait(prompt, 120)
+    vm.wait(prompt, 300)
     vm.run("mount -o remount,rw /", prompt=prompt)
     vm.type("passwd ubuntu")
     vm.keys("Enter")
@@ -454,16 +484,14 @@ def firmware(vm):
             file.truncate(64 << 20)
         empty = Console(directory, ["--disk", directory + "/empty.raw"])
         empty.connect()
-        empty.wait("Press any key to enter the Boot Manager Menu", 60)
+        empty.wait("Press any key to enter the Boot Manager Menu", 300)
         empty.keys("Enter")
-        empty.wait(r"┌─{33}┐\n +│ +Please select boot device: +│\n")
-        time.sleep(1)
+        empty.wait_until_still(r"┌─{33}┐\n +│ +Please select boot device: +│\n")
         empty.keys("Down", "Enter")
-        empty.wait(r"► Boot Manager\b")
-        time.sleep(1)
+        empty.wait_until_still(r"► Boot Manager\b")
         # From the language to the device manager, and then to the boot manager.
         empty.keys("Down")
-        time.sleep(1)
+        empty.wait_until_still(r"► Boot Manager\b")
         empty.keys("Down", "Enter")
         empty.wait(r"│ +Boot Manager +│\n(.|\n)*Esc=Exit")
         empty.keys("Escape")
@@ -482,9 +510,9 @@ def trim(vm):
     def used():
         return os.stat(vm.directory + "/disk.raw").st_blocks * 512 >> 20
 
-    vm.run("sudo dd if=/dev/urandom of=/var/large bs=1M count=300 conv=fsync 2>/dev/null", 60)
+    vm.run("sudo dd if=/dev/urandom of=/var/large bs=1M count=300 conv=fsync 2>/dev/null", 300)
     before = used()
-    screen = vm.run("sudo rm /var/large; sync; sudo fstrim / && echo TRIMMED", 60)
+    screen = vm.run("sudo rm /var/large; sync; sudo fstrim / && echo TRIMMED", 300)
     expect("TRIMMED" in screen, "fstrim does not work")
     after = used()
     # The guest can write other files at the same time.
@@ -496,7 +524,7 @@ def move(vm):
     vm.run("cat /proc/sys/kernel/random/boot_id >/tmp/boot; echo kept | sudo tee /var/kept; sync")
     trim(vm)
     # It ends half a minute after the start, and then clears the line with the prompt.
-    vm.run("while systemctl is-active -q systemd-fsckd; do sleep 1; done", 90)
+    vm.run("while systemctl is-active -q systemd-fsckd; do sleep 1; done", 300)
     vm.run("(while sleep 0.1; do echo >>/tmp/ticks; done) & true")
     for _ in range(3):
         vm.move()
@@ -524,17 +552,18 @@ def move(vm):
     before = len(vm.output())
     vm.command("reset")
     for _ in range(8):
+        # The moments are what this tests. Each of them is good.
         time.sleep(0.7)
         vm.move()
     # The guest can print its prompt just before the last connection, which then does not show it.
     # After Enter, it prints it again.
-    end = time.monotonic() + 120
-    while "try-ubuntu login: " not in vm.output()[before:]:
-        expect(time.monotonic() < end, "the guest does not start")
-        time.sleep(0.1)
-    time.sleep(1)
+    def prompts():
+        return vm.output()[before:].count("try-ubuntu login: ")
+    until(prompts, "prompt of the guest that starts")
+    # The guest has thrown away all earlier keys before its prompt.
+    printed = prompts()
     vm.keys("Enter")
-    time.sleep(1)
+    until(lambda: prompts() > printed, "second prompt after Enter")
     vm.login(prompt=r"try-ubuntu login:")
 
 
@@ -554,6 +583,8 @@ def leave(vm):
     """The login stays after leaving, and the terminal is as before."""
     vm.type("cd /var; clear")
     vm.keys("Enter")
+    # Leaving throws away the keys that the guest has not read.
+    vm.wait(r"^ubuntu@try-ubuntu:/var\$ *$")
     vm.leave()
     vm.type("clear; stty -a | grep -o ' [-]*icanon\\| [-]*echo '")
     vm.keys("Enter")
@@ -566,8 +597,8 @@ def leave(vm):
     vm.login()
     vm.type("sudo poweroff")
     vm.keys("Enter")
-    vm.wait(r"the VM has ended(.|\n)*LEFT 0\nHOST>$", 120)
-    expect(vm.vm.wait(60) == 0, "wrong exit code of the VM")
+    vm.wait(r"the VM has ended(.|\n)*LEFT 0\nHOST>$", 300)
+    expect(vm.vm.wait(300) == 0, "wrong exit code of the VM")
 
 
 PARTS = [first_login, shell, editors, paste, reboot, older_kernel, rescue, forgotten_password]

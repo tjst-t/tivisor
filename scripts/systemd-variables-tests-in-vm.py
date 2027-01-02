@@ -134,15 +134,12 @@ def is_up(what, before, unit=None):
     found = vm.boots()
     check(what, len(found) > before and all(a < b for a, b in zip(found, found[1:]))
           and state(unit or vm.unit) == "active", found, vm.text()[-800:], vm.why())
-    # The service of the guest that reacts to the power button starts at about this time.
-    time.sleep(8)
 
 
 def is_active(what, unit=None):
     """Directly after a start: it is still there after some seconds."""
     unit = unit or vm.unit
-    time.sleep(6)
-    good = state(unit) == "active" and wait(lambda: "running" in vm.command("status").stdout, 60)
+    good = wait(lambda: "running" in vm.command("status").stdout) and base.stays(unit, "active", 6)
     check(what, good, vm.why())
 
 
@@ -328,7 +325,7 @@ def fail_variables(unit, what):
     """Kills the process with the variables. The VM waits, and its service still runs."""
     before = vm.roles(unit)
     os.kill(before[2], signal.SIGKILL)
-    wait(lambda: "State:          failed" in vm.command("status").stdout, 30)
+    wait(lambda: "State:          failed" in vm.command("status").stdout)
     code, text = Shell(HOME).run("sudo tivisor-vm status vm1")
     check(f"{what}: the VM waits", code == 0 and CAN_RESET in text and "State:          failed" in text
           and state(unit) == "active" and vm.roles(unit)[:2] == before[:2], code, text, vm.why())
@@ -395,7 +392,6 @@ def variables_fail():
     code, text = follow(vm, CONTINUE)
     check("and continued", code == 0 and vm.runs_on(), text, vm.why())
     base.delete_old(vm)
-    time.sleep(3)
 
     # The restored one, whose saved data have their last name already.
     fail_variables(vm.restore, "restored")
@@ -416,8 +412,7 @@ def variables_fail():
     _, keep, _ = fail_variables(vm.unit, "stopped during the reset")
     os.kill(keep, signal.SIGSTOP)
     code, text = follow(vm, RESET)
-    time.sleep(1)
-    check("the reset waits", code == 0 and "resetting" in vm.command("status").stdout, text)
+    check("the reset waits", code == 0 and wait(lambda: "resetting" in vm.command("status").stdout), text)
     stop_service(vm.unit, "during the reset")
 
     # Without the process that starts them, the VM goes on, and nothing can help after a failure.
@@ -426,9 +421,10 @@ def variables_fail():
     is_up("the guest runs", boots)
     _, keep, serve = vm.roles(vm.unit)
     os.kill(keep, signal.SIGKILL)
-    time.sleep(2)
+    no_other = "no other process can be started for the UEFI variables any more"
+    check("the VM notices it", wait(lambda: no_other in base.journal(vm.unit)), vm.why())
     check("the VM goes on", "State:          running" in vm.command("status").stdout
-          and "no other process can be started for the UEFI variables any more" in base.journal(vm.unit) and state(vm.unit) == "active", vm.why())
+          and state(vm.unit) == "active", vm.why())
     os.kill(serve, signal.SIGKILL)
     has_failed(vm.unit, "without the process that starts them", 0)
 
@@ -449,7 +445,6 @@ def variables_fail():
     check("save", code == 0, text, vm.why())
     run_it = start(vm.restore)
     check("it continues", run_it.returncode == 0 and vm.runs_on(), run_it.stderr, vm.why())
-    time.sleep(3)
     fail_variables(vm.restore, "no command has seen the restore")
     reset_variables(vm.restore, "no command has seen the restore")
     must("systemctl", "stop", vm.restore)
@@ -479,7 +474,6 @@ def variables_fail():
     code, text = follow(vm, CONTINUE)
     check("continue with the right time", code == 0 and "the saved VM is back" in text and vm.runs_on(),
           text, vm.why())
-    time.sleep(3)
     must("systemctl", "stop", vm.restore)
     base.delete_old(vm)
 
@@ -564,6 +558,7 @@ def restores_that_fail():
     for delay in (0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5):
         size = len(vm.text())
         outcome = start(vm.restore)
+        # The moment is what the test varies. Each result is good, see below.
         time.sleep(delay)
         must("systemctl", "stop", vm.restore)
         check(f"stopped after {delay} seconds: no process is left", outcome.returncode == 0
@@ -574,7 +569,6 @@ def restores_that_fail():
         # The guest cannot react to the button so soon, or it has turned the power off.
         if code == 0:
             check("the saved VM is back", vm.runs_on() and not has_run, text)
-            time.sleep(3)
             code, text = follow(vm, SAVE)
             check("save", code == 0, text, vm.why())
         else:
@@ -589,7 +583,7 @@ def restores_that_fail():
 
     # The same while the command waits.
     process = base.begin(vm, CONTINUE)
-    wait(lambda: state(vm.restore) == "active", 30)
+    wait(lambda: state(vm.restore) == "active")
     must("systemctl", "stop", vm.restore)
     text = process.communicate(timeout=300)[0]
     check("the command does not say that the VM is back", process.returncode == 1 and "perhaps run" in text
@@ -615,7 +609,9 @@ def ran_and_killed():
     os.sync()
     Path("/proc/sys/kernel/sysrq").write_text("1")
     Path("/proc/sysrq-trigger").write_text("b")
-    time.sleep(60)
+    # The power failure ends this. Only without one, the test goes on.
+    time.sleep(300)
+    check("the host crashed", False)
 
 
 def run_from_saved():
@@ -630,7 +626,6 @@ def run_from_saved():
     result = start(vm.restore)
     check("it continues", result.returncode == 0 and vm.runs_on() and places(vm).count("restored") == 1,
           result.stderr, places(vm), vm.why())
-    time.sleep(3)
 
 
 def after_the_power_failure():
@@ -646,7 +641,6 @@ def after_the_power_failure():
     base.delete_old(vm)
     # The log is not a part of the VM, and has perhaps lost its end.
     check("the guest runs", vm.runs_on(400), vm.why())
-    time.sleep(8)
 
 
 def conditions():
@@ -663,6 +657,7 @@ def conditions():
         make()
         before = vm.everything()
         result = start(unit)
+        # Nothing tells that no process will start. On a slow host, this can miss one.
         time.sleep(1)
         check(f"{unit.split('@')[0]} does not start: {what}", result.returncode != 0
               and "Assertion failed" in result.stderr and state(unit) != "active" and vm.has_no_process()
@@ -727,7 +722,7 @@ def conditions():
 
     # Ctrl-C while the VM starts. It has run then, so the saved VM is too old.
     boots = len(vm.boots())
-    code, text = base.interrupted(vm, FROM_DISK, lambda: state(vm.unit) == "active")
+    code, text = base.interrupted(vm, FROM_DISK, lambda _: state(vm.unit) == "active")
     say(f"     {code}, {places(vm)}")
     is_up("the VM starts anyway", boots)
     code, text = follow(vm, FROM_DISK)
@@ -804,7 +799,6 @@ def killed_after_the_guest_has_run():
     save()
     result = start(vm.restore)
     check("it continues", result.returncode == 0 and vm.runs_on(), result.stderr, vm.why())
-    time.sleep(3)
     must("systemctl", "stop", vm.restore)
     check("only `restored` is left", vm.has_no_process() and places(vm).count("restored") == 1
           and places(vm).count("saved") == 0, places(vm))
@@ -833,7 +827,6 @@ def killed_after_the_guest_has_run():
     base.delete_old(vm)
     code, text = follow(vm, CONTINUE)
     check("the new ones continue", code == 0 and vm.runs_on(), text, vm.why())
-    time.sleep(3)
 
 
 def other_versions():
@@ -869,8 +862,7 @@ def two_names():
     kept, discarding = STATE / "older", vm.directory / "discarding-saved"
     must("cp", "-a", str(vm.directory / "saved"), str(kept))
     code, text = follow(vm, CONTINUE)
-    check("the saved VM is back", code == 0, text, vm.why())
-    time.sleep(3)
+    check("the saved VM is back", code == 0 and vm.runs_on(), text, vm.why())
     code, text = follow(vm, SAVE)
     check("save", code == 0, text, vm.why())
     base.delete_old(vm)
@@ -886,7 +878,6 @@ def two_names():
     code, text = follow(vm, CONTINUE)
     check("the right one is back", code == 0 and vm.runs_on(), text, vm.why())
     base.delete_old(vm)
-    time.sleep(3)
 
 
 def new_store():
@@ -910,7 +901,6 @@ def new_store():
     vm.log.write_text("")
     must("systemctl", "start", vm.unit)
     check("the guest begins with new variables", wait(lambda: vm.boots() == [1], 400), vm.boots(), vm.why())
-    time.sleep(8)
     shutil.rmtree(vm.directory / "old-variables")
 
     say("== a new store for a saved VM")
@@ -936,7 +926,6 @@ def new_store():
     code, text = follow(vm, FROM_DISK)
     check("a start from the disk", code == 0, text, vm.why())
     check("the guest begins with new variables", wait(lambda: vm.boots() == [1], 400), vm.boots(), vm.why())
-    time.sleep(8)
     shutil.rmtree(vm.directory / "old-variables")
     base.delete_old(vm)
 
@@ -950,7 +939,6 @@ def old_store():
     vm.log.write_text("")
     must("systemctl", "start", vm.unit)
     check("the guest changes them", wait(lambda: len(vm.boots()) == 1, 400), vm.why())
-    time.sleep(8)
     code, text = follow(vm, SAVE)
     check("save", code == 0, text)
     new = vm.directory / "variables.new"
@@ -975,7 +963,6 @@ def old_store():
     base.delete_old(vm)
     check("the variables are the newest ones", wait(lambda: len(vm.boots()) == 2, 400)
           and vm.boots()[1] == vm.boots()[0] + 1, vm.boots())
-    time.sleep(8)
 
 
 def go_back():
@@ -1002,7 +989,6 @@ def go_back():
         check(f"{what}: the claim is gone", not Path("/run/tivisor-vm/vm1.from-disk").exists())
         check(f"{what}: with the right variables", wait(lambda: vm.boots() == [expected], 400), vm.boots(),
               vm.why())
-        time.sleep(8)
         for pid, name in vm.processes(vm.unit).items():
             if name == "tivisor":
                 os.kill(pid, signal.SIGKILL)
@@ -1010,7 +996,6 @@ def go_back():
         must("systemctl", "start", vm.unit)
         check(f"{what}: the next start is a usual one", wait(lambda: vm.boots() == [expected, expected + 1], 400)
               and base.NEW_ID not in base.record(vm.unit), vm.boots(), base.record(vm.unit))
-        time.sleep(8)
 
     def generations(text):
         """What the refused start shows: that of the record, and that of the store."""
@@ -1042,7 +1027,6 @@ def go_back():
     must("systemctl", "start", vm.unit)
     check("the guest runs after the backup", wait(lambda: len(vm.boots()) == 1, 400), vm.why())
     last = vm.boots()[0]
-    time.sleep(8)
     must("systemctl", "enable", vm.unit)
     code, text = follow(vm, SAVE)
     check("save", code == 0, text, vm.why())
@@ -1075,7 +1059,6 @@ def go_back():
     vm.log.write_text("")
     must("systemctl", "start", vm.unit)
     check("the guest changes them", wait(lambda: vm.boots() == [copied + 1], 400), vm.boots(), vm.why())
-    time.sleep(8)
     stop_all()
     [aside] = re.findall(r"`(sudo mv -nT [^`]*/old-variables)`", (SOURCE / "systemd.md").read_text())
     must("sh", "-c", aside.replace("sudo ", ""))
@@ -1130,13 +1113,15 @@ def process_left():
         must("systemctl", "daemon-reload")
         group = Path("/sys/fs/cgroup" + show(unit, "ControlGroup"))
         process = subprocess.Popen(["setpriv", "--reuid", user, "--regid", user, "--clear-groups",
-                                    "sleep", "3000"])
-        time.sleep(0.5)
+                                    "sleep", "infinity"])
+        check("it has the other user", wait(
+            lambda: Path(f"/proc/{process.pid}/comm").read_text() == "sleep\n"))
         (group / "cgroup.procs").write_text(str(process.pid))
         must("systemctl", "kill", "--signal=KILL", "--kill-whom=main", unit)
         wait_end(unit)
+        # systemd only waits for 2 seconds, and the processes with the variables can need longer.
         check(f"{unit} has failed, and a process of {user} is left", state(unit) == "failed"
-              and vm.processes(unit) == {process.pid: "sleep"} and not Path(vm.api).exists(),
+              and wait(lambda: vm.processes(unit) == {process.pid: "sleep"}) and not Path(vm.api).exists(),
               state(unit), vm.processes(unit))
         # As the real settings.
         shutil.rmtree(directory)
@@ -1157,7 +1142,7 @@ def process_left():
     def end(process):
         process.kill()
         process.wait()
-        check("then no process is left", wait(vm.has_no_process, 10))
+        check("then no process is left", wait(vm.has_no_process))
         code, text = follow(vm, LEFT)
         check("the documented command shows none", code == 0 and text.split() == [str(vm.directory)], text)
 
@@ -1171,8 +1156,8 @@ def process_left():
             say(f"     and the process is {'killed' if process.poll() is not None else 'still there'}")
         end(process)
         code, text = follow(vm, FROM_DISK)
-        check("then the VM starts", code == 0, text, vm.why())
-        time.sleep(5)
+        check("then the VM starts", code == 0 and wait(lambda: "running" in vm.command("status").stdout),
+              text, vm.why())
     code, text = follow(vm, SAVE)
     check("save", code == 0, text, vm.why())
     code, text = follow(vm, CONTINUE)

@@ -7,6 +7,7 @@ scripts/systemd-tests.sh gives to its VM.
 
 import filecmp
 import importlib.util
+import linecache
 import os
 import pty
 import re
@@ -75,12 +76,35 @@ def check(what, is_good, *details):
 
 
 def wait(condition, seconds=120):
+    """Whether the condition gets true. The time is only for a test that fails, so a slow host needs no other
+    one. Says what it has waited for in vain."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if condition():
             return True
         time.sleep(0.2)
-    return bool(condition())
+    if condition():
+        return True
+    say(f"     waited {seconds} seconds in vain, in:")
+    frame = sys._getframe(1)
+    while frame and frame.f_code.co_name not in ("main", "<module>"):
+        code = frame.f_code
+        line = linecache.getline(code.co_filename, frame.f_lineno).strip()
+        say(f"     {Path(code.co_filename).name}:{frame.f_lineno}, {code.co_name}: {line}")
+        frame = frame.f_back
+    return False
+
+
+def stays(unit, expected, seconds=3):
+    """Whether the state is the expected one, and still is after some seconds. Nothing tells that nobody will
+    start or end a service, so this only looks for a while. On a slow host, it can miss an error, but it
+    does not fail without one."""
+    end = time.monotonic() + seconds
+    while state(unit) == expected:
+        if time.monotonic() > end:
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def show(unit, *names):
@@ -189,8 +213,8 @@ class Vm:
             found.setdefault(boot, []).append(int(count))
         return found
 
-    def runs_on(self, seconds=30):
-        """Whether the guest still counts."""
+    def runs_on(self, seconds=120):
+        """Whether the guest still counts. It only does this when it also reacts to its power button."""
         before = len(self.text())
         return wait(lambda: re.search(r"GUEST [0-9a-f]{8} \d+", self.text()[before:]), seconds)
 
@@ -447,7 +471,6 @@ def normal():
     check("the guest runs after it", wait(lambda: len(debian.counts()) > boots + 1, 400),
           debian.text()[-1000:])
 
-    time.sleep(20)
     begin = time.monotonic()
     must("systemctl", "stop", debian.unit)
     check("systemctl stop turns the guest off", debian.end() == GOOD, debian.end(), debian.why(),
@@ -462,7 +485,6 @@ def normal():
     must("systemctl", "start", debian.unit)
     check("the guest runs", wait(lambda: len(debian.counts()) > boots, 400) and ping(),
           debian.text()[-1000:], debian.why())
-    time.sleep(20)
     must("ip", "address", "add", "10.0.0.9/24", "dev", "debian")
     begin = time.monotonic()
     must("systemctl", "stop", debian.unit)
@@ -497,8 +519,7 @@ def normal():
     must("systemctl", "kill", "--signal=KILL", small.unit)
     wait_end(small.unit)
     check("it is a failure", state(small.unit) == "failed", state(small.unit))
-    time.sleep(3)
-    check("nothing starts it again", state(small.unit) == "failed")
+    check("nothing starts it again", stays(small.unit, "failed"))
     check("systemd removed the socket", not Path(small.api).parent.exists())
     check("it starts again on request", start(small.unit).returncode == 0, small.why())
     must("systemctl", "stop", small.unit)
@@ -546,6 +567,7 @@ def limits():
             line = (small.group() / "cpu.stat").read_text().split()
             return int(line[1]) / 1e6
 
+        # This measures how much it uses in this time.
         before, begin = usage(), time.monotonic()
         time.sleep(10)
         percent = 100 * (usage() - before) / (time.monotonic() - begin)
@@ -572,8 +594,7 @@ def save_and_leave():
     check("tivisor save --terminate", result.returncode == 0, result.stderr, debian.why())
     wait_end(debian.unit)
     check("the VM has ended normally", debian.end() == GOOD, debian.end(), debian.why())
-    time.sleep(3)
-    check("nothing starts it again", state(debian.unit) == "inactive")
+    check("nothing starts it again", stays(debian.unit, "inactive"))
     result = start(debian.unit)
     check("a normal start is refused", result.returncode != 0 and state(debian.unit) == "inactive")
     say("     " + result.stderr.strip().replace("\n", " / "))
@@ -589,8 +610,8 @@ def still_saved(what):
     must("ip", "tuntap", "add", "debian", "mode", "tap", "user", "tivisor-debian", "vnet_hdr")
     must("ip", "address", "add", "10.0.0.1/24", "dev", "debian")
     must("ip", "link", "set", "debian", "up")
-    time.sleep(5)
-    check("the enabled VM has not started", state(debian.unit) == "inactive", debian.why())
+    # systemd decides about all enabled services before this one, which comes after multi-user.target.
+    check("the enabled VM has not started", stays(debian.unit, "inactive"), debian.why())
     check("its guest did nothing", len(debian.text()) == int((STATE / "size").read_text()))
     check("its disk is as before", os.stat(debian.directory / "disk.raw").st_mtime_ns == int(
         (STATE / "disk").read_text()))
@@ -690,14 +711,31 @@ def begin(vm, words):
 
 
 def interrupted(vm, words, condition):
-    """Runs the documented command, with Ctrl-C as soon as the condition is true."""
+    """Runs the documented command, with Ctrl-C as soon as the condition is true for its process."""
     process = begin(vm, words)
-    is_true = wait(condition, 60)
+    is_true = wait(lambda: condition(process))
     was_there = process.poll() is None
     os.killpg(process.pid, signal.SIGINT)
     text = process.communicate(timeout=300)[0]
     check(f"the command was interrupted in time: {words}", is_true and was_there, text)
     return process.returncode, text
+
+
+def command_of(unit):
+    """The name of the program that a service runs before or after its main one."""
+    try:
+        return Path(f"/proc/{show(unit, 'ControlPID')}/comm").read_text().strip()
+    except OSError:
+        return ""
+
+
+def is_waiting(process):
+    """Whether this tivisor-vm sleeps before it looks at the service again."""
+    try:
+        children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
+        return any(Path(f"/proc/{child}/comm").read_text() == "sleep\n" for child in children)
+    except OSError:
+        return False
 
 
 def is_locked(path):
@@ -780,18 +818,20 @@ def restore_fails():
     ownership_begins()
 
     say("== the host crashes between the new name and the start of TiVisor")
-    debian.add("zz-wait.conf", "[Service]\nExecStartPre=/bin/sleep 1000\n")
+    debian.add("zz-wait.conf", "[Service]\nTimeoutStartSec=infinity\nExecStartPre=/bin/sleep infinity\n")
     # From here on, only the service itself writes the names to the disk.
     os.sync()
     must("systemctl", "start", "--no-block", debian.restore)
     check("the saved VM has its second name", wait(restored.exists))
-    time.sleep(2)
+    check("it has stored this name, and goes on", wait(lambda: command_of(debian.restore) == "sleep"),
+          command_of(debian.restore), debian.why())
     # The results of the tests, but not the names.
     for path in STATE.iterdir():
         with open(path) as file:
             os.fsync(file)
     Path("/proc/sysrq-trigger").write_text("b")
-    time.sleep(60)
+    # The crash ends this. Only without one, the test goes on.
+    time.sleep(300)
     check("the host crashed", False)
 
 
@@ -1258,7 +1298,6 @@ def restore():
     code, text = follow(debian, CONTINUE)
     check("again: nothing changes", code == 0 and "the saved VM is back" in text and debian.runs_on()
           and places(debian) == ["old-TIME-restored"] * 2, text)
-    time.sleep(20)
     code, text = follow(debian, "sudo systemctl stop tivisor@vm1")
     check("the documented stop turns the guest off", code == 0 and debian.end() == GOOD, debian.end(), text)
     check("nothing is restored twice", start(debian.restore).returncode != 0)
@@ -1278,7 +1317,7 @@ def restore():
     small.log.write_text("")
     must("systemctl", "start", small.unit)
     wait(lambda: "GUEST filled" in small.text(), 200)
-    code, text = interrupted(small, SAVE, (small.directory / "saved/ram.partial").exists)
+    code, text = interrupted(small, SAVE, lambda _: (small.directory / "saved/ram.partial").exists())
     check("an interrupted save", code == 1 and "tivisor save has ended with exit code 130" in text
           and places(small) == [] and state(small.unit) == "active", text, places(small))
 
@@ -1349,28 +1388,36 @@ def restore():
     delete_old(small)
 
     say("== a restore that is interrupted")
-    small.add("zz-wait.conf", "[Service]\nExecStartPre=/bin/sleep 20\n")
+    # The start takes as long as the test needs.
+    go = Path("/run/systemd-tests-go")
+    small.add("zz-wait.conf", "[Service]\nTimeoutStartSec=infinity\n"
+              f"ExecStartPre=/bin/sh -c 'until [ -e {go} ]; do sleep 0.1; done'\n")
     # Both at once: only the restore may start.
     run("systemctl", "start", "--no-block", small.unit, small.restore)
     check("the restore wins", wait((small.directory / "restored").exists)
           and state(small.unit) == "inactive", small.why())
     before = places(small)
-    code, text = interrupted(small, CONTINUE, lambda: time.sleep(1) or True)
+    code, text = interrupted(small, CONTINUE, is_waiting)
     check("an interrupted restore", code in (130, -signal.SIGINT) and places(small) == before
           and state(small.restore) != "failed", text, small.why())
     # Another shell runs the same command.
     with begin(small, CONTINUE) as other:
-        check("another one works on the VM", wait(lambda: is_locked("/run/tivisor-vm/small"), 5))
+        check("another one works on the VM", wait(lambda: is_waiting(other))
+              and is_locked("/run/tivisor-vm/small"))
         code, text = follow(small, CONTINUE)
         check("not twice at once", code == 1 and "another tivisor-vm" in text and places(small) == before,
               text)
         os.killpg(other.pid, signal.SIGINT)
     code, text = follow(small, FROM_DISK)
     check("no other start meanwhile", code == 1 and places(small) == before, text)
-    code, text = follow(small, CONTINUE)
-    check("the same commands finish it", code == 0 and "the saved VM is back" in text
+    process = begin(small, CONTINUE)
+    check("the same commands wait for it", wait(lambda: is_waiting(process)), small.why())
+    go.touch()
+    text = process.communicate(timeout=300)[0]
+    check("the same commands finish it", process.returncode == 0 and "the saved VM is back" in text
           and "restored" not in places(small), text, small.why())
     small.remove("zz-wait.conf")
+    go.unlink()
     say(f"     peak {small.number('memory.peak', small.restore) // MIB} MiB")
 
     delete_old(small)
@@ -1385,8 +1432,7 @@ def restore():
     code, text = follow(small, CONTINUE)
     check("the commands do not use its data again", code == 1 and "perhaps run" in text
           and "restored" in places(small), text)
-    time.sleep(3)
-    check("nothing starts it again", state(small.restore) == "failed")
+    check("nothing starts it again", stays(small.restore, "failed"))
     check("no start either", start(small.unit).returncode != 0 and start(small.restore).returncode != 0)
     before = len(places(small))
     code, text = follow(small, FROM_DISK)
@@ -1495,16 +1541,14 @@ def console(name):
 
     reader = threading.Thread(target=read)
     reader.start()
-    time.sleep(3)
-    os.write(terminal, b"\x1d")
-    time.sleep(0.5)
-    os.write(terminal, b"q")
+    check("the console is connected", wait(lambda: b"To leave, press Ctrl+]" in b"".join(parts)), parts)
+    os.write(terminal, b"\x1dq")
     try:
-        process.wait(20)
+        process.wait(120)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
-    reader.join(10)
+    reader.join(120)
     os.close(terminal)
     return process.returncode, b"".join(parts).decode(errors="replace")
 
@@ -1673,13 +1717,14 @@ def guide():
     code, seen = remove("vm1")
     check("a restored VM that runs is not removed", code == 1 and "still runs" in seen
           and (vm.directory / "disk.raw").exists() and (vm.settings / "vm.conf").exists(), seen)
-    time.sleep(5)
     good(SAVE, "the VM vm1 is saved, and its service has ended")
     good(CONTINUE, "the saved VM is back")
     check("no data was deleted", places(vm) == ["old-TIME-restored"] * 2, places(vm))
-    time.sleep(5)
     update(vm, shell, good)
-    time.sleep(5)
+    # This guest does not have the service that counts. The first of these messages can be on two lines.
+    check("the guest has started what reacts to its power button", wait(lambda: re.search(
+        r"Started .*systemd-logind|Reached target .*(multi-user|graphical)", vm.text()), 400),
+          vm.text()[-2000:], vm.why())
     result = vm.command("power-button")
     check("tivisor power-button", result.returncode == 0, result.stderr)
     check("the service ends when the guest is off", wait_end(vm.restore) and vm.end() == GOOD,
@@ -1791,7 +1836,6 @@ def others():
     result = start(block.unit)
     check("the VM starts", result.returncode == 0, result.stderr, block.why())
     check("the guest runs", block.runs_on(400), block.text()[-1000:], block.why())
-    time.sleep(20)
     must("systemctl", "stop", block.unit)
     check("it ends normally", block.end() == GOOD, block.end(), block.why())
     copy_device()
@@ -1811,7 +1855,7 @@ def others():
         result = start(small.unit)
         check(f"start {number + 1} right after a stop", result.returncode == 0, result.stderr,
               run("journalctl", "-n", "40", "-o", "cat", "--no-pager").stdout)
-        time.sleep(2)
+        check("it runs", wait(lambda: "running" in small.command("status").stdout), small.why())
         must("systemctl", "stop", small.unit)
     small.record(f"StandardOutput=append:{small.log}")
 
@@ -1937,7 +1981,7 @@ def process_left():
     def end(group, unit):
         for pid in (group / "cgroup.procs").read_text().split():
             os.kill(int(pid), signal.SIGKILL)
-        check("the group disappears with its process", wait(lambda: not group.exists(), 10)
+        check("the group disappears with its process", wait(lambda: not group.exists())
               and not show(unit, "ControlGroup"))
         code, text = follow(small, LEFT)
         check("the documented command shows no process", code == 0
