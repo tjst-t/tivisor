@@ -65,7 +65,7 @@ pub(crate) struct Medium {
     /// How many of them end anyway.
     passes: usize,
     /// The errors of the next calls, except for flushes. `None` for success.
-    errors: VecDeque<Option<libc::c_int>>,
+    pub(crate) errors: VecDeque<Option<libc::c_int>>,
     pub(crate) flush_errors: VecDeque<libc::c_int>,
     /// The next flush does not return, because of a bug.
     pub(crate) flush_panics: bool,

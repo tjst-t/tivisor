@@ -98,6 +98,8 @@ Some tests make large numbers of inputs that are nearly right, as a malicious gu
 |---|---|---|
 | Rings and chains of a virtqueue | `virtqueue::tests::random` | Each result, the whole RAM and the record of changed pages |
 | Requests to a disk | `virtio::tests::disk::input` | The status, the length, the RAM, the content of the disk, and what the host is asked to do. With many requests at once: only what holds in every order |
+| Frames, buffers and commands for a network interface | `virtio::tests::net::input` | The frames on both sides, the lengths, the results, the RAM, the offloads and the counters |
+| Registers, queues and the configuration space of an entropy device, two disks and a network interface, by two vCPUs at once, while the VM is stopped, continued, saved and restored | `virtio::tests::net::operations` | No access and no stop waits forever. The devices write only to their own buffers, and nothing while they are stopped or without the bus master bit. A restored device has the same state. At the end, a good driver can use all devices |
 
 `cargo test` runs a short version with fixed seeds, and `scripts/long-tests.sh lib` a long one with new seeds. `TIVISOR_SECONDS` or `TIVISOR_CASES` changes how much each of them does:
 
@@ -115,6 +117,9 @@ The models do not share code with what they check, except for the following. A m
 - How a guest address becomes an address of the host (`GuestMemory`), and that RAM can have several ranges. Only the tests in `virtqueue` and `memory` cover that.
 - The offsets of the registers of a virtio device.
 - The disk of these tests has 128 KiB. So they do not notice whether the limit of 64 MiB for one range of DISCARD or WRITE_ZEROES works, because the end of the disk always comes first.
+- Two threads can change the offloads of a network interface and its frames at the same time. Then the test accepts any frames until the next reset.
+
+With several threads (`operations`), nobody knows which request the devices see first. So the test does not notice a request that is lost, done twice or answered wrongly, as long as the devices still work after a reset. The tests in `virtio` with fixed steps look for that, and so does `io_stress`, where a guest checks its own data while the VM moves.
 
 The tests with a real tap interface are separate, because they need the permission to create one:
 

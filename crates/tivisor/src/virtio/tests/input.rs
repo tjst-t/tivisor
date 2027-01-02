@@ -40,7 +40,22 @@ pub(super) struct Ram {
     /// The others are zero.
     pages: BTreeMap<u64, Box<[u8; PAGE as usize]>>,
     /// Two bytes at each of these addresses can change at any time.
-    unstable: [u64; 2],
+    unstable: Vec<u64>,
+}
+
+/// Copies what is really in the RAM. Without optimization, this is much faster than the function
+/// of the product. The caller must not compare what the device can write in the meantime.
+#[track_caller]
+pub(super) fn copy(memory: &GuestMemory, address: u64, data: &mut [u8]) {
+    let (range, host) = memory.host_addresses().next().unwrap();
+    let end = address.checked_add(data.len() as u64);
+    assert!(range.start() <= address && end.is_some_and(|end| end <= range.end()));
+    // SAFETY: the range is mapped as long as `memory` exists, and the place is in it. Nobody has
+    // a reference to the RAM.
+    unsafe {
+        let from = (host as *const u8).add((address - range.start()) as usize);
+        std::ptr::copy_nonoverlapping(from, data.as_mut_ptr(), data.len());
+    }
 }
 
 impl Ram {
@@ -52,8 +67,13 @@ impl Ram {
         Self {
             memory: Arc::clone(memory),
             pages: BTreeMap::new(),
-            unstable: [0; 2],
+            unstable: Vec::new(),
         }
+    }
+
+    /// The device does not use any ring now.
+    pub(super) fn forget_rings(&mut self) {
+        self.unstable.clear();
     }
 
     pub(super) fn memory(&self) -> &GuestMemory {
@@ -110,8 +130,11 @@ impl Ram {
 
     /// Accepts what is there now.
     pub(super) fn refresh(&mut self, address: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
         let mut data = vec![0; len as usize];
-        self.memory.read(address, &mut data).unwrap();
+        copy(&self.memory, address, &mut data);
         self.expect(address, &data);
     }
 
@@ -158,7 +181,7 @@ impl Ram {
     fn check_pages(&self, pages: impl IntoIterator<Item = u64>) {
         for page in pages {
             let (mut is, mut expected) = ([0; PAGE as usize], [0; PAGE as usize]);
-            self.memory.read(page * PAGE, &mut is).unwrap();
+            copy(&self.memory, page * PAGE, &mut is);
             self.read(page * PAGE, &mut expected);
             for address in self.unstable.iter().filter(|a| *a / PAGE == page) {
                 let place = (address % PAGE) as usize;
@@ -194,7 +217,7 @@ pub(super) struct Ring {
 }
 
 /// The buffers of a request, with address and length. Overlaps are allowed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Buffers {
     pub(super) readable: Vec<(u64, u64)>,
     pub(super) writable: Vec<(u64, u64)>,
@@ -216,6 +239,17 @@ pub(super) fn part(parts: &[(u64, u64)], start: u64, len: u64) -> impl Iterator<
     })
 }
 
+fn read_parts(parts: &[(u64, u64)], ram: &Ram, start: u64, len: u64) -> Vec<u8> {
+    let mut data = vec![0; len as usize];
+    let mut done = 0;
+    for (address, len) in part(parts, start, len) {
+        ram.read(address, &mut data[done..][..len as usize]);
+        done += len as usize;
+    }
+    assert_eq!(done, data.len());
+    data
+}
+
 impl Buffers {
     pub(super) fn readable_len(&self) -> u64 {
         total(&self.readable)
@@ -226,14 +260,12 @@ impl Buffers {
     }
 
     pub(super) fn read(&self, ram: &Ram, start: u64, len: u64) -> Vec<u8> {
-        let mut data = vec![0; len as usize];
-        let mut done = 0;
-        for (address, len) in part(&self.readable, start, len) {
-            ram.read(address, &mut data[done..][..len as usize]);
-            done += len as usize;
-        }
-        assert_eq!(done, data.len());
-        data
+        read_parts(&self.readable, ram, start, len)
+    }
+
+    /// What the device has written at the start.
+    pub(super) fn read_written(&self, ram: &Ram, len: u64) -> Vec<u8> {
+        read_parts(&self.writable, ram, 0, len)
     }
 
     /// The device has to write this.
@@ -257,7 +289,7 @@ impl Ring {
         ram.expect(queue.ram, &[0; QUEUE_RAM as usize]);
         // Whether the device wants notifications, without and with event indexes.
         let event = queue.used() + 4 + u64::from(queue.size) * 8;
-        ram.unstable = [queue.used(), event];
+        ram.unstable.extend([queue.used(), event]);
         Self {
             size: queue.size,
             start: queue.ram,
@@ -299,6 +331,11 @@ impl Ring {
     pub(super) fn publish_index(&self, ram: &mut Ram, index: u16) {
         ram.expect(self.available + 2, &index.to_le_bytes());
         ram.memory.guest_store_u16(self.available + 2, index);
+    }
+
+    /// Nobody knows what the device has written to the used ring since the last look at it.
+    pub(super) fn refresh_used(&self, ram: &mut Ram) {
+        ram.refresh(self.used, 6 + 8 * u64::from(self.size));
     }
 
     /// The index that the device has written.

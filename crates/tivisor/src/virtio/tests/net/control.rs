@@ -19,7 +19,7 @@ pub(super) const COMMANDS: u64 = CONTROL_QUEUE
     | MERGEABLE;
 
 pub(super) const OK: u8 = 0;
-const ERROR: u8 = 1;
+pub(super) const ERROR: u8 = 1;
 /// Where the result was not written yet.
 const NOTHING: u8 = 0xee;
 

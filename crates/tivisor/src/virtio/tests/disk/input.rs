@@ -466,6 +466,7 @@ impl Guest<'_> {
         let size = 1 << random.within(0..9);
         self.case
             .note(|| format!("starts with {size} descriptors, features {features:#x}"));
+        self.ram.forget_rings();
         self.ring = Ring::new(
             &self.device.start_with(VERSION_1 | features, size),
             &mut self.ram,

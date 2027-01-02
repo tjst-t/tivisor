@@ -4,7 +4,9 @@
 mod control;
 mod detach;
 pub(crate) mod host_tap;
+mod input;
 mod io_stress;
+mod operations;
 mod saved;
 mod socket;
 mod start;
