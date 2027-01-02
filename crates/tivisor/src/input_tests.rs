@@ -33,6 +33,9 @@ use std::time::{Duration, Instant};
 
 use crate::virtqueue::{Random, new_seed, variable};
 
+#[cfg(not(miri))]
+mod platform;
+
 /// Most cases at the same time. Each one can have some ten threads.
 const MAX_THREADS: usize = 16;
 /// How long one case may take. Most need some milliseconds.
