@@ -2,7 +2,9 @@
 //! S-N1 to S-N5.
 //!
 //! The device thread does nothing here. The test does its work instead, so that the order is always
-//! the same. The tap is a fake one ([`FakeTap`]).
+//! the same. The tap is a fake one ([`FakeTap`]). In some steps, another vCPU changes the headers and
+//! the commands at the same time. Then the tap may get what the old or the new bytes say, but nothing
+//! that the device has to refuse.
 //!
 //! Where a buffer of one queue is a part of another queue or of another buffer, nobody can say what
 //! follows. Then the test only checks that the device works again after a reset.
@@ -41,7 +43,7 @@ const LONG_BUFFER: u64 = 1 << 18;
 const LONG_COMMAND: u64 = 1 << 16;
 
 /// How often each of them has to happen in 100 cases.
-const PATHS: [(&str, u64); 20] = [
+const PATHS: [(&str, u64); 24] = [
     ("the device starts", 100),
     ("a frame is sent", 300),
     ("a large frame is sent", 30),
@@ -62,6 +64,10 @@ const PATHS: [(&str, u64); 20] = [
     ("the device stops because of a receive queue", 15),
     ("the device stops because of a control queue", 10),
     ("buffers overlap", 50),
+    ("everything was compared exactly", 2000),
+    ("the record of changes was compared exactly", 300),
+    ("a change of a request in progress", 2000),
+    ("a request was sent while it changed", 50),
 ];
 
 /// What a header means, or what has to arrive on the other side.
@@ -179,6 +185,8 @@ struct Guest<'a> {
     features: u64,
     /// What the frames for the guest may leave to it.
     received_offloads: u64,
+    /// Whether the device has dropped a frame for the guest since it last had no buffers.
+    has_dropped: bool,
     has_link: bool,
     /// Frames that the network has sent, and that the device has not returned yet.
     pending: VecDeque<Vec<u8>>,
@@ -252,6 +260,7 @@ impl<'a> Guest<'a> {
         choose(INDIRECT_FEATURE, 0, 3);
         self.features = features;
         self.received_offloads = features & (GUEST_CHECKSUM | GUEST_TSO4 | GUEST_TSO6);
+        self.has_dropped = false;
 
         let device = self.device;
         device.enable_msix();
@@ -492,6 +501,135 @@ impl<'a> Guest<'a> {
         self.check(random);
     }
 
+    /// The driver sends frames and a command, and changes them while the device reads them.
+    fn race(&mut self, random: &mut Random) {
+        if !self.has_link || self.queues.iter().any(|queue| !queue.offered.is_empty()) {
+            return;
+        }
+        // The earlier ones can be from a driver with other features.
+        self.tap.network().offloads.clear();
+        let mut headers = Vec::new();
+        for _ in 0..random.within(1..12) {
+            let content = random_frame(random);
+            let len = content.len() as u32;
+            let address = self.places.large(random, len.into()).next_multiple_of(2);
+            self.ram.write(address, &content);
+            headers.push((address, HEADER as u64));
+            let whole = Part {
+                address,
+                len,
+                write: false,
+            };
+            if !self.offer_good(random, TRANSMIT, vec![whole]) {
+                break;
+            }
+        }
+        self.publish(TRANSMIT);
+        if self.queues.len() > usize::from(CONTROL) {
+            let known = self.features & (GUEST_CHECKSUM | GUEST_TSO4 | GUEST_TSO6);
+            let command = set_offloads(random.next() & known);
+            let [address, result] = [16, 1].map(|len| {
+                let place = self.places.large(random, len + 1);
+                place.next_multiple_of(2)
+            });
+            self.ram.write(address, &command);
+            headers.push((address, command.len() as u64));
+            let parts = [(address, command.len() as u32, false), (result, 1, true)];
+            let parts = parts.map(|(address, len, write)| Part {
+                address,
+                len,
+                write,
+            });
+            self.offer_good(random, CONTROL, parts.into());
+            self.publish(CONTROL);
+        }
+        let ends: Vec<_> = self.queues.iter().map(|q| q.ring.next_available).collect();
+        let is_done = |ram: &Ram| {
+            let receives = usize::from(RECEIVE);
+            let mut queues = self.queues.iter().zip(&ends).enumerate();
+            queues.all(|(i, (q, end))| i == receives || q.ring.used_index(ram) == *end)
+        };
+        let is_over = AtomicBool::new(false);
+        let memory = self.ram.memory();
+        let mut other = Random(random.next());
+        std::thread::scope(|scope| {
+            let end = OnDrop(|| is_over.store(true, Ordering::SeqCst));
+            let (paths, is_over) = (self.paths, &is_over);
+            let change = move || {
+                let random = &mut other;
+                while !is_over.load(Ordering::SeqCst) {
+                    let (start, len) = random.pick(&headers);
+                    let address = start + random.within(0..len / 2) * 2;
+                    let old = memory.guest_load_u16(address);
+                    let new = match random.within(0..3) {
+                        0 => old ^ 1 << random.within(0..16),
+                        1 => u16::MAX,
+                        _ => random.next() as u16,
+                    };
+                    memory.guest_store_u16(address, new);
+                    for _ in 0..random.within(0..40) {
+                        std::hint::spin_loop();
+                    }
+                    memory.guest_store_u16(address, old);
+                    paths.count("a change of a request in progress");
+                }
+            };
+            let builder = std::thread::Builder::new().name("other vcpu".into());
+            builder.spawn_scoped(scope, change).unwrap();
+            while !is_done(&self.ram) {
+                self.settle();
+                assert!(!self.needs_reset(), "the device has stopped");
+                std::thread::yield_now();
+            }
+            drop(end);
+        });
+
+        let allowed = self.sent_offloads();
+        let mut network = self.tap.network();
+        for frame in network.outgoing.drain(..) {
+            let (header, content) = frame.split_at(HEADER);
+            let header = Header::check_sent(header, content.len(), allowed);
+            assert!(
+                header.is_some(),
+                "the host got a wrong frame: {:x?}",
+                &frame[..HEADER]
+            );
+            self.paths.count("a request was sent while it changed");
+        }
+        for now in &network.offloads {
+            let may = offloads(self.features);
+            let is_allowed = (may.checksum || !now.checksum)
+                && (may.tcp4 || !now.tcp4)
+                && (may.tcp6 || !now.tcp6)
+                && (now.checksum || !now.tcp4 && !now.tcp6);
+            assert!(is_allowed, "the host got wrong offloads: {now:?}");
+        }
+        network.offloads.clear();
+        drop(network);
+        self.accept_everything(random);
+    }
+
+    fn offer_good(&mut self, random: &mut Random, index: u16, parts: Vec<Part>) -> bool {
+        let queue = &mut self.queues[usize::from(index)];
+        self.places.free = std::mem::take(&mut queue.free);
+        let (ram, places) = (&mut self.ram, &mut self.places);
+        let head = write_chain(random, self.case, ram, &queue.ring, places, &parts, 0);
+        queue.free = std::mem::take(&mut self.places.free);
+        if let Some(head) = head {
+            queue.ring.offer(&mut self.ram, head);
+        }
+        head.is_some()
+    }
+
+    /// What the guest may leave to the host in its frames.
+    fn sent_offloads(&self) -> Offloads {
+        Offloads {
+            checksum: self.features & HOST_CHECKSUM != 0,
+            tcp4: self.features & HOST_TSO4 != 0,
+            tcp6: self.features & HOST_TSO6 != 0,
+        }
+    }
+
     /// The network sends frames to the guest.
     fn arrive(&mut self, random: &mut Random) {
         for _ in 0..random.within(1..5) {
@@ -640,6 +778,8 @@ impl<'a> Guest<'a> {
             self.paths.count("buffers overlap");
             return self.accept_everything(random);
         }
+        self.paths.count("everything was compared exactly");
+        self.ram.forget_changes();
         let (commands, controlled) = commands;
         let mut expected = vec![Expected::default(), Expected::default()];
         if self.queues.len() > 2 {
@@ -696,6 +836,9 @@ impl<'a> Guest<'a> {
 
         // The device can have written a frame to them that it has dropped afterwards.
         let can_write = !self.pending.is_empty();
+        let given = self.queues[usize::from(RECEIVE)].offered.iter();
+        let given = given.flat_map(|o| &o.buffers).flat_map(|b| &b.writable);
+        let given: Vec<(u64, u64)> = given.copied().collect();
         for offered in self.queues[usize::from(RECEIVE)]
             .offered
             .iter()
@@ -784,7 +927,9 @@ impl<'a> Guest<'a> {
                 let buffers = offered.buffers.as_ref().unwrap();
                 let left = content.len() + HEADER - received.len();
                 let len = buffers.writable_len().min(left as u64);
-                received.extend(buffers.read_written(&self.ram, len));
+                let data = buffers.read_written(&self.ram, len);
+                buffers.expect(&mut self.ram, 0, &data);
+                received.extend(data);
             }
             assert_eq!(Header::read(&received), header);
             assert_eq!(
@@ -817,6 +962,23 @@ impl<'a> Guest<'a> {
                 queue.ring.check(&self.ram);
             }
         }
+        // As above, and the index of a used ring without a new entry. If the device had a buffer when
+        // it dropped a frame, it can record that later, with the next frame.
+        let unfinished = &self.queues[usize::from(RECEIVE)].offered;
+        let unfinished = unfinished.iter().flat_map(|o| &o.buffers);
+        let mut possible: Vec<_> = self.queues.iter().map(|q| q.ring.used_place()).collect();
+        possible.extend(unfinished.flat_map(|b| &b.writable).filter(|_| can_write));
+        self.has_dropped |= counts[3] > 0 || has_stopped;
+        if self.has_dropped {
+            possible.extend(given);
+        } else {
+            self.paths
+                .count("the record of changes was compared exactly");
+        }
+        if self.queues[usize::from(RECEIVE)].offered.is_empty() {
+            self.has_dropped = false;
+        }
+        self.ram.check_changes(&possible);
         if has_stopped {
             self.start(random);
         } else {
@@ -832,11 +994,7 @@ impl<'a> Guest<'a> {
         let network = self.tap.network();
         let (mut room, refuses) = (network.room, network.refuses.is_some());
         drop(network);
-        let allowed = Offloads {
-            checksum: self.features & HOST_CHECKSUM != 0,
-            tcp4: self.features & HOST_TSO4 != 0,
-            tcp6: self.features & HOST_TSO6 != 0,
-        };
+        let allowed = self.sent_offloads();
         for offered in &self.queues[usize::from(TRANSMIT)].offered {
             let Some(buffers) = &offered.buffers else {
                 expected.must_stop = true;
@@ -1031,6 +1189,7 @@ fn run_case(case: &Case, paths: &Paths) {
         places: Places::new(),
         features: 0,
         received_offloads: 0,
+        has_dropped: false,
         has_link: true,
         pending: VecDeque::new(),
         is_uncertain: false,
@@ -1046,7 +1205,8 @@ fn run_case(case: &Case, paths: &Paths) {
             1 => guest.change_link(random),
             2..15 => guest.transmit(random),
             15..25 => guest.add_buffers(random),
-            25..35 => guest.arrive(random),
+            25..34 => guest.arrive(random),
+            34 => guest.race(random),
             _ => guest.command(random),
         }
         if !guest.has_link && guest.pending.len() > 2 {

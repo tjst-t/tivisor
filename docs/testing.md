@@ -92,23 +92,23 @@ scripts/build-firmware.sh variables    # some minutes
 
 ### Random inputs
 
-Some tests make large numbers of inputs that are nearly right, as a malicious guest or client could, and compare what happens with a model of the specification. Each runs in a process of its own, where every panic is a failure, also one that only stops a device. A case that takes more than 30 seconds and too much memory are failures too, and so is a test that reaches one of its listed cases too rarely.
+Some tests make large numbers of inputs that are nearly right, as a malicious guest or client could, and compare what happens with a model of the specification. All of them except `virtqueue::tests::random` run in a process of their own, where every panic is a failure, also one that only stops a device. These are failures too: the process ends with a signal, a case takes more than 30 seconds (with its start and its end), the process uses too much memory, or the test reaches one of its listed cases too rarely.
 
 | Inputs | Test | What it compares |
 |---|---|---|
 | Rings and chains of a virtqueue | `virtqueue::tests::random` | Each result, the whole RAM and the record of changed pages |
-| Requests to a disk | `virtio::tests::disk::input` | The status, the length, the RAM, the content of the disk, and what the host is asked to do. With many requests at once: only what holds in every order |
-| Frames, buffers and commands for a network interface | `virtio::tests::net::input` | The frames on both sides, the lengths, the results, the RAM, the offloads and the counters |
-| Registers, queues and the configuration space of an entropy device, two disks and a network interface, by two vCPUs at once, while the VM is stopped, continued, saved and restored | `virtio::tests::net::operations` | No access and no stop waits forever. The devices write only to their own buffers, and nothing while they are stopped or without the bus master bit. A restored device has the same state. At the end, a good driver can use all devices |
+| Requests to a disk | `virtio::tests::disk::input` | The status, the length, the RAM, the record of changed pages, the content of the disk, and what the host is asked to do. With many requests at once, this is exact for each request that shares no place in the RAM or on the disk with another one that changes it. For the others, each possible order is right |
+| Frames, buffers and commands for a network interface | `virtio::tests::net::input` | The frames on both sides, the lengths, the results, the RAM, the record of changed pages, the offloads and the counters. In some steps, another vCPU changes the headers and commands while the device reads them. Then the host may still get only what the driver is allowed to ask for |
+| Registers, queues and the configuration space of an entropy device, two disks and a network interface, by two vCPUs at once, while the VM is stopped, continued, saved and restored | `virtio::tests::net::operations` | No access and no stop waits forever. The devices write only to their own buffers, and nothing while they are stopped or without the bus master bit. A restored device has the same state. In half of the cases, one disk has a good driver instead. Each of its requests ends exactly once and with its own data, also if it waits while the VM is stopped or moves. At the end, a good driver can use all devices |
 | The ports and addresses of the devices that do not move (serial port, clock, power management, hotplug registers, firmware configuration, UEFI variables), and the configuration space, BARs and MSI-X of PCI devices, also behind ports | `input_tests::platform::random_accesses` | The result of each access, the RAM, the BARs that respond, the messages, and what the VMM is asked to do. A state that is saved and restored is the same |
 | The same by two vCPUs at once, while the host presses the power button or asks for a device | `input_tests::platform::two_vcpus` | No access panics or waits forever, and no DMA goes to other RAM. After that, a driver sets every register, and everything works again as specified |
 | Requests to the management API: JSON, parameters, file descriptors, connections, repeated requests, jobs, events and the end of the VM | `api::tests::input` | Each reply, what the VM is asked to do, which connections stay, and that every descriptor is closed |
 | The same to a real server, by six clients at once that can go away at any moment | `api::tests::input::threads` | Each question gets one reply of the right form, nobody waits forever, and no connection, descriptor or console stays in use |
 
-`cargo test` runs a short version with fixed seeds, and `scripts/long-tests.sh lib` a long one with new seeds. `TIVISOR_SECONDS` or `TIVISOR_CASES` changes how much each of them does:
+`cargo test` runs a short version with fixed seeds, and `scripts/long-tests.sh lib` a long one with new seeds. `TIVISOR_SECONDS` or `TIVISOR_CASES` changes how much each of them does. Other tests do not use these variables. With `TIVISOR_CASES`, nothing checks how often the test reaches its listed cases:
 
 ```sh
-TIVISOR_SECONDS=20 scripts/long-tests.sh lib      # a quick run of all long tests in src/
+TIVISOR_SECONDS=20 scripts/long-tests.sh lib      # shortens only the tests in this table
 TIVISOR_SECONDS=3600 cargo test -p tivisor --lib disk::input -- --ignored --nocapture
 ```
 
@@ -128,7 +128,22 @@ The models do not share code with what they check, except for the following. A m
 
 `api::tests::input` uses a VM of its own, which only says what it was asked. So it does not test the real operations, and the time of the connections is not the real one. It shares the types of the results, and a few small functions of the other tests of the API, with them. Its second test does not limit how often a client may ask. It does not look at the content of the replies, because nobody knows the order of the requests.
 
-With several threads (`operations` and `two_vcpus`), nobody knows which request the devices see first. So the test does not notice a request that is lost, done twice or answered wrongly, as long as the devices still work after a reset. The tests in `virtio` with fixed steps look for that, and so does `io_stress`, where a guest checks its own data while the VM moves.
+With several threads (`operations` and `two_vcpus`), nobody knows which request the devices see first. So except for the good driver, the test does not notice a request that is lost, done twice or answered wrongly, as long as the devices still work after a reset. The tests in `virtio` with fixed steps look for that, and so does `io_stress`, where a guest checks its own data while the VM moves.
+
+The tests of the disk and the network interface do not look at these:
+
+- Interrupts that the device sends too often, and when it sends them with the event index.
+- Errors of the host for a disk, and a FLUSH that fails. `operations` makes such errors, but does not compare the results.
+- The order in which several FLUSH requests end.
+- A driver that offers a descriptor again while the device still has it. The tests cannot say then which of the two requests ended. `virtqueue::tests` has the rules for that.
+- If a request writes to its own ring, or to another place where the result is open, the test takes over all of the RAM after that step. So it does not notice a wrong write in the same step.
+
+These inputs have no such test yet:
+
+- Accesses by the real instructions of a guest, in a whole machine with its real threads and files. KVM splits some of them, and the tests above call the code of the devices instead.
+- Devices that are attached and detached while the guest uses them.
+
+Other tests with many random inputs are `tivisor-variables` (requests for UEFI variables) and the tests of saved data and of the RAM file. None of the tests in the table has run for many hours yet.
 
 The tests with a real tap interface are separate, because they need the permission to create one:
 
